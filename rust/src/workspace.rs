@@ -1,7 +1,7 @@
 use crate::builder::BuildTo;
 use crate::digest::digest_bytes;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -105,7 +105,9 @@ pub struct Workspace {
     compiler_config_contents: Arc<String>,
     asset_index: Arc<Mutex<BTreeMap<String, Arc<Vec<String>>>>>,
     find_assets_cache: Arc<Mutex<FindAssetsCache>>,
-    asset_read_cache: Arc<Mutex<BTreeMap<String, Arc<Vec<u8>>>>>,
+    // Lookup-only cache: iteration order is never observed, so a hash
+    // map serves the per-build read sharing better than an ordered map.
+    asset_read_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
     asset_read_cache_hits: Arc<AtomicU64>,
     asset_read_cache_misses: Arc<AtomicU64>,
 }
@@ -199,7 +201,7 @@ impl Workspace {
             compiler_config_contents: compiler_contents,
             asset_index: Arc::new(Mutex::new(BTreeMap::new())),
             find_assets_cache: Arc::new(Mutex::new(BTreeMap::new())),
-            asset_read_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            asset_read_cache: Arc::new(Mutex::new(HashMap::new())),
             asset_read_cache_hits: Arc::new(AtomicU64::new(0)),
             asset_read_cache_misses: Arc::new(AtomicU64::new(0)),
         })
