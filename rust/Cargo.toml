@@ -5,6 +5,14 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+# Thin LTO inlines across the blake3/memchr/serde crate boundaries without
+# the build-time cost of fat LTO; stripping symbols shrinks the five
+# distributed binaries. codegen-units stays at the default so per-crate
+# parallelism survives a future crate split.
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
 [dependencies]
 memchr = "2.8"
 blake3 = "1.8"
