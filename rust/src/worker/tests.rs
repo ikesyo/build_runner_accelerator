@@ -1,3 +1,4 @@
+use super::asset_request::{AssetOp, AssetRequest};
 use super::asset_rpc::{
     batch_asset_request_context, missing_asset_response, validate_asset_request_context,
 };
@@ -25,6 +26,7 @@ mod batch_transport {
     use crate::worker::{LazyBuildState, WorkerClient};
     use crate::worker_kernel::WorkerArtifact;
     use crate::workspace::Workspace;
+    use serde_json::Value;
     use std::io;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -34,6 +36,42 @@ mod batch_transport {
     impl Drop for TemporaryRoot {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl TemporaryRoot {
+        fn workspace() -> io::Result<(Self, Workspace)> {
+            let root = Self(std::env::temp_dir().join(format!(
+                "batch-transport-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            )));
+            std::fs::create_dir_all(root.0.join(".dart_tool"))?;
+            std::fs::create_dir_all(root.0.join("lib"))?;
+            std::fs::write(root.0.join("lib/input.txt"), "input\n")?;
+            std::fs::write(root.0.join("pubspec.yaml"), "name: example\n")?;
+            std::fs::write(
+                root.0.join(".dart_tool/package_config.json"),
+                r#"{"configVersion":2,"packages":[{"name":"example","rootUri":"../"}]}"#,
+            )?;
+            let workspace = Workspace::load(root.0.clone())?;
+            Ok((root, workspace))
+        }
+
+        fn replay(&self, response: Vec<u8>, script: &str) -> io::Result<WorkerClient> {
+            std::fs::write(self.0.join("response.bin"), response)?;
+            let executable = self.0.join("worker.sh");
+            std::fs::write(&executable, script)?;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+            WorkerClient::start(
+                &self.0,
+                "unused",
+                "unused",
+                &WorkerArtifact::Aot(executable),
+            )
         }
     }
 
@@ -51,21 +89,7 @@ mod batch_transport {
             BatchReply::DuplicateResult => Some(0),
             _ => None,
         };
-        let root = TemporaryRoot(std::env::temp_dir().join(format!(
-            "batch-transport-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
-        std::fs::create_dir_all(root.0.join(".dart_tool"))?;
-        std::fs::write(root.0.join("pubspec.yaml"), "name: example\n")?;
-        std::fs::write(
-            root.0.join(".dart_tool/package_config.json"),
-            r#"{"configVersion":2,"packages":[{"name":"example","rootUri":"../"}]}"#,
-        )?;
-        let workspace = Workspace::load(root.0.clone())?;
+        let (root, workspace) = TemporaryRoot::workspace()?;
         let mut response = Vec::new();
         if matches!(reply, BatchReply::Rejected) {
             // Rejected before the worker accepts the new visibility hint.
@@ -99,19 +123,10 @@ mod batch_transport {
                 )?;
             }
         }
-        std::fs::write(root.0.join("response.bin"), response)?;
-        let executable = root.0.join("worker.sh");
         // Replay real binary frames, then close stdout to test interruption too.
-        std::fs::write(
-            &executable,
+        let mut worker = root.replay(
+            response,
             "#!/bin/sh\ndd bs=1 count=4 of=/dev/null 2>/dev/null\ncat response.bin\n",
-        )?;
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
-        let mut worker = WorkerClient::start(
-            &workspace.root,
-            "unused",
-            "unused",
-            &WorkerArtifact::Aot(executable),
         )?;
         worker.blocked_assets_cache = super::super::wire::BlockedAssetsCache::new(true);
         worker
@@ -241,6 +256,172 @@ mod batch_transport {
             }
         }
         Ok(())
+    }
+
+    fn replay_asset_requests(
+        payloads: &[&str],
+        lazy: Option<LazyBuildState>,
+        expected: Result<&[Value], &str>,
+    ) -> io::Result<()> {
+        let (root, workspace) = TemporaryRoot::workspace()?;
+        let mut frames = Vec::new();
+        for payload in payloads {
+            frames.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            frames.extend_from_slice(payload.as_bytes());
+        }
+        write_binary_frame_with_magic(
+            &mut frames,
+            BINARY_BUILD_RESULT_MAGIC,
+            &json!({
+                "v": 1, "type": "build_batch_result", "id": 1, "encoding": "raw",
+                "results": [{
+                    "v": 1, "type": "build_result", "id": 0, "status": "success",
+                    "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
+                    "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+                    "glob_reads": [], "diagnostics": []
+                }],
+                "dep_graph": {}, "api_fingerprints": {}
+            }),
+            &[],
+        )?;
+        // Replay the worker frames first, then echo the client's messages for inspection.
+        let mut worker = root.replay(frames, "#!/bin/sh\ncat response.bin\nexec cat\n")?;
+        let requests = [build_request(0, false)];
+        let mut overlay = BTreeMap::new();
+        let mut deleted = BTreeSet::from([
+            "example|.dart_tool/package_config.json".to_owned(),
+            "example|response.bin".to_owned(),
+            "example|worker.sh".to_owned(),
+        ]);
+        let visibility = AssetVisibility::default();
+        let result = if let Some(mut lazy) = lazy {
+            worker.build_batch_lazy(
+                &workspace,
+                &requests,
+                &mut overlay,
+                &mut deleted,
+                &visibility,
+                &BTreeMap::new(),
+                &mut lazy,
+            )
+        } else {
+            worker.build_batch(&workspace, &requests, &overlay, &deleted, &visibility)
+        };
+        match expected {
+            Ok(responses) => {
+                assert_eq!(result?.len(), 1);
+                assert_eq!(worker.metrics.ipc_frames_sent, 1 + responses.len() as u64);
+                assert_eq!(
+                    worker.metrics.ipc_frames_received,
+                    1 + responses.len() as u64
+                );
+                assert_eq!(worker.metrics.build_result_frames, 1);
+                assert_eq!(worker.receive_json()?["type"], "build_batch");
+                for expected in responses {
+                    assert_eq!(&worker.receive_json()?, expected);
+                }
+            }
+            Err(message) => assert_eq!(result.unwrap_err().to_string(), message),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn asset_requests_preserve_responses_and_allow_the_batch_to_finish() -> io::Result<()> {
+        replay_asset_requests(
+            &[
+                r#"{"v":1,"type":"asset_request","id":1,"build_id":0,"phase":0,"kind":"normal","op":"future_op"}"#,
+                r#"{"v":1,"type":"otel_action"}"#,
+                r#"{"type":"asset_request","v":1,"build_id":0,"phase":0,"kind":"normal","id":2,"op":"find_assets","extra":true}"#,
+                r#"{"v":1,"type":"asset_request","id":3,"build_id":0,"phase":0,"kind":"normal","op":"list_visible_assets"}"#,
+                r#"{"v":1,"type":"asset_request","id":4,"build_id":0,"phase":0,"kind":"normal","op":"resolve_assets","assets":[42,"example|missing.txt",null]}"#,
+                r#"{"v":1,"type":"asset_request","id":5,"build_id":0,"phase":0,"kind":"normal","op":"resolve_assets","assets":42,"assets":[]}"#,
+            ],
+            None,
+            Ok(&[
+                json!({"v": 1, "type": "asset_response", "id": 1, "ok": false, "error": "unsupported asset operation: future_op"}),
+                json!({"v": 1, "type": "asset_response", "id": 2, "ok": true, "assets": ["example|lib/input.txt", "example|pubspec.yaml"]}),
+                json!({"v": 1, "type": "asset_response", "id": 3, "ok": true, "sources": ["lib/input.txt", "pubspec.yaml"], "generated": []}),
+                json!({"v": 1, "type": "asset_response", "id": 4, "ok": true, "assets": [{"status": "not_found"}, {"status": "not_found"}, {"status": "not_found"}]}),
+                json!({"v": 1, "type": "asset_response", "id": 5, "ok": true, "assets": []}),
+            ]),
+        )
+    }
+
+    #[test]
+    fn asset_request_errors_preserve_precedence() -> io::Result<()> {
+        for (fields, message) in [
+            (
+                r#""build_id":1,"op":"read""#,
+                "asset request build_id is out of range: 1",
+            ),
+            (
+                r#""build_id":0,"op":"read""#,
+                "asset request has invalid phase",
+            ),
+            (
+                r#""build_id":0,"phase":0,"kind":"normal","op":"read""#,
+                "asset request has no id",
+            ),
+            (
+                r#""build_id":0,"phase":0,"kind":"normal","id":1,"op":"read""#,
+                "read request has no asset",
+            ),
+            (
+                r#""build_id":0,"phase":0,"kind":"normal","id":1,"op":"can_read""#,
+                "can_read request has no asset",
+            ),
+            (
+                r#""build_id":0,"phase":0,"kind":"normal","id":1,"op":"resolve_assets","assets":42"#,
+                "resolve_assets request has no assets",
+            ),
+        ] {
+            let payload = format!(r#"{{"v":1,"type":"asset_request",{fields}}}"#);
+            replay_asset_requests(&[&payload], None, Err(message))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_asset_requests_decline_before_checking_parameters() -> io::Result<()> {
+        replay_asset_requests(
+            &[
+                r#"{"v":1,"type":"asset_request","id":1,"build_id":0,"phase":0,"kind":"normal","op":"resolve_assets","assets":42}"#,
+                r#"{"v":1,"type":"asset_request","id":2,"build_id":0,"phase":0,"kind":"normal","op":"list_visible_assets","package":42}"#,
+            ],
+            Some(LazyBuildState::new(BTreeSet::new())),
+            Ok(&[
+                json!({"v": 1, "type": "asset_response", "id": 1, "ok": false, "error": "dependency prefetch disabled during lazy builds"}),
+                json!({"v": 1, "type": "asset_response", "id": 2, "ok": false, "error": "visible asset listing disabled during lazy builds"}),
+            ]),
+        )?;
+        replay_asset_requests(
+            &[
+                r#"{"v":1,"type":"asset_request","id":"bad","build_id":0,"phase":0,"kind":"normal","op":"resolve_assets","assets":42}"#,
+            ],
+            Some(LazyBuildState::new(BTreeSet::new())),
+            Err("asset request has no id"),
+        )
+    }
+
+    #[test]
+    fn filtered_find_assets_echoes_the_original_id() -> io::Result<()> {
+        replay_asset_requests(
+            &[
+                r#"{"v":1,"type":"asset_request","id":{"raw":1},"build_id":0,"phase":0,"kind":"normal","op":"find_assets"}"#,
+                r#"{"v":1,"type":"asset_request","build_id":0,"phase":0,"kind":"normal","op":"find_assets","pattern":"lib/**"}"#,
+            ],
+            Some(LazyBuildState::filtered(
+                Default::default(),
+                Default::default(),
+                false,
+                false,
+            )),
+            Ok(&[
+                json!({"v": 1, "type": "asset_response", "id": {"raw": 1}, "ok": true, "assets": ["example|lib/input.txt", "example|pubspec.yaml"]}),
+                json!({"v": 1, "type": "asset_response", "id": null, "ok": true, "assets": ["example|lib/input.txt"]}),
+            ]),
+        )
     }
 }
 
@@ -600,51 +781,181 @@ fn dart_scripts_bypass_package_runner_and_kernel() {
 }
 
 #[test]
+fn asset_request_constructors_agree_on_operations_and_defaults() {
+    let asset = "example|lib/input.txt";
+    let mixed_assets = [
+        String::new(),
+        asset.to_owned(),
+        String::new(),
+        String::new(),
+    ];
+    for (parameters, operation) in [
+        (
+            json!({"op": "read", "asset": asset}),
+            AssetOp::Read(Some(asset)),
+        ),
+        (
+            json!({"op": "can_read", "asset": asset}),
+            AssetOp::CanRead(Some(asset)),
+        ),
+        (
+            json!({"op": "resolve_assets", "assets": [asset]}),
+            AssetOp::ResolveAssets(Some(&mixed_assets[1..2])),
+        ),
+        (
+            json!({"op": "find_assets", "package": "example", "pattern": "lib/**"}),
+            AssetOp::FindAssets {
+                package: Some("example"),
+                pattern: Some("lib/**"),
+            },
+        ),
+        (
+            json!({"op": "list_visible_assets", "package": "example"}),
+            AssetOp::ListVisibleAssets(Some("example")),
+        ),
+        (json!({"op": "read"}), AssetOp::Read(None)),
+        (
+            json!({"op": "can_read", "asset": null}),
+            AssetOp::CanRead(None),
+        ),
+        (
+            json!({"op": "resolve_assets"}),
+            AssetOp::ResolveAssets(None),
+        ),
+        (
+            json!({"op": "resolve_assets", "assets": []}),
+            AssetOp::ResolveAssets(Some(&[])),
+        ),
+        (
+            json!({"op": "resolve_assets", "assets": [42, asset, {"nested": ["value"]}, null]}),
+            AssetOp::ResolveAssets(Some(&mixed_assets)),
+        ),
+        (
+            json!({"op": "find_assets"}),
+            AssetOp::FindAssets {
+                package: None,
+                pattern: None,
+            },
+        ),
+        (
+            json!({"op": "list_visible_assets"}),
+            AssetOp::ListVisibleAssets(None),
+        ),
+        (
+            json!({"op": "future_op", "extra": {"unused": [1, true]}}),
+            AssetOp::Unknown("future_op"),
+        ),
+        (json!({}), AssetOp::Unknown("")),
+    ] {
+        for id in [None, Some(42)] {
+            let mut frame = json!({"v": 1, "type": "asset_request", "build_id": 7, "phase": 3, "kind": "normal"});
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(parameters.as_object().unwrap().clone());
+            if let Some(id) = id {
+                frame["id"] = json!(id);
+            }
+            let typed = AssetRequest::from_slice(&serde_json::to_vec(&frame).unwrap()).unwrap();
+            assert_eq!(typed, AssetRequest::from_value(&frame));
+            assert_eq!(typed.id, id);
+            assert_eq!(typed.operation(), operation);
+        }
+    }
+}
+
+#[test]
+fn malformed_and_duplicate_asset_fields_require_value_decoding() {
+    for (payload, operation) in [
+        (
+            r#"{"v":1,"type":"asset_request","op":"resolve_assets","assets":42}"#,
+            AssetOp::ResolveAssets(None),
+        ),
+        (
+            r#"{"v":1,"type":"asset_request","op":"can_read","asset":42}"#,
+            AssetOp::CanRead(None),
+        ),
+        (
+            r#"{"v":1,"type":"asset_request","op":"read","op":"future_op"}"#,
+            AssetOp::Unknown("future_op"),
+        ),
+        (
+            r#"{"v":1,"type":"asset_request","op":42}"#,
+            AssetOp::Unknown(""),
+        ),
+    ] {
+        assert!(AssetRequest::from_slice(payload.as_bytes()).is_err());
+        let value = serde_json::from_str(payload).unwrap();
+        assert_eq!(AssetRequest::from_value(&value).operation(), operation);
+    }
+}
+
+#[test]
 fn asset_request_context_must_match_the_rust_build_request() {
     let active_request = build_request(3, false);
-    assert!(
-        validate_asset_request_context(
-            &json!({"build_id": 7, "phase": 3, "kind": "normal"}),
-            &active_request,
-            7,
-        )
-        .is_ok()
-    );
-    assert!(
-        validate_asset_request_context(
-            &json!({"build_id": 7, "phase": 4, "kind": "normal"}),
-            &active_request,
-            7,
-        )
-        .is_err()
-    );
-    assert!(
-        validate_asset_request_context(
-            &json!({"build_id": 7, "phase": 3, "kind": "post_process"}),
-            &active_request,
-            7,
-        )
-        .is_err()
-    );
-    assert!(
-        validate_asset_request_context(
-            &json!({"build_id": 7, "phase": 3, "kind": "normal"}),
-            &active_request,
-            8,
-        )
-        .is_err()
-    );
+    let valid = AssetRequest::from_value(&json!({"build_id": 7, "phase": 3, "kind": "normal"}));
+    assert!(validate_asset_request_context(&valid, &active_request, 7).is_ok());
+    for (request, expected) in [
+        (json!({}), "asset request has no build_id"),
+        (json!({"build_id": "7"}), "asset request has no build_id"),
+        (
+            json!({"build_id": 8}),
+            "asset request build_id mismatch: expected 7, got 8",
+        ),
+        (json!({"build_id": 7}), "asset request has invalid phase"),
+        (
+            json!({"build_id": 7, "phase": -1}),
+            "asset request has invalid phase",
+        ),
+        (
+            json!({"build_id": 7, "phase": u64::from(u32::MAX) + 1}),
+            "asset request has invalid phase",
+        ),
+        (
+            json!({"build_id": 7, "phase": 4}),
+            "asset request phase mismatch: expected 3, got 4",
+        ),
+        (
+            json!({"build_id": 7, "phase": 3}),
+            "asset request has no kind",
+        ),
+        (
+            json!({"build_id": 7, "phase": 3, "kind": true}),
+            "asset request has no kind",
+        ),
+        (
+            json!({"build_id": 7, "phase": 3, "kind": "unknown"}),
+            "asset request has invalid kind: unknown",
+        ),
+        (
+            json!({"build_id": 7, "phase": 3, "kind": "post_process"}),
+            "asset request kind mismatch: expected normal, got post_process",
+        ),
+    ] {
+        let request = AssetRequest::from_value(&request);
+        let error = validate_asset_request_context(&request, &active_request, 7).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), expected);
+    }
 }
 
 #[test]
 fn batch_asset_request_context_uses_the_matching_build_item() {
     let requests = vec![build_request(0, false), build_request(3, true)];
-    let (build_id, active_request) =
-        batch_asset_request_context(&json!({"build_id": 1}), &requests).unwrap();
+    let request = AssetRequest::from_value(&json!({"build_id": 1}));
+    let (build_id, active_request) = batch_asset_request_context(&request, &requests).unwrap();
     assert_eq!(build_id, 1);
     assert_eq!(active_request.phase, 3);
     assert!(active_request.post_process);
-    assert!(batch_asset_request_context(&json!({"build_id": 2}), &requests).is_err());
+    let request = AssetRequest::from_value(&json!({"build_id": 2}));
+    let Err(error) = batch_asset_request_context(&request, &requests) else {
+        panic!("accepted an out-of-range build id");
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        error.to_string(),
+        "asset request build_id is out of range: 2"
+    );
 }
 
 #[test]

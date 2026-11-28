@@ -1,3 +1,4 @@
+use super::asset_request::AssetRequest;
 use super::asset_rpc::batch_asset_request_context;
 use super::request::{
     BuildRequest, json_build_batch_result_frame_size, json_build_result_frame_size,
@@ -8,8 +9,9 @@ use super::wire::{
     rollback_asset_dictionary, write_batch_frame,
 };
 use crate::protocol::{
-    BINARY_BUILD_RESULT_MAGIC, BuildBatchResultCollector, BuildResult, IPC_BUFFER_CAPACITY,
-    IncomingFrame, decode_build_batch_result_frame, read_message_with_size_buffered,
+    BINARY_BUILD_RESULT_MAGIC, BinaryFrame, BuildBatchResultCollector, BuildResult,
+    IPC_BUFFER_CAPACITY, IncomingFrame, IncomingRawFrame, decode_build_batch_result_frame,
+    read_message_with_size_buffered, read_raw_message_with_size_buffered, reset_retained_buffer,
     write_binary_frame_buffered, write_frame_buffered,
 };
 use crate::visibility::AssetVisibility;
@@ -32,6 +34,13 @@ const BATCH_SHARED_FIELDS_CAPABILITY: &str = "batch-shared-fields-v1";
 const ASSET_ID_INTERNING_CAPABILITY: &str = "asset-id-interning-v1";
 const ASSET_DIGESTS_CAPABILITY: &str = "asset-digests-v1";
 const API_FINGERPRINTS_CAPABILITY: &str = "api-fingerprints-v1";
+const ASSET_REQUEST_PREFIX: &[u8] = br#"{"v":1,"type":"asset_request","#;
+
+pub(super) enum AssetRpcFrame {
+    AssetRequest(AssetRequest),
+    Json(Value),
+    Binary(BinaryFrame),
+}
 
 /// Distinguishes a path to a Dart source script from a package executable name
 /// so the launcher can select the correct Dart invocation form.
@@ -429,21 +438,21 @@ impl WorkerClient {
         let empty_overlay = BTreeMap::new();
         let empty_deleted = BTreeSet::new();
         loop {
-            match self.receive()? {
-                IncomingFrame::Json(response) => {
+            match self.receive_asset_rpc_frame()? {
+                AssetRpcFrame::AssetRequest(request) => {
+                    self.handle_asset_request(
+                        workspace,
+                        &request,
+                        &empty_overlay,
+                        &empty_deleted,
+                        visibility,
+                        &active_request,
+                        id,
+                        None,
+                    )?;
+                }
+                AssetRpcFrame::Json(response) => {
                     match response.get("type").and_then(Value::as_str) {
-                        Some("asset_request") => {
-                            self.handle_asset_request(
-                                workspace,
-                                &response,
-                                &empty_overlay,
-                                &empty_deleted,
-                                visibility,
-                                &active_request,
-                                id,
-                                None,
-                            )?;
-                        }
                         Some("api_fingerprints") => {
                             if response.get("id").and_then(Value::as_u64) != Some(id) {
                                 return Err(protocol_error(
@@ -469,7 +478,7 @@ impl WorkerClient {
                         }
                     }
                 }
-                IncomingFrame::Binary(_) => {
+                AssetRpcFrame::Binary(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "unexpected binary IPC frame during API fingerprint query",
@@ -521,7 +530,7 @@ impl WorkerClient {
     ) -> io::Result<Vec<BuildResult>>
     where
         D: std::ops::Deref<Target = BTreeSet<String>>,
-        F: FnMut(&mut Self, &mut D, &Value, &BuildRequest, u64) -> io::Result<()>,
+        F: FnMut(&mut Self, &mut D, &AssetRequest, &BuildRequest, u64) -> io::Result<()>,
     {
         let result = self.run_batch_rpc_inner(
             wall_stage,
@@ -548,7 +557,7 @@ impl WorkerClient {
     ) -> io::Result<Vec<BuildResult>>
     where
         D: std::ops::Deref<Target = BTreeSet<String>>,
-        F: FnMut(&mut Self, &mut D, &Value, &BuildRequest, u64) -> io::Result<()>,
+        F: FnMut(&mut Self, &mut D, &AssetRequest, &BuildRequest, u64) -> io::Result<()>,
     {
         let started = Instant::now();
         let id = self.next_id();
@@ -566,20 +575,20 @@ impl WorkerClient {
 
         let mut batch_results = BuildBatchResultCollector::new(id, requests.len());
         loop {
-            match self.receive()? {
-                IncomingFrame::Json(response) => match response.get("type").and_then(Value::as_str)
+            match self.receive_asset_rpc_frame()? {
+                AssetRpcFrame::AssetRequest(request) => {
+                    let (build_id, active_request) =
+                        batch_asset_request_context(&request, requests)?;
+                    on_asset_request(
+                        self,
+                        &mut deleted_overlay,
+                        &request,
+                        active_request,
+                        build_id,
+                    )?;
+                }
+                AssetRpcFrame::Json(response) => match response.get("type").and_then(Value::as_str)
                 {
-                    Some("asset_request") => {
-                        let (build_id, active_request) =
-                            batch_asset_request_context(&response, requests)?;
-                        on_asset_request(
-                            self,
-                            &mut deleted_overlay,
-                            &response,
-                            active_request,
-                            build_id,
-                        )?;
-                    }
                     Some("build_batch_result" | "build_batch_chunk") => {
                         return Err(io::Error::other(
                             "worker sent JSON build batch result; binary capability is required",
@@ -588,7 +597,7 @@ impl WorkerClient {
                     Some("error") => return Err(protocol_error("worker error", &response)),
                     _ => return Err(protocol_error("unexpected worker message", &response)),
                 },
-                IncomingFrame::Binary(frame) => {
+                AssetRpcFrame::Binary(frame) => {
                     let _decode = self.wall_span("result_decode_validate", Some(id));
                     let decoded = decode_build_batch_result_frame(frame)?;
                     self.record_json_build_batch_result_size(decoded.id, &decoded.results)?;
@@ -831,6 +840,67 @@ impl WorkerClient {
                 io::ErrorKind::InvalidData,
                 "unexpected binary IPC frame",
             )),
+        }
+    }
+
+    /// Receives a frame during a build or fingerprint query that can issue asset RPCs.
+    pub(super) fn receive_asset_rpc_frame(&mut self) -> io::Result<AssetRpcFrame> {
+        let _receive = self.wall_span("receive_frame", None);
+        loop {
+            let (raw, frame_size) =
+                read_raw_message_with_size_buffered(&mut self.output, &mut self.recv_buffer)?
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "Dart worker exited")
+                    })?;
+            let message = match raw {
+                IncomingRawFrame::Binary(frame) => AssetRpcFrame::Binary(frame),
+                IncomingRawFrame::Json(payload) => {
+                    let result = if payload.starts_with(ASSET_REQUEST_PREFIX)
+                        && let Ok(request) = AssetRequest::from_slice(payload)
+                        && request.v == Some(1)
+                    {
+                        Ok(AssetRpcFrame::AssetRequest(request))
+                    } else {
+                        serde_json::from_slice(payload).map(AssetRpcFrame::Json)
+                    };
+                    reset_retained_buffer(&mut self.recv_buffer);
+                    result.map_err(io::Error::other)?
+                }
+            };
+            let metadata = match &message {
+                AssetRpcFrame::AssetRequest(_) => None,
+                AssetRpcFrame::Json(value) => Some(value),
+                AssetRpcFrame::Binary(frame) => Some(&frame.metadata),
+            };
+            if let Some(metadata) = metadata {
+                if metadata.get("v").and_then(Value::as_u64) != Some(1) {
+                    return Err(protocol_error(
+                        "unsupported or missing IPC protocol version",
+                        metadata,
+                    ));
+                }
+                if metadata.get("type").and_then(Value::as_str) == Some("otel_action") {
+                    crate::telemetry::worker_report(metadata);
+                    continue;
+                }
+            }
+            self.metrics.ipc_frames_received += 1;
+            self.metrics.ipc_bytes_received += frame_size as u64;
+            if matches!(
+                &message,
+                AssetRpcFrame::Binary(frame) if frame.magic == *BINARY_BUILD_RESULT_MAGIC
+            ) {
+                self.metrics.build_result_frames += 1;
+                self.metrics.build_result_bytes += frame_size as u64;
+            }
+            return Ok(match message {
+                AssetRpcFrame::Json(value)
+                    if value.get("type").and_then(Value::as_str) == Some("asset_request") =>
+                {
+                    AssetRpcFrame::AssetRequest(AssetRequest::from_value(&value))
+                }
+                _ => message,
+            });
         }
     }
 

@@ -1,14 +1,15 @@
 use super::super::WorkerClient;
+use super::super::asset_request::{AssetOp, AssetRequest};
 use super::super::asset_rpc::{
     FilteredAssetEvidence, collect_glob_members, validate_asset_request_context,
 };
-use super::super::client::protocol_error;
+use super::super::client::{AssetRpcFrame, protocol_error};
 use super::super::request::{BuildRequest, build_request_kind};
 use super::coordinator::DemandClaim;
 use super::state::{LazyBuildResult, LazyBuildState};
 use crate::builder::BuilderKind;
 use crate::plan::BuildSpec;
-use crate::protocol::{BuildResult, IncomingFrame, decode_build_result_frame};
+use crate::protocol::{BuildResult, decode_build_result_frame};
 use crate::visibility::AssetVisibility;
 use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
 use serde_json::{Value, json};
@@ -154,20 +155,20 @@ impl WorkerClient {
         ))?;
 
         loop {
-            match self.receive()? {
-                IncomingFrame::Json(response) => match response.get("type").and_then(Value::as_str)
+            match self.receive_asset_rpc_frame()? {
+                AssetRpcFrame::AssetRequest(asset_request) => self.handle_lazy_asset_request(
+                    workspace,
+                    &asset_request,
+                    overlay,
+                    deleted_overlay,
+                    visibility,
+                    request,
+                    id,
+                    lazy_specs,
+                    lazy,
+                )?,
+                AssetRpcFrame::Json(response) => match response.get("type").and_then(Value::as_str)
                 {
-                    Some("asset_request") => self.handle_lazy_asset_request(
-                        workspace,
-                        &response,
-                        overlay,
-                        deleted_overlay,
-                        visibility,
-                        request,
-                        id,
-                        lazy_specs,
-                        lazy,
-                    )?,
                     Some("build_result") => {
                         return Err(io::Error::other(
                             "worker sent JSON build result; binary capability is required",
@@ -176,7 +177,7 @@ impl WorkerClient {
                     Some("error") => return Err(protocol_error("worker error", &response)),
                     _ => return Err(protocol_error("unexpected worker message", &response)),
                 },
-                IncomingFrame::Binary(frame) => {
+                AssetRpcFrame::Binary(frame) => {
                     if let Some(graph) = frame.metadata.get("dep_graph") {
                         let edges: BTreeMap<String, Vec<String>> =
                             serde_json::from_value(graph.clone()).map_err(io::Error::other)?;
@@ -262,7 +263,7 @@ impl WorkerClient {
     fn handle_lazy_asset_request(
         &mut self,
         workspace: &Workspace,
-        request: &Value,
+        request: &AssetRequest,
         overlay: &mut BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &mut BTreeSet<String>,
         visibility: &AssetVisibility,
@@ -273,14 +274,10 @@ impl WorkerClient {
     ) -> io::Result<()> {
         let _wall = self.wall_span("asset_rpc_lazy", None);
         validate_asset_request_context(request, active_request, expected_build_id)?;
-        let operation = request
-            .get("op")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         let phase = active_request.phase;
         let kind = build_request_kind(active_request);
-        match operation {
-            "resolve_assets" => {
+        match request.operation() {
+            AssetOp::ResolveAssets(_) => {
                 // Speculative reads must not bypass demand-driven optional
                 // builders or cache their previous on-disk outputs. Keep
                 // this path sequential: the worker treats a failed prefetch
@@ -291,7 +288,7 @@ impl WorkerClient {
                     &io::Error::other("dependency prefetch disabled during lazy builds"),
                 );
             }
-            "list_visible_assets" => {
+            AssetOp::ListVisibleAssets(_) => {
                 // Demand-driven globs must trigger optional builders only for
                 // matching patterns and see newly materialized outputs mid-phase.
                 // Decline package-wide listing so the worker falls back to
@@ -301,8 +298,8 @@ impl WorkerClient {
                     &io::Error::other("visible asset listing disabled during lazy builds"),
                 );
             }
-            "read" | "can_read" => {
-                if let Some(asset) = request.get("asset").and_then(Value::as_str)
+            AssetOp::Read(asset) | AssetOp::CanRead(asset) => {
+                if let Some(asset) = asset
                     && let Err(error) = self.ensure_optional_output(
                         workspace,
                         asset,
@@ -319,15 +316,9 @@ impl WorkerClient {
                     return self.send_asset_error(request, &error);
                 }
             }
-            "find_assets" => {
-                let package = request
-                    .get("package")
-                    .and_then(Value::as_str)
-                    .unwrap_or(workspace.root_package.as_str());
-                let pattern = request
-                    .get("pattern")
-                    .and_then(Value::as_str)
-                    .unwrap_or("**");
+            AssetOp::FindAssets { package, pattern } => {
+                let package = package.unwrap_or(&workspace.root_package);
+                let pattern = pattern.unwrap_or("**");
                 let candidates = glob_candidates(lazy_specs, package, pattern)
                     .filter(|asset| asset_matches_glob(asset, package, pattern))
                     .cloned()
@@ -355,36 +346,34 @@ impl WorkerClient {
                         return self.send_asset_error(request, &error);
                     }
                 }
+                if lazy.is_filtered() {
+                    let started = Instant::now();
+                    let assets = filtered_glob_members(
+                        workspace,
+                        package,
+                        pattern,
+                        overlay,
+                        deleted_overlay,
+                        visibility,
+                        phase,
+                        kind,
+                        lazy_specs,
+                    )?;
+                    self.metrics.find_assets_requests += 1;
+                    self.metrics.asset_requests += 1;
+                    self.metrics.find_assets_results += assets.len() as u64;
+                    let result = self.send(&json!({
+                        "v": 1,
+                        "type": "asset_response",
+                        "id": request.filtered_glob_response_id(),
+                        "ok": true,
+                        "assets": assets,
+                    }));
+                    self.metrics.asset_rpc_us += started.elapsed().as_micros() as u64;
+                    return result;
+                }
             }
-            _ => {}
-        }
-        if operation == "find_assets" && lazy.is_filtered() {
-            let started = Instant::now();
-            let package = request
-                .get("package")
-                .and_then(Value::as_str)
-                .unwrap_or(&workspace.root_package);
-            let pattern = request
-                .get("pattern")
-                .and_then(Value::as_str)
-                .unwrap_or("**");
-            let assets = filtered_glob_members(
-                workspace,
-                package,
-                pattern,
-                overlay,
-                deleted_overlay,
-                visibility,
-                phase,
-                kind,
-                lazy_specs,
-            )?;
-            self.metrics.find_assets_requests += 1;
-            self.metrics.asset_requests += 1;
-            self.metrics.find_assets_results += assets.len() as u64;
-            let result = self.send(&json!({"v": 1, "type": "asset_response", "id": request["id"], "ok": true, "assets": assets}));
-            self.metrics.asset_rpc_us += started.elapsed().as_micros() as u64;
-            return result;
+            AssetOp::Unknown(_) => {}
         }
         self.handle_asset_request(
             workspace,
@@ -398,10 +387,9 @@ impl WorkerClient {
         )
     }
 
-    fn send_asset_error(&mut self, request: &Value, error: &io::Error) -> io::Result<()> {
+    fn send_asset_error(&mut self, request: &AssetRequest, error: &io::Error) -> io::Result<()> {
         let id = request
-            .get("id")
-            .and_then(Value::as_u64)
+            .id
             .ok_or_else(|| io::Error::other("asset request has no id"))?;
         self.send(&json!({
             "v": 1,

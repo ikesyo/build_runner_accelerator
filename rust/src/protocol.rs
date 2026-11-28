@@ -155,7 +155,12 @@ pub enum IncomingFrame {
     Binary(BinaryFrame),
 }
 
-fn reset_retained_buffer(buffer: &mut Vec<u8>) {
+pub(crate) enum IncomingRawFrame<'a> {
+    Json(&'a [u8]),
+    Binary(BinaryFrame),
+}
+
+pub(crate) fn reset_retained_buffer(buffer: &mut Vec<u8>) {
     if buffer.capacity() > IPC_BUFFER_CAPACITY {
         *buffer = Vec::new();
     } else {
@@ -310,6 +315,35 @@ pub fn read_message_with_size_buffered<R: Read>(
     reader: &mut R,
     buffer: &mut Vec<u8>,
 ) -> io::Result<Option<(IncomingFrame, usize)>> {
+    let Some(frame_size) = read_frame_payload(reader, buffer)? else {
+        return Ok(None);
+    };
+    let result = decode_payload_buffered(buffer);
+    reset_retained_buffer(buffer);
+    Ok(Some((result?, frame_size)))
+}
+
+/// Borrows JSON payload bytes from the receive buffer for caller-side decoding.
+/// The caller resets the buffer after decoding JSON.
+pub(crate) fn read_raw_message_with_size_buffered<'a, R: Read>(
+    reader: &mut R,
+    buffer: &'a mut Vec<u8>,
+) -> io::Result<Option<(IncomingRawFrame<'a>, usize)>> {
+    let Some(frame_size) = read_frame_payload(reader, buffer)? else {
+        return Ok(None);
+    };
+    let frame = match decode_binary_payload_buffered(buffer) {
+        Ok(Some(frame)) => IncomingRawFrame::Binary(frame),
+        Ok(None) => IncomingRawFrame::Json(buffer),
+        Err(error) => {
+            reset_retained_buffer(buffer);
+            return Err(error);
+        }
+    };
+    Ok(Some((frame, frame_size)))
+}
+
+fn read_frame_payload<R: Read>(reader: &mut R, buffer: &mut Vec<u8>) -> io::Result<Option<usize>> {
     let mut header = [0_u8; 4];
     match reader.read_exact(&mut header) {
         Ok(()) => {}
@@ -326,14 +360,23 @@ pub fn read_message_with_size_buffered<R: Read>(
     }
 
     buffer.resize(length, 0);
-    let result = reader
-        .read_exact(buffer)
-        .and_then(|()| decode_payload_buffered(buffer));
-    reset_retained_buffer(buffer);
-    Ok(Some((result?, length + 4)))
+    if let Err(error) = reader.read_exact(buffer) {
+        reset_retained_buffer(buffer);
+        return Err(error);
+    }
+    Ok(Some(length + 4))
 }
 
 fn decode_payload_buffered(payload: &mut Vec<u8>) -> io::Result<IncomingFrame> {
+    if let Some(frame) = decode_binary_payload_buffered(payload)? {
+        return Ok(IncomingFrame::Binary(frame));
+    }
+    serde_json::from_slice(payload)
+        .map(IncomingFrame::Json)
+        .map_err(io::Error::other)
+}
+
+fn decode_binary_payload_buffered(payload: &mut Vec<u8>) -> io::Result<Option<BinaryFrame>> {
     if payload.starts_with(BINARY_ASSET_RESPONSE_MAGIC)
         || payload.starts_with(BINARY_BUILD_RESULT_MAGIC)
     {
@@ -358,7 +401,7 @@ fn decode_payload_buffered(payload: &mut Vec<u8>) -> io::Result<IncomingFrame> {
         }
         let metadata = serde_json::from_slice(&payload[metadata_start..bytes_start])
             .map_err(io::Error::other)?;
-        return Ok(IncomingFrame::Binary(BinaryFrame {
+        return Ok(Some(BinaryFrame {
             magic,
             metadata,
             payload: std::mem::take(payload),
@@ -366,9 +409,7 @@ fn decode_payload_buffered(payload: &mut Vec<u8>) -> io::Result<IncomingFrame> {
         }));
     }
 
-    serde_json::from_slice(payload)
-        .map(IncomingFrame::Json)
-        .map_err(io::Error::other)
+    Ok(None)
 }
 
 #[derive(Debug, Deserialize)]
