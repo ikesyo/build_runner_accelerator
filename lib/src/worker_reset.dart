@@ -28,6 +28,9 @@ void _markUnknownDartKeys(WorkerResetState state, Iterable<AssetId> ids) {
   }
 }
 
+const _maxOverlayExtractions = 4096;
+const _maxOverlayCodeUnits = 16 * 1024 * 1024;
+
 class PendingResolverReset {
   final Set<AssetId> updated = <AssetId>{};
   final Set<AssetId> deleted = <AssetId>{};
@@ -47,6 +50,14 @@ class PendingResolverReset {
   /// even though the asset itself is gone by then.
   final Map<AssetId, AssetContent> supersededContents =
       <AssetId, AssetContent>{};
+
+  /// Directive extractions computed at receipt time while capturing
+  /// baselines, kept so the deferred diff can reuse one when the final
+  /// content is byte-identical instead of scanning the same text again.
+  /// Bounded like the overlay extraction cache.
+  final Map<AssetId, ResetDirectiveContent> receiptExtractions =
+      <AssetId, ResetDirectiveContent>{};
+  int receiptExtractionCodeUnits = 0;
 }
 
 class WorkerResetState {
@@ -262,11 +273,18 @@ Future<void> runResetResolver({
       continue;
     }
     try {
-      pending.directiveBaselines[id] = differ.captureBaseline(
+      final captured = differ.captureBaseline(
         id,
         runtime.producedOutputs[id]!,
         fromBlob: transported != null,
       );
+      pending.directiveBaselines[id] = captured.baseline;
+      final codeUnits = captured.current.content.length;
+      if (pending.receiptExtractions.length < _maxOverlayExtractions &&
+          codeUnits <= _maxOverlayCodeUnits - pending.receiptExtractionCodeUnits) {
+        pending.receiptExtractions[id] = captured.current;
+        pending.receiptExtractionCodeUnits += codeUnits;
+      }
     } catch (_) {
       state.unknownDirectiveKeys.add(key);
       pending.directiveBaselines[id] = null;
@@ -318,6 +336,7 @@ Future<void> applyPendingReset(WorkerRuntime runtime) async {
       capturedBaselines: pending.directiveBaselines,
       forceClearKeys: state.unknownDirectiveKeys,
       supersededContents: pending.supersededContents,
+      receiptExtractions: pending.receiptExtractions,
     );
     final endStart = differ.tick();
     runtime.resolver.reset(clearGraph: diff.dartGraphChanged);
@@ -370,9 +389,6 @@ class _ResetDirectiveDiffer {
        _directiveTimer = directiveTimer,
        _packageConfig = packageConfig,
        _state = state;
-
-  static const _maxOverlayExtractions = 4096;
-  static const _maxOverlayCodeUnits = 16 * 1024 * 1024;
 
   final Stopwatch? _resetTimer;
   final Stopwatch? _directiveTimer;
@@ -455,7 +471,7 @@ class _ResetDirectiveDiffer {
     ).directives;
   }
 
-  Set<String>? captureBaseline(
+  ({Set<String>? baseline, ResetDirectiveContent current}) captureBaseline(
     AssetId id,
     AssetContent content, {
     required bool fromBlob,
@@ -465,7 +481,7 @@ class _ResetDirectiveDiffer {
       'updated',
       equivalent: fromBlob ? _state.previousOverlayExtractions[id] : null,
     );
-    return _onDisk(id, current);
+    return (baseline: _onDisk(id, current), current: current);
   }
 
   ({
@@ -482,6 +498,7 @@ class _ResetDirectiveDiffer {
     Map<AssetId, Set<String>?> capturedBaselines = const {},
     Set<String> forceClearKeys = const {},
     Map<AssetId, AssetContent> supersededContents = const {},
+    Map<AssetId, ResetDirectiveContent> receiptExtractions = const {},
   }) {
     final overlayExtractions = <AssetId, ResetDirectiveContent>{};
     final committedDirectives = Map<String, Set<String>>.of(
@@ -504,7 +521,9 @@ class _ResetDirectiveDiffer {
       final current = _extract(
         producedOutputs[id]!,
         'updated',
-        equivalent: fromBlob ? _state.previousOverlayExtractions[id] : null,
+        equivalent:
+            receiptExtractions[id] ??
+            (fromBlob ? _state.previousOverlayExtractions[id] : null),
       );
       final codeUnits = current.content.length;
       if (fromBlob &&

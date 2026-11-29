@@ -454,7 +454,10 @@ void main() {
         content: "import 'a.dart';\nclass Body {}",
       );
       expect(body.apply['graph_cleared'], false);
-      expect(body.apply['directive_stats']['updated_extracts'], 1);
+      // The receipt-time baseline capture already scanned this content, so
+      // the apply reuses that extraction instead of scanning it again.
+      expect(body.apply['directive_stats']['updated_extracts'] ?? 0, 0);
+      expect(body.apply['directive_stats']['updated_same_content_reuses'], 1);
 
       final changed = await resetAndApply(
         content: "import 'b.dart';\nclass Body {}",
@@ -479,7 +482,8 @@ void main() {
         content: "import 'b.dart';\nclass Body {}",
       );
       expect(next.apply['graph_cleared'], true);
-      expect(next.apply['directive_stats']['updated_extracts'], 1);
+      expect(next.apply['directive_stats']['updated_extracts'] ?? 0, 0);
+      expect(next.apply['directive_stats']['updated_same_content_reuses'], 1);
       expect(
         next.receipt['directive_stats']['old_same_content_reuses'] ?? 0,
         0,
