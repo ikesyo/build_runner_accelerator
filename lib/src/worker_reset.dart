@@ -281,7 +281,8 @@ Future<void> runResetResolver({
       pending.directiveBaselines[id] = captured.baseline;
       final codeUnits = captured.current.content.length;
       if (pending.receiptExtractions.length < _maxOverlayExtractions &&
-          codeUnits <= _maxOverlayCodeUnits - pending.receiptExtractionCodeUnits) {
+          codeUnits <=
+              _maxOverlayCodeUnits - pending.receiptExtractionCodeUnits) {
         pending.receiptExtractions[id] = captured.current;
         pending.receiptExtractionCodeUnits += codeUnits;
       }
