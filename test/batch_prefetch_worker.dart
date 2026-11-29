@@ -35,7 +35,25 @@ class _NoopPostBuilder implements PostProcessBuilder {
   }
 }
 
+class _ReadingPostBuilder implements PostProcessBuilder {
+  @override
+  final inputExtensions = const ['.txt'];
+
+  @override
+  Future<void> build(PostProcessBuildStep buildStep) async {
+    final first = await buildStep.readInputAsString();
+    final second = await buildStep.readInputAsString();
+    await buildStep.writeAsString(
+      buildStep.inputId.changeExtension('.post'),
+      '$first:$second',
+    );
+  }
+}
+
 Future<void> main() => runWorker(
   catalog: {'prefetch_test:read': _ReadingBuilder.new},
-  postProcessCatalog: {'prefetch_test:post': (_) => _NoopPostBuilder()},
+  postProcessCatalog: {
+    'prefetch_test:post': (_) => _NoopPostBuilder(),
+    'prefetch_test:post_read': (_) => _ReadingPostBuilder(),
+  },
 );

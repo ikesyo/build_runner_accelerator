@@ -7,6 +7,11 @@ import 'package:build_runner_accelerator/src/frontend_binary_resolver.dart'
 import 'package:build_runner_accelerator/src/protocol.dart';
 import 'package:test/test.dart';
 
+List<int> _frame(List<int> payload) {
+  final header = ByteData(4)..setUint32(0, payload.length);
+  return [...header.buffer.asUint8List(), ...payload];
+}
+
 Stream<List<int>> _resultMetadata(Stream<List<int>> input) async* {
   final pending = <int>[];
   await for (final chunk in input) {
@@ -46,12 +51,9 @@ Stream<List<int>> _resultMetadata(Stream<List<int>> input) async* {
         } else {
           attachOutputs(metadata['outputs'] as List?);
         }
-        final encoded = utf8.encode(jsonEncode(metadata));
-        final header = ByteData(4)..setUint32(0, encoded.length);
-        yield [...header.buffer.asUint8List(), ...encoded];
+        yield _frame(utf8.encode(jsonEncode(metadata)));
       } else {
-        final header = ByteData(4)..setUint32(0, payload.length);
-        yield [...header.buffer.asUint8List(), ...payload];
+        yield _frame(payload);
       }
     }
   }
@@ -108,6 +110,7 @@ void main() {
       Future<(JsonMap, List<JsonMap>)> exchange(
         JsonMap message, {
         bool allowCanReadPath = true,
+        Map<String, String> overlay = const {},
       }) async {
         final id = ++sequence;
         await writer.send({'v': 1, 'id': id, ...message});
@@ -148,6 +151,26 @@ void main() {
                 'value': path != null,
                 if (allowCanReadPath && path != null) 'path': path,
               });
+            } else if (op == 'read' && overlay.containsKey(reply['asset'])) {
+              final bytes = utf8.encode(overlay[reply['asset']]!);
+              final metadata = utf8.encode(
+                jsonEncode({
+                  'v': 1,
+                  'type': 'asset_response',
+                  'id': reqId,
+                  'ok': true,
+                  'encoding': 'raw',
+                  'length': bytes.length,
+                }),
+              );
+              child.stdin.add(
+                _frame([
+                  ...ascii.encode('BRAB'),
+                  ..._frame(metadata),
+                  ...bytes,
+                ]),
+              );
+              await child.stdin.flush();
             } else {
               fail('Unexpected asset RPC op: $reply');
             }
@@ -224,6 +247,44 @@ void main() {
       expect(singleReply['type'], 'build_batch_result');
       expect(singleRpcs.map((r) => r['op']).toList(), ['can_read']);
       expect(singleRpcs.single['asset'], assetC);
+      final singleResult = (singleReply['results'] as List).single as JsonMap;
+      final singleOutputs = (singleResult['outputs'] as List).cast<JsonMap>();
+      expect(singleOutputs.single['content'], 'gamma');
+
+      // Read the same input from a new overlay without resetting the worker.
+      final postReadOutput = 'build_runner_accelerator|$relDir/c.post';
+      final (postReadReply, postReadRpcs) = await exchange(
+        {
+          'type': 'build_batch',
+          'blocked_assets': <String>[],
+          'requests': [
+            {
+              ...request(
+                id: 0,
+                input: assetC,
+                output: postReadOutput,
+                phase: 1,
+                postProcess: true,
+              ),
+              'builder': 'prefetch_test:post_read',
+              'instance_key': 'post_read',
+            },
+          ],
+        },
+        overlay: {assetC: 'new'},
+      );
+      expect(postReadReply['type'], 'build_batch_result');
+      expect(postReadReply['dep_graph'], isEmpty);
+      expect(postReadReply['api_fingerprints'], isEmpty);
+      expect(postReadRpcs.map((r) => r['op']).toList(), ['read']);
+      expect(postReadRpcs.single['asset'], assetC);
+      final postReadResult =
+          (postReadReply['results'] as List).single as JsonMap;
+      expect(postReadResult['reads'], [assetC]);
+      final postReadOutputs = (postReadResult['outputs'] as List)
+          .cast<JsonMap>();
+      expect(postReadOutputs.single['asset'], postReadOutput);
+      expect(postReadOutputs.single['content'], 'new:new');
 
       // 3. Post-process batch: 0 resolve_assets, 0 can_read, 0 read.
       final (postReply, postRpcs) = await exchange({
