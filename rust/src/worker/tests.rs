@@ -75,6 +75,148 @@ mod batch_transport {
         }
     }
 
+    #[test]
+    fn workspace_lease_after_skipped_reset_sends_updates_and_known_deletions() -> io::Result<()> {
+        use super::super::workspace::{
+            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+        };
+        use std::fs;
+        use std::sync::{OnceLock, mpsc};
+
+        let (root, workspace) = TemporaryRoot::workspace()?;
+        let executable = root.0.join("worker.sh");
+        // Capture each framed request before replying to it.
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+for id in 1 2 3 4 5 6; do
+    set -- $(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="request-$id.json" 2>/dev/null
+    cat "response-$id.bin"
+done
+"#,
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        write_frame(
+            &mut fs::File::create(root.0.join("response-1.bin"))?,
+            &json!({
+                "v": 1, "type": "initialized", "id": 1,
+                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
+                    "shared-blocked-assets-v1", "reset-overlay-blob-v1"]
+            }),
+        )?;
+        for id in [3, 4, 6] {
+            write_binary_frame_with_magic(
+                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
+                BINARY_BUILD_RESULT_MAGIC,
+                &json!({
+                    "v": 1, "type": "build_batch_result", "id": id, "encoding": "raw",
+                    "results": [{
+                        "v": 1, "type": "build_result", "id": 0, "status": "success",
+                        "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
+                        "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+                        "glob_reads": [], "diagnostics": []
+                    }],
+                    "dep_graph": {}
+                }),
+                &[],
+            )?;
+        }
+        for id in [2, 5] {
+            write_frame(
+                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
+                &json!({"v": 1, "type": "reset_resolver", "id": id}),
+            )?;
+        }
+
+        let updated = "example|lib/updated.dart";
+        let removed = "example|lib/removed.dart";
+        let missing = "example|lib/missing.dart";
+        let visibility = AssetVisibility::default();
+        let empty = BTreeSet::new();
+        let initial = WorkspaceBaseline::new(
+            &workspace,
+            &BTreeMap::from([(removed.into(), Arc::from(&b"previously generated"[..]))]),
+            &empty,
+            &empty,
+            &visibility,
+            &empty,
+        )?;
+        let changed = WorkspaceBaseline::new(
+            &workspace,
+            &BTreeMap::from([(updated.into(), Arc::from(&b"generated"[..]))]),
+            &BTreeSet::from([removed.into(), missing.into()]),
+            &BTreeSet::from([removed.into()]),
+            &visibility,
+            &empty,
+        )?;
+        let requests = Arc::new(vec![
+            build_request(0, false),
+            build_request(1, true),
+            build_request(1, false),
+        ]);
+        let (leases, work) = mpsc::sync_channel(3);
+        let (completed, results) = mpsc::channel();
+        for (index, baseline) in [initial, changed.clone(), changed].into_iter().enumerate() {
+            leases
+                .send(WorkspaceLease {
+                    trace_context: None,
+                    queued: None,
+                    application: index,
+                    package: "example".into(),
+                    requests: requests.clone(),
+                    range: index..index + 1,
+                    baseline,
+                })
+                .unwrap();
+        }
+        drop(leases);
+        let outcome = run_worker(
+            0,
+            &WorkspaceWorkerFactory {
+                workspace: &workspace,
+                dart_binary: "unused",
+                worker_executable: "unused",
+                auto_worker_artifact: false,
+                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                phase_count: 2,
+                restrictions: BTreeMap::new(),
+                retained_output_guard: false,
+                asset_digests: None,
+                visibility: &visibility,
+            },
+            work,
+            completed,
+        );
+        for index in 0..3 {
+            let completion = results.recv().unwrap();
+            assert_eq!(completion.application, index);
+            assert_eq!(completion.results?.len(), 1);
+        }
+        assert_eq!(outcome.resets, 2);
+
+        let read_request = |id| -> io::Result<Value> {
+            Ok(serde_json::from_reader(fs::File::open(
+                root.0.join(format!("request-{id}.json")),
+            )?)?)
+        };
+        assert_eq!(read_request(2)?["updated_sources"], json!([removed]));
+        assert_eq!(read_request(4)?["type"], "build_batch");
+        let reset = read_request(5)?;
+        assert_eq!(reset["type"], "reset_resolver");
+        assert_eq!(reset["updated_sources"], json!([updated]));
+        assert_eq!(reset["deleted_sources"], json!([removed]));
+        assert_eq!(reset["deleted_cache"], json!([]));
+        assert_eq!(
+            read_request(6)?["blocked_assets"],
+            json!([missing, removed])
+        );
+        Ok(())
+    }
+
     #[derive(Clone, Copy)]
     enum BatchReply {
         Complete,

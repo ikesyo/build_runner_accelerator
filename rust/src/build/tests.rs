@@ -753,6 +753,174 @@ fn output_registration_shares_buffers_and_releases_aborted_transaction() -> io::
 }
 
 #[test]
+fn workspace_delete_notifications_seed_previous_dirty_and_removed_outputs() {
+    use super::transaction::PendingTransaction;
+
+    let builder = configured_builder("producer", "app:default", 0, 0);
+    let dirty = build_spec(&builder, "app|lib/dirty.dart", &[]);
+    let removed = build_spec(&builder, "app|lib/removed.dart", &[]);
+    let dirty_output = "app|lib/dirty.g.dart";
+    let removed_output = "app|lib/removed.g.dart";
+    let state = GraphState {
+        actions: BTreeMap::from([(
+            dirty.action_key(),
+            ActionState {
+                outputs: vec![dirty_output.into()],
+                ..ActionState::default()
+            },
+        )]),
+        ..GraphState::default()
+    };
+    let pending = PendingTransaction::new(
+        &[dirty],
+        &state,
+        vec![(
+            removed.action_key(),
+            ActionState {
+                outputs: vec![removed_output.into()],
+                ..ActionState::default()
+            },
+        )],
+    );
+    let expected = BTreeSet::from([dirty_output.into(), removed_output.into()]);
+    assert_eq!(pending.deleted_overlay, expected);
+    assert_eq!(pending.deleted_notify, expected);
+}
+
+#[test]
+fn workspace_delete_notifications_keep_prior_or_existing_outputs() -> io::Result<()> {
+    use super::commit::{CommitInputs, commit};
+    use super::part_directive::empty_build_result;
+    use super::results::{record_build_result, record_missing_primary_input};
+    use super::transaction::PendingTransaction;
+
+    let temporary = TemporaryWorkspace::new()?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+    let previous = "app|lib/previous.g.dart";
+    let on_disk = "app|lib/on_disk.g.dart";
+    let never_produced = "app|lib/never_produced.g.dart";
+    let outputs = [previous, on_disk, never_produced];
+    for build_to in [BuildTo::Source, BuildTo::Cache] {
+        let mut builder = configured_builder("producer", "app:default", 0, 0);
+        Arc::make_mut(&mut builder.definition).build_to = build_to;
+        let spec = build_spec(&builder, "app|lib/input.dart", &outputs);
+        let config = dirty_test_config(&[builder]);
+        let state_path = super::graph_path(&workspace);
+        let disk_path = match build_to {
+            BuildTo::Source => workspace.path_for_asset(on_disk)?,
+            BuildTo::Cache => workspace.cache_path_for_asset(on_disk)?,
+        };
+        for missing_primary in [false, true] {
+            fs::create_dir_all(disk_path.parent().unwrap())?;
+            fs::write(&disk_path, b"untracked output")?;
+            let mut state = GraphState {
+                config_digest: "config".into(),
+                actions: BTreeMap::from([(
+                    spec.action_key(),
+                    ActionState {
+                        outputs: vec![previous.into()],
+                        ..ActionState::default()
+                    },
+                )]),
+                ..GraphState::default()
+            };
+            // Start without a seed to exercise each result's own notification logic.
+            let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+            if missing_primary {
+                record_missing_primary_input(&workspace, &state, &spec, &mut pending)?;
+            } else {
+                record_build_result(
+                    &workspace,
+                    &state,
+                    &spec,
+                    empty_build_result(&spec),
+                    &mut pending,
+                )?;
+            }
+            assert_eq!(pending.deleted_overlay, outputs.map(str::to_owned).into());
+            assert_eq!(
+                pending.deleted_notify,
+                BTreeSet::from([previous.into(), on_disk.into()])
+            );
+            assert!(disk_path.is_file());
+            commit(
+                &mut state,
+                CommitInputs {
+                    only_check: false,
+                    keep_modified_outputs: false,
+                    explicit_keep_modified_outputs: false,
+                    workspace: &workspace,
+                    state_path: &state_path,
+                    build_config: &config,
+                    config_digest: "config".into(),
+                    scanned_packages: &BTreeSet::from(["app".into()]),
+                    expected_outputs: outputs.map(str::to_owned).into(),
+                    source_snapshot_evidence: None,
+                    filtered_snapshot_evidence: None,
+                    transaction: pending,
+                },
+            )?;
+            assert!(!disk_path.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_delete_notifications_keep_generated_and_explicitly_deleted_assets() -> io::Result<()> {
+    use super::part_directive::empty_build_result;
+    use super::results::record_build_result;
+    use super::transaction::PendingTransaction;
+    use crate::protocol::BuildOutput;
+
+    let temporary = TemporaryWorkspace::new()?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+    let builder = configured_builder("producer", "app:default", 0, 0);
+    let generated = "app|lib/generated.dart";
+    let on_disk = "app|lib/on_disk.dart";
+    let spec = build_spec(&builder, "app|lib/input.dart", &[generated]);
+    let mut cleanup = configured_builder("cleanup", "app:default", 0, 1);
+    Arc::make_mut(&mut cleanup.definition).kind = BuilderKind::PostProcess;
+    fs::write(workspace.path_for_asset(on_disk)?, b"disk contents")?;
+    let state = GraphState::default();
+
+    for replace in [false, true] {
+        let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+        let mut result = empty_build_result(&spec);
+        result.outputs.push(BuildOutput {
+            asset: generated.into(),
+            bytes: Arc::from(&b"generated contents"[..]),
+        });
+        record_build_result(&workspace, &state, &spec, result, &mut pending)?;
+        // The producer already holds the bytes before any baseline sees them.
+        assert_eq!(pending.deleted_notify, BTreeSet::from([generated.into()]));
+        assert!(!pending.deleted_overlay.contains(generated));
+        if replace {
+            record_build_result(
+                &workspace,
+                &state,
+                &spec,
+                empty_build_result(&spec),
+                &mut pending,
+            )?;
+        } else {
+            for primary in [generated, on_disk] {
+                let cleanup_spec = build_spec(&cleanup, primary, &[]);
+                let mut result = empty_build_result(&cleanup_spec);
+                result.deleted.push(primary.into());
+                record_build_result(&workspace, &state, &cleanup_spec, result, &mut pending)?;
+                assert!(pending.deleted_notify.contains(primary));
+                assert!(pending.deleted_overlay.contains(primary));
+            }
+        }
+        assert!(!pending.overlay.contains_key(generated));
+        assert!(pending.deleted_overlay.contains(generated));
+        assert!(pending.deleted_notify.contains(generated));
+    }
+    Ok(())
+}
+
+#[test]
 fn virtual_primary_outputs_cannot_enter_a_normal_or_post_process_transaction() -> io::Result<()> {
     use super::results::record_build_result;
     use super::transaction::PendingTransaction;

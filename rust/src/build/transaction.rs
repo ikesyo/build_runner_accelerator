@@ -98,6 +98,8 @@ pub(super) struct PendingTransaction {
     // results); deleting an overlay entry only releases that entry's reference.
     pub(super) overlay: BTreeMap<String, Arc<[u8]>>,
     pub(super) deleted_overlay: BTreeSet<String>,
+    // Assets that may need invalidation if deleted later in this attempt.
+    pub(super) deleted_notify: BTreeSet<String>,
     pub(super) pending_outputs: BTreeMap<String, PendingOutput>,
     pub(super) pending_deletions: Vec<(Arc<BuilderDefinition>, String)>,
     pub(super) pending_location_deletions: Vec<(crate::builder::BuildTo, String)>,
@@ -155,6 +157,7 @@ impl PendingTransaction {
                 self.pending_outputs.remove(asset);
                 self.overlay.remove(asset);
                 self.deleted_overlay.insert(asset.clone());
+                self.deleted_notify.insert(asset.clone());
                 self.resolver
                     .mark_deleted(spec.instance.builder.build_to, asset);
             }
@@ -237,6 +240,7 @@ impl PendingTransaction {
         Self {
             source_edits: BTreeMap::new(),
             overlay: BTreeMap::new(),
+            deleted_notify: deleted_overlay.clone(),
             deleted_overlay,
             pending_outputs: BTreeMap::new(),
             pending_deletions: Vec::new(),

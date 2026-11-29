@@ -22,11 +22,14 @@ pub(super) fn record_missing_primary_input(
 ) -> io::Result<()> {
     let key = spec.action_key();
     pending.replace_action_outputs(spec);
-    let mut outputs_to_delete = state
-        .actions
-        .get(&key)
-        .map(|action| action.outputs.clone())
-        .unwrap_or_default();
+    let mut outputs_to_delete = if let Some(previous) = state.actions.get(&key) {
+        pending
+            .deleted_notify
+            .extend(previous.outputs.iter().cloned());
+        previous.outputs.clone()
+    } else {
+        Vec::new()
+    };
     for output in &spec.outputs {
         if !outputs_to_delete.contains(output) {
             outputs_to_delete.push(output.clone());
@@ -39,6 +42,7 @@ pub(super) fn record_missing_primary_input(
             .resolver
             .mark_deleted(spec.instance.builder.build_to, &output);
         if workspace.asset_exists_at(&output, spec.instance.builder.build_to)? {
+            pending.deleted_notify.insert(output.clone());
             pending
                 .pending_deletions
                 .push((spec.instance.builder.clone(), output));
@@ -121,6 +125,7 @@ pub(super) fn record_build_result(
                 )));
             }
             pending.deleted_overlay.insert(deleted.clone());
+            pending.deleted_notify.insert(deleted.clone());
             pending.overlay.remove(deleted);
             pending.resolver.mark_deleted(builder.build_to, deleted);
             pending
@@ -182,6 +187,8 @@ pub(super) fn record_build_result(
             .overlay
             .insert(generated.asset.clone(), Arc::clone(&generated.bytes));
         pending.deleted_overlay.remove(&generated.asset);
+        // The producer already holds these bytes, even before a baseline is sent.
+        pending.deleted_notify.insert(generated.asset.clone());
         pending
             .resolver
             .mark_updated(builder.build_to, &generated.asset);
@@ -206,6 +213,7 @@ pub(super) fn record_build_result(
         for previous_output in &previous.outputs {
             if !actual_outputs.contains(previous_output.as_str()) {
                 pending.deleted_overlay.insert(previous_output.clone());
+                pending.deleted_notify.insert(previous_output.clone());
                 pending
                     .resolver
                     .mark_deleted(builder.build_to, previous_output);
@@ -226,6 +234,7 @@ pub(super) fn record_build_result(
             pending.deleted_overlay.insert(expected.clone());
             pending.resolver.mark_deleted(builder.build_to, expected);
             if workspace.asset_exists_at(expected, builder.build_to)? {
+                pending.deleted_notify.insert(expected.clone());
                 pending
                     .pending_deletions
                     .push((spec.instance.builder.clone(), expected.clone()));
