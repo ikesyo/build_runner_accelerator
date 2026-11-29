@@ -139,8 +139,22 @@ Future<void> runWorker({
                 'reset-overlay-blob-v1',
                 'build-runner-current-v1',
                 'retained-output-guard-v1',
+                'set-package-v1',
                 if (runtime.supportsSharedParts) 'shared-library-parts-v1',
               ],
+            });
+          case WorkerSetPackageMessage setPackage:
+            // Preserve connection-scoped transport state (dictionary, digests,
+            // cached blocked_assets) and retainedOutputGuard across switches.
+            await runtime.setPackage(
+              setPackage.package,
+              assetDigestUpdates: setPackage.assetDigestUpdates,
+            );
+            await writer.send(<String, dynamic>{
+              'v': 1,
+              'type': 'package_set',
+              'id': setPackage.id,
+              'package': setPackage.package,
             });
           case WorkerResetMessage reset:
             await runtime.reset();

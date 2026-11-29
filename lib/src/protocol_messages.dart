@@ -22,6 +22,8 @@ sealed class WorkerMessage {
     switch (message['type']) {
       case 'initialize':
         return WorkerInitializeMessage.fromJson(message);
+      case 'set_package':
+        return WorkerSetPackageMessage.fromJson(message);
       case 'reset':
         return WorkerResetMessage.fromJson(message);
       case 'api_fingerprint_query':
@@ -100,6 +102,33 @@ class WorkerInitializeMessage extends WorkerMessage {
   final int phaseCount;
   final Map<String, List<String>> inputRestrictions;
   final bool retainedOutputGuard;
+}
+
+class WorkerSetPackageMessage extends WorkerMessage {
+  WorkerSetPackageMessage({
+    required int id,
+    required this.package,
+    this.assetDigestUpdates = const <String, String?>{},
+  }) : super(id: id);
+
+  factory WorkerSetPackageMessage.fromJson(JsonMap message) {
+    final package = _requiredString(message, 'package', 'set_package');
+    if (package.isEmpty) {
+      throw const FormatException('set_package requires a non-empty package');
+    }
+    return WorkerSetPackageMessage(
+      id: _requiredInt(message, 'id', 'set_package'),
+      package: package,
+      assetDigestUpdates: _assetDigestUpdates(
+        message['asset_digests'],
+        null,
+        request: 'set_package',
+      ),
+    );
+  }
+
+  final String package;
+  final Map<String, String?> assetDigestUpdates;
 }
 
 class WorkerResetMessage extends WorkerMessage {
@@ -530,31 +559,30 @@ String _resolveAssetRef(Object? value, List<String> dictionary, String label) {
 /// dictionary. Values are digest strings, or null for a removal.
 Map<String, String?> _assetDigestUpdates(
   Object? value,
-  List<String>? dictionary,
-) {
+  List<String>? dictionary, {
+  String request = 'build_batch',
+}) {
   if (value == null) return const <String, String?>{};
   if (value is! Map) {
-    throw const FormatException('build_batch asset_digests must be an object');
+    throw FormatException('$request asset_digests must be an object');
   }
   final updates = <String, String?>{};
   for (final entry in value.entries) {
     final key = entry.key;
     if (key is! String) {
-      throw const FormatException(
-        'build_batch asset_digests key must be a string',
-      );
+      throw FormatException('$request asset_digests key must be a string');
     }
     final asset = dictionary == null
         ? key
         : _resolveAssetRef(
             int.tryParse(key),
             dictionary,
-            'build_batch asset_digests key',
+            '$request asset_digests key',
           );
     final digest = entry.value;
     if (digest != null && digest is! String) {
-      throw const FormatException(
-        'build_batch asset_digests value must be a string or null',
+      throw FormatException(
+        '$request asset_digests value must be a string or null',
       );
     }
     updates[asset] = digest as String?;

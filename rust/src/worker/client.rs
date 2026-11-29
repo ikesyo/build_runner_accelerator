@@ -34,6 +34,7 @@ const BATCH_SHARED_FIELDS_CAPABILITY: &str = "batch-shared-fields-v1";
 const ASSET_ID_INTERNING_CAPABILITY: &str = "asset-id-interning-v1";
 const ASSET_DIGESTS_CAPABILITY: &str = "asset-digests-v1";
 const API_FINGERPRINTS_CAPABILITY: &str = "api-fingerprints-v1";
+const SET_PACKAGE_CAPABILITY: &str = "set-package-v1";
 const ASSET_REQUEST_PREFIX: &[u8] = br#"{"v":1,"type":"asset_request","#;
 
 pub(super) enum AssetRpcFrame {
@@ -82,6 +83,7 @@ pub struct WorkerClient {
     /// Resolver dependency edges reported with this client's batch or single results.
     pub(super) dep_graph: BTreeMap<String, Vec<String>>,
     pub(super) api_fingerprints_capable: bool,
+    pub(super) set_package_capable: bool,
     /// Unit API fingerprints reported with this client's results
     /// (ADR 0056); a `None` value marks a unit whose fingerprint is
     /// unavailable.
@@ -92,6 +94,7 @@ pub struct WorkerClient {
 pub(crate) struct WorkerClientMetrics {
     pub(crate) worker_start_us: u64,
     pub(crate) worker_initialize_us: u64,
+    pub(crate) worker_package_switch_us: u64,
     pub(crate) worker_reset_us: u64,
     pub(crate) resolver_reset_us: u64,
     pub(crate) build_us: u64,
@@ -121,6 +124,7 @@ impl WorkerClientMetrics {
     pub(super) fn add(&mut self, other: Self) {
         self.worker_start_us += other.worker_start_us;
         self.worker_initialize_us += other.worker_initialize_us;
+        self.worker_package_switch_us += other.worker_package_switch_us;
         self.worker_reset_us += other.worker_reset_us;
         self.resolver_reset_us += other.resolver_reset_us;
         self.build_us += other.build_us;
@@ -215,6 +219,7 @@ impl WorkerClient {
             },
             dep_graph: BTreeMap::new(),
             api_fingerprints_capable: false,
+            set_package_capable: false,
             api_fingerprints: BTreeMap::new(),
             shared_parts_capable: false,
             batch_shared_fields_capable: false,
@@ -272,6 +277,7 @@ impl WorkerClient {
         self.asset_dictionary_index.clear();
         self.asset_digests_capable = has_capability(&response, ASSET_DIGESTS_CAPABILITY);
         self.api_fingerprints_capable = has_capability(&response, API_FINGERPRINTS_CAPABILITY);
+        self.set_package_capable = false;
         self.sent_asset_digests.clear();
         if retained_output_guard && !has_capability(&response, "retained-output-guard-v1") {
             return Err(io::Error::other("worker lacks retained-output-guard-v1"));
@@ -297,7 +303,43 @@ impl WorkerClient {
             )));
         }
         require_overlay_blob_capability(&response)?;
+        self.set_package_capable = has_capability(&response, SET_PACKAGE_CAPABILITY);
         self.metrics.worker_initialize_us += started.elapsed().as_micros() as u64;
+        Ok(())
+    }
+
+    /// Switches the active root package without discarding connection-scoped
+    /// transport state (asset dictionary, digests, and cached blocked assets).
+    pub fn set_package(&mut self, package: &str) -> io::Result<()> {
+        let _wall = self.wall_span("worker_package_switch", None);
+        let started = Instant::now();
+        let id = self.next_id();
+        let delta = self.asset_digest_delta();
+        let mut message = json!({
+            "v": 1,
+            "type": "set_package",
+            "id": id,
+            "package": package,
+        });
+        if !delta.is_empty() {
+            let asset_digests = delta
+                .iter()
+                .map(|(asset, digest)| (asset.clone(), digest.clone()))
+                .collect::<BTreeMap<String, Option<String>>>();
+            message["asset_digests"] = json!(asset_digests);
+        }
+        self.send(&message)?;
+        let response = self.receive_json()?;
+        if response.get("type").and_then(Value::as_str) != Some("package_set")
+            || response.get("id").and_then(Value::as_u64) != Some(id)
+            || response.get("package").and_then(Value::as_str) != Some(package)
+        {
+            return Err(protocol_error("worker package switch failed", &response));
+        }
+        self.apply_asset_digest_delta(&delta);
+        // Keep asset_dictionary, sent_asset_digests, blocked_assets_cache, and
+        // capability flags intact; only the Dart-side build context resets.
+        self.metrics.worker_package_switch_us += started.elapsed().as_micros() as u64;
         Ok(())
     }
 

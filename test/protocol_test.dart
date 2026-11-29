@@ -178,6 +178,55 @@ void main() {
       expect(initialize.retainedOutputGuard, isFalse);
     });
 
+    test('decodes set_package messages and validates id and package', () {
+      final message = WorkerMessage.decode(<String, dynamic>{
+        'v': 1,
+        'type': 'set_package',
+        'id': 9,
+        'package': 'other_app',
+      });
+
+      expect(message, isA<WorkerSetPackageMessage>());
+      final setPackage = message as WorkerSetPackageMessage;
+      expect(setPackage.id, 9);
+      expect(setPackage.package, 'other_app');
+      expect(setPackage.assetDigestUpdates, isEmpty);
+
+      final withDigests =
+          WorkerMessage.decode(<String, dynamic>{
+                'v': 1,
+                'type': 'set_package',
+                'id': 10,
+                'package': 'other_app',
+                'asset_digests': <String, dynamic>{
+                  'app|lib/a.dart': 'aaaa',
+                  'app|lib/b.dart': null,
+                },
+              })
+              as WorkerSetPackageMessage;
+      expect(withDigests.assetDigestUpdates, {
+        'app|lib/a.dart': 'aaaa',
+        'app|lib/b.dart': null,
+      });
+
+      for (final invalid in <Map<String, dynamic>>[
+        {'v': 1, 'type': 'set_package', 'id': 9},
+        {'v': 1, 'type': 'set_package', 'id': 9, 'package': ''},
+        {'v': 1, 'type': 'set_package', 'id': 9, 'package': 42},
+        {'v': 1, 'type': 'set_package', 'package': 'other_app'},
+        {'v': 1, 'type': 'set_package', 'id': '9', 'package': 'other_app'},
+        {
+          'v': 1,
+          'type': 'set_package',
+          'id': 9,
+          'package': 'other_app',
+          'asset_digests': <String, dynamic>{'app|lib/a.dart': 42},
+        },
+      ]) {
+        expect(() => WorkerMessage.decode(invalid), throwsFormatException);
+      }
+    });
+
     test('decodes build messages and normalizes optional fields once', () {
       final message = WorkerMessage.decode(<String, dynamic>{
         'v': 1,
