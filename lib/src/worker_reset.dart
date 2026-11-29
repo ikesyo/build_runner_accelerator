@@ -15,6 +15,32 @@ import 'worker_runtime.dart';
 final _resetTraceEnabled =
     Platform.environment['BUILD_RUNNER_ACCELERATOR_WALL_TRACE'] == '1';
 
+bool _isDartAsset(AssetId id) =>
+    id.path.endsWith('.dart') || id.path.endsWith('.part');
+
+String _directiveKey(AssetId id) => '${id.package}|${id.path}';
+
+void _markUnknownDartKeys(WorkerResetState state, Iterable<AssetId> ids) {
+  for (final id in ids) {
+    if (_isDartAsset(id)) {
+      state.unknownDirectiveKeys.add(_directiveKey(id));
+    }
+  }
+}
+
+class PendingResolverReset {
+  final Set<AssetId> updated = <AssetId>{};
+  final Set<AssetId> deleted = <AssetId>{};
+  bool fromBlob = false;
+  int receipts = 0;
+
+  /// Directive baselines captured at reset receipt time for Dart assets that
+  /// had no entry in [WorkerResetState.committedDartDirectives]. A `null`
+  /// value means the baseline was captured as "no file on disk".
+  final Map<AssetId, Set<String>?> directiveBaselines =
+      <AssetId, Set<String>?>{};
+}
+
 class WorkerResetState {
   /// Directive lines (`import`/`export`/`part`/`part of`/`library`) of Dart
   /// assets committed to the overlay while this worker is alive. The
@@ -31,9 +57,35 @@ class WorkerResetState {
 
   final Set<String> resetDirectiveContents = <String>{};
 
+  PendingResolverReset? pendingReset;
+
+  /// `'package|path'` keys of Dart assets whose directive baseline became
+  /// unknown (e.g. absorbed by a clean reset), forcing a graph clear on the
+  /// next diff that touches them.
+  final Set<String> unknownDirectiveKeys = <String>{};
+
+  bool resolverPoisoned = false;
+
+  int resetsReceived = 0;
+  int resetsDeferred = 0;
+  int resetsCoalesced = 0;
+  int resetsApplied = 0;
+  int resetsDiscarded = 0;
+  int analyzerRestarts = 0;
+
+  void discardPending() {
+    if (pendingReset != null) {
+      resetsDiscarded++;
+      pendingReset = null;
+    }
+  }
+
   void clearForNewBuild() {
     committedDartDirectives.clear();
     resetDirectiveContents.clear();
+    discardPending();
+    unknownDirectiveKeys.clear();
+    resolverPoisoned = false;
   }
 
   void clearOverlayExtractions() {
@@ -50,13 +102,31 @@ Future<void> runResetResolver({
   bool incremental = false,
   Map<String, Object?>? overlayBlob,
 }) async {
-  if (!runtime.buildStarted) return;
+  final state = runtime.resetState;
+  // A poisoned resolver whose clean recovery itself failed leaves the build
+  // unstarted; the next reset must retry the clean restart instead of
+  // returning success against a resolver that still refuses use.
+  if (!runtime.buildStarted && !state.resolverPoisoned) return;
+  final updatedAll = updatedSources.followedBy(updatedCache);
+  final deletedAll = deletedSources.followedBy(deletedCache);
+  final forceCleanFromPoison = state.resolverPoisoned;
+  if (forceCleanFromPoison) {
+    _markUnknownDartKeys(state, updatedAll);
+    _markUnknownDartKeys(state, deletedAll);
+    final existingPending = state.pendingReset;
+    if (existingPending != null) {
+      _markUnknownDartKeys(state, existingPending.updated);
+      _markUnknownDartKeys(state, existingPending.deleted);
+      state.discardPending();
+    }
+  }
+
   final resetTimer = _resetTraceEnabled ? (Stopwatch()..start()) : null;
   final differ = _ResetDirectiveDiffer(
     resetTimer: resetTimer,
     directiveTimer: runtime.resolverProfile.enabled ? resetTimer : null,
     packageConfig: runtime.packageConfig,
-    state: runtime.resetState,
+    state: state,
   );
 
   // Validate and read transport before mutating phase state.
@@ -84,12 +154,12 @@ Future<void> runResetResolver({
   for (final id in changedAssets) {
     runtime.sentApiFingerprints.remove(id.toString());
   }
-  for (final id in deletedSources.followedBy(deletedCache)) {
+  for (final id in deletedAll) {
     runtime.producedOutputs.remove(id);
   }
   differ.mark('cache_invalidation');
   if (transported != null) {
-    for (final id in updatedSources.followedBy(updatedCache)) {
+    for (final id in updatedAll) {
       final bytes = transported[id];
       if (bytes != null) {
         runtime.producedOutputs[id] = AssetContent.bytes(bytes);
@@ -103,48 +173,165 @@ Future<void> runResetResolver({
   // (`committedContents`) without a read RPC. Restore their positive
   // readability here so downstream phases skip redundant `can_read` RPCs;
   // `canRead` still checks blockedAssets and post-process primaryInput first.
-  for (final id in updatedSources.followedBy(updatedCache)) {
+  for (final id in updatedAll) {
     if (runtime.producedOutputs.containsKey(id)) {
       runtime.readableCache.add(id);
     }
   }
-  if (!incremental) {
-    await runtime.restartCleanAfterReset();
-    return;
-  }
   differ.mark('overlay_read');
-  for (final id in updatedSources.followedBy(updatedCache)) {
-    if (runtime.producedOutputs.containsKey(id)) continue;
+  var missing = false;
+  if (incremental && !forceCleanFromPoison) {
+    for (final id in updatedAll) {
+      if (!runtime.producedOutputs.containsKey(id)) {
+        missing = true;
+        break;
+      }
+    }
+  }
+  if (forceCleanFromPoison || !incremental || missing) {
+    final existingPending = state.pendingReset;
+    if (existingPending != null) {
+      _markUnknownDartKeys(state, existingPending.updated);
+      _markUnknownDartKeys(state, existingPending.deleted);
+      state.discardPending();
+    }
+    _markUnknownDartKeys(state, updatedAll);
+    _markUnknownDartKeys(state, deletedAll);
     await runtime.restartCleanAfterReset();
+    state.resolverPoisoned = false;
+    state.analyzerRestarts++;
     return;
   }
-  final diff = differ.diffDirectives(
-    updated: updatedSources.followedBy(updatedCache),
-    deleted: deletedSources.followedBy(deletedCache),
-    producedOutputs: runtime.producedOutputs,
-    fromBlob: transported != null,
-    loadDepGraph: runtime.resolver.phasedAssetDeps,
-  );
-  final endStart = differ.tick();
-  runtime.resolver.reset(clearGraph: diff.dartGraphChanged);
-  differ.timed('graph_end_us', endStart);
-  differ.mark('directives_and_graph');
-  await runtime.restartIncrementalAfterReset(
-    BuildInputs((builder) {
-      builder.cleanBuild = false;
-      // Cache-tree Dart assets are Analyzer-visible too (generated sources
-      // of dependency packages), so they refresh the same in-memory view.
-      builder.updatedSources.addAll(updatedSources.followedBy(updatedCache));
-      builder.deletedSources.addAll(deletedSources.followedBy(deletedCache));
-    }),
-  );
-  runtime.resetState.previousOverlayExtractions = diff.overlayExtractions;
-  differ.mark('analyzer_start');
+
+  runtime.refreshActionFilesystem();
+  differ.mark('action_fs_refresh');
+  state.resetsReceived++;
+  final PendingResolverReset pending;
+  if (state.pendingReset == null) {
+    pending = PendingResolverReset();
+    state.pendingReset = pending;
+    state.resetsDeferred++;
+  } else {
+    pending = state.pendingReset!;
+    state.resetsCoalesced++;
+  }
+  // Merge with last-write-wins semantics. Apply deletes before updates so
+  // an asset appearing in both sets within one reset matches the final
+  // `producedOutputs` state above.
+  for (final id in deletedAll) {
+    pending.updated.remove(id);
+    pending.deleted.add(id);
+  }
+  for (final id in updatedAll) {
+    pending.deleted.remove(id);
+    pending.updated.add(id);
+  }
+  pending.fromBlob = pending.fromBlob || (transported != null);
+  pending.receipts++;
+
+  for (final id in updatedAll) {
+    if (!_isDartAsset(id)) continue;
+    final key = _directiveKey(id);
+    if (state.committedDartDirectives.containsKey(key) ||
+        pending.directiveBaselines.containsKey(id)) {
+      continue;
+    }
+    try {
+      pending.directiveBaselines[id] = differ.captureBaseline(
+        id,
+        runtime.producedOutputs[id]!,
+        fromBlob: transported != null,
+      );
+    } catch (_) {
+      state.unknownDirectiveKeys.add(key);
+      pending.directiveBaselines[id] = null;
+    }
+  }
+  differ.mark('baseline_capture');
   differ.emitTrace(
     updatedCount: updatedSources.length + updatedCache.length,
     deletedCount: deletedSources.length + deletedCache.length,
-    graphCleared: diff.dartGraphChanged,
+    graphCleared: false,
+    deferred: true,
+    pendingReceipts: pending.receipts,
+    resetsReceived: state.resetsReceived,
+    resetsCoalesced: state.resetsCoalesced,
   );
+}
+
+Future<void> applyPendingReset(WorkerRuntime runtime) async {
+  final state = runtime.resetState;
+  if (state.resolverPoisoned) {
+    throw StateError('Resolver is poisoned by a failed reset apply');
+  }
+  final pending = state.pendingReset;
+  if (pending == null) return;
+  state.pendingReset = null;
+
+  final resetTimer = _resetTraceEnabled ? (Stopwatch()..start()) : null;
+  final differ = _ResetDirectiveDiffer(
+    resetTimer: resetTimer,
+    directiveTimer: runtime.resolverProfile.enabled ? resetTimer : null,
+    packageConfig: runtime.packageConfig,
+    state: state,
+  );
+
+  try {
+    final snapshotOutputs = <AssetId, AssetContent>{
+      for (final id in pending.updated)
+        if (runtime.buildState.committedContentOf(id) ??
+                runtime.producedOutputs[id]
+            case final content?)
+          id: content,
+    };
+    final diff = differ.diffDirectives(
+      updated: pending.updated,
+      deleted: pending.deleted,
+      producedOutputs: snapshotOutputs,
+      fromBlob: pending.fromBlob,
+      loadDepGraph: runtime.resolver.phasedAssetDeps,
+      capturedBaselines: pending.directiveBaselines,
+      forceClearKeys: state.unknownDirectiveKeys,
+    );
+    final endStart = differ.tick();
+    runtime.resolver.reset(clearGraph: diff.dartGraphChanged);
+    differ.timed('graph_end_us', endStart);
+    differ.mark('directives_and_graph');
+    await runtime.restartAnalyzerAfterPendingReset(
+      BuildInputs((builder) {
+        builder.cleanBuild = false;
+        // Cache-tree Dart assets are Analyzer-visible too (generated sources
+        // of dependency packages), so they refresh the same in-memory view.
+        builder.updatedSources.addAll(pending.updated);
+        builder.deletedSources.addAll(pending.deleted);
+      }),
+    );
+    differ.mark('analyzer_start');
+    state.committedDartDirectives
+      ..clear()
+      ..addAll(diff.committedDirectives);
+    state.previousOverlayExtractions = diff.overlayExtractions;
+    for (final id in pending.updated) {
+      state.unknownDirectiveKeys.remove(_directiveKey(id));
+    }
+    for (final id in pending.deleted) {
+      state.unknownDirectiveKeys.remove(_directiveKey(id));
+    }
+    state.resetsApplied++;
+    state.analyzerRestarts++;
+    differ.emitTrace(
+      updatedCount: pending.updated.length,
+      deletedCount: pending.deleted.length,
+      graphCleared: diff.dartGraphChanged,
+      applied: true,
+      coalescedReceipts: pending.receipts,
+    );
+  } catch (_) {
+    _markUnknownDartKeys(state, pending.updated);
+    _markUnknownDartKeys(state, pending.deleted);
+    state.resolverPoisoned = true;
+    rethrow;
+  }
 }
 
 class _ResetDirectiveDiffer {
@@ -242,9 +429,23 @@ class _ResetDirectiveDiffer {
     ).directives;
   }
 
+  Set<String>? captureBaseline(
+    AssetId id,
+    AssetContent content, {
+    required bool fromBlob,
+  }) {
+    final current = _extract(
+      content,
+      'updated',
+      equivalent: fromBlob ? _state.previousOverlayExtractions[id] : null,
+    );
+    return _onDisk(id, current);
+  }
+
   ({
     bool dartGraphChanged,
     Map<AssetId, ResetDirectiveContent> overlayExtractions,
+    Map<String, Set<String>> committedDirectives,
   })
   diffDirectives({
     required Iterable<AssetId> updated,
@@ -252,8 +453,13 @@ class _ResetDirectiveDiffer {
     required Map<AssetId, AssetContent> producedOutputs,
     required bool fromBlob,
     required PhasedAssetDeps Function() loadDepGraph,
+    Map<AssetId, Set<String>?> capturedBaselines = const {},
+    Set<String> forceClearKeys = const {},
   }) {
     final overlayExtractions = <AssetId, ResetDirectiveContent>{};
+    final committedDirectives = Map<String, Set<String>>.of(
+      _state.committedDartDirectives,
+    );
     var overlayCodeUnits = 0;
     // A committed Dart asset whose directive set changed can change the
     // import graph: the cycle loader caches parsed directives per asset, so
@@ -264,10 +470,10 @@ class _ResetDirectiveDiffer {
     var dartGraphChanged = false;
     PhasedAssetDeps? depGraph;
     for (final id in updated) {
-      if (!id.path.endsWith('.dart') && !id.path.endsWith('.part')) {
+      if (!_isDartAsset(id)) {
         continue;
       }
-      final key = '${id.package}|${id.path}';
+      final key = _directiveKey(id);
       final current = _extract(
         producedOutputs[id]!,
         'updated',
@@ -282,42 +488,58 @@ class _ResetDirectiveDiffer {
       }
       final directives = current.directives;
       final oldCacheStart = tick();
-      final cached = _state.committedDartDirectives[key];
+      final cached = committedDirectives[key];
       timed('old_cache_lookup_us', oldCacheStart);
       _count(cached == null ? 'old_cache_misses' : 'old_cache_hits');
-      final previous = cached ?? _onDisk(id, current);
-      if (previous != null) {
-        final compareStart = tick();
-        final same = _sameDirectives(previous, directives);
-        timed('compare_us', compareStart);
-        _count('comparisons');
-        if (!same) {
-          dartGraphChanged = true;
+      if (forceClearKeys.contains(key)) {
+        dartGraphChanged = true;
+      } else {
+        final Set<String>? previous;
+        if (cached != null) {
+          previous = cached;
+        } else if (capturedBaselines.containsKey(id)) {
+          previous = capturedBaselines[id];
+        } else {
+          previous = _onDisk(id, current);
         }
-      } else if (directives.isNotEmpty) {
-        // With no earlier record, an asset that was dependency-loaded
-        // while still missing may hold a stale empty-deps entry. Entries
-        // with an expiry reload on the next read on their own; only a
-        // permanent (`fixed`) entry leaves the graph stale.
-        final depStart = tick();
-        _count('dep_lookups');
-        depGraph ??= loadDepGraph();
-        final recorded = depGraph.assetDeps[id];
-        timed('dep_lookup_us', depStart);
-        if (recorded != null &&
-            recorded.expiresAfter == null &&
-            recorded.values.last.value.deps.isEmpty) {
-          dartGraphChanged = true;
+        if (previous != null) {
+          final compareStart = tick();
+          final same = _sameDirectives(previous, directives);
+          timed('compare_us', compareStart);
+          _count('comparisons');
+          if (!same) {
+            dartGraphChanged = true;
+          }
+        } else if (directives.isNotEmpty) {
+          // With no earlier record, an asset that was dependency-loaded
+          // while still missing may hold a stale empty-deps entry. Entries
+          // with an expiry reload on the next read on their own; only a
+          // permanent (`fixed`) entry leaves the graph stale.
+          final depStart = tick();
+          _count('dep_lookups');
+          depGraph ??= loadDepGraph();
+          final recorded = depGraph.assetDeps[id];
+          timed('dep_lookup_us', depStart);
+          if (recorded != null &&
+              recorded.expiresAfter == null &&
+              recorded.values.last.value.deps.isEmpty) {
+            dartGraphChanged = true;
+          }
         }
       }
-      _state.committedDartDirectives[key] = directives;
+      committedDirectives[key] = directives;
     }
     for (final id in deleted) {
-      _state.committedDartDirectives.remove('${id.package}|${id.path}');
+      final key = _directiveKey(id);
+      if (forceClearKeys.contains(key)) {
+        dartGraphChanged = true;
+      }
+      committedDirectives.remove(key);
     }
     return (
       dartGraphChanged: dartGraphChanged,
       overlayExtractions: overlayExtractions,
+      committedDirectives: committedDirectives,
     );
   }
 
@@ -325,10 +547,16 @@ class _ResetDirectiveDiffer {
     required int updatedCount,
     required int deletedCount,
     required bool graphCleared,
+    bool? deferred,
+    bool? applied,
+    int? pendingReceipts,
+    int? coalescedReceipts,
+    int? resetsReceived,
+    int? resetsCoalesced,
   }) {
     if (_resetTimer == null) return;
     stderr.writeln(
-      'BRA_RESET_TRACE ${jsonEncode({'pid': pid, 'updated': updatedCount, 'deleted': deletedCount, 'graph_cleared': graphCleared, 'elapsed_us': _stages, 'directive_stats': _directiveStats})}',
+      'BRA_RESET_TRACE ${jsonEncode({'pid': pid, 'updated': updatedCount, 'deleted': deletedCount, 'graph_cleared': graphCleared, if (deferred != null) 'deferred': deferred, if (applied != null) 'applied': applied, if (pendingReceipts != null) 'pending_receipts': pendingReceipts, if (coalescedReceipts != null) 'coalesced_receipts': coalescedReceipts, if (resetsReceived != null) 'resets_received': resetsReceived, if (resetsCoalesced != null) 'resets_coalesced': resetsCoalesced, 'elapsed_us': _stages, 'directive_stats': _directiveStats})}',
     );
   }
 
