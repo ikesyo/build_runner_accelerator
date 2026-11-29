@@ -93,6 +93,10 @@ class WorkerResolversImpl implements Resolvers {
   /// Optional diagnostics sink for the lazy resolver initialization path.
   final ResolverInitializationProfile? _profile;
 
+  /// Hook called immediately before the resolver is used so deferred
+  /// incremental resolver resets can be applied lazily.
+  Future<void> Function()? onBeforeUse;
+
   /// Creates a new resolvers instance.
   ///
   /// Specify [packageConfig] to override package language versions for
@@ -126,6 +130,9 @@ class WorkerResolversImpl implements Resolvers {
 
   @override
   Future<ReleasableResolver> get(BuildStep buildStep) async {
+    // Apply any deferred resolver reset immediately before the resolver is
+    // actually used.
+    await onBeforeUse?.call();
     await _initializationPool.withResource(() async {
       if (_buildResolver != null) return;
       _warnOnLanguageVersionMismatch();

@@ -90,7 +90,9 @@ class WorkerRuntime {
     this.resolverProfile, {
     this.sharedPartEncoder,
     this.sharedPartStepFactory,
-  }) : resolver = createResolver(packageConfig, resolverProfile);
+  }) : resolver = createResolver(packageConfig, resolverProfile) {
+    resolver.onBeforeUse = ensureResolverCurrent;
+  }
 
   final WorkerTransportState transport = WorkerTransportState();
   final WorkerResetState resetState = WorkerResetState();
@@ -319,6 +321,38 @@ class WorkerRuntime {
     overlayBlob: overlayBlob,
   );
 
+  Future<void>? _pendingApplyFuture;
+
+  /// Advances only the action-facing filesystem generation when a reset
+  /// arrives; Analyzer synchronization is deferred until the pending reset is
+  /// applied.
+  void refreshActionFilesystem() {
+    visibleAssetsCache.clear();
+    buildState = RemoteBuildState(
+      buildPackages.packages.keys.toSet(),
+      phaseCount: _phaseCount,
+      committedContents: producedOutputs,
+    );
+    buildFilesystem = RemoteBuilderFilesystem(
+      buildPackages: buildPackages,
+      buildState: buildState,
+      readerWriter: io,
+      inputRestrictions: inputRestrictions,
+      assetDigests: transport.assetDigests,
+    );
+  }
+
+  Future<void> ensureResolverCurrent() {
+    final inFlight = _pendingApplyFuture;
+    if (inFlight != null) return inFlight;
+    if (resetState.pendingReset == null && !resetState.resolverPoisoned) {
+      return Future<void>.value();
+    }
+    return _pendingApplyFuture = applyPendingReset(
+      this,
+    ).whenComplete(() => _pendingApplyFuture = null);
+  }
+
   Future<void> restartCleanAfterReset() async {
     _replaceResolver();
     _buildStarted = false;
@@ -326,19 +360,28 @@ class WorkerRuntime {
     resetState.clearOverlayExtractions();
   }
 
-  Future<void> restartIncrementalAfterReset(BuildInputs buildInputs) async {
+  Future<void> restartAnalyzerAfterPendingReset(BuildInputs buildInputs) async {
     _buildStarted = false;
-    await _startBuild(
-      buildInputs: buildInputs,
-      clearReadCaches: false,
-      clearBuilders: false,
-    );
+    try {
+      await resolver.takeLockAndStartBuild(
+        builderFilesystem: buildFilesystem,
+        buildInputs: buildInputs,
+      );
+    } finally {
+      _buildStarted = true;
+    }
   }
 
   Future<({Set<AssetId> reads, Set<AssetId> resolverReads})>
   drainPendingDepLoadsForPhase(int phase) async {
     if (phase <= _lastDepDrainPhase) {
       return (reads: const <AssetId>{}, resolverReads: const <AssetId>{});
+    }
+    if (resetState.pendingReset != null || resetState.resolverPoisoned) {
+      if (resolver.phasedAssetDeps().assetDeps.isEmpty) {
+        return (reads: const <AssetId>{}, resolverReads: const <AssetId>{});
+      }
+      await ensureResolverCurrent();
     }
     _lastDepDrainPhase = phase;
     // Expired dep entries are re-loaded eagerly by the next library load
@@ -424,6 +467,7 @@ class WorkerRuntime {
   }
 
   Future<void> close() async {
+    resetState.discardPending();
     if (_buildStarted) {
       await resourceManager.disposeAll();
       resolver.reset();
@@ -436,6 +480,7 @@ class WorkerRuntime {
     if (resolverProfile.enabled) resolverProfile.resolverReplacements++;
     resolver.reset();
     resolver = createResolver(packageConfig, resolverProfile);
+    resolver.onBeforeUse = ensureResolverCurrent;
   }
 
   void _clearPerBuildState() {
