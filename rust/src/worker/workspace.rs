@@ -1208,7 +1208,7 @@ mod tests {
             BTreeMap::from([("app|lib/a.dart".to_string(), Arc::<[u8]>::from([1u8, 2, 3]))]);
         let updated: BTreeSet<String> = overlay.keys().cloned().collect();
         let cache = ResetBlobCache::default();
-        let mut get = |key: (u64, u64)| {
+        let get = |key: (u64, u64)| {
             cache.get_or_create(key, || OverlayBlob::create(&root, &overlay, &updated))
         };
 
