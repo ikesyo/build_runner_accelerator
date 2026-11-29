@@ -159,6 +159,27 @@ pub(super) struct WorkspaceWorkerOutcome {
     pub(super) resets: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResolverBaselineAction {
+    Reuse,
+    Reset,
+    Skip,
+}
+
+fn resolver_baseline_action(
+    requests: &[BuildRequest],
+    unchanged: bool,
+    initializing_empty: bool,
+) -> ResolverBaselineAction {
+    if unchanged || initializing_empty {
+        ResolverBaselineAction::Reuse
+    } else if !requests.is_empty() && requests.iter().all(|request| request.post_process) {
+        ResolverBaselineAction::Skip
+    } else {
+        ResolverBaselineAction::Reset
+    }
+}
+
 /// Lazily starts a process on its first lease. Artifact compilation is shared
 /// once across the whole session. Every error/panic reports a completion so
 /// the controller never waits for a lease whose thread disappeared silently.
@@ -221,23 +242,34 @@ pub(super) fn run_worker(
                 .as_ref()
                 .and_then(Weak::upgrade)
                 .is_some_and(|previous| Arc::ptr_eq(&previous, &lease.baseline));
-            if !unchanged && !(initializing && lease.baseline.is_empty()) {
-                let baseline = &lease.baseline;
-                worker.reset_resolver(
-                    &baseline.updated_sources,
-                    &baseline.deleted_sources,
-                    &baseline.updated_cache,
-                    &baseline.deleted_cache,
-                    true,
-                    &baseline.blob.metadata,
-                )?;
-                outcome.resets += 1;
-            }
-            baseline = Some(Arc::downgrade(&lease.baseline));
+            let requests = &lease.requests[lease.range.clone()];
+            baseline = match resolver_baseline_action(
+                requests,
+                unchanged,
+                initializing && lease.baseline.is_empty(),
+            ) {
+                ResolverBaselineAction::Reuse => Some(Arc::downgrade(&lease.baseline)),
+                ResolverBaselineAction::Reset => {
+                    let baseline = &lease.baseline;
+                    worker.reset_resolver(
+                        &baseline.updated_sources,
+                        &baseline.deleted_sources,
+                        &baseline.updated_cache,
+                        &baseline.deleted_cache,
+                        true,
+                        &baseline.blob.metadata,
+                    )?;
+                    outcome.resets += 1;
+                    Some(Arc::downgrade(baseline))
+                }
+                // Full snapshots let the next reset skip intermediate baselines.
+                // A delta-based baseline would require applying those updates.
+                ResolverBaselineAction::Skip => None,
+            };
             let started = Instant::now();
             let result = worker.build_batch(
                 factory.workspace,
-                &lease.requests[lease.range.clone()],
+                requests,
                 &lease.baseline.overlay,
                 &lease.baseline.deleted,
                 factory.visibility,
@@ -279,6 +311,53 @@ pub(super) fn run_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(post_process: bool) -> BuildRequest {
+        BuildRequest {
+            part_phase_index: None,
+            builder: "app:builder".into(),
+            input: "app|lib/input.dart".into(),
+            outputs: Vec::new(),
+            options: Default::default(),
+            phase: 0,
+            instance_key: "app:builder".into(),
+            is_root: true,
+            api_cutoff: false,
+            post_process,
+            triggers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_nonempty_post_process_request_slices_can_skip_synchronization() {
+        use ResolverBaselineAction::{Reset, Skip};
+
+        let requests = [request(true), request(true), request(false)];
+        assert_eq!(resolver_baseline_action(&requests[..2], false, false), Skip);
+        assert_eq!(resolver_baseline_action(&requests, false, false), Reset);
+        assert_eq!(
+            resolver_baseline_action(&requests[..0], false, false),
+            Reset
+        );
+        assert_eq!(
+            resolver_baseline_action(&requests[2..], false, false),
+            Reset
+        );
+    }
+
+    #[test]
+    fn resolver_baseline_reuse_takes_precedence_over_skipping_a_reset() {
+        use ResolverBaselineAction::{Reset, Reuse, Skip};
+
+        let post_process = [request(true)];
+        let normal = [request(false)];
+        assert_eq!(resolver_baseline_action(&post_process, true, false), Reuse);
+        assert_eq!(resolver_baseline_action(&post_process, false, true), Reuse);
+        assert_eq!(resolver_baseline_action(&normal, true, false), Reuse);
+        assert_eq!(resolver_baseline_action(&normal, false, true), Reuse);
+        assert_eq!(resolver_baseline_action(&post_process, false, false), Skip);
+        assert_eq!(resolver_baseline_action(&normal, false, false), Reset);
+    }
 
     #[test]
     fn reuse_compares_visible_bytes_and_keeps_deletions_outside_the_phase_guard() {

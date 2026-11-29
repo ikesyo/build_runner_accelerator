@@ -151,15 +151,20 @@ class WorkerActionRunner {
         ),
       );
     }
+    final postProcessOnly =
+        message.requests.isNotEmpty &&
+        message.requests.every((request) => request.isPostProcess);
     await writer.sendBuildResult(<String, dynamic>{
       'v': 1,
       'type': 'build_batch_result',
       'id': message.id,
       'results': results,
-      'dep_graph': runtime.encodeDepGraphDelta(
-        runtime.batchResolverEntrypoints,
-      ),
-      'api_fingerprints': runtime.encodeApiFingerprintsDelta(),
+      'dep_graph': postProcessOnly
+          ? <String, List<String>>{}
+          : runtime.encodeDepGraphDelta(runtime.batchResolverEntrypoints),
+      'api_fingerprints': postProcessOnly
+          ? <String, Object?>{}
+          : runtime.encodeApiFingerprintsDelta(),
     });
   }
 
@@ -225,6 +230,11 @@ class WorkerActionRunner {
       if (isPostProcess && triggers.isNotEmpty) {
         throw StateError('triggers are unsupported for post-process builders');
       }
+      if (isPostProcess) {
+        runtime.readCache.remove(input);
+        runtime.pathCache.remove(input);
+        runtime.readableCache.remove(input);
+      }
       final rpc = RpcSession(
         reader,
         writer,
@@ -245,7 +255,9 @@ class WorkerActionRunner {
       final activitySnapshot = runtime.resolverProfile.enabled
           ? _activityDurations()
           : const <String, int>{};
-      final drained = await runtime.drainPendingDepLoadsForPhase(request.phase);
+      final drained = isPostProcess
+          ? (reads: const <AssetId>{}, resolverReads: const <AssetId>{})
+          : await runtime.drainPendingDepLoadsForPhase(request.phase);
       final drainReads = drained.reads;
       final drainResolverReads = drained.resolverReads;
       final triggerResult = await _evaluateTriggers(
