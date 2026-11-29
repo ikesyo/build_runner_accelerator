@@ -11,7 +11,10 @@ snapshot of the phase-visible asset view:
 
 - `O`: overlay entries minus phase-hidden assets,
 - `D`: logical deletions minus phase-hidden assets,
-- `N = D ∩ deleted_notify`: deletions that must be notified to the resolver.
+- `N = (D ∩ deleted_notify) \ keys(O)`: deletions that must be notified to
+  the resolver. An asset present in `O` is carried as a put only, so the
+  reset ledger's `N` excludes it even though the batch visibility view keeps
+  the asset in `D` as well.
 
 Previously, each `WorkspaceBaseline` eagerly serialized all visible overlay and
 notified-deletion lists and wrote a full overlay blob on disk, and every
@@ -48,7 +51,10 @@ exclusive operations, partitioned into source and cache lists:
 
 When the `put` set is non-empty, Rust writes a new immutable `OverlayBlob`
 containing only the `put` entries, holding file ownership until the reset RPC
-completes (or fails) and unlinking it afterward. On the workspace path, the
+completes (or fails) and unlinking it afterward. Workers resetting through
+the same `(base, target)` transition share one blob, since the transition
+determines the `put` set; the shared file is unlinked when the last reset
+using it finishes. On the workspace path, the
 worker enforces exact key equality (`index.keys == put.keys`) in addition to
 contiguous bounds and exact file length. When the `put` set is empty, Rust does
 not create a blob file and instead sends an explicit empty descriptor
@@ -81,8 +87,11 @@ baseline the worker acknowledged:
 - **ACK advancement**: the acknowledged `Arc` advances only after
   `reset_resolver` returns a valid acknowledgement echoing `id`, `epoch`, and
   `target`. The worker sends that acknowledgement after validating the frame
-  and blob, updating action-visible state, and recording the pending reset;
-  deferred Analyzer application is not awaited.
+  and blob and updating action-visible state. On the pending incremental
+  path, Analyzer application is deferred until resolver use and is not
+  awaited; a reset carrying a release instead completes its clean restart
+  before the acknowledgement, so acknowledgement latency includes that
+  restart.
 - **Retire on mismatch**: on any transport error, disconnect, protocol error,
   or echoed `epoch`/`target` mismatch, the acknowledged baseline does not
   advance, the worker process is retired immediately (never reused with an

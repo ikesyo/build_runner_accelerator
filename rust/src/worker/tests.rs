@@ -78,7 +78,7 @@ mod batch_transport {
     #[test]
     fn workspace_lease_after_skipped_reset_sends_updates_and_known_deletions() -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -179,6 +179,7 @@ done
         let outcome = run_worker(
             0,
             &WorkspaceWorkerFactory {
+                reset_blobs: ResetBlobCache::default(),
                 workspace: &workspace,
                 dart_binary: "unused",
                 worker_executable: "unused",
@@ -233,7 +234,7 @@ done
         switch_fails: bool,
     ) -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -336,6 +337,7 @@ done
         let outcome = run_worker(
             0,
             &WorkspaceWorkerFactory {
+                reset_blobs: ResetBlobCache::default(),
                 workspace: &workspace,
                 dart_binary: "unused",
                 worker_executable: "unused",
@@ -455,7 +457,7 @@ fi
     #[test]
     fn workspace_delta_rejects_worker_without_capability() -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -496,6 +498,7 @@ fi
         let outcome = run_worker(
             0,
             &WorkspaceWorkerFactory {
+                reset_blobs: ResetBlobCache::default(),
                 workspace: &workspace,
                 dart_binary: "unused",
                 worker_executable: "unused",
@@ -521,7 +524,7 @@ fi
     #[test]
     fn workspace_delta_first_reset_reuse_multi_skip_empty_blob_and_metrics() -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -665,6 +668,7 @@ fi
         let outcome = run_worker(
             0,
             &WorkspaceWorkerFactory {
+                reset_blobs: ResetBlobCache::default(),
                 workspace: &workspace,
                 dart_binary: "unused",
                 worker_executable: "unused",
@@ -777,7 +781,7 @@ fi
     #[test]
     fn workspace_delta_different_workers_different_bases_to_same_target() -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -863,6 +867,7 @@ fi
             let outcome = run_worker(
                 0,
                 &WorkspaceWorkerFactory {
+                    reset_blobs: ResetBlobCache::default(),
                     workspace: &workspace,
                     dart_binary: "unused",
                     worker_executable: "unused",
@@ -903,7 +908,7 @@ fi
     #[test]
     fn workspace_delta_package_switch_and_reinitialize_restart_from_empty() -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -1013,6 +1018,7 @@ fi
             let outcome = run_worker(
                 0,
                 &WorkspaceWorkerFactory {
+                    reset_blobs: ResetBlobCache::default(),
                     workspace: &workspace,
                     dart_binary: "unused",
                     worker_executable: "unused",
@@ -1045,7 +1051,7 @@ fi
     #[test]
     fn workspace_delta_asset_interning_on_and_off() -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -1122,6 +1128,7 @@ fi
             let outcome = run_worker(
                 0,
                 &WorkspaceWorkerFactory {
+                    reset_blobs: ResetBlobCache::default(),
                     workspace: &workspace,
                     dart_binary: "unused",
                     worker_executable: "unused",
@@ -1173,7 +1180,7 @@ fi
     #[test]
     fn workspace_delta_failure_injection_retires_worker_without_advancing_base() -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -1283,6 +1290,7 @@ fi
             let outcome = run_worker(
                 0,
                 &WorkspaceWorkerFactory {
+                    reset_blobs: ResetBlobCache::default(),
                     workspace: &workspace,
                     dart_binary: "unused",
                     worker_executable: "unused",

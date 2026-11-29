@@ -7,13 +7,13 @@ use crate::protocol::BuildResult;
 use crate::visibility::AssetVisibility;
 use crate::worker_kernel::{WorkerArtifact, resolve_worker_artifact};
 use crate::workspace::Workspace;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::iter::Peekable;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 static NEXT_BASELINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -47,7 +47,7 @@ impl WorkspaceResetMetrics {
         &mut self,
         target: &WorkspaceBaseline,
         diff: &WorkspaceBaselineDiff,
-        wrote_blob_file: bool,
+        created_blob_file: bool,
     ) {
         self.full_overlay_entries += target.overlay.len() as u64;
         self.full_deleted_entries += target.deleted_notify.len() as u64;
@@ -55,8 +55,10 @@ impl WorkspaceResetMetrics {
         self.delta_puts += (diff.put_sources.len() + diff.put_cache.len()) as u64;
         self.delta_deletes += (diff.delete_sources.len() + diff.delete_cache.len()) as u64;
         self.delta_releases += (diff.release_sources.len() + diff.release_cache.len()) as u64;
-        self.blob_bytes_written += diff.put_bytes;
-        if wrote_blob_file {
+        // A blob shared by several workers for the same transition is
+        // written once; only its creator records the written bytes/file.
+        if created_blob_file {
+            self.blob_bytes_written += diff.put_bytes;
             self.blob_files_written += 1;
         }
     }
@@ -438,7 +440,48 @@ impl WorkspaceDispatch {
     }
 }
 
+/// Shares one immutable overlay blob between workers resetting through the
+/// same `(base, target)` transition, which always carries identical puts.
+/// Entries are weak: the file lives until the last in-flight reset using it
+/// finishes, then the blob's `Drop` removes it.
+#[derive(Default)]
+pub(super) struct ResetBlobCache {
+    entries: Mutex<HashMap<(u64, u64), Weak<OverlayBlob>>>,
+}
+
+impl ResetBlobCache {
+    /// Returns the shared blob for `key`, creating it on first use. The
+    /// boolean reports whether this call wrote the file. A creation race
+    /// keeps the first inserted blob and drops the duplicate unshared.
+    fn get_or_create(
+        &self,
+        key: (u64, u64),
+        create: impl FnOnce() -> io::Result<OverlayBlob>,
+    ) -> io::Result<(Arc<OverlayBlob>, bool)> {
+        if let Some(blob) = self.lookup(key) {
+            return Ok((blob, false));
+        }
+        let created = Arc::new(create()?);
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(existing) = entries.get(&key).and_then(Weak::upgrade) {
+            return Ok((existing, false));
+        }
+        entries.retain(|_, entry| entry.strong_count() > 0);
+        entries.insert(key, Arc::downgrade(&created));
+        Ok((created, true))
+    }
+
+    fn lookup(&self, key: (u64, u64)) -> Option<Arc<OverlayBlob>> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(Weak::upgrade)
+    }
+}
+
 pub(super) struct WorkspaceWorkerFactory<'a> {
+    pub(super) reset_blobs: ResetBlobCache,
     pub(super) workspace: &'a Workspace,
     pub(super) dart_binary: &'a str,
     pub(super) worker_executable: &'a str,
@@ -587,14 +630,22 @@ pub(super) fn run_worker(
                         .chain(diff.put_cache.iter())
                         .cloned()
                         .collect();
+                    let mut created_blob_file = false;
                     let blob = if put_keys.is_empty() {
                         None
                     } else {
-                        Some(OverlayBlob::create(
-                            &factory.workspace.root,
-                            &target.overlay,
-                            &put_keys,
-                        )?)
+                        let (blob, created) = factory.reset_blobs.get_or_create(
+                            (diff.base_id, diff.target_id),
+                            || {
+                                OverlayBlob::create(
+                                    &factory.workspace.root,
+                                    &target.overlay,
+                                    &put_keys,
+                                )
+                            },
+                        )?;
+                        created_blob_file = created;
+                        Some(blob)
                     };
                     let empty_blob_metadata;
                     let overlay_blob = match &blob {
@@ -628,7 +679,7 @@ pub(super) fn run_worker(
                     outcome.resets += 1;
                     outcome
                         .reset_metrics
-                        .record(target, &diff, !put_keys.is_empty());
+                        .record(target, &diff, created_blob_file);
                     acked_baseline = Arc::clone(target);
                     synchronized_empty = None;
                 }
@@ -1143,5 +1194,50 @@ mod tests {
         assert_eq!(metrics.delta_releases, 3);
         assert_eq!(metrics.blob_bytes_written, ab.put_bytes);
         assert_eq!(metrics.blob_files_written, 1);
+    }
+
+    #[test]
+    fn reset_blob_cache_shares_one_file_per_transition() {
+        let root = std::env::temp_dir().join(format!(
+            "bra-blob-cache-test-{}-{}",
+            std::process::id(),
+            NEXT_BASELINE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let overlay =
+            BTreeMap::from([("app|lib/a.dart".to_string(), Arc::<[u8]>::from([1u8, 2, 3]))]);
+        let updated: BTreeSet<String> = overlay.keys().cloned().collect();
+        let cache = ResetBlobCache::default();
+        let mut get = |key: (u64, u64)| {
+            cache.get_or_create(key, || OverlayBlob::create(&root, &overlay, &updated))
+        };
+
+        let (first, created) = get((0, 2)).unwrap();
+        assert!(created);
+        let (second, created) = get((0, 2)).unwrap();
+        assert!(!created);
+        assert!(Arc::ptr_eq(&first, &second));
+        let path = std::path::PathBuf::from(first.metadata["path"].as_str().unwrap());
+        let blob_dir = root.join(".dart_tool/build_runner_accelerator/overlay-blobs");
+        assert_eq!(std::fs::read_dir(&blob_dir).unwrap().count(), 1);
+
+        // A different transition gets its own blob.
+        let (other, created) = get((2, 3)).unwrap();
+        assert!(created);
+        assert!(!Arc::ptr_eq(&first, &other));
+        assert_eq!(std::fs::read_dir(&blob_dir).unwrap().count(), 2);
+        drop(other);
+        assert_eq!(std::fs::read_dir(&blob_dir).unwrap().count(), 1);
+
+        // The shared file lives until the last user drops, then the next
+        // request for the same transition writes a fresh one.
+        drop(first);
+        assert!(path.exists());
+        drop(second);
+        assert!(!path.exists());
+        let (third, created) = get((0, 2)).unwrap();
+        assert!(created);
+        drop(third);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

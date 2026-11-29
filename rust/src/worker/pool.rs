@@ -739,7 +739,9 @@ impl WorkerPool {
         visibility: &AssetVisibility,
         run: impl FnOnce(&super::workspace::WorkspaceDispatch) -> io::Result<R>,
     ) -> io::Result<R> {
-        use super::workspace::{WorkspaceDispatch, WorkspaceWorkerFactory, run_worker};
+        use super::workspace::{
+            ResetBlobCache, WorkspaceDispatch, WorkspaceWorkerFactory, run_worker,
+        };
         use std::sync::{OnceLock, mpsc};
         if self.initialized.is_some() || !self.workers.is_empty() {
             return Err(io::Error::other(
@@ -747,6 +749,7 @@ impl WorkerPool {
             ));
         }
         let factory = WorkspaceWorkerFactory {
+            reset_blobs: ResetBlobCache::default(),
             workspace,
             dart_binary: &self.dart_binary,
             worker_executable: &self.worker_executable,
