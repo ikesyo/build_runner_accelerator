@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:build/build.dart';
 import 'package:build_runner/src/build/asset_content.dart' show AssetContent;
@@ -9,6 +10,7 @@ import 'package:build_runner/src/build_plan/build_inputs.dart' show BuildInputs;
 import 'package:package_config/package_config.dart';
 
 import 'overlay_blob.dart';
+import 'protocol.dart' show WorkspaceResetDelta;
 import 'reset_directives.dart';
 import 'worker_runtime.dart';
 
@@ -60,6 +62,38 @@ class PendingResolverReset {
   int receiptExtractionCodeUnits = 0;
 }
 
+/// Tracks the `(O, N)` state of the last ACKed workspace delta reset, separate
+/// from [WorkerRuntime.producedOutputs]. Overlay byte buffers stored here are
+/// kept isolated from builder-visible `AssetContent` buffers so in-place
+/// builder mutations cannot corrupt future delta replays.
+class ReceivedBaselineLedger {
+  int epoch = 0;
+  int baselineId = 0;
+  final Map<AssetId, Uint8List> overlaySources = <AssetId, Uint8List>{};
+  final Map<AssetId, Uint8List> overlayCache = <AssetId, Uint8List>{};
+  final Set<AssetId> deletedSources = <AssetId>{};
+  final Set<AssetId> deletedCache = <AssetId>{};
+
+  /// The exact `AssetContent` instances last published into
+  /// [WorkerRuntime.producedOutputs] by a delta reset, used to tell whether a
+  /// released asset is still reset-owned or was replaced by a local action.
+  final Map<AssetId, AssetContent> publishedOutputs = <AssetId, AssetContent>{};
+
+  void advanceEpoch() {
+    epoch++;
+    clearContents();
+  }
+
+  void clearContents() {
+    baselineId = 0;
+    overlaySources.clear();
+    overlayCache.clear();
+    deletedSources.clear();
+    deletedCache.clear();
+    publishedOutputs.clear();
+  }
+}
+
 class WorkerResetState {
   /// Directive lines (`import`/`export`/`part`/`part of`/`library`) of Dart
   /// assets committed to the overlay while this worker is alive. The
@@ -69,6 +103,9 @@ class WorkerResetState {
   /// clear.
   final Map<String, Set<String>> committedDartDirectives =
       <String, Set<String>>{};
+
+  /// Last ACKed workspace delta baseline, distinct from local producedOutputs.
+  final ReceivedBaselineLedger receivedBaseline = ReceivedBaselineLedger();
 
   // Workspace leases can replay the same overlay after reinitializing for a
   // different package. Only the extraction is reusable across those contexts.
@@ -105,6 +142,7 @@ class WorkerResetState {
     discardPending();
     unknownDirectiveKeys.clear();
     resolverPoisoned = false;
+    receivedBaseline.clearContents();
   }
 
   void clearOverlayExtractions() {
@@ -126,12 +164,158 @@ Future<void> runResetResolver({
   // unstarted; the next reset must retry the clean restart instead of
   // returning success against a resolver that still refuses use.
   if (!runtime.buildStarted && !state.resolverPoisoned) return;
+  // Validate and read transport before mutating phase state.
+  // A single worker keeps its produced outputs in memory without a blob.
+  final transported = overlayBlob == null
+      ? null
+      : readOverlayBlob(overlayBlob, {...updatedSources, ...updatedCache});
+  await _runResetResolverWithTransported(
+    runtime: runtime,
+    updatedSources: updatedSources,
+    deletedSources: deletedSources,
+    updatedCache: updatedCache,
+    deletedCache: deletedCache,
+    releasedAssets: const <AssetId>{},
+    incremental: incremental,
+    transported: transported,
+  );
+}
+
+Future<void> runResetResolverDelta({
+  required WorkerRuntime runtime,
+  required WorkspaceResetDelta delta,
+  required bool incremental,
+  required Map<String, Object?> overlayBlob,
+}) async {
+  final state = runtime.resetState;
+  final ledger = state.receivedBaseline;
+  if (!runtime.buildStarted && !state.resolverPoisoned) {
+    throw StateError('workspace reset_resolver requires an initialized build');
+  }
+  if (delta.epoch != ledger.epoch || delta.base != ledger.baselineId) {
+    throw FormatException(
+      'workspace reset baseline mismatch: '
+      'expected epoch=${ledger.epoch} base=${ledger.baselineId}, '
+      'got epoch=${delta.epoch} base=${delta.base}',
+    );
+  }
+  final seen = <AssetId>{};
+  Set<AssetId> parseUnique(List<String> raw) {
+    final result = <AssetId>{};
+    for (final entry in raw) {
+      final id = AssetId.parse(entry);
+      if (!seen.add(id)) {
+        throw FormatException(
+          'workspace reset_resolver contains overlapping or duplicate asset: '
+          '$id',
+        );
+      }
+      result.add(id);
+    }
+    return result;
+  }
+
+  final putSources = parseUnique(delta.updatedSources);
+  final putCache = parseUnique(delta.updatedCache);
+  final deleteSources = parseUnique(delta.deletedSources);
+  final deleteCache = parseUnique(delta.deletedCache);
+  final releaseSources = parseUnique(delta.releasedSources);
+  final releaseCache = parseUnique(delta.releasedCache);
+
+  final putAll = <AssetId>{...putSources, ...putCache};
+  // Validate and read the delta blob before mutating the ledger or runtime.
+  final deltaBytes = readOverlayBlob(
+    overlayBlob,
+    putAll,
+    requireComplete: true,
+  );
+
+  final releasedAll = <AssetId>{...releaseSources, ...releaseCache};
+  final releasedEvictions = <AssetId>{};
+  for (final id in releasedAll) {
+    final published = ledger.publishedOutputs.remove(id);
+    final currentProduced = runtime.producedOutputs[id];
+    if (currentProduced == null || identical(currentProduced, published)) {
+      releasedEvictions.add(id);
+    }
+    ledger.overlaySources.remove(id);
+    ledger.overlayCache.remove(id);
+    ledger.deletedSources.remove(id);
+    ledger.deletedCache.remove(id);
+  }
+  for (final id in deleteSources) {
+    ledger.overlaySources.remove(id);
+    ledger.overlayCache.remove(id);
+    ledger.deletedCache.remove(id);
+    ledger.deletedSources.add(id);
+    ledger.publishedOutputs.remove(id);
+  }
+  for (final id in deleteCache) {
+    ledger.overlaySources.remove(id);
+    ledger.overlayCache.remove(id);
+    ledger.deletedSources.remove(id);
+    ledger.deletedCache.add(id);
+    ledger.publishedOutputs.remove(id);
+  }
+  for (final id in putSources) {
+    ledger.overlayCache.remove(id);
+    ledger.deletedSources.remove(id);
+    ledger.deletedCache.remove(id);
+    ledger.overlaySources[id] = deltaBytes[id]!;
+  }
+  for (final id in putCache) {
+    ledger.overlaySources.remove(id);
+    ledger.deletedSources.remove(id);
+    ledger.deletedCache.remove(id);
+    ledger.overlayCache[id] = deltaBytes[id]!;
+  }
+  ledger.baselineId = delta.target;
+
+  // Stage 1 reconstruction: materialize the full (O, N) view from the ledger
+  // with defensive copies so builder mutations via readAsBytes cannot corrupt
+  // the ledger's baseline buffers, then run the existing reset path. Releases
+  // evict only entries still owned by the reset while keeping a conservative
+  // clean rebuild.
+  final fullTransported = <AssetId, Uint8List>{
+    for (final entry in ledger.overlaySources.entries)
+      entry.key: Uint8List.fromList(entry.value),
+    for (final entry in ledger.overlayCache.entries)
+      entry.key: Uint8List.fromList(entry.value),
+  };
+  await _runResetResolverWithTransported(
+    runtime: runtime,
+    updatedSources: Set<AssetId>.of(ledger.overlaySources.keys),
+    deletedSources: Set<AssetId>.of(ledger.deletedSources),
+    updatedCache: Set<AssetId>.of(ledger.overlayCache.keys),
+    deletedCache: Set<AssetId>.of(ledger.deletedCache),
+    releasedAssets: releasedEvictions,
+    releasedUnknownDirectiveAssets: releasedAll,
+    incremental: incremental && releasedAll.isEmpty,
+    transported: fullTransported,
+    publishedOutputs: ledger.publishedOutputs,
+  );
+}
+
+Future<void> _runResetResolverWithTransported({
+  required WorkerRuntime runtime,
+  required Set<AssetId> updatedSources,
+  required Set<AssetId> deletedSources,
+  required Set<AssetId> updatedCache,
+  required Set<AssetId> deletedCache,
+  required Set<AssetId> releasedAssets,
+  Set<AssetId> releasedUnknownDirectiveAssets = const <AssetId>{},
+  required bool incremental,
+  required Map<AssetId, Uint8List>? transported,
+  Map<AssetId, AssetContent>? publishedOutputs,
+}) async {
+  final state = runtime.resetState;
   final updatedAll = updatedSources.followedBy(updatedCache);
   final deletedAll = deletedSources.followedBy(deletedCache);
   final forceCleanFromPoison = state.resolverPoisoned;
   if (forceCleanFromPoison) {
     _markUnknownDartKeys(state, updatedAll);
     _markUnknownDartKeys(state, deletedAll);
+    _markUnknownDartKeys(state, releasedUnknownDirectiveAssets);
     final existingPending = state.pendingReset;
     if (existingPending != null) {
       _markUnknownDartKeys(state, existingPending.updated);
@@ -148,17 +332,17 @@ Future<void> runResetResolver({
     state: state,
   );
 
-  // Validate and read transport before mutating phase state.
-  // A single worker keeps its produced outputs in memory without a blob.
-  final transported = overlayBlob == null
-      ? null
-      : readOverlayBlob(overlayBlob, {...updatedSources, ...updatedCache});
   runtime.resolverDependencyCache.clear();
   final changedAssets = <AssetId>{
     ...updatedSources,
     ...deletedSources,
     ...updatedCache,
     ...deletedCache,
+    ...releasedAssets,
+    // Every released ID gets cache/fingerprint invalidation, even when a
+    // locally produced replacement survives in producedOutputs; only the
+    // producedOutputs eviction below is limited to reset-owned entries.
+    ...releasedUnknownDirectiveAssets,
   };
   for (final id in changedAssets) {
     runtime.readCache.remove(id);
@@ -176,15 +360,21 @@ Future<void> runResetResolver({
   for (final id in deletedAll) {
     runtime.producedOutputs.remove(id);
   }
+  for (final id in releasedAssets) {
+    runtime.producedOutputs.remove(id);
+  }
   differ.mark('cache_invalidation');
   if (transported != null) {
     for (final id in updatedAll) {
       final bytes = transported[id];
       if (bytes != null) {
-        runtime.producedOutputs[id] = AssetContent.bytes(bytes);
+        final content = AssetContent.bytes(bytes);
+        runtime.producedOutputs[id] = content;
+        publishedOutputs?[id] = content;
       } else {
         // An absent index entry must not resurrect a previous overlay value.
         runtime.producedOutputs.remove(id);
+        publishedOutputs?.remove(id);
       }
     }
   }
@@ -216,6 +406,7 @@ Future<void> runResetResolver({
     }
     _markUnknownDartKeys(state, updatedAll);
     _markUnknownDartKeys(state, deletedAll);
+    _markUnknownDartKeys(state, releasedUnknownDirectiveAssets);
     await runtime.restartCleanAfterReset();
     state.resolverPoisoned = false;
     state.analyzerRestarts++;

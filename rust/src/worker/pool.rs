@@ -2,6 +2,7 @@ use super::client::{WorkerClient, WorkerClientMetrics};
 use super::demand::{FilteredDemandCoordinator, LazyBuildState};
 use super::request::BuildRequest;
 use super::wire::ApiUnitEvidence;
+use super::workspace::WorkspaceResetMetrics;
 use crate::plan::BuildSpec;
 use crate::protocol::BuildResult;
 use crate::visibility::AssetVisibility;
@@ -78,6 +79,7 @@ pub struct WorkerPool {
     worker_package_switches: u64,
     worker_resets: u64,
     resolver_resets: u64,
+    workspace_reset_metrics: WorkspaceResetMetrics,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -88,6 +90,7 @@ pub struct PoolMetrics {
     pub worker_package_switches: u64,
     pub worker_resets: u64,
     pub resolver_resets: u64,
+    pub workspace_reset: WorkspaceResetMetrics,
     pub(crate) client: WorkerClientMetrics,
 }
 
@@ -188,6 +191,7 @@ impl WorkerPool {
             worker_package_switches: 0,
             worker_resets: 0,
             resolver_resets: 0,
+            workspace_reset_metrics: WorkspaceResetMetrics::default(),
         })
     }
 
@@ -590,6 +594,7 @@ impl WorkerPool {
             worker_package_switches: self.worker_package_switches,
             worker_resets: self.worker_resets,
             resolver_resets: self.resolver_resets,
+            workspace_reset: self.workspace_reset_metrics,
             client,
         }
     }
@@ -795,6 +800,7 @@ impl WorkerPool {
                     self.worker_initializes += outcome.initializes;
                     self.worker_package_switches += outcome.package_switches;
                     self.resolver_resets += outcome.resets;
+                    self.workspace_reset_metrics.add(outcome.reset_metrics);
                     if let Some(worker) = outcome.worker {
                         self.workers.push(worker);
                     }

@@ -163,4 +163,67 @@ void main() {
       expect(() => readOverlayBlob(value, {a}), throwsFormatException);
     }
   });
+  test('supports explicit null-path empty descriptor and requireComplete', () {
+    final emptyDescriptor = <String, Object?>{
+      'path': null,
+      'length': 0,
+      'index': <String, Object?>{},
+    };
+    // Pool/full path (requireComplete: false) rejects null-path descriptors.
+    expect(() => readOverlayBlob(emptyDescriptor, {}), throwsFormatException);
+    expect(() => readOverlayBlob(emptyDescriptor, {a}), throwsFormatException);
+    // Workspace delta path (requireComplete: true) accepts it only when empty.
+    expect(
+      readOverlayBlob(emptyDescriptor, {}, requireComplete: true),
+      isEmpty,
+    );
+    expect(
+      () => readOverlayBlob(emptyDescriptor, {a}, requireComplete: true),
+      throwsFormatException,
+    );
+    expect(
+      () => readOverlayBlob(
+        {'path': null, 'length': 1, 'index': <String, Object?>{}},
+        {},
+        requireComplete: true,
+      ),
+      throwsFormatException,
+    );
+    expect(
+      () => readOverlayBlob(
+        {
+          'path': null,
+          'length': 0,
+          'index': {
+            'app|lib/a.dart': {'offset': 0, 'length': 0},
+          },
+        },
+        {a},
+        requireComplete: true,
+      ),
+      throwsFormatException,
+    );
+    // requireComplete rejects missing put keys while accepting exact key sets,
+    // including zero-length values in a real file.
+    expect(
+      () => readOverlayBlob(
+        metadata({
+          'app|lib/a.dart': {'offset': 0, 'length': 3},
+        }),
+        {a, b},
+        requireComplete: true,
+      ),
+      throwsFormatException,
+    );
+    file.writeAsBytesSync([]);
+    final zeroValue = readOverlayBlob(
+      metadata({
+        'app|lib/a.dart': {'offset': 0, 'length': 0},
+      }, length: 0),
+      {a},
+      requireComplete: true,
+    );
+    expect(zeroValue.keys, [a]);
+    expect(zeroValue[a], isEmpty);
+  });
 }

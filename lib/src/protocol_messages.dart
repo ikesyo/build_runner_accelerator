@@ -184,6 +184,32 @@ class WorkerApiFingerprintQueryMessage extends WorkerMessage {
   }
 }
 
+/// Workspace delta-reset fields carried by `reset_resolver` when the worker
+/// advertises `workspace-reset-delta-v1`.
+class WorkspaceResetDelta {
+  const WorkspaceResetDelta({
+    required this.epoch,
+    required this.base,
+    required this.target,
+    required this.updatedSources,
+    required this.deletedSources,
+    required this.updatedCache,
+    required this.deletedCache,
+    required this.releasedSources,
+    required this.releasedCache,
+  });
+
+  final int epoch;
+  final int base;
+  final int target;
+  final List<String> updatedSources;
+  final List<String> deletedSources;
+  final List<String> updatedCache;
+  final List<String> deletedCache;
+  final List<String> releasedSources;
+  final List<String> releasedCache;
+}
+
 class WorkerResetResolverMessage extends WorkerMessage {
   /// Describes a committed phase delta and its explicit blob/memory transport.
   WorkerResetResolverMessage({
@@ -194,6 +220,7 @@ class WorkerResetResolverMessage extends WorkerMessage {
     required this.deletedCache,
     required this.incremental,
     required this.overlayBlob,
+    this.workspaceDelta,
   }) : super(id: id);
 
   /// Assets whose overlay content changed since the last phase commit.
@@ -216,6 +243,9 @@ class WorkerResetResolverMessage extends WorkerMessage {
   /// Required reset-scoped transport descriptor; null uses single-worker memory.
   final Map<String, Object?>? overlayBlob;
 
+  /// Non-null on workspace delta resets (`workspace-reset-delta-v1`).
+  final WorkspaceResetDelta? workspaceDelta;
+
   /// Validates required reset fields and normalizes the nullable descriptor.
   factory WorkerResetResolverMessage.fromJson(
     JsonMap message, {
@@ -224,36 +254,86 @@ class WorkerResetResolverMessage extends WorkerMessage {
     if (!message.containsKey('overlay_blob')) {
       throw const FormatException('reset_resolver requires overlay_blob');
     }
-    final overlayBlob = message['overlay_blob'];
+    final rawOverlayBlob = message['overlay_blob'];
+    final updatedSources = _assetList(
+      message['updated_sources'],
+      dictionary,
+      'reset_resolver updated_sources',
+    );
+    final deletedSources = _assetList(
+      message['deleted_sources'],
+      dictionary,
+      'reset_resolver deleted_sources',
+    );
+    final updatedCache = _assetList(
+      message['updated_cache'],
+      dictionary,
+      'reset_resolver updated_cache',
+    );
+    final deletedCache = _assetList(
+      message['deleted_cache'],
+      dictionary,
+      'reset_resolver deleted_cache',
+    );
+    const deltaKeys = <String>[
+      'epoch',
+      'base',
+      'target',
+      'released_sources',
+      'released_cache',
+    ];
+    final hasAnyDelta = deltaKeys.any(message.containsKey);
+    WorkspaceResetDelta? workspaceDelta;
+    if (hasAnyDelta) {
+      if (rawOverlayBlob == null) {
+        throw const FormatException(
+          'workspace reset_resolver requires an explicit overlay_blob descriptor',
+        );
+      }
+      final epoch = _requiredInt(message, 'epoch', 'reset_resolver');
+      final base = _requiredInt(message, 'base', 'reset_resolver');
+      final target = _requiredInt(message, 'target', 'reset_resolver');
+      if (epoch < 1 || base < 0 || target < 0) {
+        throw const FormatException(
+          'reset_resolver requires positive epoch and nonnegative base/target',
+        );
+      }
+      final releasedSources = _assetList(
+        message['released_sources'],
+        dictionary,
+        'reset_resolver released_sources',
+      );
+      final releasedCache = _assetList(
+        message['released_cache'],
+        dictionary,
+        'reset_resolver released_cache',
+      );
+      workspaceDelta = WorkspaceResetDelta(
+        epoch: epoch,
+        base: base,
+        target: target,
+        updatedSources: updatedSources,
+        deletedSources: deletedSources,
+        updatedCache: updatedCache,
+        deletedCache: deletedCache,
+        releasedSources: releasedSources,
+        releasedCache: releasedCache,
+      );
+    }
     return WorkerResetResolverMessage(
       id: _requiredInt(message, 'id', 'reset_resolver'),
-      updatedSources: _assetList(
-        message['updated_sources'],
-        dictionary,
-        'reset_resolver updated_sources',
-      ),
-      deletedSources: _assetList(
-        message['deleted_sources'],
-        dictionary,
-        'reset_resolver deleted_sources',
-      ),
-      updatedCache: _assetList(
-        message['updated_cache'],
-        dictionary,
-        'reset_resolver updated_cache',
-      ),
-      deletedCache: _assetList(
-        message['deleted_cache'],
-        dictionary,
-        'reset_resolver deleted_cache',
-      ),
+      updatedSources: updatedSources,
+      deletedSources: deletedSources,
+      updatedCache: updatedCache,
+      deletedCache: deletedCache,
       incremental: _requiredBool(message, 'incremental', 'reset_resolver'),
-      overlayBlob: overlayBlob == null
+      overlayBlob: rawOverlayBlob == null
           ? null
           : _resolveOverlayBlob(
-              _jsonMap(overlayBlob, 'reset_resolver overlay_blob'),
+              _jsonMap(rawOverlayBlob, 'reset_resolver overlay_blob'),
               dictionary,
             ),
+      workspaceDelta: workspaceDelta,
     );
   }
 }
@@ -612,14 +692,26 @@ Map<String, Object?> _resolveOverlayBlob(
   if (dictionary == null) return blob;
   final index = blob['index'];
   if (index is! Map) return blob;
-  final resolved = <String, dynamic>{
-    for (final entry in index.entries)
-      _resolveAssetRef(
-        int.tryParse('${entry.key}'),
-        dictionary,
-        'reset_resolver overlay_blob index key',
-      ): entry.value,
-  };
+  final resolved = <String, dynamic>{};
+  for (final entry in index.entries) {
+    final rawKey = entry.key;
+    if (rawKey is! String) {
+      throw const FormatException(
+        'reset_resolver overlay_blob index key must be a string',
+      );
+    }
+    final asset = _resolveAssetRef(
+      int.tryParse(rawKey),
+      dictionary,
+      'reset_resolver overlay_blob index key',
+    );
+    if (resolved.containsKey(asset)) {
+      throw FormatException(
+        'duplicate reset_resolver overlay_blob index key: $asset',
+      );
+    }
+    resolved[asset] = entry.value;
+  }
   return <String, Object?>{...blob, 'index': resolved};
 }
 

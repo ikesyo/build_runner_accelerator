@@ -1,0 +1,817 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:build/build.dart';
+import 'package:build_runner/src/build/asset_content.dart' show AssetContent;
+import 'package:build_runner_accelerator/src/frontend_binary_resolver.dart'
+    show buildRunnerAcceleratorVersion;
+import 'package:build_runner_accelerator/src/protocol.dart';
+import 'package:build_runner_accelerator/src/resolver_host.dart'
+    show ResolverInitializationProfile;
+import 'package:build_runner_accelerator/src/worker_runtime.dart';
+import 'package:package_config/package_config.dart';
+import 'package:test/test.dart';
+
+Map<String, Object?> _writeBlob(
+  Directory dir,
+  String name,
+  Map<String, List<int>> entries,
+) {
+  if (entries.isEmpty) {
+    return <String, Object?>{
+      'path': null,
+      'length': 0,
+      'index': <String, Object?>{},
+    };
+  }
+  final file = File('${dir.path}/$name.blob');
+  final builder = BytesBuilder(copy: false);
+  final index = <String, Object?>{};
+  var offset = 0;
+  final keys = entries.keys.toList()..sort();
+  for (final key in keys) {
+    final bytes = entries[key]!;
+    builder.add(bytes);
+    index[key] = <String, Object?>{'offset': offset, 'length': bytes.length};
+    offset += bytes.length;
+  }
+  file.writeAsBytesSync(builder.takeBytes());
+  return <String, Object?>{
+    'path': file.absolute.path,
+    'length': offset,
+    'index': index,
+  };
+}
+
+void main() {
+  late PackageConfig packageConfig;
+  late Directory tempDir;
+
+  setUpAll(() async {
+    packageConfig = await loadPackageConfig(
+      File('.dart_tool/package_config.json').absolute,
+    );
+  });
+
+  setUp(() {
+    tempDir = Directory.systemTemp.createTempSync('worker-delta-reset-');
+  });
+
+  tearDown(() {
+    if (tempDir.existsSync()) {
+      tempDir.deleteSync(recursive: true);
+    }
+  });
+
+  Future<WorkerRuntime> startRuntime({
+    String package = 'build_runner_accelerator',
+  }) async {
+    final runtime = WorkerRuntime(
+      packageConfig,
+      ResolverInitializationProfile(enabled: false),
+    );
+    addTearDown(runtime.close);
+    await runtime.startBuild(
+      package,
+      phaseCount: 4,
+      inputRestrictions: const <String, List<String>>{},
+    );
+    return runtime;
+  }
+
+  void expectEquivalentState(WorkerRuntime full, WorkerRuntime delta) {
+    expect(
+      delta.producedOutputs.keys.toSet(),
+      equals(full.producedOutputs.keys.toSet()),
+    );
+    for (final id in full.producedOutputs.keys) {
+      expect(
+        delta.producedOutputs[id]!.bytes,
+        equals(full.producedOutputs[id]!.bytes),
+        reason: 'producedOutputs mismatch for $id',
+      );
+    }
+    expect(delta.readableCache, equals(full.readableCache));
+    expect(
+      delta.resetState.resetsReceived,
+      equals(full.resetState.resetsReceived),
+    );
+    expect(
+      delta.resetState.resetsDeferred,
+      equals(full.resetState.resetsDeferred),
+    );
+    expect(
+      delta.resetState.resetsCoalesced,
+      equals(full.resetState.resetsCoalesced),
+    );
+    expect(
+      delta.resetState.analyzerRestarts,
+      equals(full.resetState.analyzerRestarts),
+    );
+    expect(
+      delta.resetState.pendingReset?.updated,
+      equals(full.resetState.pendingReset?.updated),
+    );
+    expect(
+      delta.resetState.pendingReset?.deleted,
+      equals(full.resetState.pendingReset?.deleted),
+    );
+  }
+
+  test(
+    'delta reconstruction matches full reset across updates, deletes, empty delta, and local producedOutputs',
+    () async {
+      final fullRuntime = await startRuntime();
+      final deltaRuntime = await startRuntime();
+
+      const pkg = 'build_runner_accelerator';
+      final keepSrc = AssetId(pkg, 'lib/gen_keep.dart');
+      final modSrc = AssetId(pkg, 'lib/gen_mod.dart');
+      final delSrc = AssetId(pkg, 'lib/gen_del.dart');
+      final emptySrc = AssetId(pkg, 'lib/gen_empty.dart');
+      final cacheAsset = AssetId(pkg, 'lib/gen_cache.json');
+      final localOnly = AssetId(pkg, 'lib/local_only.dart');
+
+      // Step 1: initial baseline (epoch 1, 0 -> 10)
+      final step1Entries = <String, List<int>>{
+        '$keepSrc': utf8.encode('class Keep {}'),
+        '$modSrc': utf8.encode('class ModV1 {}'),
+        '$emptySrc': <int>[],
+        '$cacheAsset': utf8.encode('{"v":1}'),
+      };
+      final step1Blob = _writeBlob(tempDir, 'step1', step1Entries);
+
+      await fullRuntime.resetResolver(
+        updatedSources: {keepSrc, modSrc, emptySrc},
+        deletedSources: {delSrc},
+        updatedCache: {cacheAsset},
+        incremental: true,
+        overlayBlob: step1Blob,
+      );
+      await deltaRuntime.resetResolverDelta(
+        delta: WorkspaceResetDelta(
+          epoch: 1,
+          base: 0,
+          target: 10,
+          updatedSources: ['$keepSrc', '$modSrc', '$emptySrc'],
+          deletedSources: ['$delSrc'],
+          updatedCache: ['$cacheAsset'],
+          deletedCache: const <String>[],
+          releasedSources: const <String>[],
+          releasedCache: const <String>[],
+        ),
+        incremental: true,
+        overlayBlob: step1Blob,
+      );
+      expectEquivalentState(fullRuntime, deltaRuntime);
+      final keepBufferRef =
+          deltaRuntime.resetState.receivedBaseline.overlaySources[keepSrc]!;
+
+      // Simulate worker locally writing producedOutputs between resets:
+      // 1) overwriting an asset that stays unchanged in the next baseline,
+      // 2) adding a local-only asset absent from both baselines.
+      for (final rt in [fullRuntime, deltaRuntime]) {
+        rt.producedOutputs[keepSrc] = AssetContent.bytes(
+          utf8.encode('class LocalOverwrite {}'),
+        );
+        rt.producedOutputs[localOnly] = AssetContent.bytes(
+          utf8.encode('class LocalOnly {}'),
+        );
+      }
+
+      // Step 2: modify modSrc, recreate delSrc, delete cacheAsset; keepSrc and
+      // emptySrc are unchanged so the delta omits them.
+      final fullStep2Blob = _writeBlob(tempDir, 'full2', {
+        '$keepSrc': utf8.encode('class Keep {}'),
+        '$modSrc': utf8.encode('class ModV2 {}'),
+        '$delSrc': utf8.encode('class Reborn {}'),
+        '$emptySrc': <int>[],
+      });
+      final deltaStep2Blob = _writeBlob(tempDir, 'delta2', {
+        '$modSrc': utf8.encode('class ModV2 {}'),
+        '$delSrc': utf8.encode('class Reborn {}'),
+      });
+      await fullRuntime.resetResolver(
+        updatedSources: {keepSrc, modSrc, delSrc, emptySrc},
+        deletedCache: {cacheAsset},
+        incremental: true,
+        overlayBlob: fullStep2Blob,
+      );
+      await deltaRuntime.resetResolverDelta(
+        delta: WorkspaceResetDelta(
+          epoch: 1,
+          base: 10,
+          target: 20,
+          updatedSources: ['$modSrc', '$delSrc'],
+          deletedSources: const <String>[],
+          updatedCache: const <String>[],
+          deletedCache: ['$cacheAsset'],
+          releasedSources: const <String>[],
+          releasedCache: const <String>[],
+        ),
+        incremental: true,
+        overlayBlob: deltaStep2Blob,
+      );
+      expectEquivalentState(fullRuntime, deltaRuntime);
+      // Unchanged asset restored over worker's local overwrite; ledger retains
+      // its pristine buffer while producedOutputs receives an isolated copy.
+      expect(
+        utf8.decode(deltaRuntime.producedOutputs[keepSrc]!.bytes),
+        'class Keep {}',
+      );
+      expect(
+        identical(
+          deltaRuntime.resetState.receivedBaseline.overlaySources[keepSrc],
+          keepBufferRef,
+        ),
+        isTrue,
+      );
+      expect(
+        identical(deltaRuntime.producedOutputs[keepSrc]!.bytes, keepBufferRef),
+        isFalse,
+      );
+      // Local-only output not in the baseline remains untouched on both paths.
+      expect(deltaRuntime.producedOutputs.containsKey(localOnly), isTrue);
+
+      // Step 3: empty delta (20 -> 25) still preserves the reset boundary.
+      final emptyBlob = _writeBlob(tempDir, 'empty3', const {});
+      await fullRuntime.resetResolver(
+        updatedSources: {keepSrc, modSrc, delSrc, emptySrc},
+        deletedCache: {cacheAsset},
+        incremental: true,
+        overlayBlob: fullStep2Blob,
+      );
+      await deltaRuntime.resetResolverDelta(
+        delta: const WorkspaceResetDelta(
+          epoch: 1,
+          base: 20,
+          target: 25,
+          updatedSources: <String>[],
+          deletedSources: <String>[],
+          updatedCache: <String>[],
+          deletedCache: <String>[],
+          releasedSources: <String>[],
+          releasedCache: <String>[],
+        ),
+        incremental: true,
+        overlayBlob: emptyBlob,
+      );
+      expectEquivalentState(fullRuntime, deltaRuntime);
+      expect(deltaRuntime.resetState.receivedBaseline.baselineId, 25);
+      expect(deltaRuntime.resetState.resetsReceived, 3);
+    },
+  );
+
+  test(
+    'release drops reset-owned overrides and triggers a clean resolver rebuild',
+    () async {
+      final runtime = await startRuntime();
+      const pkg = 'build_runner_accelerator';
+      final srcAsset = AssetId(pkg, 'lib/rel_src.dart');
+      final cacheAsset = AssetId(pkg, 'lib/rel_cache.json');
+
+      await runtime.resetResolverDelta(
+        delta: WorkspaceResetDelta(
+          epoch: 1,
+          base: 0,
+          target: 1,
+          updatedSources: ['$srcAsset'],
+          deletedSources: const <String>[],
+          updatedCache: ['$cacheAsset'],
+          deletedCache: const <String>[],
+          releasedSources: const <String>[],
+          releasedCache: const <String>[],
+        ),
+        incremental: true,
+        overlayBlob: _writeBlob(tempDir, 'rel1', {
+          '$srcAsset': utf8.encode('class S {}'),
+          '$cacheAsset': utf8.encode('{}'),
+        }),
+      );
+      expect(runtime.producedOutputs.containsKey(srcAsset), isTrue);
+      expect(runtime.producedOutputs.containsKey(cacheAsset), isTrue);
+      expect(runtime.readableCache.contains(srcAsset), isTrue);
+      expect(runtime.resetState.pendingReset, isNotNull);
+
+      final restartsBefore = runtime.resetState.analyzerRestarts;
+      await runtime.resetResolverDelta(
+        delta: WorkspaceResetDelta(
+          epoch: 1,
+          base: 1,
+          target: 2,
+          updatedSources: const <String>[],
+          deletedSources: const <String>[],
+          updatedCache: const <String>[],
+          deletedCache: const <String>[],
+          releasedSources: ['$srcAsset'],
+          releasedCache: ['$cacheAsset'],
+        ),
+        incremental: true,
+        overlayBlob: _writeBlob(tempDir, 'rel2', const {}),
+      );
+
+      expect(runtime.resetState.receivedBaseline.baselineId, 2);
+      expect(runtime.resetState.receivedBaseline.overlaySources, isEmpty);
+      expect(runtime.resetState.receivedBaseline.overlayCache, isEmpty);
+      expect(runtime.producedOutputs.containsKey(srcAsset), isFalse);
+      expect(runtime.producedOutputs.containsKey(cacheAsset), isFalse);
+      expect(runtime.readableCache.contains(srcAsset), isFalse);
+      expect(runtime.resetState.pendingReset, isNull);
+      expect(runtime.resetState.analyzerRestarts, restartsBefore + 1);
+    },
+  );
+
+  test(
+    'in-place mutation of builder-visible bytes does not corrupt ledger replay',
+    () async {
+      final runtime = await startRuntime();
+      const pkg = 'build_runner_accelerator';
+      final asset = AssetId(pkg, 'lib/mutable_probe.dart');
+      final original = utf8.encode('class Original {}');
+
+      await runtime.resetResolverDelta(
+        delta: WorkspaceResetDelta(
+          epoch: 1,
+          base: 0,
+          target: 1,
+          updatedSources: ['$asset'],
+          deletedSources: const <String>[],
+          updatedCache: const <String>[],
+          deletedCache: const <String>[],
+          releasedSources: const <String>[],
+          releasedCache: const <String>[],
+        ),
+        incremental: true,
+        overlayBlob: _writeBlob(tempDir, 'mut1', {'$asset': original}),
+      );
+
+      // Mutate the builder-visible buffer in place (as a builder calling
+      // readAsBytes can).
+      final builderVisible = await runtime.buildFilesystem.contentOf(asset);
+      final mutatedByte = builderVisible.bytes[0] ^ 0x20;
+      builderVisible.bytes[0] = mutatedByte;
+      expect(runtime.producedOutputs[asset]!.bytes[0], mutatedByte);
+
+      // An empty delta omits the asset and replays it from the ledger.
+      await runtime.resetResolverDelta(
+        delta: const WorkspaceResetDelta(
+          epoch: 1,
+          base: 1,
+          target: 2,
+          updatedSources: <String>[],
+          deletedSources: <String>[],
+          updatedCache: <String>[],
+          deletedCache: <String>[],
+          releasedSources: <String>[],
+          releasedCache: <String>[],
+        ),
+        incremental: true,
+        overlayBlob: _writeBlob(tempDir, 'mut2', const {}),
+      );
+
+      final replayed = runtime.producedOutputs[asset]!.bytes;
+      expect(replayed, equals(original));
+      expect(replayed[0], isNot(equals(mutatedByte)));
+      expect(
+        identical(
+          replayed,
+          runtime.resetState.receivedBaseline.overlaySources[asset],
+        ),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'release preserves locally produced outputs that replaced reset state',
+    () async {
+      final runtime = await startRuntime();
+      const pkg = 'build_runner_accelerator';
+      final deletedThenWritten = AssetId(pkg, 'lib/del_then_written.dart');
+      final overlayThenReplaced = AssetId(pkg, 'lib/overlay_replaced.json');
+      final resetOwned = AssetId(pkg, 'lib/reset_owned.dart');
+
+      // Step 1: baseline holds a deletion for deletedThenWritten and overlay
+      // entries for overlayThenReplaced and resetOwned.
+      await runtime.resetResolverDelta(
+        delta: WorkspaceResetDelta(
+          epoch: 1,
+          base: 0,
+          target: 1,
+          updatedSources: ['$resetOwned'],
+          deletedSources: ['$deletedThenWritten'],
+          updatedCache: ['$overlayThenReplaced'],
+          deletedCache: const <String>[],
+          releasedSources: const <String>[],
+          releasedCache: const <String>[],
+        ),
+        incremental: true,
+        overlayBlob: _writeBlob(tempDir, 'rel_keep1', {
+          '$resetOwned': utf8.encode('class ResetOwned {}'),
+          '$overlayThenReplaced': utf8.encode('{"from":"reset"}'),
+        }),
+      );
+
+      // Step 2: a local action writes deletedThenWritten and replaces
+      // overlayThenReplaced, while leaving resetOwned untouched.
+      final writtenBytes = utf8.encode('class ActionWritten {}');
+      final replacedBytes = utf8.encode('{"from":"action"}');
+      runtime.producedOutputs[deletedThenWritten] = AssetContent.bytes(
+        writtenBytes,
+      );
+      runtime.producedOutputs[overlayThenReplaced] = AssetContent.bytes(
+        replacedBytes,
+      );
+      // Stale cache entries for the locally written asset, seeded as if a
+      // read happened before the local write.
+      runtime.readCache[deletedThenWritten] = utf8.encode('stale');
+      runtime.pathCache[deletedThenWritten] = 'stale/path.dart';
+      runtime.readableCache.add(deletedThenWritten);
+
+      // Step 3: delta releases all three assets.
+      final restartsBefore = runtime.resetState.analyzerRestarts;
+      await runtime.resetResolverDelta(
+        delta: WorkspaceResetDelta(
+          epoch: 1,
+          base: 1,
+          target: 2,
+          updatedSources: const <String>[],
+          deletedSources: const <String>[],
+          updatedCache: const <String>[],
+          deletedCache: const <String>[],
+          releasedSources: ['$deletedThenWritten', '$resetOwned'],
+          releasedCache: ['$overlayThenReplaced'],
+        ),
+        incremental: true,
+        overlayBlob: _writeBlob(tempDir, 'rel_keep2', const {}),
+      );
+
+      // Action-owned values survive release; reset-owned value is evicted.
+      expect(
+        runtime.producedOutputs[deletedThenWritten]?.bytes,
+        equals(writtenBytes),
+      );
+      expect(
+        runtime.buildState.committedContentOf(deletedThenWritten)?.bytes,
+        equals(writtenBytes),
+      );
+      expect(
+        runtime.producedOutputs[overlayThenReplaced]?.bytes,
+        equals(replacedBytes),
+      );
+      expect(runtime.producedOutputs.containsKey(resetOwned), isFalse);
+      // Release invalidates the caches for every released asset, including
+      // the locally replaced one whose produced value survived.
+      expect(runtime.readCache.containsKey(deletedThenWritten), isFalse);
+      expect(runtime.pathCache.containsKey(deletedThenWritten), isFalse);
+      expect(runtime.readableCache.contains(deletedThenWritten), isFalse);
+      // Conservative clean rebuild still runs on release.
+      expect(runtime.resetState.pendingReset, isNull);
+      expect(runtime.resetState.analyzerRestarts, restartsBefore + 1);
+    },
+  );
+
+  test(
+    'rejects epoch/base mismatch, overlapping sets, and bad blobs without mutating state',
+    () async {
+      final runtime = await startRuntime();
+      const pkg = 'build_runner_accelerator';
+      final a = AssetId(pkg, 'lib/a.dart');
+      final b = AssetId(pkg, 'lib/b.dart');
+
+      await runtime.resetResolverDelta(
+        delta: WorkspaceResetDelta(
+          epoch: 1,
+          base: 0,
+          target: 7,
+          updatedSources: ['$a'],
+          deletedSources: const <String>[],
+          updatedCache: const <String>[],
+          deletedCache: const <String>[],
+          releasedSources: const <String>[],
+          releasedCache: const <String>[],
+        ),
+        incremental: true,
+        overlayBlob: _writeBlob(tempDir, 'good', {'$a': utf8.encode('v1')}),
+      );
+
+      void expectUnchanged() {
+        final ledger = runtime.resetState.receivedBaseline;
+        expect(ledger.epoch, 1);
+        expect(ledger.baselineId, 7);
+        expect(ledger.overlaySources.keys, [a]);
+        expect(utf8.decode(ledger.overlaySources[a]!), 'v1');
+        expect(ledger.overlayCache, isEmpty);
+        expect(ledger.deletedSources, isEmpty);
+        expect(ledger.deletedCache, isEmpty);
+        expect(runtime.resetState.resetsReceived, 1);
+        expect(utf8.decode(runtime.producedOutputs[a]!.bytes), 'v1');
+      }
+
+      final emptyBlob = _writeBlob(tempDir, 'empty', const {});
+      // Stale epoch
+      await expectLater(
+        () => runtime.resetResolverDelta(
+          delta: const WorkspaceResetDelta(
+            epoch: 2,
+            base: 7,
+            target: 8,
+            updatedSources: <String>[],
+            deletedSources: <String>[],
+            updatedCache: <String>[],
+            deletedCache: <String>[],
+            releasedSources: <String>[],
+            releasedCache: <String>[],
+          ),
+          incremental: true,
+          overlayBlob: emptyBlob,
+        ),
+        throwsFormatException,
+      );
+      expectUnchanged();
+
+      // Stale base
+      await expectLater(
+        () => runtime.resetResolverDelta(
+          delta: const WorkspaceResetDelta(
+            epoch: 1,
+            base: 0,
+            target: 8,
+            updatedSources: <String>[],
+            deletedSources: <String>[],
+            updatedCache: <String>[],
+            deletedCache: <String>[],
+            releasedSources: <String>[],
+            releasedCache: <String>[],
+          ),
+          incremental: true,
+          overlayBlob: emptyBlob,
+        ),
+        throwsFormatException,
+      );
+      expectUnchanged();
+
+      // Overlapping operation sets (put + delete)
+      await expectLater(
+        () => runtime.resetResolverDelta(
+          delta: WorkspaceResetDelta(
+            epoch: 1,
+            base: 7,
+            target: 8,
+            updatedSources: ['$b'],
+            deletedSources: ['$b'],
+            updatedCache: const <String>[],
+            deletedCache: const <String>[],
+            releasedSources: const <String>[],
+            releasedCache: const <String>[],
+          ),
+          incremental: true,
+          overlayBlob: _writeBlob(tempDir, 'overlap', {'$b': utf8.encode('x')}),
+        ),
+        throwsFormatException,
+      );
+      expectUnchanged();
+
+      // Missing blob entry for a put key
+      await expectLater(
+        () => runtime.resetResolverDelta(
+          delta: WorkspaceResetDelta(
+            epoch: 1,
+            base: 7,
+            target: 8,
+            updatedSources: ['$b'],
+            deletedSources: const <String>[],
+            updatedCache: const <String>[],
+            deletedCache: const <String>[],
+            releasedSources: const <String>[],
+            releasedCache: const <String>[],
+          ),
+          incremental: true,
+          overlayBlob: emptyBlob,
+        ),
+        throwsFormatException,
+      );
+      expectUnchanged();
+
+      // Extra blob entry not in puts
+      await expectLater(
+        () => runtime.resetResolverDelta(
+          delta: const WorkspaceResetDelta(
+            epoch: 1,
+            base: 7,
+            target: 8,
+            updatedSources: <String>[],
+            deletedSources: <String>[],
+            updatedCache: <String>[],
+            deletedCache: <String>[],
+            releasedSources: <String>[],
+            releasedCache: <String>[],
+          ),
+          incremental: true,
+          overlayBlob: _writeBlob(tempDir, 'extra', {'$b': utf8.encode('x')}),
+        ),
+        throwsFormatException,
+      );
+      expectUnchanged();
+
+      // Truncated blob file
+      final truncBlob = _writeBlob(tempDir, 'trunc', {
+        '$b': utf8.encode('longer'),
+      });
+      File(truncBlob['path'] as String).writeAsBytesSync([1]);
+      await expectLater(
+        () => runtime.resetResolverDelta(
+          delta: WorkspaceResetDelta(
+            epoch: 1,
+            base: 7,
+            target: 8,
+            updatedSources: ['$b'],
+            deletedSources: const <String>[],
+            updatedCache: const <String>[],
+            deletedCache: const <String>[],
+            releasedSources: const <String>[],
+            releasedCache: const <String>[],
+          ),
+          incremental: true,
+          overlayBlob: truncBlob,
+        ),
+        throwsFormatException,
+      );
+      expectUnchanged();
+    },
+  );
+
+  test(
+    'startBuild and setPackage clear the received baseline ledger and increment epoch',
+    () async {
+      final runtime = await startRuntime(package: 'build_runner_accelerator');
+      expect(runtime.resetState.receivedBaseline.epoch, 1);
+      expect(runtime.resetState.receivedBaseline.baselineId, 0);
+
+      final asset = AssetId('build_runner_accelerator', 'lib/x.dart');
+      await runtime.resetResolverDelta(
+        delta: WorkspaceResetDelta(
+          epoch: 1,
+          base: 0,
+          target: 4,
+          updatedSources: ['$asset'],
+          deletedSources: const <String>[],
+          updatedCache: const <String>[],
+          deletedCache: const <String>[],
+          releasedSources: const <String>[],
+          releasedCache: const <String>[],
+        ),
+        incremental: true,
+        overlayBlob: _writeBlob(tempDir, 'pkg1', {'$asset': utf8.encode('x')}),
+      );
+      expect(runtime.resetState.receivedBaseline.baselineId, 4);
+
+      // setPackage clears ledger and bumps epoch to 2.
+      await runtime.setPackage('build');
+      expect(runtime.resetState.receivedBaseline.epoch, 2);
+      expect(runtime.resetState.receivedBaseline.baselineId, 0);
+      expect(runtime.resetState.receivedBaseline.overlaySources, isEmpty);
+
+      // Switching back A -> B -> A bumps epoch to 3 and does not resurrect epoch 1.
+      await runtime.setPackage('build_runner_accelerator');
+      expect(runtime.resetState.receivedBaseline.epoch, 3);
+      expect(runtime.resetState.receivedBaseline.baselineId, 0);
+      expect(runtime.resetState.receivedBaseline.overlaySources, isEmpty);
+
+      // Re-initialize via startBuild clears ledger and bumps epoch to 4.
+      await runtime.startBuild(
+        'build_runner_accelerator',
+        phaseCount: 4,
+        inputRestrictions: const <String, List<String>>{},
+      );
+      expect(runtime.resetState.receivedBaseline.epoch, 4);
+      expect(runtime.resetState.receivedBaseline.baselineId, 0);
+      expect(runtime.resetState.receivedBaseline.overlaySources, isEmpty);
+    },
+  );
+
+  test(
+    'worker process advertises workspace-reset-delta-v1 and echoes epoch/target',
+    () async {
+      final helper = File('test/reset_directives_worker.dart').absolute.path;
+      final child = await Process.start(Platform.resolvedExecutable, [
+        '--packages=${File('.dart_tool/package_config.json').absolute.path}',
+        helper,
+      ]);
+      final reader = FrameReader(child.stdout);
+      final writer = FrameWriter(child.stdin);
+      addTearDown(() async {
+        child.kill();
+        await child.exitCode;
+      });
+
+      var seq = 0;
+      Future<JsonMap> send(JsonMap message) async {
+        final id = ++seq;
+        await writer.send({'v': 1, 'id': id, ...message});
+        final reply = await reader.next().timeout(const Duration(seconds: 60));
+        expect(reply, isNotNull);
+        expect(reply!['id'], id);
+        return reply;
+      }
+
+      final init = await send({
+        'type': 'initialize',
+        'input_restrictions': <String, List<String>>{},
+        'package': 'build_runner_accelerator',
+        'phase_count': 4,
+        'root': Directory.current.absolute.path,
+        'resolver_mode': 'dart_local',
+        'accelerator_version': buildRunnerAcceleratorVersion,
+      });
+      expect(init['type'], 'initialized');
+      expect(
+        (init['capabilities'] as List).cast<String>(),
+        contains('workspace-reset-delta-v1'),
+      );
+
+      final asset = 'build_runner_accelerator|lib/delta_ipc_probe.dart';
+      final blob1 = _writeBlob(tempDir, 'ipc1', {
+        asset: utf8.encode('class DeltaProbe {}'),
+      });
+      final ack1 = await send({
+        'type': 'reset_resolver',
+        'epoch': 1,
+        'base': 0,
+        'target': 11,
+        'asset_dict_add': [asset],
+        'updated_sources': [0],
+        'deleted_sources': <int>[],
+        'updated_cache': <int>[],
+        'deleted_cache': <int>[],
+        'released_sources': <int>[],
+        'released_cache': <int>[],
+        'incremental': true,
+        'overlay_blob': {
+          'path': blob1['path'],
+          'length': blob1['length'],
+          'index': {'0': (blob1['index'] as Map)[asset]},
+        },
+      });
+      expect(ack1, {
+        'v': 1,
+        'type': 'reset_resolver',
+        'id': 2,
+        'epoch': 1,
+        'target': 11,
+      });
+
+      // Stale base is rejected with an error without advancing the ledger.
+      final badAck = await send({
+        'type': 'reset_resolver',
+        'epoch': 1,
+        'base': 0,
+        'target': 12,
+        'updated_sources': <String>[],
+        'deleted_sources': <String>[],
+        'updated_cache': <String>[],
+        'deleted_cache': <String>[],
+        'released_sources': <String>[],
+        'released_cache': <String>[],
+        'incremental': true,
+        'overlay_blob': {
+          'path': null,
+          'length': 0,
+          'index': <String, Object?>{},
+        },
+      });
+      expect(badAck['type'], 'error');
+
+      // set_package bumps epoch to 2 and resets base to 0.
+      final switched = await send({'type': 'set_package', 'package': 'build'});
+      expect(switched['type'], 'package_set');
+
+      final ack2 = await send({
+        'type': 'reset_resolver',
+        'epoch': 2,
+        'base': 0,
+        'target': 3,
+        'updated_sources': <String>[],
+        'deleted_sources': <String>[],
+        'updated_cache': <String>[],
+        'deleted_cache': <String>[],
+        'released_sources': <String>[],
+        'released_cache': <String>[],
+        'incremental': true,
+        'overlay_blob': {
+          'path': null,
+          'length': 0,
+          'index': <String, Object?>{},
+        },
+      });
+      expect(ack2, {
+        'v': 1,
+        'type': 'reset_resolver',
+        'id': 5,
+        'epoch': 2,
+        'target': 3,
+      });
+    },
+  );
+}

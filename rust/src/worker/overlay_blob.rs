@@ -8,6 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+/// Explicit empty-put overlay blob descriptor with no file on disk.
+/// Distinct from `null` (which selects single-worker in-memory outputs on the
+/// pool path).
+pub(super) fn empty_overlay_blob_metadata() -> Value {
+    json!({"path": Value::Null, "length": 0, "index": {}})
+}
+
 /// Immutable reset payload owned until every reset RPC has joined, including
 /// errors. A fresh exclusive path is used for each reset and never reused.
 pub(super) struct OverlayBlob {
