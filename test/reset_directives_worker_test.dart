@@ -434,6 +434,22 @@ void main() {
       expect(coalescedApply['coalesced_receipts'], 2);
       expect(coalescedApply['graph_cleared'], false);
 
+      // An update superseded by a deletion within the same pending window
+      // still clears the graph when its directives changed: applied on its
+      // own, the update would have cleared it before the deletion arrived.
+      await resetOnly(content: "import 'b.dart';\nclass Superseded {}");
+      await resetOnly(deleted: true);
+      final supersededApply = await applyViaResolveAction();
+      expect(supersededApply['graph_cleared'], true);
+
+      // The same sequence with unchanged directives does not clear.
+      await resetOnly(content: "import 'a.dart';\nclass Restored {}");
+      await applyViaResolveAction();
+      await resetOnly(content: "import 'a.dart';\nclass SupersededSame {}");
+      await resetOnly(deleted: true);
+      final supersededSameApply = await applyViaResolveAction();
+      expect(supersededSameApply['graph_cleared'], false);
+
       final body = await resetAndApply(
         content: "import 'a.dart';\nclass Body {}",
       );

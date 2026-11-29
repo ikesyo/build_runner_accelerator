@@ -39,6 +39,14 @@ class PendingResolverReset {
   /// value means the baseline was captured as "no file on disk".
   final Map<AssetId, Set<String>?> directiveBaselines =
       <AssetId, Set<String>?>{};
+
+  /// Contents of updates that a later reset in the same pending window
+  /// superseded with a deletion, captured from the filesystem generation
+  /// the update produced. The apply-time diff compares them against the
+  /// baseline so a superseded directive change still clears the graph,
+  /// even though the asset itself is gone by then.
+  final Map<AssetId, AssetContent> supersededContents =
+      <AssetId, AssetContent>{};
 }
 
 class WorkerResetState {
@@ -203,6 +211,22 @@ Future<void> runResetResolver({
     return;
   }
 
+  // A deletion that supersedes a still-pending update drops that update
+  // from the pending sets below. Capture the content the update produced
+  // from the current filesystem generation (the refresh replaces it) so
+  // the deferred diff can still tell whether its directives changed.
+  final pendingBeforeRefresh = state.pendingReset;
+  if (pendingBeforeRefresh != null) {
+    for (final id in deletedAll) {
+      if (pendingBeforeRefresh.updated.contains(id)) {
+        final content = runtime.buildState.committedContentOf(id);
+        if (content != null) {
+          pendingBeforeRefresh.supersededContents[id] = content;
+        }
+      }
+    }
+  }
+
   runtime.refreshActionFilesystem();
   differ.mark('action_fs_refresh');
   state.resetsReceived++;
@@ -224,6 +248,7 @@ Future<void> runResetResolver({
   }
   for (final id in updatedAll) {
     pending.deleted.remove(id);
+    pending.supersededContents.remove(id);
     pending.updated.add(id);
   }
   pending.fromBlob = pending.fromBlob || (transported != null);
@@ -292,6 +317,7 @@ Future<void> applyPendingReset(WorkerRuntime runtime) async {
       loadDepGraph: runtime.resolver.phasedAssetDeps,
       capturedBaselines: pending.directiveBaselines,
       forceClearKeys: state.unknownDirectiveKeys,
+      supersededContents: pending.supersededContents,
     );
     final endStart = differ.tick();
     runtime.resolver.reset(clearGraph: diff.dartGraphChanged);
@@ -455,6 +481,7 @@ class _ResetDirectiveDiffer {
     required PhasedAssetDeps Function() loadDepGraph,
     Map<AssetId, Set<String>?> capturedBaselines = const {},
     Set<String> forceClearKeys = const {},
+    Map<AssetId, AssetContent> supersededContents = const {},
   }) {
     final overlayExtractions = <AssetId, ResetDirectiveContent>{};
     final committedDirectives = Map<String, Set<String>>.of(
@@ -528,6 +555,38 @@ class _ResetDirectiveDiffer {
         }
       }
       committedDirectives[key] = directives;
+    }
+    // An update superseded by a deletion in the same pending window never
+    // reaches the loop above, but had it been applied on its own it would
+    // have cleared the graph when its directives differ from the baseline.
+    // Run the same comparison so the deletion does not silently keep the
+    // edges the superseded update would have invalidated.
+    for (final entry in supersededContents.entries) {
+      final id = entry.key;
+      if (!_isDartAsset(id)) {
+        continue;
+      }
+      final key = _directiveKey(id);
+      if (forceClearKeys.contains(key)) {
+        dartGraphChanged = true;
+        continue;
+      }
+      final current = _extract(
+        entry.value,
+        'superseded',
+        equivalent: fromBlob ? _state.previousOverlayExtractions[id] : null,
+      );
+      final Set<String>? previous;
+      if (committedDirectives.containsKey(key)) {
+        previous = committedDirectives[key];
+      } else if (capturedBaselines.containsKey(id)) {
+        previous = capturedBaselines[id];
+      } else {
+        previous = _onDisk(id, current);
+      }
+      if (previous != null && !_sameDirectives(previous, current.directives)) {
+        dartGraphChanged = true;
+      }
     }
     for (final id in deleted) {
       final key = _directiveKey(id);
