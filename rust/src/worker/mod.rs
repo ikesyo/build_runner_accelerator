@@ -1,3 +1,4 @@
+mod asset_request;
 mod asset_rpc;
 mod client;
 mod demand;

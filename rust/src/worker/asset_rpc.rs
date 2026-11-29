@@ -1,4 +1,5 @@
 use super::WorkerClient;
+use super::asset_request::{AssetOp, AssetRequest};
 use super::demand::{FilteredSourceContent, FilteredSourceObservation, FilteredSourceSpool};
 use super::request::{BuildRequest, build_request_kind};
 use crate::builder::{BuildTo, BuilderKind};
@@ -8,6 +9,7 @@ use crate::visibility::AssetVisibility;
 use crate::worker::LazyBuildState;
 use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
 use serde::Serialize;
+#[cfg(test)]
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -161,7 +163,7 @@ impl WorkerClient {
     pub(super) fn handle_asset_request(
         &mut self,
         workspace: &Workspace,
-        request: &Value,
+        request: &AssetRequest,
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &BTreeSet<String>,
         visibility: &AssetVisibility,
@@ -173,23 +175,15 @@ impl WorkerClient {
         let _wall = self.wall_span("asset_rpc", None);
         let started = Instant::now();
         let id = request
-            .get("id")
-            .and_then(Value::as_u64)
+            .id
             .ok_or_else(|| io::Error::other("asset request has no id"))?;
-        let operation = request
-            .get("op")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         let phase = active_request.phase;
         let kind = build_request_kind(active_request);
         self.metrics.asset_requests += 1;
-        let result = match operation {
-            "read" => {
+        let result = match request.operation() {
+            AssetOp::Read(asset) => {
                 self.metrics.read_requests += 1;
-                let asset = request
-                    .get("asset")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| io::Error::other("read request has no asset"))?;
+                let asset = asset.ok_or_else(|| io::Error::other("read request has no asset"))?;
                 // Assets served from the filesystem are answered with their
                 // absolute path so the worker reads the bytes itself; the
                 // visibility and overlay decisions stay on the frontend. Only
@@ -246,11 +240,9 @@ impl WorkerClient {
                     Err(error) => return Err(error),
                 }
             }
-            "resolve_assets" => {
+            AssetOp::ResolveAssets(assets) => {
                 self.metrics.resolve_assets_requests += 1;
-                let assets = request
-                    .get("assets")
-                    .and_then(Value::as_array)
+                let assets = assets
                     .ok_or_else(|| io::Error::other("resolve_assets request has no assets"))?;
                 // Batch form of `read`: each entry reports whether a single
                 // `read` would answer with a filesystem path, in-memory
@@ -260,8 +252,7 @@ impl WorkerClient {
                 let mut resolved = Vec::with_capacity(assets.len());
                 let mut payload = Vec::new();
                 let mut oversized = false;
-                for raw in assets {
-                    let asset = raw.as_str().unwrap_or_default();
+                for asset in assets {
                     if asset.is_empty()
                         || visibility.is_blocked(asset, phase, kind, deleted_overlay)
                     {
@@ -309,12 +300,10 @@ impl WorkerClient {
                     }
                 }
             }
-            "can_read" => {
+            AssetOp::CanRead(asset) => {
                 self.metrics.can_read_requests += 1;
-                let asset = request
-                    .get("asset")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| io::Error::other("can_read request has no asset"))?;
+                let asset =
+                    asset.ok_or_else(|| io::Error::other("can_read request has no asset"))?;
                 let resolved = resolve_can_read(
                     workspace,
                     asset,
@@ -328,16 +317,10 @@ impl WorkerClient {
                 let response = can_read_response(id, &resolved);
                 self.send_serialized(&response)
             }
-            "find_assets" => {
+            AssetOp::FindAssets { package, pattern } => {
                 self.metrics.find_assets_requests += 1;
-                let package = request
-                    .get("package")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&workspace.root_package);
-                let pattern = request
-                    .get("pattern")
-                    .and_then(Value::as_str)
-                    .unwrap_or("**");
+                let package = package.unwrap_or(&workspace.root_package);
+                let pattern = pattern.unwrap_or("**");
                 // Preserve stock glob membership order in ordinary results as
                 // well, so an unfiltered -> filtered build can reuse them.
                 let assets = collect_glob_members(
@@ -361,12 +344,9 @@ impl WorkerClient {
                     assets: &assets,
                 })
             }
-            "list_visible_assets" => {
+            AssetOp::ListVisibleAssets(package) => {
                 self.metrics.list_visible_assets_requests += 1;
-                let package = request
-                    .get("package")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&workspace.root_package);
+                let package = package.unwrap_or(&workspace.root_package);
                 let (sources, generated) = collect_visible_package_paths(
                     workspace,
                     package,
@@ -395,7 +375,7 @@ impl WorkerClient {
                     self.send_serialized(&response)
                 }
             }
-            _ => {
+            AssetOp::Unknown(operation) => {
                 let message = format!("unsupported asset operation: {operation}");
                 self.send_serialized(&asset_error_response(id, &message))
             }
@@ -688,15 +668,14 @@ fn asset_exists(
     }
 }
 
-fn asset_request_build_id(request: &Value) -> io::Result<u64> {
+fn asset_request_build_id(request: &AssetRequest) -> io::Result<u64> {
     request
-        .get("build_id")
-        .and_then(Value::as_u64)
+        .build_id
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "asset request has no build_id"))
 }
 
 pub(super) fn batch_asset_request_context<'a>(
-    request: &Value,
+    request: &AssetRequest,
     requests: &'a [BuildRequest],
 ) -> io::Result<(u64, &'a BuildRequest)> {
     let build_id = asset_request_build_id(request)?;
@@ -716,7 +695,7 @@ pub(super) fn batch_asset_request_context<'a>(
 }
 
 pub(super) fn validate_asset_request_context(
-    request: &Value,
+    request: &AssetRequest,
     active_request: &BuildRequest,
     expected_build_id: u64,
 ) -> io::Result<()> {
@@ -731,8 +710,7 @@ pub(super) fn validate_asset_request_context(
     }
 
     let phase = request
-        .get("phase")
-        .and_then(Value::as_u64)
+        .phase
         .and_then(|phase| u32::try_from(phase).ok())
         .ok_or_else(|| {
             io::Error::new(
@@ -750,7 +728,7 @@ pub(super) fn validate_asset_request_context(
         ));
     }
 
-    let kind = match request.get("kind").and_then(Value::as_str) {
+    let kind = match request.kind.as_deref() {
         Some("normal") => BuilderKind::Normal,
         Some("post_process") => BuilderKind::PostProcess,
         Some(kind) => {
