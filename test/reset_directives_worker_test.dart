@@ -560,15 +560,13 @@ void main() {
           cacheDir: sharedCacheDir.absolute.path,
           diskFiles: diskFiles,
         );
+        addTearDown(reused.close);
         final reinit = await _WorkerSession.start(
           helper: workerEntrypoint,
           cacheDir: sharedCacheDir.absolute.path,
           diskFiles: diskFiles,
         );
-        addTearDown(() async {
-          await reused.close();
-          await reinit.close();
-        });
+        addTearDown(reinit.close);
 
         await reused.initialize('build_runner_accelerator');
         await reinit.initialize('build_runner_accelerator');
@@ -662,16 +660,14 @@ void main() {
           diskFiles: diskFiles,
           overlay: overlay,
         );
+        addTearDown(reused.close);
         final reinit = await _WorkerSession.start(
           helper: workerEntrypoint,
           cacheDir: sharedCacheDir.absolute.path,
           diskFiles: diskFiles,
           overlay: overlay,
         );
-        addTearDown(() async {
-          await reused.close();
-          await reinit.close();
-        });
+        addTearDown(reinit.close);
 
         await reused.initialize('build_runner_accelerator');
         await reinit.initialize('build_runner_accelerator');
@@ -1059,15 +1055,13 @@ void main() {
           cacheDir: sharedCacheDir.absolute.path,
           diskFiles: diskFiles,
         );
+        addTearDown(reused.close);
         final reinit = await _WorkerSession.start(
           helper: workerEntrypoint,
           cacheDir: sharedCacheDir.absolute.path,
           diskFiles: diskFiles,
         );
-        addTearDown(() async {
-          await reused.close();
-          await reinit.close();
-        });
+        addTearDown(reinit.close);
 
         await reused.initialize('build_runner_accelerator');
         await reinit.initialize('build_runner_accelerator');
@@ -1374,8 +1368,8 @@ class _WorkerSession {
     _process.kill();
     await _process.exitCode;
     await _stderrSub.cancel();
-    await _resetTraces.cancel();
-    await _actionMetrics.cancel();
+    await _resetTraces.cancel(immediate: true);
+    await _actionMetrics.cancel(immediate: true);
     await _resetTraceController.close();
     await _actionMetricsController.close();
   }
