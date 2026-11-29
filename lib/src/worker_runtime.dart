@@ -170,7 +170,7 @@ class WorkerRuntime {
         entry.key: [for (final pattern in entry.value) Glob(pattern)],
     };
     _phaseCount = phaseCount < 1 ? 1 : phaseCount;
-    await _switchToPackage(package);
+    await _switchToPackage(package, reuseResolverIfHealthy: false);
   }
 
   /// Switches the active root package while keeping the initialized phase count,
@@ -183,13 +183,23 @@ class WorkerRuntime {
       throw StateError('set_package requires a completed initialize');
     }
     transport.applyAssetDigestUpdates(assetDigestUpdates);
-    await _switchToPackage(package);
+    await _switchToPackage(package, reuseResolverIfHealthy: true);
   }
 
-  Future<void> _switchToPackage(String package) async {
+  Future<void> _switchToPackage(
+    String package, {
+    required bool reuseResolverIfHealthy,
+  }) async {
     if (_buildStarted) {
       await resourceManager.disposeAll();
-      _replaceResolver();
+      // A poisoned resolver may hold inconsistent analyzer state from a failed
+      // reset apply, so replace it; check before _clearPerBuildState clears
+      // the poison flag.
+      if (reuseResolverIfHealthy && !resetState.resolverPoisoned) {
+        resolver.reset(clearGraph: true);
+      } else {
+        _replaceResolver();
+      }
       _buildStarted = false;
     }
     currentPackage = package;
