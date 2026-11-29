@@ -217,6 +217,174 @@ done
         Ok(())
     }
 
+    fn run_workspace_package_switch(set_package_capable: bool) -> io::Result<()> {
+        use super::super::workspace::{
+            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+        };
+        use std::fs;
+        use std::sync::{OnceLock, mpsc};
+
+        let (root, workspace) = TemporaryRoot::workspace()?;
+        let executable = root.0.join("worker.sh");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+for id in 1 2 3 4; do
+    set -- $(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="request-$id.json" 2>/dev/null
+    cat "response-$id.bin"
+done
+"#,
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+        let mut capabilities = vec![
+            "asset-rpc-binary-read-v1",
+            "build-result-binary-v1",
+            "shared-blocked-assets-v1",
+            "reset-overlay-blob-v1",
+        ];
+        if set_package_capable {
+            capabilities.push("set-package-v1");
+        }
+        write_frame(
+            &mut fs::File::create(root.0.join("response-1.bin"))?,
+            &json!({
+                "v": 1, "type": "initialized", "id": 1,
+                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                "capabilities": capabilities
+            }),
+        )?;
+        let switch_response = if set_package_capable {
+            json!({"v": 1, "type": "package_set", "id": 3, "package": "other"})
+        } else {
+            json!({
+                "v": 1, "type": "initialized", "id": 3,
+                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                "capabilities": capabilities
+            })
+        };
+        write_frame(
+            &mut fs::File::create(root.0.join("response-3.bin"))?,
+            &switch_response,
+        )?;
+        for id in [2, 4] {
+            write_binary_frame_with_magic(
+                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
+                BINARY_BUILD_RESULT_MAGIC,
+                &json!({
+                    "v": 1, "type": "build_batch_result", "id": id, "encoding": "raw",
+                    "results": [{
+                        "v": 1, "type": "build_result", "id": 0, "status": "success",
+                        "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
+                        "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+                        "glob_reads": [], "diagnostics": []
+                    }],
+                    "dep_graph": {}
+                }),
+                &[],
+            )?;
+        }
+
+        let visibility = AssetVisibility::default();
+        let empty = BTreeSet::new();
+        let first_baseline = WorkspaceBaseline::new(
+            &workspace,
+            &BTreeMap::new(),
+            &empty,
+            &empty,
+            &visibility,
+            &empty,
+        )?;
+        let second_baseline = WorkspaceBaseline::new(
+            &workspace,
+            &BTreeMap::new(),
+            &empty,
+            &empty,
+            &visibility,
+            &empty,
+        )?;
+        let requests = Arc::new(vec![build_request(0, false), build_request(0, false)]);
+        let (leases, work) = mpsc::sync_channel(2);
+        let (completed, results) = mpsc::channel();
+        for (index, (package, baseline)) in
+            [("example", first_baseline), ("other", second_baseline)]
+                .into_iter()
+                .enumerate()
+        {
+            leases
+                .send(WorkspaceLease {
+                    trace_context: None,
+                    queued: None,
+                    application: index,
+                    package: package.into(),
+                    requests: requests.clone(),
+                    range: index..index + 1,
+                    baseline,
+                })
+                .unwrap();
+        }
+        drop(leases);
+
+        let outcome = run_worker(
+            0,
+            &WorkspaceWorkerFactory {
+                workspace: &workspace,
+                dart_binary: "unused",
+                worker_executable: "unused",
+                auto_worker_artifact: false,
+                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                phase_count: 1,
+                restrictions: BTreeMap::new(),
+                retained_output_guard: false,
+                asset_digests: None,
+                visibility: &visibility,
+            },
+            work,
+            completed,
+        );
+        for index in 0..2 {
+            let completion = results.recv().unwrap();
+            assert_eq!(completion.application, index);
+            assert_eq!(completion.results?.len(), 1);
+        }
+        assert_eq!(outcome.resets, 0);
+
+        let read_request = |id| -> io::Result<Value> {
+            Ok(serde_json::from_reader(fs::File::open(
+                root.0.join(format!("request-{id}.json")),
+            )?)?)
+        };
+        assert_eq!(read_request(1)?["type"], "initialize");
+        assert_eq!(read_request(1)?["package"], "example");
+        assert_eq!(read_request(2)?["type"], "build_batch");
+        let third = read_request(3)?;
+        assert_eq!(third["package"], "other");
+        assert_eq!(read_request(4)?["type"], "build_batch");
+        if set_package_capable {
+            assert_eq!(third["type"], "set_package");
+            assert_eq!(outcome.initializes, 1);
+            assert_eq!(outcome.package_switches, 1);
+        } else {
+            assert_eq!(third["type"], "initialize");
+            assert_eq!(outcome.initializes, 2);
+            assert_eq!(outcome.package_switches, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_lease_uses_set_package_when_worker_supports_it() -> io::Result<()> {
+        run_workspace_package_switch(true)
+    }
+
+    #[test]
+    fn workspace_lease_falls_back_to_initialize_without_set_package_capability() -> io::Result<()> {
+        run_workspace_package_switch(false)
+    }
+
     #[derive(Clone, Copy)]
     enum BatchReply {
         Complete,

@@ -165,6 +165,7 @@ pub(super) struct WorkspaceWorkerOutcome {
     pub(super) worker: Option<WorkerClient>,
     pub(super) starts: u64,
     pub(super) initializes: u64,
+    pub(super) package_switches: u64,
     pub(super) resets: u64,
 }
 
@@ -235,15 +236,20 @@ pub(super) fn run_worker(
             let worker = outcome.worker.as_mut().expect("started worker");
             let initializing = package.as_ref() != Some(&lease.package);
             if initializing {
-                worker.initialize(
-                    &factory.workspace.root,
-                    &lease.package,
-                    factory.phase_count,
-                    false,
-                    &factory.restrictions,
-                    factory.retained_output_guard,
-                )?;
-                outcome.initializes += 1;
+                if package.is_some() && worker.set_package_capable {
+                    worker.set_package(&lease.package)?;
+                    outcome.package_switches += 1;
+                } else {
+                    worker.initialize(
+                        &factory.workspace.root,
+                        &lease.package,
+                        factory.phase_count,
+                        false,
+                        &factory.restrictions,
+                        factory.retained_output_guard,
+                    )?;
+                    outcome.initializes += 1;
+                }
                 package = Some(lease.package.clone());
                 baseline = None;
             }

@@ -37,6 +37,18 @@ struct PoolSignature {
     retained_output_guard: bool,
 }
 
+impl PoolSignature {
+    fn differs_only_in_package(&self, other: &Self) -> bool {
+        self.package != other.package
+            && self.root == other.root
+            && self.config_digest == other.config_digest
+            && self.phase_count == other.phase_count
+            && self.requires_optional_builder == other.requires_optional_builder
+            && self.api_cutoff == other.api_cutoff
+            && self.retained_output_guard == other.retained_output_guard
+    }
+}
+
 pub struct WorkerPool {
     workers: Vec<WorkerClient>,
     dart_binary: String,
@@ -63,6 +75,7 @@ pub struct WorkerPool {
     retired_metrics: WorkerClientMetrics,
     worker_starts: u64,
     worker_initializes: u64,
+    worker_package_switches: u64,
     worker_resets: u64,
     resolver_resets: u64,
 }
@@ -72,6 +85,7 @@ pub struct PoolMetrics {
     pub active_workers: usize,
     pub worker_starts: u64,
     pub worker_initializes: u64,
+    pub worker_package_switches: u64,
     pub worker_resets: u64,
     pub resolver_resets: u64,
     pub(crate) client: WorkerClientMetrics,
@@ -171,6 +185,7 @@ impl WorkerPool {
             retired_metrics: WorkerClientMetrics::default(),
             worker_starts,
             worker_initializes: 0,
+            worker_package_switches: 0,
             worker_resets: 0,
             resolver_resets: 0,
         })
@@ -355,8 +370,50 @@ impl WorkerPool {
             return Ok(());
         }
 
-        if self.initialized.is_some() {
+        if let Some(previous) = self.initialized.as_ref() {
             self.resolver_usage.clear();
+            let switch_count = self.initialized_workers.min(self.workers.len());
+            if previous.differs_only_in_package(&signature)
+                && switch_count > 0
+                && self
+                    .workers
+                    .iter()
+                    .take(switch_count)
+                    .all(|worker| worker.set_package_capable)
+            {
+                if self.native_overlay
+                    && self
+                        .workers
+                        .iter()
+                        .take(switch_count)
+                        .any(|worker| !worker.shared_parts_capable)
+                {
+                    return Err(io::Error::other("worker lacks shared-library-parts-v1"));
+                }
+                for worker in self.workers.iter_mut().take(switch_count) {
+                    if let Err(error) = worker.set_package(package) {
+                        self.initialized = None;
+                        self.retire_workers(0);
+                        self.initialized_workers = 0;
+                        return Err(error);
+                    }
+                    self.worker_package_switches += 1;
+                }
+                self.input_restrictions = workspace.input_restrictions();
+                if let Err(error) = self.initialize_pending_workers(
+                    root,
+                    package,
+                    phase_count,
+                    requires_optional_builder,
+                ) {
+                    self.initialized = None;
+                    self.retire_workers(0);
+                    self.initialized_workers = 0;
+                    return Err(error);
+                }
+                self.initialized = Some(signature);
+                return Ok(());
+            }
             let worker_artifact = if self.allow_worker_artifact_upgrade {
                 resolve_worker_artifact(
                     workspace,
@@ -530,6 +587,7 @@ impl WorkerPool {
             active_workers: self.workers.len(),
             worker_starts: self.worker_starts,
             worker_initializes: self.worker_initializes,
+            worker_package_switches: self.worker_package_switches,
             worker_resets: self.worker_resets,
             resolver_resets: self.resolver_resets,
             client,
@@ -564,6 +622,10 @@ impl WorkerPool {
             .as_ref()
             .map(|signature| signature.phase_count)
             .unwrap_or(1);
+        let requires_optional_builder = self
+            .initialized
+            .as_ref()
+            .is_some_and(|signature| signature.requires_optional_builder);
 
         // Serializing resolver-backed batches on one resident worker only pays
         // off while each worker's analysis state is process-local. With the
@@ -574,7 +636,12 @@ impl WorkerPool {
         {
             match self.resolver_usage.get(&key).copied() {
                 Some(true) => {
-                    self.initialize_pending_workers(&root, &package, phase_count, false)?;
+                    self.initialize_pending_workers(
+                        &root,
+                        &package,
+                        phase_count,
+                        requires_optional_builder,
+                    )?;
                     let results = self.workers[0].build_batch(
                         workspace,
                         requests,
@@ -590,7 +657,12 @@ impl WorkerPool {
                     // Keep an unclassified homogeneous batch on one worker:
                     // Resolver use may depend on the input, so the first
                     // action cannot safely classify the remaining actions.
-                    self.initialize_pending_workers(&root, &package, phase_count, false)?;
+                    self.initialize_pending_workers(
+                        &root,
+                        &package,
+                        phase_count,
+                        requires_optional_builder,
+                    )?;
                     let first_results = self.workers[0].build_batch(
                         workspace,
                         &requests[..1],
@@ -617,7 +689,7 @@ impl WorkerPool {
         }
 
         self.prepare_for_requests(workspace, requests.len())?;
-        self.initialize_pending_workers(&root, &package, phase_count, false)?;
+        self.initialize_pending_workers(&root, &package, phase_count, requires_optional_builder)?;
         // Resolver-backed batches share the on-disk byte store, so extra
         // workers mostly duplicate each other's analysis warm-up instead of
         // splitting useful work. Roughly half the pool is the measured sweet
@@ -721,6 +793,7 @@ impl WorkerPool {
                 Ok(outcome) => {
                     self.worker_starts += outcome.starts;
                     self.worker_initializes += outcome.initializes;
+                    self.worker_package_switches += outcome.package_switches;
                     self.resolver_resets += outcome.resets;
                     if let Some(worker) = outcome.worker {
                         self.workers.push(worker);
@@ -1311,20 +1384,67 @@ impl Drop for WorkerPool {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sample_signature(package: &str) -> PoolSignature {
+        PoolSignature {
+            root: PathBuf::from("/workspace"),
+            package: package.to_owned(),
+            config_digest: "digest-a".to_owned(),
+            phase_count: 2,
+            requires_optional_builder: false,
+            api_cutoff: BTreeSet::from(["builder_a".to_owned()]),
+            retained_output_guard: false,
+        }
+    }
+
+    #[test]
+    fn pool_signature_differs_only_in_package() {
+        let base = sample_signature("app_a");
+        let other_package = sample_signature("app_b");
+        assert!(base.differs_only_in_package(&other_package));
+        assert!(!base.differs_only_in_package(&base));
+
+        let mut other_digest = sample_signature("app_b");
+        other_digest.config_digest = "digest-b".to_owned();
+        assert!(!base.differs_only_in_package(&other_digest));
+
+        let mut other_root = sample_signature("app_b");
+        other_root.root = PathBuf::from("/other");
+        assert!(!base.differs_only_in_package(&other_root));
+
+        let mut other_phases = sample_signature("app_b");
+        other_phases.phase_count = 3;
+        assert!(!base.differs_only_in_package(&other_phases));
+
+        let mut other_optional = sample_signature("app_b");
+        other_optional.requires_optional_builder = true;
+        assert!(!base.differs_only_in_package(&other_optional));
+
+        let mut other_cutoff = sample_signature("app_b");
+        other_cutoff.api_cutoff.insert("builder_b".to_owned());
+        assert!(!base.differs_only_in_package(&other_cutoff));
+
+        let mut other_guard = sample_signature("app_b");
+        other_guard.retained_output_guard = true;
+        assert!(!base.differs_only_in_package(&other_guard));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn failed_parallel_dispatch_discards_all_resident_dependency_edges() -> io::Result<()> {
         failed_dispatch_discards_all_resident_dependency_edges(2)
     }
 
+    #[cfg(unix)]
     #[test]
     fn failed_direct_dispatch_discards_all_resident_dependency_edges() -> io::Result<()> {
         failed_dispatch_discards_all_resident_dependency_edges(1)
     }
 
+    #[cfg(unix)]
     fn failed_dispatch_discards_all_resident_dependency_edges(
         worker_limit: usize,
     ) -> io::Result<()> {
@@ -1393,6 +1513,245 @@ mod tests {
         assert!(error.to_string().contains("unexpected worker message"));
         assert_eq!(pool.workers.len(), 2);
         assert!(pool.take_dep_graph().is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pool_initialize_switches_package_and_recovers_after_switch_failure() -> io::Result<()> {
+        use crate::protocol::write_frame;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TemporaryRoot(PathBuf);
+        impl Drop for TemporaryRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TemporaryRoot(std::env::temp_dir().join(format!(
+            "pool-package-switch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(root.0.join(".dart_tool"))?;
+        std::fs::write(root.0.join("pubspec.yaml"), "name: app\n")?;
+        std::fs::write(
+            root.0.join(".dart_tool/package_config.json"),
+            r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../"}]}"#,
+        )?;
+        let executable = root.0.join("worker.sh");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+spawn=$(cat spawn_count 2>/dev/null || echo 0)
+spawn=$((spawn + 1))
+printf '%s' "$spawn" > spawn_count
+for step in 1 2 3; do
+    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    [ -n "$header" ] || exit 0
+    set -- $header
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="request-$spawn-$step.json" 2>/dev/null
+    cat "response-$spawn-$step.bin"
+done
+"#,
+        )?;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+        let initialized_reply = json!({
+            "v": 1,
+            "type": "initialized",
+            "id": 1,
+            "accelerator_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": [
+                "asset-rpc-binary-read-v1",
+                "build-result-binary-v1",
+                "shared-blocked-assets-v1",
+                "reset-overlay-blob-v1",
+                "asset-digests-v1",
+                "set-package-v1",
+            ]
+        });
+        write_frame(
+            &mut std::fs::File::create(root.0.join("response-1-1.bin"))?,
+            &initialized_reply,
+        )?;
+        write_frame(
+            &mut std::fs::File::create(root.0.join("response-1-2.bin"))?,
+            &json!({"v": 1, "type": "package_set", "id": 2, "package": "app_b"}),
+        )?;
+        write_frame(
+            &mut std::fs::File::create(root.0.join("response-1-3.bin"))?,
+            &json!({"v": 1, "type": "error", "id": 3, "error": "package switch rejected"}),
+        )?;
+        write_frame(
+            &mut std::fs::File::create(root.0.join("response-2-1.bin"))?,
+            &initialized_reply,
+        )?;
+
+        let workspace = Workspace::load(root.0.clone())?;
+        let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, false)?;
+        pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+        let cutoff = BTreeSet::new();
+
+        pool.initialize(&workspace, "app_a", "digest", 1, false, &cutoff)?;
+        let metrics = pool.metrics();
+        assert_eq!(metrics.worker_starts, 1);
+        assert_eq!(metrics.worker_initializes, 1);
+        assert_eq!(metrics.worker_package_switches, 0);
+
+        pool.set_asset_digests(BTreeMap::from([(
+            "app|lib/a.dart".to_owned(),
+            "digest-a".to_owned(),
+        )]));
+        pool.initialize(&workspace, "app_b", "digest", 1, false, &cutoff)?;
+        let switch_request: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(root.0.join("request-1-2.json"))?)?;
+        assert_eq!(switch_request["type"], "set_package");
+        assert_eq!(switch_request["package"], "app_b");
+        assert_eq!(
+            switch_request["asset_digests"],
+            json!({"app|lib/a.dart": "digest-a"})
+        );
+        let metrics = pool.metrics();
+        assert_eq!(metrics.worker_starts, 1);
+        assert_eq!(metrics.worker_initializes, 1);
+        assert_eq!(metrics.worker_package_switches, 1);
+
+        let error = pool
+            .initialize(&workspace, "app_c", "digest", 1, false, &cutoff)
+            .unwrap_err();
+        let second_switch_request: serde_json::Value =
+            serde_json::from_reader(std::fs::File::open(root.0.join("request-1-3.json"))?)?;
+        assert!(second_switch_request.get("asset_digests").is_none());
+        assert!(error.to_string().contains("package switch rejected"));
+        assert!(pool.initialized.is_none());
+        assert!(pool.workers.is_empty());
+        assert_eq!(pool.initialized_workers, 0);
+
+        pool.initialize(&workspace, "app_c", "digest", 1, false, &cutoff)?;
+        let metrics = pool.metrics();
+        assert_eq!(metrics.active_workers, 1);
+        assert_eq!(metrics.worker_starts, 2);
+        assert_eq!(metrics.worker_initializes, 2);
+        assert_eq!(metrics.worker_package_switches, 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pool_retires_all_workers_after_partial_package_switch_failure() -> io::Result<()> {
+        use crate::protocol::write_frame;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TemporaryRoot(PathBuf);
+        impl Drop for TemporaryRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TemporaryRoot(std::env::temp_dir().join(format!(
+            "pool-partial-package-switch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )));
+        std::fs::create_dir_all(root.0.join(".dart_tool"))?;
+        std::fs::write(root.0.join("pubspec.yaml"), "name: app\n")?;
+        std::fs::write(
+            root.0.join(".dart_tool/package_config.json"),
+            r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../"}]}"#,
+        )?;
+        let executable = root.0.join("worker.sh");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+spawn=""
+for step in 1 2; do
+    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    [ -n "$header" ] || exit 0
+    if [ -z "$spawn" ]; then
+        spawn=$(cat spawn_count 2>/dev/null || echo 0)
+        spawn=$((spawn + 1))
+        printf '%s' "$spawn" > spawn_count
+    fi
+    set -- $header
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="request-$spawn-$step.json" 2>/dev/null
+    cat "response-$spawn-$step.bin"
+done
+"#,
+        )?;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+        let initialized_reply = json!({
+            "v": 1,
+            "type": "initialized",
+            "id": 1,
+            "accelerator_version": env!("CARGO_PKG_VERSION"),
+            "capabilities": [
+                "asset-rpc-binary-read-v1",
+                "build-result-binary-v1",
+                "shared-blocked-assets-v1",
+                "reset-overlay-blob-v1",
+                "set-package-v1",
+            ]
+        });
+        for spawn in 1..=4 {
+            write_frame(
+                &mut std::fs::File::create(root.0.join(format!("response-{spawn}-1.bin")))?,
+                &initialized_reply,
+            )?;
+        }
+        write_frame(
+            &mut std::fs::File::create(root.0.join("response-1-2.bin"))?,
+            &json!({"v": 1, "type": "package_set", "id": 2, "package": "app_b"}),
+        )?;
+        write_frame(
+            &mut std::fs::File::create(root.0.join("response-2-2.bin"))?,
+            &json!({"v": 1, "type": "error", "id": 2, "error": "second worker rejected switch"}),
+        )?;
+
+        let workspace = Workspace::load(root.0.clone())?;
+        let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
+        pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+        let cutoff = BTreeSet::new();
+
+        pool.prepare_for_requests(&workspace, 2)?;
+        pool.initialize(&workspace, "app_a", "digest", 1, false, &cutoff)?;
+        let metrics = pool.metrics();
+        assert_eq!(metrics.active_workers, 2);
+        assert_eq!(metrics.worker_initializes, 2);
+        assert_eq!(metrics.worker_package_switches, 0);
+
+        let error = pool
+            .initialize(&workspace, "app_b", "digest", 1, false, &cutoff)
+            .unwrap_err();
+        assert!(error.to_string().contains("second worker rejected switch"));
+        assert!(pool.workers.is_empty());
+        assert!(pool.initialized.is_none());
+        assert_eq!(pool.initialized_workers, 0);
+        assert_eq!(pool.metrics().worker_package_switches, 1);
+
+        pool.prepare_for_requests(&workspace, 2)?;
+        pool.initialize(&workspace, "app_b", "digest", 1, false, &cutoff)?;
+        for spawn in [3, 4] {
+            let request: serde_json::Value = serde_json::from_reader(std::fs::File::open(
+                root.0.join(format!("request-{spawn}-1.json")),
+            )?)?;
+            assert_eq!(request["type"], "initialize");
+            assert_eq!(request["package"], "app_b");
+        }
+        let metrics = pool.metrics();
+        assert_eq!(metrics.active_workers, 2);
+        assert_eq!(metrics.worker_starts, 4);
+        assert_eq!(metrics.worker_initializes, 4);
+        assert_eq!(metrics.worker_package_switches, 1);
         Ok(())
     }
 }

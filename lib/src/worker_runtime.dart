@@ -165,17 +165,34 @@ class WorkerRuntime {
     required int phaseCount,
     required Map<String, List<String>> inputRestrictions,
   }) async {
+    this.inputRestrictions = {
+      for (final entry in inputRestrictions.entries)
+        entry.key: [for (final pattern in entry.value) Glob(pattern)],
+    };
+    _phaseCount = phaseCount < 1 ? 1 : phaseCount;
+    await _switchToPackage(package);
+  }
+
+  /// Switches the active root package while keeping the initialized phase count,
+  /// input restrictions, and connection-scoped transport state intact.
+  Future<void> setPackage(
+    String package, {
+    Map<String, String?> assetDigestUpdates = const <String, String?>{},
+  }) async {
+    if (!_buildStarted) {
+      throw StateError('set_package requires a completed initialize');
+    }
+    transport.applyAssetDigestUpdates(assetDigestUpdates);
+    await _switchToPackage(package);
+  }
+
+  Future<void> _switchToPackage(String package) async {
     if (_buildStarted) {
       await resourceManager.disposeAll();
       _replaceResolver();
       _buildStarted = false;
     }
     currentPackage = package;
-    this.inputRestrictions = {
-      for (final entry in inputRestrictions.entries)
-        entry.key: [for (final pattern in entry.value) Glob(pattern)],
-    };
-    _phaseCount = phaseCount < 1 ? 1 : phaseCount;
     _clearPerBuildState();
     await _startBuild();
   }
