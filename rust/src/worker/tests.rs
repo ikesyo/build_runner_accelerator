@@ -217,7 +217,10 @@ done
         Ok(())
     }
 
-    fn run_workspace_package_switch(set_package_capable: bool) -> io::Result<()> {
+    fn run_workspace_package_switch(
+        set_package_capable: bool,
+        switch_fails: bool,
+    ) -> io::Result<()> {
         use super::super::workspace::{
             WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
@@ -257,7 +260,9 @@ done
                 "capabilities": capabilities
             }),
         )?;
-        let switch_response = if set_package_capable {
+        let switch_response = if switch_fails {
+            json!({"v": 1, "type": "error", "id": 3, "error": "package switch rejected"})
+        } else if set_package_capable {
             json!({"v": 1, "type": "package_set", "id": 3, "package": "other"})
         } else {
             json!({
@@ -348,7 +353,11 @@ done
         for index in 0..2 {
             let completion = results.recv().unwrap();
             assert_eq!(completion.application, index);
-            assert_eq!(completion.results?.len(), 1);
+            if switch_fails && index == 1 {
+                assert!(completion.results.is_err());
+            } else {
+                assert_eq!(completion.results?.len(), 1);
+            }
         }
         assert_eq!(outcome.resets, 0);
 
@@ -362,6 +371,13 @@ done
         assert_eq!(read_request(2)?["type"], "build_batch");
         let third = read_request(3)?;
         assert_eq!(third["package"], "other");
+        if switch_fails {
+            assert_eq!(third["type"], "set_package");
+            assert_eq!(outcome.initializes, 1);
+            assert_eq!(outcome.package_switches, 0);
+            assert!(outcome.worker.is_none());
+            return Ok(());
+        }
         assert_eq!(read_request(4)?["type"], "build_batch");
         if set_package_capable {
             assert_eq!(third["type"], "set_package");
@@ -377,12 +393,17 @@ done
 
     #[test]
     fn workspace_lease_uses_set_package_when_worker_supports_it() -> io::Result<()> {
-        run_workspace_package_switch(true)
+        run_workspace_package_switch(true, false)
     }
 
     #[test]
     fn workspace_lease_falls_back_to_initialize_without_set_package_capability() -> io::Result<()> {
-        run_workspace_package_switch(false)
+        run_workspace_package_switch(false, false)
+    }
+
+    #[test]
+    fn workspace_lease_retires_worker_after_failed_set_package() -> io::Result<()> {
+        run_workspace_package_switch(true, true)
     }
 
     #[derive(Clone, Copy)]

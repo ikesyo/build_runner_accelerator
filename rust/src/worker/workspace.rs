@@ -202,6 +202,7 @@ pub(super) fn run_worker(
     let mut outcome = WorkspaceWorkerOutcome::default();
     let mut package = None;
     let mut baseline: Option<Weak<WorkspaceBaseline>> = None;
+    let mut retire_worker = false;
     while let Ok(lease) = leases.recv() {
         let _context = crate::telemetry::attach(lease.trace_context.clone());
         let interval = crate::wall::Span::new("worker_lease");
@@ -237,7 +238,12 @@ pub(super) fn run_worker(
             let initializing = package.as_ref() != Some(&lease.package);
             if initializing {
                 if package.is_some() && worker.set_package_capable {
-                    worker.set_package(&lease.package)?;
+                    if let Err(error) = worker.set_package(&lease.package) {
+                        // A failed switch leaves the worker's package state
+                        // unknown; retire it instead of returning it for reuse.
+                        retire_worker = true;
+                        return Err(error);
+                    }
                     outcome.package_switches += 1;
                 } else {
                     worker.initialize(
@@ -293,6 +299,9 @@ pub(super) fn run_worker(
             result
         }))
         .unwrap_or_else(|_| Err(io::Error::other("workspace worker thread panicked")));
+        if retire_worker {
+            outcome.worker = None;
+        }
         let failed = result.is_err();
         let dep_graph = outcome
             .worker
