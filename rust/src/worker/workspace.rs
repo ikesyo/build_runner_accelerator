@@ -24,6 +24,7 @@ pub(crate) struct WorkspaceBaseline {
     deleted_sources: Value,
     updated_cache: Value,
     deleted_cache: Value,
+    deleted_notify: BTreeSet<String>,
     blob: OverlayBlob,
 }
 
@@ -32,6 +33,7 @@ impl WorkspaceBaseline {
         &self,
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted: &BTreeSet<String>,
+        deleted_notify: &BTreeSet<String>,
         hidden: &BTreeSet<String>,
     ) -> bool {
         overlay
@@ -42,6 +44,10 @@ impl WorkspaceBaseline {
                 .iter()
                 .filter(|asset| !hidden.contains(*asset))
                 .eq(self.deleted.iter())
+            && self
+                .deleted
+                .intersection(deleted_notify)
+                .eq(self.deleted_notify.iter())
     }
 
     fn is_empty(&self) -> bool {
@@ -52,6 +58,7 @@ impl WorkspaceBaseline {
         workspace: &Workspace,
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted: &BTreeSet<String>,
+        deleted_notify: &BTreeSet<String>,
         visibility: &AssetVisibility,
         hidden: &BTreeSet<String>,
     ) -> io::Result<Arc<Self>> {
@@ -72,9 +79,10 @@ impl WorkspaceBaseline {
             .keys()
             .cloned()
             .partition(|asset| visibility.location(asset) != Some(BuildTo::Cache));
-        let (source_deletes, cache_deletes): (BTreeSet<_>, BTreeSet<_>) = deleted
+        // Only notify the resolver of deletions that may invalidate prior bytes.
+        let deleted_notify: BTreeSet<_> = deleted.intersection(deleted_notify).cloned().collect();
+        let (source_deletes, cache_deletes): (Vec<_>, Vec<_>) = deleted_notify
             .iter()
-            .cloned()
             .partition(|asset| visibility.location(asset) != Some(BuildTo::Cache));
         let blob = OverlayBlob::create(
             &workspace.root,
@@ -88,6 +96,7 @@ impl WorkspaceBaseline {
             deleted_sources: json!(source_deletes),
             updated_cache: json!(cache),
             deleted_cache: json!(cache_deletes),
+            deleted_notify,
             blob,
         }))
     }
@@ -360,13 +369,57 @@ mod tests {
     }
 
     #[test]
-    fn reuse_compares_visible_bytes_and_keeps_deletions_outside_the_phase_guard() {
-        let visible = BTreeMap::from([(
-            "app|lib/previous.dart".into(),
-            Arc::<[u8]>::from(&b"old"[..]),
-        )]);
-        let deleted = BTreeSet::from(["app|lib/obsolete.dart".into()]);
-        let hidden = BTreeSet::from(["app|lib/current.dart".into()]);
+    fn baseline_filters_notifications_and_compares_the_sent_deletions() -> io::Result<()> {
+        use crate::builder::{BuilderDefinition, BuilderKind, RustBuildConfig};
+        use crate::graph::{ActionState, GraphState};
+
+        let updated = "app|lib/updated.dart";
+        let source = "app|lib/source.dart";
+        let cache = "app|lib/cache.dart";
+        let missing_source = "app|lib/missing_source.dart";
+        let missing_cache = "app|lib/missing_cache.dart";
+        let hidden_output = "app|lib/hidden.dart";
+        let cache_builder = Arc::new(BuilderDefinition {
+            adds_to_library: false,
+            id: "app:cache".into(),
+            kind: BuilderKind::Normal,
+            extensions: Vec::new(),
+            post_process_input_extensions: Vec::new(),
+            build_to: BuildTo::Cache,
+            phase: 0,
+            is_optional: false,
+            output_is_optional: false,
+            required_input_suffixes: Vec::new(),
+            excluded_input_suffixes: Vec::new(),
+            applies_builder: None,
+            triggers: Vec::new(),
+        });
+        let state = GraphState {
+            actions: BTreeMap::from([(
+                "prior".into(),
+                ActionState {
+                    builder: cache_builder.id.clone(),
+                    outputs: vec![cache.into(), missing_cache.into()],
+                    ..ActionState::default()
+                },
+            )]),
+            ..GraphState::default()
+        };
+        let config = RustBuildConfig {
+            asset_sources: None,
+            builders: Vec::new(),
+            worker_entrypoint: None,
+            manifest_signature: None,
+            trigger_digest: None,
+            definitions: BTreeMap::from([(cache_builder.id.clone(), cache_builder)]),
+        };
+        let visibility = AssetVisibility::from_specs(&[], &state, &config);
+        let mut overlay = BTreeMap::from([(updated.into(), Arc::<[u8]>::from(&b"update"[..]))]);
+        let mut deleted = [source, cache, missing_source, missing_cache, hidden_output]
+            .map(str::to_owned)
+            .into();
+        let hidden = BTreeSet::from([hidden_output.into()]);
+        let mut notify = BTreeSet::from([source.into(), cache.into(), hidden_output.into()]);
         let root = std::env::temp_dir().join(format!(
             "accelerator-baseline-{}-{}",
             std::process::id(),
@@ -375,33 +428,56 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&root).unwrap();
-        let baseline = WorkspaceBaseline {
-            overlay: visible.clone(),
-            deleted: deleted.clone(),
-            updated_sources: Value::Null,
-            deleted_sources: Value::Null,
-            updated_cache: Value::Null,
-            deleted_cache: Value::Null,
-            blob: OverlayBlob::create(&root, &visible, &visible.keys().cloned().collect()).unwrap(),
-        };
-        let mut overlay = visible;
-        overlay.insert(
-            "app|lib/current.dart".into(),
-            Arc::from(&b"hidden output"[..]),
+        std::fs::create_dir_all(root.join(".dart_tool"))?;
+        std::fs::write(root.join("pubspec.yaml"), "name: app\n")?;
+        std::fs::write(
+            root.join(".dart_tool/package_config.json"),
+            r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../"}]}"#,
+        )?;
+        let workspace = Workspace::load(root.clone())?;
+        let baseline = WorkspaceBaseline::new(
+            &workspace,
+            &overlay,
+            &deleted,
+            &notify,
+            &visibility,
+            &hidden,
+        )?;
+        assert_eq!(baseline.updated_sources, json!([updated]));
+        assert_eq!(baseline.deleted_sources, json!([source]));
+        assert_eq!(baseline.deleted_cache, json!([cache]));
+        assert_eq!(
+            baseline.deleted,
+            [source, cache, missing_source, missing_cache]
+                .map(str::to_owned)
+                .into()
         );
-        let mut changes = deleted;
-        changes.insert("app|lib/current.dart".into());
-        assert!(baseline.matches(&overlay, &changes, &hidden));
-        changes.insert("app|lib/new-deletion.dart".into());
-        assert!(!baseline.matches(&overlay, &changes, &hidden));
-        changes.remove("app|lib/new-deletion.dart");
-        overlay.insert(
-            "app|lib/previous.dart".into(),
-            Arc::from(&b"changed visible output"[..]),
+        assert_eq!(
+            visibility.blocked_assets(1, BuilderKind::Normal, &baseline.deleted),
+            baseline.deleted.iter().cloned().collect::<Vec<_>>()
         );
-        assert!(!baseline.matches(&overlay, &changes, &hidden));
+
+        overlay.insert(hidden_output.into(), Arc::from(&b"hidden output"[..]));
+        notify.remove(hidden_output);
+        notify.insert(updated.into());
+        assert!(baseline.matches(&overlay, &deleted, &notify, &hidden));
+        // Hidden entries may leave the caller's deleted set without changing
+        // the visible baseline, but a new visible deletion must not match.
+        deleted.remove(hidden_output);
+        assert!(baseline.matches(&overlay, &deleted, &notify, &hidden));
+        deleted.insert("app|lib/new-deletion.dart".into());
+        assert!(!baseline.matches(&overlay, &deleted, &notify, &hidden));
+        deleted.remove("app|lib/new-deletion.dart");
+        deleted.insert(hidden_output.into());
+        notify.insert(missing_cache.into());
+        assert!(!baseline.matches(&overlay, &deleted, &notify, &hidden));
+        notify.remove(missing_cache);
+        deleted.remove(missing_source);
+        assert!(!baseline.matches(&overlay, &deleted, &notify, &hidden));
+        deleted.insert(missing_source.into());
+        overlay.insert(updated.into(), Arc::from(&b"changed visible output"[..]));
+        assert!(!baseline.matches(&overlay, &deleted, &notify, &hidden));
         drop(baseline);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root)
     }
 }

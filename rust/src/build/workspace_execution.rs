@@ -231,6 +231,7 @@ impl Schedule<'_> {
                             baseline.matches(
                                 &self.transaction.overlay,
                                 &self.transaction.deleted_overlay,
+                                &self.transaction.deleted_notify,
                                 &hidden,
                             )
                         }) {
@@ -238,6 +239,7 @@ impl Schedule<'_> {
                                 self.workspace,
                                 &self.transaction.overlay,
                                 &self.transaction.deleted_overlay,
+                                &self.transaction.deleted_notify,
                                 &self.plan.visibility,
                                 &hidden,
                             )?);
