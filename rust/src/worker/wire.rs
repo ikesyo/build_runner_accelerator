@@ -1,9 +1,11 @@
+use super::overlay_blob::{OverlayBlobEntry, OverlayBlobMetadata};
 use super::request::{BuildRequest, batch_blocked_assets, batch_context};
 use crate::protocol::write_frame_buffered;
 use crate::visibility::AssetVisibility;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
+use std::path::Path;
 
 /// One unit's answer to an ADR 0056 preflight query. Either field is
 /// `None` when the worker could not produce it for the unit's current
@@ -112,15 +114,37 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Serializes interned `overlay_blob.index` entries as a JSON object in their
+/// original contiguous-offset order. Sorting by decimal dictionary-index key
+/// would reorder entries (`"10"` before `"2"`, or cache assets before sources)
+/// and violate the worker's contiguous-offset validation.
+pub(super) struct OrderedOverlayIndex<'a>(Vec<(String, &'a OverlayBlobEntry)>);
+
+impl serde::Serialize for OrderedOverlayIndex<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, entry) in &self.0 {
+            map.serialize_entry(key, entry)?;
+        }
+        map.end()
+    }
+}
+
 /// Encodes asset identifiers into wire representation: borrowed strings for
 /// plain frames, or per-connection dictionary indexes for `asset-id-interning-v1`.
 pub(super) trait AssetIdCodec {
     type Id<'a>: serde::Serialize;
     type IdList<'a>: serde::Serialize;
+    type OverlayIndex<'a>: serde::Serialize;
 
     fn encode_id<'a>(&mut self, asset: &'a str) -> Self::Id<'a>;
     fn encode_list<'a>(&mut self, assets: &'a [String]) -> Self::IdList<'a>;
     fn encode_digest_key(&mut self, asset: &str) -> String;
+    fn encode_overlay_index<'a>(
+        &mut self,
+        index: &'a BTreeMap<String, OverlayBlobEntry>,
+    ) -> Self::OverlayIndex<'a>;
     fn take_dict_additions(&mut self) -> Option<Vec<String>>;
 }
 
@@ -129,6 +153,7 @@ pub(super) struct PlainAssetIds;
 impl AssetIdCodec for PlainAssetIds {
     type Id<'a> = &'a str;
     type IdList<'a> = &'a [String];
+    type OverlayIndex<'a> = &'a BTreeMap<String, OverlayBlobEntry>;
 
     fn encode_id<'a>(&mut self, asset: &'a str) -> &'a str {
         asset
@@ -140,6 +165,13 @@ impl AssetIdCodec for PlainAssetIds {
 
     fn encode_digest_key(&mut self, asset: &str) -> String {
         asset.to_owned()
+    }
+
+    fn encode_overlay_index<'a>(
+        &mut self,
+        index: &'a BTreeMap<String, OverlayBlobEntry>,
+    ) -> &'a BTreeMap<String, OverlayBlobEntry> {
+        index
     }
 
     fn take_dict_additions(&mut self) -> Option<Vec<String>> {
@@ -191,6 +223,7 @@ impl AssetInterner<'_> {
 impl AssetIdCodec for AssetInterner<'_> {
     type Id<'a> = u32;
     type IdList<'a> = Vec<u32>;
+    type OverlayIndex<'a> = OrderedOverlayIndex<'a>;
 
     fn encode_id(&mut self, asset: &str) -> u32 {
         self.intern(asset)
@@ -202,6 +235,18 @@ impl AssetIdCodec for AssetInterner<'_> {
 
     fn encode_digest_key(&mut self, asset: &str) -> String {
         self.intern(asset).to_string()
+    }
+
+    fn encode_overlay_index<'a>(
+        &mut self,
+        index: &'a BTreeMap<String, OverlayBlobEntry>,
+    ) -> OrderedOverlayIndex<'a> {
+        OrderedOverlayIndex(
+            index
+                .iter()
+                .map(|(asset, entry)| (self.intern(asset).to_string(), entry))
+                .collect(),
+        )
     }
 
     fn take_dict_additions(&mut self) -> Option<Vec<String>> {
@@ -316,6 +361,56 @@ pub(super) struct BuildWire<'a> {
     pub(super) otel_report_id: Option<u64>,
 }
 
+/// Wire form of an overlay blob descriptor, generic over the index key
+/// encoding (`asset` strings in plain mode, decimal dictionary indexes in
+/// interned mode).
+#[derive(serde::Serialize)]
+pub(super) struct OverlayBlobWire<'a, I> {
+    pub(super) path: Option<&'a Path>,
+    pub(super) length: u64,
+    pub(super) index: I,
+}
+
+/// Workspace delta fields (`workspace-reset-delta-v1`) attached only by the
+/// workspace reset path.
+pub(super) struct ResetDeltaFields<'a> {
+    pub(super) epoch: u64,
+    pub(super) base: u64,
+    pub(super) target: u64,
+    pub(super) released_sources: &'a [String],
+    pub(super) released_cache: &'a [String],
+}
+
+/// The `reset_resolver` envelope for both the pool (full-snapshot) and
+/// workspace delta (`workspace-reset-delta-v1`) forms. Field order matches
+/// the wire JSON shape; `overlay_blob` is always emitted (as `null` when
+/// `None`).
+#[derive(serde::Serialize)]
+pub(super) struct ResetResolverWire<'a, L, O> {
+    pub(super) v: u32,
+    #[serde(rename = "type")]
+    pub(super) message_type: &'a str,
+    pub(super) id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) epoch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) base: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) target: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) asset_dict_add: Option<Vec<String>>,
+    pub(super) updated_sources: L,
+    pub(super) deleted_sources: L,
+    pub(super) updated_cache: L,
+    pub(super) deleted_cache: L,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) released_sources: Option<L>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) released_cache: Option<L>,
+    pub(super) incremental: bool,
+    pub(super) overlay_blob: Option<O>,
+}
+
 /// The `asset-digests-v1` delta between the digests a connection has
 /// already sent and the current build's staged map: updates and removals
 /// (as `None`) keyed by asset id. Empty when the capability is off,
@@ -358,42 +453,6 @@ pub(super) fn rollback_asset_dictionary(
         index.remove(asset);
     }
     dictionary.truncate(checkpoint);
-}
-
-/// Rewrites a JSON array of asset ids as dictionary indexes. Elements that
-/// are not strings pass through unchanged; the worker rejects them when it
-/// decodes the interned message, as it would any malformed list.
-pub(super) fn intern_asset_list(value: &Value, interner: &mut AssetInterner<'_>) -> Value {
-    match value {
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| match item {
-                    Value::String(asset) => Value::from(interner.intern(asset)),
-                    other => other.clone(),
-                })
-                .collect(),
-        ),
-        other => other.clone(),
-    }
-}
-
-/// Rewrites the overlay blob descriptor's `index` keys as decimal
-/// dictionary indexes; JSON object keys cannot be integers. The descriptor
-/// itself and its offsets/lengths are unchanged.
-pub(super) fn intern_overlay_blob(value: &Value, interner: &mut AssetInterner<'_>) -> Value {
-    let Some(map) = value.as_object() else {
-        return value.clone();
-    };
-    let mut map = map.clone();
-    if let Some(index) = map.get("index").and_then(Value::as_object) {
-        let interned = index
-            .iter()
-            .map(|(asset, entry)| (interner.intern(asset).to_string(), entry.clone()))
-            .collect::<serde_json::Map<String, Value>>();
-        map.insert("index".to_owned(), Value::Object(interned));
-    }
-    Value::Object(map)
 }
 
 /// Per-request telemetry fields: one message-level context, consumed by
@@ -630,6 +689,98 @@ fn write_batch_envelope<W: io::Write, B: serde::Serialize, R: serde::Serialize>(
         asset_digests,
         requests,
     };
+    write_frame_buffered(writer, &wire, buffer)
+}
+
+fn encode_overlay_blob<'a, C: AssetIdCodec>(
+    blob: Option<&'a OverlayBlobMetadata>,
+    codec: &mut C,
+) -> Option<OverlayBlobWire<'a, C::OverlayIndex<'a>>> {
+    blob.map(|blob| OverlayBlobWire {
+        path: blob.path.as_deref(),
+        length: blob.length,
+        index: codec.encode_overlay_index(&blob.index),
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn reset_resolver_wire<'a, C: AssetIdCodec>(
+    id: u64,
+    updated_sources: &'a [String],
+    deleted_sources: &'a [String],
+    updated_cache: &'a [String],
+    deleted_cache: &'a [String],
+    delta: Option<ResetDeltaFields<'a>>,
+    incremental: bool,
+    overlay_blob: Option<&'a OverlayBlobMetadata>,
+    codec: &mut C,
+) -> ResetResolverWire<'a, C::IdList<'a>, OverlayBlobWire<'a, C::OverlayIndex<'a>>> {
+    // Preserve exact interning order: updated_sources -> deleted_sources ->
+    // updated_cache -> deleted_cache -> (released_sources -> released_cache) ->
+    // overlay_blob.index.
+    let updated_sources = codec.encode_list(updated_sources);
+    let deleted_sources = codec.encode_list(deleted_sources);
+    let updated_cache = codec.encode_list(updated_cache);
+    let deleted_cache = codec.encode_list(deleted_cache);
+    let (epoch, base, target, released_sources, released_cache) = match delta {
+        Some(delta) => {
+            let released_sources = codec.encode_list(delta.released_sources);
+            let released_cache = codec.encode_list(delta.released_cache);
+            (
+                Some(delta.epoch),
+                Some(delta.base),
+                Some(delta.target),
+                Some(released_sources),
+                Some(released_cache),
+            )
+        }
+        None => (None, None, None, None, None),
+    };
+    let overlay_blob = encode_overlay_blob(overlay_blob, codec);
+    ResetResolverWire {
+        v: 1,
+        message_type: "reset_resolver",
+        id,
+        epoch,
+        base,
+        target,
+        asset_dict_add: codec.take_dict_additions(),
+        updated_sources,
+        deleted_sources,
+        updated_cache,
+        deleted_cache,
+        released_sources,
+        released_cache,
+        incremental,
+        overlay_blob,
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn write_reset_frame<W: io::Write, C: AssetIdCodec>(
+    writer: &mut W,
+    buffer: &mut Vec<u8>,
+    id: u64,
+    updated_sources: &[String],
+    deleted_sources: &[String],
+    updated_cache: &[String],
+    deleted_cache: &[String],
+    delta: Option<ResetDeltaFields<'_>>,
+    incremental: bool,
+    overlay_blob: Option<&OverlayBlobMetadata>,
+    codec: &mut C,
+) -> io::Result<usize> {
+    let wire = reset_resolver_wire(
+        id,
+        updated_sources,
+        deleted_sources,
+        updated_cache,
+        deleted_cache,
+        delta,
+        incremental,
+        overlay_blob,
+        codec,
+    );
     write_frame_buffered(writer, &wire, buffer)
 }
 

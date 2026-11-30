@@ -11,7 +11,6 @@ use crate::worker_kernel::{
     resolve_worker_artifact,
 };
 use crate::workspace::Workspace;
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io;
@@ -1246,16 +1245,13 @@ impl WorkerPool {
             None
         };
         // null means single-worker memory transport; legacy spool is never read.
-        let blob_metadata = blob
-            .as_ref()
-            .map(|blob| &blob.metadata)
-            .unwrap_or(&serde_json::Value::Null);
+        let blob_metadata = blob.as_ref().map(|blob| &blob.metadata);
         drop(spool);
         let delta = crate::wall::Span::new("reset_delta_encode");
-        let updated = json!(updated_sources);
-        let deleted = json!(deleted_sources);
-        let updated_cache = json!(updated_cache);
-        let deleted_cache = json!(deleted_cache);
+        let updated: Vec<String> = updated_sources.into_iter().collect();
+        let deleted: Vec<String> = deleted_sources.into_iter().collect();
+        let updated_cache: Vec<String> = updated_cache.into_iter().collect();
+        let deleted_cache: Vec<String> = deleted_cache.into_iter().collect();
         drop(delta);
         if count == 1 {
             self.workers[0].reset_resolver(
@@ -1275,10 +1271,10 @@ impl WorkerPool {
                     .iter_mut()
                     .take(count)
                     .map(|worker| {
-                        let updated = &updated;
-                        let deleted = &deleted;
-                        let updated_cache = &updated_cache;
-                        let deleted_cache = &deleted_cache;
+                        let updated = updated.as_slice();
+                        let deleted = deleted.as_slice();
+                        let updated_cache = updated_cache.as_slice();
+                        let deleted_cache = deleted_cache.as_slice();
                         let context = crate::telemetry::capture();
                         scope.spawn(move || {
                             let _context = crate::telemetry::attach(context);
@@ -1396,6 +1392,8 @@ impl Drop for WorkerPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use serde_json::json;
 
     fn sample_signature(package: &str) -> PoolSignature {
         PoolSignature {

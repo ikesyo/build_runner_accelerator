@@ -1,12 +1,13 @@
 use super::asset_request::AssetRequest;
 use super::asset_rpc::batch_asset_request_context;
+use super::overlay_blob::OverlayBlobMetadata;
 use super::request::{
     BuildRequest, json_build_batch_result_frame_size, json_build_result_frame_size,
 };
 use super::wire::{
-    ApiUnitEvidence, AssetInterner, BlockedAssetsCache, PlainAssetIds, batch_shared_fields,
-    compute_asset_digest_delta, decode_api_unit_evidence, intern_asset_list, intern_overlay_blob,
-    rollback_asset_dictionary, write_batch_frame,
+    ApiUnitEvidence, AssetInterner, BlockedAssetsCache, PlainAssetIds, ResetDeltaFields,
+    batch_shared_fields, compute_asset_digest_delta, decode_api_unit_evidence,
+    rollback_asset_dictionary, write_batch_frame, write_reset_frame,
 };
 use crate::protocol::{
     BINARY_BUILD_RESULT_MAGIC, BinaryFrame, BuildBatchResultCollector, BuildResult,
@@ -49,7 +50,7 @@ pub(super) struct WorkspaceResetDeltaRequest<'a> {
     pub(super) released_sources: &'a [String],
     pub(super) released_cache: &'a [String],
     pub(super) incremental: bool,
-    pub(super) overlay_blob: &'a Value,
+    pub(super) overlay_blob: &'a OverlayBlobMetadata,
 }
 
 pub(super) enum AssetRpcFrame {
@@ -393,61 +394,29 @@ impl WorkerClient {
     /// Sends source/cache deltas and the overlay transport descriptor, then
     /// awaits the matching reset reply. The caller owns the descriptor's bytes
     /// until this method returns; transport and protocol failures propagate.
-    pub fn reset_resolver(
+    pub(super) fn reset_resolver(
         &mut self,
-        updated_sources: &Value,
-        deleted_sources: &Value,
-        updated_cache: &Value,
-        deleted_cache: &Value,
+        updated_sources: &[String],
+        deleted_sources: &[String],
+        updated_cache: &[String],
+        deleted_cache: &[String],
         incremental: bool,
-        overlay_blob: &Value,
+        overlay_blob: Option<&OverlayBlobMetadata>,
     ) -> io::Result<()> {
         let _wall = self.wall_span("worker_resolver_reset", None);
         let started = Instant::now();
         let id = self.next_id();
         let encoding = self.wall_span("reset_encode_send", Some(id));
-        if self.asset_interning_capable {
-            let checkpoint = self.asset_dictionary.len();
-            let mut interner =
-                AssetInterner::new(&mut self.asset_dictionary, &mut self.asset_dictionary_index);
-            let updated_sources = intern_asset_list(updated_sources, &mut interner);
-            let deleted_sources = intern_asset_list(deleted_sources, &mut interner);
-            let updated_cache = intern_asset_list(updated_cache, &mut interner);
-            let deleted_cache = intern_asset_list(deleted_cache, &mut interner);
-            let overlay_blob = intern_overlay_blob(overlay_blob, &mut interner);
-            let message = json!({
-                "v": 1,
-                "type": "reset_resolver",
-                "id": id,
-                "asset_dict_add": interner.additions,
-                "updated_sources": updated_sources,
-                "deleted_sources": deleted_sources,
-                "updated_cache": updated_cache,
-                "deleted_cache": deleted_cache,
-                "incremental": incremental,
-                "overlay_blob": overlay_blob,
-            });
-            if let Err(error) = self.send(&message) {
-                rollback_asset_dictionary(
-                    &mut self.asset_dictionary,
-                    &mut self.asset_dictionary_index,
-                    checkpoint,
-                );
-                return Err(error);
-            }
-        } else {
-            self.send(&json!({
-                "v": 1,
-                "type": "reset_resolver",
-                "id": id,
-                "updated_sources": updated_sources,
-                "deleted_sources": deleted_sources,
-                "updated_cache": updated_cache,
-                "deleted_cache": deleted_cache,
-                "incremental": incremental,
-                "overlay_blob": overlay_blob,
-            }))?;
-        }
+        self.send_reset_resolver(
+            id,
+            updated_sources,
+            deleted_sources,
+            updated_cache,
+            deleted_cache,
+            None,
+            incremental,
+            overlay_blob,
+        )?;
         drop(encoding);
         let receive = self.wall_span("reset_receive", Some(id));
         let response = self.receive_json()?;
@@ -472,60 +441,22 @@ impl WorkerClient {
         let started = Instant::now();
         let id = self.next_id();
         let encoding = self.wall_span("reset_encode_send", Some(id));
-        if self.asset_interning_capable {
-            let checkpoint = self.asset_dictionary.len();
-            let mut interner =
-                AssetInterner::new(&mut self.asset_dictionary, &mut self.asset_dictionary_index);
-            let updated_sources = interner.intern_list(request.updated_sources);
-            let deleted_sources = interner.intern_list(request.deleted_sources);
-            let updated_cache = interner.intern_list(request.updated_cache);
-            let deleted_cache = interner.intern_list(request.deleted_cache);
-            let released_sources = interner.intern_list(request.released_sources);
-            let released_cache = interner.intern_list(request.released_cache);
-            let overlay_blob = intern_overlay_blob(request.overlay_blob, &mut interner);
-            let message = json!({
-                "v": 1,
-                "type": "reset_resolver",
-                "id": id,
-                "epoch": request.epoch,
-                "base": request.base,
-                "target": request.target,
-                "asset_dict_add": interner.additions,
-                "updated_sources": updated_sources,
-                "deleted_sources": deleted_sources,
-                "updated_cache": updated_cache,
-                "deleted_cache": deleted_cache,
-                "released_sources": released_sources,
-                "released_cache": released_cache,
-                "incremental": request.incremental,
-                "overlay_blob": overlay_blob,
-            });
-            if let Err(error) = self.send(&message) {
-                rollback_asset_dictionary(
-                    &mut self.asset_dictionary,
-                    &mut self.asset_dictionary_index,
-                    checkpoint,
-                );
-                return Err(error);
-            }
-        } else {
-            self.send(&json!({
-                "v": 1,
-                "type": "reset_resolver",
-                "id": id,
-                "epoch": request.epoch,
-                "base": request.base,
-                "target": request.target,
-                "updated_sources": request.updated_sources,
-                "deleted_sources": request.deleted_sources,
-                "updated_cache": request.updated_cache,
-                "deleted_cache": request.deleted_cache,
-                "released_sources": request.released_sources,
-                "released_cache": request.released_cache,
-                "incremental": request.incremental,
-                "overlay_blob": request.overlay_blob,
-            }))?;
-        }
+        self.send_reset_resolver(
+            id,
+            request.updated_sources,
+            request.deleted_sources,
+            request.updated_cache,
+            request.deleted_cache,
+            Some(ResetDeltaFields {
+                epoch: request.epoch,
+                base: request.base,
+                target: request.target,
+                released_sources: request.released_sources,
+                released_cache: request.released_cache,
+            }),
+            request.incremental,
+            Some(request.overlay_blob),
+        )?;
         drop(encoding);
         let receive = self.wall_span("reset_receive", Some(id));
         let response = self.receive_json()?;
@@ -870,6 +801,64 @@ impl WorkerClient {
                 }
             }
         }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn send_reset_resolver(
+        &mut self,
+        id: u64,
+        updated_sources: &[String],
+        deleted_sources: &[String],
+        updated_cache: &[String],
+        deleted_cache: &[String],
+        delta: Option<ResetDeltaFields<'_>>,
+        incremental: bool,
+        overlay_blob: Option<&OverlayBlobMetadata>,
+    ) -> io::Result<()> {
+        let result = if self.asset_interning_capable {
+            let checkpoint = self.asset_dictionary.len();
+            let mut interner =
+                AssetInterner::new(&mut self.asset_dictionary, &mut self.asset_dictionary_index);
+            let result = write_reset_frame(
+                &mut self.input,
+                &mut self.send_buffer,
+                id,
+                updated_sources,
+                deleted_sources,
+                updated_cache,
+                deleted_cache,
+                delta,
+                incremental,
+                overlay_blob,
+                &mut interner,
+            );
+            if result.is_err() {
+                rollback_asset_dictionary(
+                    &mut self.asset_dictionary,
+                    &mut self.asset_dictionary_index,
+                    checkpoint,
+                );
+            }
+            result
+        } else {
+            write_reset_frame(
+                &mut self.input,
+                &mut self.send_buffer,
+                id,
+                updated_sources,
+                deleted_sources,
+                updated_cache,
+                deleted_cache,
+                delta,
+                incremental,
+                overlay_blob,
+                &mut PlainAssetIds,
+            )
+        };
+        let frame_size = result?;
+        self.metrics.ipc_frames_sent += 1;
+        self.metrics.ipc_bytes_sent += frame_size as u64;
+        Ok(())
     }
 
     /// Sends one `build_batch` envelope, using the shared-fields form when

@@ -1217,7 +1217,7 @@ mod tests {
         let (second, created) = get((0, 2)).unwrap();
         assert!(!created);
         assert!(Arc::ptr_eq(&first, &second));
-        let path = std::path::PathBuf::from(first.metadata["path"].as_str().unwrap());
+        let path = first.metadata.path.clone().unwrap();
         let blob_dir = root.join(".dart_tool/build_runner_accelerator/overlay-blobs");
         assert_eq!(std::fs::read_dir(&blob_dir).unwrap().count(), 1);
 

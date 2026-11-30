@@ -1,4 +1,3 @@
-use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -8,18 +7,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(super) struct OverlayBlobEntry {
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub(super) struct OverlayBlobMetadata {
+    pub path: Option<PathBuf>,
+    pub length: u64,
+    pub index: BTreeMap<String, OverlayBlobEntry>,
+}
+
 /// Explicit empty-put overlay blob descriptor with no file on disk.
 /// Distinct from `null` (which selects single-worker in-memory outputs on the
 /// pool path).
-pub(super) fn empty_overlay_blob_metadata() -> Value {
-    json!({"path": Value::Null, "length": 0, "index": {}})
+pub(super) fn empty_overlay_blob_metadata() -> OverlayBlobMetadata {
+    OverlayBlobMetadata::default()
 }
 
 /// Immutable reset payload owned until every reset RPC has joined, including
 /// errors. A fresh exclusive path is used for each reset and never reused.
 pub(super) struct OverlayBlob {
     path: PathBuf,
-    pub metadata: Value,
+    pub metadata: OverlayBlobMetadata,
 }
 impl OverlayBlob {
     /// Writes available updated source/cache values in asset-ID order. IDs
@@ -58,22 +70,33 @@ impl OverlayBlob {
         };
         let mut blob = Self {
             path,
-            metadata: Value::Null,
+            metadata: OverlayBlobMetadata::default(),
         };
-        let result: io::Result<Value> = (|| {
+        let result: io::Result<OverlayBlobMetadata> = (|| {
             let mut index = BTreeMap::new();
             let mut length = 0u64;
             for asset in updated {
                 if let Some(bytes) = overlay.get(asset) {
                     write(&mut file, bytes)?;
-                    index.insert(asset, json!({"offset": length, "length": bytes.len()}));
+                    let entry_len = bytes.len() as u64;
+                    index.insert(
+                        asset.clone(),
+                        OverlayBlobEntry {
+                            offset: length,
+                            length: entry_len,
+                        },
+                    );
                     length = length
-                        .checked_add(bytes.len() as u64)
+                        .checked_add(entry_len)
                         .ok_or_else(|| io::Error::other("overlay blob length overflow"))?;
                 }
             }
             file.flush()?;
-            Ok(json!({"path": blob.path, "length": length, "index": index}))
+            Ok(OverlayBlobMetadata {
+                path: Some(blob.path.clone()),
+                length,
+                index,
+            })
         })();
         // Close before propagating errors and unlinking the partial blob,
         // including on platforms that cannot unlink an open file.
@@ -114,16 +137,16 @@ mod tests {
         ]);
         let first = OverlayBlob::create(&root, &overlay, &updated).unwrap();
         assert_eq!(fs::read(&first.path).unwrap(), [1, 2, 3]);
-        assert_eq!(first.metadata["index"][&b]["offset"], 2);
+        assert_eq!(first.metadata.index[&b].offset, 2);
         overlay.remove(&a);
         let second = OverlayBlob::create(&root, &overlay, &updated).unwrap();
-        assert!(second.metadata["index"].get(&a).is_none());
+        assert!(!second.metadata.index.contains_key(&a));
         assert_eq!(fs::read(&first.path).unwrap(), [1, 2, 3]); // immutable
         overlay.insert(a.clone(), Arc::from([9]));
         let third = OverlayBlob::create(&root, &overlay, &updated).unwrap();
         assert_eq!(fs::read(&third.path).unwrap(), [9, 3]);
         let empty = OverlayBlob::create(&root, &overlay, &BTreeSet::new()).unwrap();
-        assert_eq!(empty.metadata["length"], 0);
+        assert_eq!(empty.metadata.length, 0);
         let paths = [
             first.path.clone(),
             second.path.clone(),
