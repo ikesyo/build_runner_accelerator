@@ -110,30 +110,36 @@ full-snapshot `reset_resolver` contract. Asset-id interning
 existing `incremental` boolean retains its Analyzer-mode meaning and is not
 repurposed to select transfer format.
 
-### Staged rollout: transfer delta first, Dart-side delta processing deferred
+### Workspace delta transfer and processing
 
-This decision adopts a two-stage rollout and implements transfer delta
-(stage 1) together with per-reset measurement aggregates (stage 0) first:
+Rust pool metrics compare full-equivalent target totals (`|O|`, `|N|` and
+overlay bytes) with actual operation counts, blob bytes and files created.
 
-- **Measurement counters**: Rust pool metrics record per-reset workspace
-  aggregates comparing full-equivalent target totals (`|O|`, `|N|`, overlay
-  bytes) against actual delta transfer counts (`put`, `delete`, `release`),
-  blob payload bytes written, and blob files created.
-- **Stage 1 (implemented)**: `WorkerResetState` maintains a received-baseline
-  ledger distinct from `producedOutputs`, retaining pristine `Uint8List` buffers
-  across resets and handing defensive copies to builder-visible
-  `producedOutputs`. On each delta reset, the worker validates `epoch`, `base`,
-  disjoint operation sets, and blob completeness before mutating any state,
-  updates the ledger, reconstructs the full `(O, N)` view in memory from the
-  ledger, and feeds the existing `runResetResolver` pipeline (cache
-  invalidation, `producedOutputs` synchronization, filesystem generation
-  refresh, pending coalescing, directive diffing, unknown-key tracking, and
-  poison/clean recovery) unchanged. Empty deltas still execute the reset
-  boundary.
-- **Stage 2 (deferred)**: driving Dart-side cache invalidation, pending reset
-  coalescing, unknown-key handling, and Analyzer `BuildInputs` directly from
-  changed keys is intentionally deferred to a follow-up change after measuring
-  stage 1 transfer savings and Analyzer fixed costs on real workspaces.
+Stage 1 implemented delta transfer and the received-baseline ledger. The
+worker validates the epoch, base, disjoint operations and complete blob before
+changing state. It retains pristine ledger bytes and publishes defensive
+copies to the builder filesystem.
+
+Stage 2 implements delta-only processing. The shared reset pipeline receives
+puts, deletes and local repairs. Pending changes coalesce across receipts and
+supply the Analyzer's updated and deleted sources, including cache-tree assets.
+An empty incremental receipt still refreshes the filesystem generation and
+creates or coalesces pending work. Applying an empty window restarts the Analyzer.
+
+Release ownership is decided before repair. A local replacement survives an
+immediate release. Among surviving overlay entries, a missing or replaced
+published object requires a repair. At the reset boundary the worker also
+replaces any identical published object exposed through the current
+generation's filesystem (builder or dependency reads). Even when its bytes
+match the ledger, a retained reference can mutate them later, and its memoized
+string or digest can reflect a temporary mutation. Locally recreated tombstones
+re-enter the deletion path. Repairs use normal invalidation, publication and
+pending merge ordering.
+
+Clean receipts mark Dart directive keys across target `O ∪ N`, all releases
+and discarded pending changes. Enumerating those keys preserves conservative
+graph invalidation without copying their contents or expanding Analyzer inputs.
+Keys marked during a failed apply remain unknown through clean recovery.
 
 ## Evidence and validation
 
@@ -157,3 +163,9 @@ This decision adopts a two-stage rollout and implements transfer delta
   release clean rebuilds, rejection of epoch/base/overlap/blob faults without
   state mutation, ledger clearing across `initialize` and `set_package`, and
   unchanged behavior on existing worker reset tests.
+- The real 80-package workspace measurement was unavailable for stage 2.
+  The proxy evidence is a 40-asset synthetic baseline followed by a one-key
+  change, with the pending set and Analyzer inputs checked at apply.
+  `BRA_RESET_TRACE` reports `delta_prepare_us` and updated/deleted counts
+  for deferred incremental receipts. The end-to-end timing impact on the real
+  workspace remains unmeasured.

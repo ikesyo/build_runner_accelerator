@@ -1,9 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:build/build.dart';
 import 'package:build_runner/src/build/asset_content.dart' show AssetContent;
+import 'package:build_runner/src/build/builder_filesystem.dart'
+    show BuilderFilesystem;
+import 'package:build_runner/src/build_plan/build_inputs.dart' show BuildInputs;
+import 'package:build_runner_accelerator/src/worker_resolvers.dart'
+    show WorkerResolversImpl;
 import 'package:build_runner_accelerator/src/frontend_binary_resolver.dart'
     show buildRunnerAcceleratorVersion;
 import 'package:build_runner_accelerator/src/protocol.dart';
@@ -44,6 +50,37 @@ Map<String, Object?> _writeBlob(
   };
 }
 
+// Observe the apply boundary while forwarding the real Analyzer restart.
+class _ApplyProbe implements WorkerResolversImpl {
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+
+  _ApplyProbe(this.delegate);
+  final WorkerResolversImpl delegate;
+  late BuildInputs inputs;
+  late bool cleared;
+  bool failRestart = false;
+
+  @override
+  void reset({bool clearGraph = true}) {
+    cleared = clearGraph;
+    delegate.reset(clearGraph: clearGraph);
+  }
+
+  @override
+  Future<void> takeLockAndStartBuild({
+    required BuilderFilesystem builderFilesystem,
+    required BuildInputs buildInputs,
+  }) async {
+    inputs = buildInputs;
+    if (failRestart) throw StateError('injected Analyzer restart failure');
+    await delegate.takeLockAndStartBuild(
+      builderFilesystem: builderFilesystem,
+      buildInputs: buildInputs,
+    );
+  }
+}
+
 void main() {
   late PackageConfig packageConfig;
   late Directory tempDir;
@@ -80,6 +117,295 @@ void main() {
     return runtime;
   }
 
+  Future<void> receive(
+    WorkerRuntime runtime, {
+    Map<AssetId, List<int>> sources = const {},
+    Map<AssetId, List<int>> cache = const {},
+    Set<AssetId> deletedSources = const {},
+    Set<AssetId> deletedCache = const {},
+    Set<AssetId> releasedSources = const {},
+    Set<AssetId> releasedCache = const {},
+    bool incremental = true,
+  }) {
+    final ledger = runtime.resetState.receivedBaseline;
+    List<String> keys(Iterable<AssetId> ids) => [for (final id in ids) '$id'];
+    return runtime.resetResolverDelta(
+      delta: WorkspaceResetDelta(
+        epoch: ledger.epoch,
+        base: ledger.baselineId,
+        target: ledger.baselineId + 1,
+        updatedSources: keys(sources.keys),
+        updatedCache: keys(cache.keys),
+        deletedSources: keys(deletedSources),
+        deletedCache: keys(deletedCache),
+        releasedSources: keys(releasedSources),
+        releasedCache: keys(releasedCache),
+      ),
+      incremental: incremental,
+      overlayBlob: _writeBlob(tempDir, 'receipt', {
+        for (final entry in [...sources.entries, ...cache.entries])
+          '${entry.key}': entry.value,
+      }),
+    );
+  }
+
+  Future<_ApplyProbe> apply(
+    WorkerRuntime runtime, {
+    bool failRestart = false,
+  }) async {
+    final probe = _ApplyProbe(runtime.resolver)..failRestart = failRestart;
+    runtime.resolver = probe;
+    try {
+      await runtime.ensureResolverCurrent();
+    } finally {
+      runtime.resolver = probe.delegate;
+    }
+    return probe;
+  }
+
+  AssetId asset(String name) =>
+      AssetId('build_runner_accelerator', 'lib/$name');
+
+  test(
+    'one put after a 40-asset baseline narrows pending and Analyzer inputs',
+    () async {
+      final runtime = await startRuntime();
+      final baseline = {
+        for (var i = 0; i < 40; i++)
+          asset('gen$i.dart'): utf8.encode('class Generated$i {}'),
+      };
+      await receive(runtime, sources: baseline);
+      await runtime.ensureResolverCurrent();
+      final changed = baseline.keys.last;
+      final unchanged = runtime.producedOutputs[baseline.keys.first]!;
+      await receive(
+        runtime,
+        sources: {changed: utf8.encode('class Changed {}')},
+      );
+      expect(runtime.producedOutputs[baseline.keys.first], same(unchanged));
+      expect(runtime.resetState.pendingReset!.updated, {changed});
+      final probe = await apply(runtime);
+      expect(probe.inputs.updatedSources, [changed]);
+      expect(probe.inputs.deletedSources, isEmpty);
+      await receive(runtime);
+      expect((await apply(runtime)).inputs.updatedSources, isEmpty);
+      expect(runtime.resetState.resetsApplied, 3);
+    },
+  );
+
+  test(
+    'empty receipt repairs moved, missing and recreated cache entries before release',
+    () async {
+      final runtime = await startRuntime();
+      final moved = asset('moved.txt'),
+          missing = asset('missing.txt'),
+          tomb = asset('tomb.txt');
+      await receive(
+        runtime,
+        sources: {
+          moved: [1],
+        },
+        cache: {
+          missing: [2],
+        },
+        deletedCache: {tomb},
+      );
+      await receive(
+        runtime,
+        cache: {
+          moved: [1],
+        },
+      );
+      await runtime.ensureResolverCurrent();
+      runtime.producedOutputs[moved] = AssetContent.bytes([9]);
+      runtime.producedOutputs.remove(missing);
+      runtime.producedOutputs[tomb] = AssetContent.bytes([8]);
+      runtime.readableCache
+        ..clear()
+        ..add(tomb);
+      await receive(runtime);
+      final ledger = runtime.resetState.receivedBaseline;
+      expect(ledger.overlayCache, {
+        moved: [1],
+        missing: [2],
+      });
+      expect(ledger.overlaySources, isEmpty);
+      expect(ledger.deletedCache, {tomb});
+      for (final entry in ledger.overlayCache.entries) {
+        expect(
+          runtime.buildState.committedContentOf(entry.key)?.bytes,
+          entry.value,
+        );
+        expect(runtime.readableCache, contains(entry.key));
+      }
+      expect(runtime.buildState.committedContentOf(tomb), isNull);
+      expect(runtime.readableCache, isNot(contains(tomb)));
+      final inputs = (await apply(runtime)).inputs;
+      expect(inputs.updatedSources.toSet(), {moved, missing});
+      expect(inputs.deletedSources.toSet(), {tomb});
+      await receive(runtime, releasedCache: {moved});
+      expect(runtime.producedOutputs[moved], isNull);
+    },
+  );
+
+  test(
+    'coalesced delete captures the prior generation and a later put supersedes it',
+    () async {
+      final runtime = await startRuntime();
+      final a = asset('ordered.dart'), b = asset('other.txt');
+      final first = utf8.encode('class A {}');
+      await receive(runtime, sources: {a: first});
+      final pending = runtime.resetState.pendingReset!;
+      final extraction = pending.receiptExtractions[a];
+      await receive(
+        runtime,
+        sources: {
+          b: [2],
+        },
+      );
+      expect(pending.receiptExtractions[a], same(extraction));
+      await receive(runtime, deletedSources: {a});
+      expect(pending.updated, {b});
+      expect(pending.deleted, {a});
+      expect(pending.supersededContents[a]?.bytes, first);
+      await receive(runtime, sources: {a: utf8.encode('class B {}')});
+      expect(pending.supersededContents, isEmpty);
+      expect(pending.deleted, isEmpty);
+      expect(pending.updated, {a, b});
+      final inputs = (await apply(runtime)).inputs;
+      expect(inputs.updatedSources.toSet(), {a, b});
+      expect(
+        runtime.buildState.committedContentOf(a)?.stringValue(),
+        'class B {}',
+      );
+    },
+  );
+
+  test('retained bytes cannot mask a superseded directive change', () async {
+    final runtime = await startRuntime();
+    final id = asset('retained.dart');
+    final original = utf8.encode("import 'a.dart';");
+    await receive(runtime, sources: {id: original});
+    await runtime.ensureResolverCurrent();
+
+    await receive(runtime, sources: {id: utf8.encode("import 'b.dart';")});
+    final retained = (await runtime.buildFilesystem.contentOf(id)).bytes;
+    await receive(runtime, deletedSources: {id});
+    retained.setAll(0, original);
+
+    final probe = await apply(runtime);
+    expect(probe.cleared, isTrue);
+  });
+
+  test('clean and poison recovery mark untouched target Dart keys', () async {
+    final runtime = await startRuntime();
+    final a = asset('stable.dart'), b = asset('pending.dart');
+    final state = runtime.resetState;
+    await receive(runtime, sources: {a: utf8.encode('class A {}')});
+    await runtime.ensureResolverCurrent();
+    await receive(runtime, sources: {b: utf8.encode('class B {}')});
+    await receive(runtime, incremental: false);
+    expect(state.resetsDiscarded, 1);
+    expect(state.resetsReceived, 2);
+    expect(state.unknownDirectiveKeys, containsAll(['$a', '$b']));
+    await receive(runtime, sources: {a: utf8.encode('class Aa {}')});
+    expect((await apply(runtime)).cleared, isTrue);
+    await receive(runtime, deletedSources: {b});
+    await expectLater(apply(runtime, failRestart: true), throwsStateError);
+    expect(state.resolverPoisoned, isTrue);
+    await receive(runtime);
+    expect(state.resolverPoisoned, isFalse);
+    expect(state.unknownDirectiveKeys, containsAll(['$a', '$b']));
+    await receive(runtime, sources: {a: utf8.encode('class Aaa {}')});
+    expect((await apply(runtime)).cleared, isTrue);
+  });
+
+  test(
+    'seeded target transitions preserve ledger, committed bytes and receipt counters',
+    () async {
+      final runtime = await startRuntime();
+      final rng = Random(6002);
+      final ids = [for (var i = 0; i < 5; i++) asset('random$i.txt')];
+      final target = <AssetId, ({bool cache, List<int>? bytes})>{};
+      var received = 0, restarts = 0, applied = 0, deferred = 0, discarded = 0;
+      var pending = false;
+      for (var i = 0; i < 80; i++) {
+        final id = ids[rng.nextInt(ids.length)];
+        final old = target[id];
+        final op = rng.nextInt(5);
+        final cache = rng.nextBool();
+        final release = op == 3 && old != null;
+        if (op < 2) {
+          final bytes = op == 0 ? [i] : <int>[];
+          target[id] = (cache: cache, bytes: bytes);
+          await receive(
+            runtime,
+            sources: cache ? {} : {id: bytes},
+            cache: cache ? {id: bytes} : {},
+          );
+        } else if (op == 2) {
+          target[id] = (cache: cache, bytes: null);
+          await receive(
+            runtime,
+            deletedSources: cache ? {} : {id},
+            deletedCache: cache ? {id} : {},
+          );
+        } else if (release) {
+          target.remove(id);
+          await receive(
+            runtime,
+            releasedSources: old.cache ? {} : {id},
+            releasedCache: old.cache ? {id} : {},
+          );
+        } else {
+          await receive(runtime);
+        }
+        if (release) {
+          restarts++;
+          if (pending) discarded++;
+          pending = false;
+        } else {
+          received++;
+          if (!pending) deferred++;
+          pending = true;
+        }
+        if ((rng.nextBool() || i == 79) && pending) {
+          await runtime.ensureResolverCurrent();
+          restarts++;
+          applied++;
+          pending = false;
+        }
+        final state = runtime.resetState;
+        expect(state.resetsApplied, applied);
+        expect(state.resetsDeferred, deferred);
+        expect(state.resetsCoalesced, received - deferred);
+        expect(state.resetsDiscarded, discarded);
+        expect(state.analyzerRestarts, restarts);
+        expect(state.resetsReceived, received);
+        final ledger = state.receivedBaseline;
+        expect(ledger.baselineId, i + 1);
+        for (final cache in [false, true]) {
+          final entries = target.entries.where((e) => e.value.cache == cache);
+          expect(cache ? ledger.overlayCache : ledger.overlaySources, {
+            for (final e in entries)
+              if (e.value.bytes != null) e.key: e.value.bytes,
+          });
+          expect(cache ? ledger.deletedCache : ledger.deletedSources, {
+            for (final e in entries)
+              if (e.value.bytes == null) e.key,
+          });
+        }
+        for (final key in ids) {
+          expect(runtime.producedOutputs[key]?.bytes, target[key]?.bytes);
+          expect(
+            runtime.buildState.committedContentOf(key)?.bytes,
+            target[key]?.bytes,
+          );
+        }
+      }
+    },
+  );
+
   void expectEquivalentState(WorkerRuntime full, WorkerRuntime delta) {
     expect(
       delta.producedOutputs.keys.toSet(),
@@ -92,7 +418,13 @@ void main() {
         reason: 'producedOutputs mismatch for $id',
       );
     }
-    expect(delta.readableCache, equals(full.readableCache));
+    for (final id in full.producedOutputs.keys) {
+      expect(delta.readableCache.contains(id), full.readableCache.contains(id));
+      expect(
+        delta.buildState.committedContentOf(id)?.bytes,
+        full.buildState.committedContentOf(id)?.bytes,
+      );
+    }
     expect(
       delta.resetState.resetsReceived,
       equals(full.resetState.resetsReceived),
@@ -109,18 +441,10 @@ void main() {
       delta.resetState.analyzerRestarts,
       equals(full.resetState.analyzerRestarts),
     );
-    expect(
-      delta.resetState.pendingReset?.updated,
-      equals(full.resetState.pendingReset?.updated),
-    );
-    expect(
-      delta.resetState.pendingReset?.deleted,
-      equals(full.resetState.pendingReset?.deleted),
-    );
   }
 
   test(
-    'delta reconstruction matches full reset across updates, deletes, empty delta, and local producedOutputs',
+    'delta processing matches full reset across updates, deletes, empty delta, and local producedOutputs',
     () async {
       final fullRuntime = await startRuntime();
       final deltaRuntime = await startRuntime();
@@ -321,6 +645,45 @@ void main() {
       expect(runtime.resetState.analyzerRestarts, restartsBefore + 1);
     },
   );
+
+  test(
+    'retained bytes cannot mutate committed content after a reset',
+    () async {
+      final runtime = await startRuntime();
+      final a = asset('retained.txt');
+      final original = utf8.encode('original');
+      await receive(runtime, sources: {a: original});
+      final retained = (await runtime.buildFilesystem.contentOf(a)).bytes;
+
+      await receive(
+        runtime,
+        sources: {
+          asset('other.txt'): [1],
+        },
+      );
+      retained[0] ^= 0x20;
+      await receive(runtime);
+
+      expect(runtime.producedOutputs[a]!.bytes, original);
+      expect(runtime.buildState.committedContentOf(a)!.bytes, original);
+    },
+  );
+
+  test('reset discards a string decoded during a temporary mutation', () async {
+    final runtime = await startRuntime();
+    final a = asset('decoded.txt');
+    final original = utf8.encode('original');
+    await receive(runtime, sources: {a: original});
+    final exposed = await runtime.buildFilesystem.contentOf(a);
+    exposed.bytes[0] ^= 0x20;
+    expect(exposed.stringValue(), 'Original');
+    exposed.bytes[0] = original[0];
+
+    await receive(runtime);
+    final repaired = runtime.buildState.committedContentOf(a)!;
+    expect(repaired.stringValue(), 'original');
+    expect(repaired.bytes, original);
+  });
 
   test(
     'in-place mutation of builder-visible bytes does not corrupt ledger replay',

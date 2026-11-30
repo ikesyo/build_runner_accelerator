@@ -187,6 +187,7 @@ Future<void> runResetResolverDelta({
   required bool incremental,
   required Map<String, Object?> overlayBlob,
 }) async {
+  final prepareTimer = _resetTraceEnabled ? (Stopwatch()..start()) : null;
   final state = runtime.resetState;
   final ledger = state.receivedBaseline;
   if (!runtime.buildStarted && !state.resolverPoisoned) {
@@ -230,6 +231,21 @@ Future<void> runResetResolverDelta({
     requireComplete: true,
   );
 
+  // Builder-visible bytes may already have changed since the pending put.
+  final supersededContentOverrides = <AssetId, AssetContent>{};
+  final pending = state.pendingReset;
+  if (pending != null) {
+    for (final id in deleteSources.followedBy(deleteCache)) {
+      if (!pending.updated.contains(id)) continue;
+      final bytes = ledger.overlaySources[id] ?? ledger.overlayCache[id];
+      if (bytes != null) {
+        supersededContentOverrides[id] = AssetContent.bytes(
+          Uint8List.fromList(bytes),
+        );
+      }
+    }
+  }
+
   final releasedAll = <AssetId>{...releaseSources, ...releaseCache};
   final releasedEvictions = <AssetId>{};
   for (final id in releasedAll) {
@@ -271,28 +287,49 @@ Future<void> runResetResolverDelta({
   }
   ledger.baselineId = delta.target;
 
-  // Stage 1 reconstruction: materialize the full (O, N) view from the ledger
-  // with defensive copies so builder mutations via readAsBytes cannot corrupt
-  // the ledger's baseline buffers, then run the existing reset path. Releases
-  // evict only entries still owned by the reset while keeping a conservative
-  // clean rebuild.
-  final fullTransported = <AssetId, Uint8List>{
-    for (final entry in ledger.overlaySources.entries)
-      entry.key: Uint8List.fromList(entry.value),
-    for (final entry in ledger.overlayCache.entries)
-      entry.key: Uint8List.fromList(entry.value),
-  };
+  final exposed = runtime.buildState.exposedCommittedIds;
+  final transported = <AssetId, Uint8List>{};
+  void reconcileOverlay(Map<AssetId, Uint8List> overlay, Set<AssetId> puts) {
+    for (final entry in overlay.entries) {
+      final id = entry.key;
+      if (!seen.contains(id)) {
+        final current = runtime.producedOutputs[id];
+        if (current != null &&
+            identical(current, ledger.publishedOutputs[id]) &&
+            !exposed.contains(id)) {
+          continue;
+        }
+        puts.add(id);
+      }
+      transported[id] = Uint8List.fromList(entry.value);
+    }
+  }
+
+  reconcileOverlay(ledger.overlaySources, putSources);
+  reconcileOverlay(ledger.overlayCache, putCache);
+  bool recreated(AssetId id) =>
+      !seen.contains(id) && runtime.producedOutputs.containsKey(id);
+  deleteSources.addAll(ledger.deletedSources.where(recreated));
+  deleteCache.addAll(ledger.deletedCache.where(recreated));
+
   await _runResetResolverWithTransported(
     runtime: runtime,
-    updatedSources: Set<AssetId>.of(ledger.overlaySources.keys),
-    deletedSources: Set<AssetId>.of(ledger.deletedSources),
-    updatedCache: Set<AssetId>.of(ledger.overlayCache.keys),
-    deletedCache: Set<AssetId>.of(ledger.deletedCache),
+    updatedSources: putSources,
+    deletedSources: deleteSources,
+    updatedCache: putCache,
+    deletedCache: deleteCache,
+    additionalUnknownDirectiveScope: ledger.overlaySources.keys
+        .followedBy(ledger.overlayCache.keys)
+        .followedBy(ledger.deletedSources)
+        .followedBy(ledger.deletedCache)
+        .followedBy(releasedAll),
+    deltaPrepareUs: prepareTimer?.elapsedMicroseconds,
     releasedAssets: releasedEvictions,
     releasedUnknownDirectiveAssets: releasedAll,
     incremental: incremental && releasedAll.isEmpty,
-    transported: fullTransported,
+    transported: transported,
     publishedOutputs: ledger.publishedOutputs,
+    supersededContentOverrides: supersededContentOverrides,
   );
 }
 
@@ -306,6 +343,9 @@ Future<void> _runResetResolverWithTransported({
   Set<AssetId> releasedUnknownDirectiveAssets = const <AssetId>{},
   required bool incremental,
   required Map<AssetId, Uint8List>? transported,
+  Iterable<AssetId> additionalUnknownDirectiveScope = const [],
+  Map<AssetId, AssetContent> supersededContentOverrides = const {},
+  int? deltaPrepareUs,
   Map<AssetId, AssetContent>? publishedOutputs,
 }) async {
   final state = runtime.resetState;
@@ -316,6 +356,7 @@ Future<void> _runResetResolverWithTransported({
     _markUnknownDartKeys(state, updatedAll);
     _markUnknownDartKeys(state, deletedAll);
     _markUnknownDartKeys(state, releasedUnknownDirectiveAssets);
+    _markUnknownDartKeys(state, additionalUnknownDirectiveScope);
     final existingPending = state.pendingReset;
     if (existingPending != null) {
       _markUnknownDartKeys(state, existingPending.updated);
@@ -331,6 +372,10 @@ Future<void> _runResetResolverWithTransported({
     packageConfig: runtime.packageConfig,
     state: state,
   );
+
+  if (deltaPrepareUs != null) {
+    differ._stages['delta_prepare_us'] = deltaPrepareUs;
+  }
 
   runtime.resolverDependencyCache.clear();
   final changedAssets = <AssetId>{
@@ -407,6 +452,7 @@ Future<void> _runResetResolverWithTransported({
     _markUnknownDartKeys(state, updatedAll);
     _markUnknownDartKeys(state, deletedAll);
     _markUnknownDartKeys(state, releasedUnknownDirectiveAssets);
+    _markUnknownDartKeys(state, additionalUnknownDirectiveScope);
     await runtime.restartCleanAfterReset();
     state.resolverPoisoned = false;
     state.analyzerRestarts++;
@@ -421,9 +467,16 @@ Future<void> _runResetResolverWithTransported({
   if (pendingBeforeRefresh != null) {
     for (final id in deletedAll) {
       if (pendingBeforeRefresh.updated.contains(id)) {
+        final override = supersededContentOverrides[id];
+        if (override != null) {
+          pendingBeforeRefresh.supersededContents[id] = override;
+          continue;
+        }
         final content = runtime.buildState.committedContentOf(id);
         if (content != null) {
-          pendingBeforeRefresh.supersededContents[id] = content;
+          pendingBeforeRefresh.supersededContents[id] = AssetContent.bytes(
+            Uint8List.fromList(content.bytes),
+          );
         }
       }
     }

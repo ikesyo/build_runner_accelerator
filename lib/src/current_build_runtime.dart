@@ -132,6 +132,7 @@ class RemoteBuildState {
   // The Rust planner owns declared outputs and visibility. This plan supplies
   // only phase dimensions to the upstream Analyzer filesystem.
   final BuildStepPlan buildStepPlan;
+  final exposedCommittedIds = <AssetId>{};
   final Map<AssetId, AssetContent> _committedContents;
   final Map<AssetId, AssetContent?> _sourceContents;
 
@@ -222,7 +223,10 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
   @override
   Future<AssetContent> contentOf(AssetId id) async {
     final committed = _remoteState.committedContentOf(id);
-    if (committed != null) return committed;
+    if (committed != null) {
+      _remoteState.exposedCommittedIds.add(id);
+      return committed;
+    }
     if (!_remoteState.isSource(id)) {
       throw StateError(
         'Cannot read $id, it is not a known source or generated output.',
@@ -255,7 +259,10 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
   /// keep the mutable-copy behavior of stock reads.
   Future<AssetContent> _contentOfForDeps(AssetId id) async {
     final committed = _remoteState.committedContentOf(id);
-    if (committed != null) return committed;
+    if (committed != null) {
+      _remoteState.exposedCommittedIds.add(id);
+      return committed;
+    }
     if (!_remoteState.isSource(id)) {
       throw StateError(
         'Cannot read $id, it is not a known source or generated output.',
