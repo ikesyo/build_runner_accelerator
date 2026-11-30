@@ -2281,6 +2281,61 @@ fn interner_rollback_restores_the_pre_message_dictionary() {
 }
 
 #[test]
+fn failed_reset_frame_write_rolls_back_dictionary_additions() {
+    struct FailingWriter;
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("injected write failure"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut dictionary = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    assert_eq!(interner.intern("pkg|lib/kept.dart"), 0);
+    drop(interner);
+    let checkpoint = dictionary.len();
+
+    // The sequence send_reset_resolver performs on an interned connection:
+    // encode and write the frame through the interner, and on error roll
+    // the dictionary back to the pre-message checkpoint.
+    let updated = vec!["pkg|lib/failed.dart".to_owned()];
+    let empty: Vec<String> = Vec::new();
+    let mut buffer = Vec::new();
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    let result = write_reset_frame(
+        &mut FailingWriter,
+        &mut buffer,
+        7,
+        &updated,
+        &empty,
+        &empty,
+        &empty,
+        None,
+        true,
+        None,
+        &mut interner,
+    );
+    assert!(result.is_err());
+    drop(interner);
+    // The failed frame interned the new asset into the dictionary even
+    // though the worker never received it.
+    assert_eq!(dictionary, ["pkg|lib/kept.dart", "pkg|lib/failed.dart"]);
+    rollback_asset_dictionary(&mut dictionary, &mut index, checkpoint);
+    assert_eq!(dictionary, ["pkg|lib/kept.dart"]);
+    assert_eq!(index.len(), 1);
+
+    // Re-encoding the same reset after the rollback assigns the same
+    // dictionary index the failed frame used.
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    assert_eq!(interner.intern("pkg|lib/failed.dart"), 1);
+    assert_eq!(interner.intern("pkg|lib/kept.dart"), 0);
+}
+
+#[test]
 fn interned_batch_wire_replaces_ids_with_dictionary_indexes() {
     let mut first = build_request(2, false);
     first.outputs = vec!["example|lib/out.txt".to_owned()];
