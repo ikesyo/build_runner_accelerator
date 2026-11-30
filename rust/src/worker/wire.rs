@@ -1,6 +1,6 @@
 use super::overlay_blob::{OverlayBlobEntry, OverlayBlobMetadata};
 use super::request::{BuildRequest, batch_blocked_assets, batch_context};
-use crate::protocol::write_frame_buffered;
+use crate::protocol::{encode_frame_into_buffer, write_frame_buffered};
 use crate::visibility::AssetVisibility;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -629,6 +629,55 @@ pub(super) fn write_batch_frame<W: io::Write, C: AssetIdCodec>(
     shared: Option<BatchSharedWire<'_>>,
     codec: &mut C,
 ) -> io::Result<usize> {
+    emit_batch_frame(
+        Some(writer),
+        buffer,
+        id,
+        requests,
+        blocked_assets,
+        blocked_assets_reuse,
+        digest_delta,
+        shared,
+        codec,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(super) fn encode_batch_frame_into_buffer<C: AssetIdCodec>(
+    buffer: &mut Vec<u8>,
+    id: u64,
+    requests: &[BuildRequest],
+    blocked_assets: &[String],
+    blocked_assets_reuse: bool,
+    digest_delta: &[(String, Option<String>)],
+    shared: Option<BatchSharedWire<'_>>,
+    codec: &mut C,
+) -> io::Result<usize> {
+    emit_batch_frame(
+        None::<&mut io::Sink>,
+        buffer,
+        id,
+        requests,
+        blocked_assets,
+        blocked_assets_reuse,
+        digest_delta,
+        shared,
+        codec,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn emit_batch_frame<W: io::Write, C: AssetIdCodec>(
+    writer: Option<&mut W>,
+    buffer: &mut Vec<u8>,
+    id: u64,
+    requests: &[BuildRequest],
+    blocked_assets: &[String],
+    blocked_assets_reuse: bool,
+    digest_delta: &[(String, Option<String>)],
+    shared: Option<BatchSharedWire<'_>>,
+    codec: &mut C,
+) -> io::Result<usize> {
     // Preserve exact interning order: blocked_assets -> asset_digests -> requests.
     let blocked = codec.encode_list(blocked_assets);
     let asset_digests = (!digest_delta.is_empty()).then(|| {
@@ -639,7 +688,7 @@ pub(super) fn write_batch_frame<W: io::Write, C: AssetIdCodec>(
     });
     if let Some(shared) = shared {
         let wires = batch_shared_request_wires(requests, codec);
-        write_batch_envelope(
+        emit_batch_envelope(
             writer,
             buffer,
             id,
@@ -652,7 +701,7 @@ pub(super) fn write_batch_frame<W: io::Write, C: AssetIdCodec>(
         )
     } else {
         let wires = batch_request_wires(requests, codec);
-        write_batch_envelope(
+        emit_batch_envelope(
             writer,
             buffer,
             id,
@@ -667,8 +716,8 @@ pub(super) fn write_batch_frame<W: io::Write, C: AssetIdCodec>(
 }
 
 #[expect(clippy::too_many_arguments)]
-fn write_batch_envelope<W: io::Write, B: serde::Serialize, R: serde::Serialize>(
-    writer: &mut W,
+fn emit_batch_envelope<W: io::Write, B: serde::Serialize, R: serde::Serialize>(
+    writer: Option<&mut W>,
     buffer: &mut Vec<u8>,
     id: u64,
     asset_dict_add: Option<Vec<String>>,
@@ -689,7 +738,10 @@ fn write_batch_envelope<W: io::Write, B: serde::Serialize, R: serde::Serialize>(
         asset_digests,
         requests,
     };
-    write_frame_buffered(writer, &wire, buffer)
+    match writer {
+        Some(writer) => write_frame_buffered(writer, &wire, buffer),
+        None => encode_frame_into_buffer(&wire, buffer),
+    }
 }
 
 fn encode_overlay_blob<'a, C: AssetIdCodec>(
