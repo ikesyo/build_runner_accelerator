@@ -177,6 +177,18 @@ fn process_rss_kb() -> u64 {
     0
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SchedulerMetrics {
+    pub normal_barrier_idle_slot_us: u64,
+}
+
+pub(crate) fn print_scheduler_metrics(metrics: SchedulerMetrics) {
+    eprintln!(
+        "Rust scheduler metrics: workspace_normal_barrier_idle_slot_us={}",
+        metrics.normal_barrier_idle_slot_us
+    );
+}
+
 pub(crate) fn print_pool_metrics(metrics: PoolMetrics) {
     eprintln!(
         "Rust metrics: workers_active={} worker_starts_total={} worker_initializes_total={} worker_package_switches_total={} worker_resets_total={} resolver_resets_total={} worker_start_us={} worker_initialize_us={} worker_package_switch_us={} worker_reset_us={} resolver_reset_us={} build_us={} asset_rpc_us={} ipc_frames_sent={} ipc_frames_received={} ipc_bytes_sent={} ipc_bytes_received={} build_result_frames={} build_result_bytes={} build_result_json_bytes={} batch_pre_encoded={} batch_pre_encode_us={} asset_requests={} read_requests={} read_bytes={} binary_read_responses={} path_read_responses={} can_read_requests={} find_assets_requests={} find_assets_results={} list_visible_assets_requests={} list_visible_assets_results={} resolve_assets_requests={} resolve_assets_results={} workspace_reset_full_overlay_entries={} workspace_reset_full_deleted_entries={} workspace_reset_full_overlay_bytes={} workspace_reset_delta_puts={} workspace_reset_delta_deletes={} workspace_reset_delta_releases={} workspace_reset_blob_bytes_written={} workspace_reset_blob_files_written={}",
