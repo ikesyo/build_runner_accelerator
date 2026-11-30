@@ -611,7 +611,7 @@ pub(super) fn run_worker(
                     .as_ref()
                     .is_some_and(|empty| Arc::ptr_eq(empty, &lease.baseline));
             let requests = &lease.requests[lease.range.clone()];
-            match resolver_baseline_action(
+            let prepared_batch = match resolver_baseline_action(
                 requests,
                 unchanged,
                 initializing && lease.baseline.is_empty(),
@@ -620,6 +620,7 @@ pub(super) fn run_worker(
                     if initializing && lease.baseline.is_empty() {
                         synchronized_empty = Some(Arc::clone(&lease.baseline));
                     }
+                    None
                 }
                 ResolverBaselineAction::Reset => {
                     let target = &lease.baseline;
@@ -655,8 +656,8 @@ pub(super) fn run_worker(
                             &empty_blob_metadata
                         }
                     };
-                    let reset_result =
-                        worker.reset_resolver_delta(&WorkspaceResetDeltaRequest {
+                    let reset_result = worker
+                        .send_reset_resolver_delta(&WorkspaceResetDeltaRequest {
                             epoch: worker.reset_epoch,
                             base: diff.base_id,
                             target: diff.target_id,
@@ -668,35 +669,62 @@ pub(super) fn run_worker(
                             released_cache: &diff.release_cache,
                             incremental: true,
                             overlay_blob,
+                        })
+                        .and_then(|pending| {
+                            let prepared = worker.prepare_batch_frame(
+                                requests,
+                                factory.visibility,
+                                &lease.baseline.deleted,
+                            )?;
+                            if let Err(error) = worker.receive_reset_resolver_delta(pending) {
+                                worker.discard_prepared_batch_frame(prepared);
+                                return Err(error);
+                            }
+                            Ok(prepared)
                         });
                     drop(blob);
-                    if let Err(error) = reset_result {
-                        // A failed or mismatched reset leaves the worker's
-                        // baseline unknown; retire it instead of reusing it.
-                        retire_worker = true;
-                        return Err(error);
-                    }
+                    let prepared = match reset_result {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            // A failed or mismatched reset leaves the worker's
+                            // baseline unknown; retire it instead of reusing it.
+                            retire_worker = true;
+                            return Err(error);
+                        }
+                    };
                     outcome.resets += 1;
                     outcome
                         .reset_metrics
                         .record(target, &diff, created_blob_file);
                     acked_baseline = Arc::clone(target);
                     synchronized_empty = None;
+                    Some(prepared)
                 }
                 // Keep the last ACKed baseline unchanged so the next normal
                 // lease sends diff(acked, lease) directly across skipped ones.
                 ResolverBaselineAction::Skip => {
                     synchronized_empty = None;
+                    None
                 }
-            }
+            };
             let started = Instant::now();
-            let result = worker.build_batch(
-                factory.workspace,
-                requests,
-                &lease.baseline.overlay,
-                &lease.baseline.deleted,
-                factory.visibility,
-            );
+            let result = match prepared_batch {
+                Some(prepared) => worker.build_batch_prepared(
+                    factory.workspace,
+                    requests,
+                    &lease.baseline.overlay,
+                    &lease.baseline.deleted,
+                    factory.visibility,
+                    prepared,
+                ),
+                None => worker.build_batch(
+                    factory.workspace,
+                    requests,
+                    &lease.baseline.overlay,
+                    &lease.baseline.deleted,
+                    factory.visibility,
+                ),
+            };
             elapsed = started.elapsed();
             result
         }))

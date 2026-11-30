@@ -1324,6 +1324,495 @@ fi
         Ok(())
     }
 
+    #[test]
+    fn prepared_batch_frame_matches_send_batch_bytes_and_subsequent_state() -> io::Result<()> {
+        let make_request = |phase: u32, input: &str, output: &str| {
+            let mut request = build_request(phase, false);
+            request.input = input.to_owned();
+            request.outputs = vec![output.to_owned()];
+            request
+        };
+
+        for interning in [true, false] {
+            let (root_direct, _) = TemporaryRoot::workspace()?;
+            let (root_prepared, _) = TemporaryRoot::workspace()?;
+            let mut direct = root_direct.replay(Vec::new(), "#!/bin/sh\nexec cat\n")?;
+            let mut prepared_client = root_prepared.replay(Vec::new(), "#!/bin/sh\nexec cat\n")?;
+
+            let initial_digests = Arc::new(BTreeMap::from([
+                ("example|lib/shared.dart".to_owned(), "aaa111".to_owned()),
+                ("example|lib/removed.dart".to_owned(), "bbb222".to_owned()),
+            ]));
+            for client in [&mut direct, &mut prepared_client] {
+                client.asset_interning_capable = interning;
+                client.batch_shared_fields_capable = true;
+                client.asset_digests_capable = true;
+                client.blocked_assets_cache = BlockedAssetsCache::new(true);
+                client.stage_asset_digests(Some(Arc::clone(&initial_digests)));
+            }
+
+            let visibility = AssetVisibility::default();
+            let prior_requests = [
+                make_request(0, "example|lib/shared.dart", "example|lib/shared.g.dart"),
+                make_request(0, "example|lib/prior.dart", "example|lib/prior.g.dart"),
+            ];
+            let prior_deleted = BTreeSet::from(["example|lib/prior_del.dart".to_owned()]);
+            for client in [&mut direct, &mut prepared_client] {
+                let id = client.next_id();
+                let (blocked, reuse) = client.blocked_assets_cache.prepare(
+                    &prior_requests,
+                    &visibility,
+                    &prior_deleted,
+                )?;
+                client.send_batch(id, &prior_requests, &blocked, reuse)?;
+                let _ = client.read_raw_frame()?;
+            }
+            if interning {
+                assert!(!direct.asset_dictionary.is_empty());
+            }
+
+            // Stage updated + removed digests so the next batch carries a non-empty delta.
+            let next_digests = Arc::new(BTreeMap::from([
+                ("example|lib/shared.dart".to_owned(), "ccc333".to_owned()),
+                ("example|lib/added.dart".to_owned(), "ddd444".to_owned()),
+            ]));
+            direct.stage_asset_digests(Some(Arc::clone(&next_digests)));
+            prepared_client.stage_asset_digests(Some(Arc::clone(&next_digests)));
+
+            let target_requests = [
+                make_request(
+                    1,
+                    "example|lib/shared.dart",
+                    "example|lib/shared.freezed.dart",
+                ),
+                make_request(
+                    1,
+                    "example|lib/new_input.dart",
+                    "example|lib/new_input.g.dart",
+                ),
+            ];
+            let target_deleted = BTreeSet::from([
+                "example|lib/prior_del.dart".to_owned(),
+                "example|lib/new_del.dart".to_owned(),
+            ]);
+
+            let direct_id = direct.next_id();
+            let (direct_blocked, direct_reuse) = direct.blocked_assets_cache.prepare(
+                &target_requests,
+                &visibility,
+                &target_deleted,
+            )?;
+            direct.send_batch(direct_id, &target_requests, &direct_blocked, direct_reuse)?;
+            let direct_bytes = direct.read_raw_frame()?;
+
+            let frames_before = prepared_client.metrics.ipc_frames_sent;
+            let bytes_before = prepared_client.metrics.ipc_bytes_sent;
+            let digests_before = prepared_client.sent_asset_digests.clone();
+
+            let prepared = prepared_client.prepare_batch_frame(
+                &target_requests,
+                &visibility,
+                &target_deleted,
+            )?;
+            assert_eq!(prepared.bytes(), direct_bytes.as_slice());
+            assert_eq!(prepared_client.metrics.ipc_frames_sent, frames_before);
+            assert_eq!(prepared_client.metrics.ipc_bytes_sent, bytes_before);
+            assert_eq!(prepared_client.sent_asset_digests, digests_before);
+            assert_eq!(prepared_client.metrics.batch_pre_encoded, 1);
+
+            prepared_client.send_prepared_batch_frame(prepared)?;
+            let prepared_bytes = prepared_client.read_raw_frame()?;
+            assert_eq!(prepared_bytes, direct_bytes);
+            assert_eq!(prepared_client.asset_dictionary, direct.asset_dictionary);
+            assert_eq!(
+                prepared_client.asset_dictionary_index,
+                direct.asset_dictionary_index
+            );
+            assert_eq!(
+                prepared_client.sent_asset_digests,
+                direct.sent_asset_digests
+            );
+            assert_eq!(
+                prepared_client.metrics.ipc_frames_sent,
+                direct.metrics.ipc_frames_sent
+            );
+            assert_eq!(
+                prepared_client.metrics.ipc_bytes_sent,
+                direct.metrics.ipc_bytes_sent
+            );
+
+            // A subsequent normal batch must also produce identical bytes on both paths.
+            let follow_up_requests = [
+                make_request(
+                    1,
+                    "example|lib/new_input.dart",
+                    "example|lib/final_a.g.dart",
+                ),
+                make_request(
+                    1,
+                    "example|lib/follow_up.dart",
+                    "example|lib/final_b.g.dart",
+                ),
+            ];
+            let mut follow_up_frames = Vec::new();
+            for client in [&mut direct, &mut prepared_client] {
+                let id = client.next_id();
+                let (blocked, reuse) = client.blocked_assets_cache.prepare(
+                    &follow_up_requests,
+                    &visibility,
+                    &target_deleted,
+                )?;
+                client.send_batch(id, &follow_up_requests, &blocked, reuse)?;
+                follow_up_frames.push(client.read_raw_frame()?);
+            }
+            assert_eq!(follow_up_frames[0], follow_up_frames[1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_prepared_batch_frame_rolls_back_dictionary_and_preserves_digest_delta()
+    -> io::Result<()> {
+        use super::super::client::WorkspaceResetDeltaRequest;
+
+        let make_request = |phase: u32, input: &str, output: &str| {
+            let mut request = build_request(phase, false);
+            request.input = input.to_owned();
+            request.outputs = vec![output.to_owned()];
+            request
+        };
+
+        let (root_baseline, _) = TemporaryRoot::workspace()?;
+        let (root_discarded, _) = TemporaryRoot::workspace()?;
+        let mut baseline = root_baseline.replay(Vec::new(), "#!/bin/sh\nexec cat\n")?;
+        let mut discarded = root_discarded.replay(Vec::new(), "#!/bin/sh\nexec cat\n")?;
+
+        let staged_digests = Arc::new(BTreeMap::from([
+            ("example|lib/seed.dart".to_owned(), "111aaa".to_owned()),
+            ("example|lib/next.dart".to_owned(), "222bbb".to_owned()),
+        ]));
+        let seed_sources = vec!["example|lib/seed.dart".to_owned()];
+        let empty_list: Vec<String> = Vec::new();
+        let empty_blob = empty_overlay_blob_metadata();
+
+        for client in [&mut baseline, &mut discarded] {
+            client.asset_interning_capable = true;
+            client.batch_shared_fields_capable = true;
+            client.asset_digests_capable = true;
+            client.blocked_assets_cache = BlockedAssetsCache::new(true);
+            client.stage_asset_digests(Some(Arc::clone(&staged_digests)));
+            let _pending = client.send_reset_resolver_delta(&WorkspaceResetDeltaRequest {
+                epoch: 1,
+                base: 0,
+                target: 1,
+                updated_sources: &seed_sources,
+                deleted_sources: &empty_list,
+                updated_cache: &empty_list,
+                deleted_cache: &empty_list,
+                released_sources: &empty_list,
+                released_cache: &empty_list,
+                incremental: true,
+                overlay_blob: &empty_blob,
+            })?;
+            let _ = client.read_raw_frame()?;
+        }
+
+        let checkpoint = baseline.asset_dictionary.len();
+        assert_eq!(checkpoint, 1);
+
+        let visibility = AssetVisibility::default();
+        let discarded_requests = [
+            make_request(
+                0,
+                "example|lib/discard_a.dart",
+                "example|lib/discard_a.g.dart",
+            ),
+            make_request(
+                0,
+                "example|lib/discard_b.dart",
+                "example|lib/discard_b.g.dart",
+            ),
+        ];
+        let discarded_deleted = BTreeSet::from(["example|lib/discard_del.dart".to_owned()]);
+        let frames_before = discarded.metrics.ipc_frames_sent;
+
+        let prepared =
+            discarded.prepare_batch_frame(&discarded_requests, &visibility, &discarded_deleted)?;
+        assert!(discarded.asset_dictionary.len() > checkpoint);
+        assert!(discarded.sent_asset_digests.is_empty());
+        assert_eq!(discarded.metrics.ipc_frames_sent, frames_before);
+
+        discarded.discard_prepared_batch_frame(prepared);
+        assert_eq!(discarded.asset_dictionary, baseline.asset_dictionary);
+        assert_eq!(
+            discarded.asset_dictionary_index,
+            baseline.asset_dictionary_index
+        );
+        assert!(discarded.sent_asset_digests.is_empty());
+        assert_eq!(discarded.metrics.ipc_frames_sent, frames_before);
+
+        let next_requests = [
+            make_request(0, "example|lib/next.dart", "example|lib/next.g.dart"),
+            make_request(0, "example|lib/seed.dart", "example|lib/seed.g.dart"),
+        ];
+        let next_deleted = BTreeSet::from(["example|lib/next_del.dart".to_owned()]);
+        let mut frames = Vec::new();
+        for client in [&mut baseline, &mut discarded] {
+            let id = client.next_id();
+            let (blocked, reuse) =
+                client
+                    .blocked_assets_cache
+                    .prepare(&next_requests, &visibility, &next_deleted)?;
+            client.send_batch(id, &next_requests, &blocked, reuse)?;
+            frames.push(client.read_raw_frame()?);
+        }
+        assert_eq!(frames[1], frames[0]);
+
+        let payload: Value = serde_json::from_slice(&frames[1][4..]).map_err(io::Error::other)?;
+        let digests = payload["asset_digests"]
+            .as_object()
+            .expect("digest delta must still be carried by the next batch");
+        assert_eq!(digests.len(), 2);
+        assert_eq!(discarded.sent_asset_digests.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn send_prepared_batch_frame_write_error_rolls_back_dictionary() -> io::Result<()> {
+        let (root, _) = TemporaryRoot::workspace()?;
+        let mut worker = root.replay(Vec::new(), "#!/bin/sh\nexit 0\n")?;
+        // Wait until the child has exited and closed its stdin pipe.
+        worker.wait_for_stdout_eof()?;
+
+        worker.asset_interning_capable = true;
+        worker.asset_digests_capable = true;
+        worker
+            .asset_dictionary
+            .push("example|lib/kept.dart".to_owned());
+        worker
+            .asset_dictionary_index
+            .insert("example|lib/kept.dart".to_owned(), 0);
+        worker.stage_asset_digests(Some(Arc::new(BTreeMap::from([(
+            "example|lib/kept.dart".to_owned(),
+            "deadbeef".to_owned(),
+        )]))));
+
+        let mut request = build_request(0, false);
+        request.input = "example|lib/failed.dart".to_owned();
+        let visibility = AssetVisibility::default();
+        let deleted = BTreeSet::new();
+        let prepared = worker.prepare_batch_frame(&[request], &visibility, &deleted)?;
+        assert_eq!(
+            worker.asset_dictionary,
+            ["example|lib/kept.dart", "example|lib/failed.dart"]
+        );
+
+        let err = worker.send_prepared_batch_frame(prepared).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(worker.asset_dictionary, ["example|lib/kept.dart"]);
+        assert_eq!(worker.asset_dictionary_index.len(), 1);
+        assert!(worker.sent_asset_digests.is_empty());
+        assert_eq!(worker.metrics.ipc_frames_sent, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_wrong_reset_ack_retires_worker_without_sending_batch_frame() -> io::Result<()> {
+        use super::super::workspace::{
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+        };
+        use std::fs;
+        use std::sync::{OnceLock, mpsc};
+
+        enum Case {
+            Valid,
+            WrongTarget,
+            WrongId,
+        }
+
+        for case in [Case::Valid, Case::WrongTarget, Case::WrongId] {
+            let (root, workspace) = TemporaryRoot::workspace()?;
+            let executable = root.0.join("worker.sh");
+            let script = match case {
+                Case::Valid => {
+                    r#"#!/bin/sh
+set -eu
+id=0
+while true; do
+    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    set -- $header
+    if [ $# -lt 4 ]; then
+        exit 0
+    fi
+    id=$((id + 1))
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="request-$id.json" 2>/dev/null
+    if [ -f "response-$id.bin" ]; then
+        cat "response-$id.bin"
+    fi
+done
+"#
+                }
+                Case::WrongTarget | Case::WrongId => {
+                    // After reading the reset frame (step 2) and BEFORE sending
+                    // the wrong ACK, probe stdin with a timed read so any
+                    // premature batch frame is recorded deterministically as
+                    // request-3.json before the client can retire/kill us.
+                    r#"#!/bin/sh
+set -eu
+read_frame() {
+    out="$1"
+    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    set -- $header
+    if [ $# -lt 4 ]; then
+        exit 0
+    fi
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="$out" 2>/dev/null
+}
+read_frame request-1.json
+cat response-1.bin
+read_frame request-2.json
+probe_status=0
+timeout 2 dd bs=1 count=4 of="probe.bin" 2>/dev/null || probe_status=$?
+printf '%s' "$probe_status" > "probe_status"
+if [ -s "probe.bin" ]; then
+    cp "probe.bin" "request-3.json"
+fi
+cat response-2.bin
+exit 0
+"#
+                }
+            };
+            fs::write(&executable, script)?;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+            write_frame(
+                &mut fs::File::create(root.0.join("response-1.bin"))?,
+                &json!({
+                    "v": 1, "type": "initialized", "id": 1,
+                    "accelerator_version": env!("CARGO_PKG_VERSION"),
+                    "capabilities": [
+                        "asset-rpc-binary-read-v1",
+                        "build-result-binary-v1",
+                        "shared-blocked-assets-v1",
+                        "reset-overlay-blob-v1",
+                        "workspace-reset-delta-v1",
+                        "asset-id-interning-v1"
+                    ]
+                }),
+            )?;
+            let visibility = AssetVisibility::default();
+            let empty = BTreeSet::new();
+            let baseline = WorkspaceBaseline::new(
+                &BTreeMap::from([(
+                    "example|lib/a.dart".to_owned(),
+                    Arc::<[u8]>::from(&b"v1"[..]),
+                )]),
+                &empty,
+                &empty,
+                &visibility,
+                &empty,
+            );
+            let reset_reply = match case {
+                Case::Valid => json!({
+                    "v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": baseline.id()
+                }),
+                Case::WrongTarget => json!({
+                    "v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": baseline.id() + 999
+                }),
+                Case::WrongId => json!({
+                    "v": 1, "type": "reset_resolver", "id": 999, "epoch": 1, "target": baseline.id()
+                }),
+            };
+            write_frame(
+                &mut fs::File::create(root.0.join("response-2.bin"))?,
+                &reset_reply,
+            )?;
+            if matches!(case, Case::Valid) {
+                write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
+            }
+
+            let requests = Arc::new(vec![build_request(0, false)]);
+            let (leases, work) = mpsc::sync_channel(1);
+            let (completed, results) = mpsc::channel();
+            leases
+                .send(WorkspaceLease {
+                    trace_context: None,
+                    queued: None,
+                    application: 0,
+                    package: "example".into(),
+                    requests,
+                    range: 0..1,
+                    baseline,
+                })
+                .unwrap();
+            drop(leases);
+
+            let outcome = run_worker(
+                0,
+                &WorkspaceWorkerFactory {
+                    reset_blobs: ResetBlobCache::default(),
+                    workspace: &workspace,
+                    dart_binary: "unused",
+                    worker_executable: "unused",
+                    auto_worker_artifact: false,
+                    artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                    phase_count: 1,
+                    restrictions: BTreeMap::new(),
+                    retained_output_guard: false,
+                    asset_digests: None,
+                    visibility: &visibility,
+                },
+                work,
+                completed,
+            );
+
+            let completion = results.recv().unwrap();
+            let req1: Value =
+                serde_json::from_reader(fs::File::open(root.0.join("request-1.json"))?)?;
+            let req2: Value =
+                serde_json::from_reader(fs::File::open(root.0.join("request-2.json"))?)?;
+            assert_eq!(req1["type"], "initialize");
+            assert_eq!(req2["type"], "reset_resolver");
+
+            match case {
+                Case::Valid => {
+                    assert_eq!(completion.results?.len(), 1);
+                    assert_eq!(outcome.resets, 1);
+                    let worker = outcome.worker.as_ref().expect("worker stays alive");
+                    assert_eq!(worker.metrics().batch_pre_encoded, 1);
+                    let req3: Value =
+                        serde_json::from_reader(fs::File::open(root.0.join("request-3.json"))?)?;
+                    assert_eq!(req3["type"], "build_batch");
+                    assert_eq!(req3["id"], 3);
+                }
+                Case::WrongTarget | Case::WrongId => {
+                    let err = completion.results.unwrap_err();
+                    assert!(
+                        err.to_string().contains("worker resolver reset failed"),
+                        "expected reset ACK protocol error, got: {err}"
+                    );
+                    assert_eq!(outcome.resets, 0);
+                    assert!(outcome.worker.is_none());
+                    let probe_status: i32 = fs::read_to_string(root.0.join("probe_status"))?
+                        .trim()
+                        .parse()
+                        .expect("probe_status should be an integer exit code");
+                    assert!(
+                        matches!(probe_status, 0 | 124),
+                        "expected probe exit status 0 or 124, got: {probe_status}"
+                    );
+                    assert!(
+                        !root.0.join("request-3.json").exists(),
+                        "batch frame must not be sent after a rejected reset ACK"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[derive(Clone, Copy)]
     enum BatchReply {
         Complete,
