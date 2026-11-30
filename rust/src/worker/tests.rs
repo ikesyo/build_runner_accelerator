@@ -3,16 +3,17 @@ use super::asset_rpc::{
     batch_asset_request_context, missing_asset_response, validate_asset_request_context,
 };
 use super::client::{has_capability, is_worker_script, require_overlay_blob_capability};
+use super::overlay_blob::{OverlayBlobEntry, OverlayBlobMetadata, empty_overlay_blob_metadata};
 use super::pool::{
     homogeneous_resolver_usage_key, remember_resolver_usage, target_worker_count,
     validate_memory_overlay,
 };
 use super::request::{BuildRequest, batch_blocked_assets};
 use super::wire::{
-    AssetInterner, BatchWire, BlockedAssetsCache, PlainAssetIds, batch_request_wires,
-    batch_request_wires_with, batch_shared_fields, batch_shared_request_wires, build_wire,
-    compute_asset_digest_delta, intern_asset_list, intern_overlay_blob, rollback_asset_dictionary,
-    write_batch_frame,
+    AssetInterner, BatchWire, BlockedAssetsCache, PlainAssetIds, ResetDeltaFields,
+    batch_request_wires, batch_request_wires_with, batch_shared_fields, batch_shared_request_wires,
+    build_wire, compute_asset_digest_delta, reset_resolver_wire, rollback_asset_dictionary,
+    write_batch_frame, write_reset_frame,
 };
 use crate::visibility::AssetVisibility;
 use serde_json::json;
@@ -2280,6 +2281,61 @@ fn interner_rollback_restores_the_pre_message_dictionary() {
 }
 
 #[test]
+fn failed_reset_frame_write_rolls_back_dictionary_additions() {
+    struct FailingWriter;
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("injected write failure"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut dictionary = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    assert_eq!(interner.intern("pkg|lib/kept.dart"), 0);
+    drop(interner);
+    let checkpoint = dictionary.len();
+
+    // The sequence send_reset_resolver performs on an interned connection:
+    // encode and write the frame through the interner, and on error roll
+    // the dictionary back to the pre-message checkpoint.
+    let updated = vec!["pkg|lib/failed.dart".to_owned()];
+    let empty: Vec<String> = Vec::new();
+    let mut buffer = Vec::new();
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    let result = write_reset_frame(
+        &mut FailingWriter,
+        &mut buffer,
+        7,
+        &updated,
+        &empty,
+        &empty,
+        &empty,
+        None,
+        true,
+        None,
+        &mut interner,
+    );
+    assert!(result.is_err());
+    drop(interner);
+    // The failed frame interned the new asset into the dictionary even
+    // though the worker never received it.
+    assert_eq!(dictionary, ["pkg|lib/kept.dart", "pkg|lib/failed.dart"]);
+    rollback_asset_dictionary(&mut dictionary, &mut index, checkpoint);
+    assert_eq!(dictionary, ["pkg|lib/kept.dart"]);
+    assert_eq!(index.len(), 1);
+
+    // Re-encoding the same reset after the rollback assigns the same
+    // dictionary index the failed frame used.
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    assert_eq!(interner.intern("pkg|lib/failed.dart"), 1);
+    assert_eq!(interner.intern("pkg|lib/kept.dart"), 0);
+}
+
+#[test]
 fn interned_batch_wire_replaces_ids_with_dictionary_indexes() {
     let mut first = build_request(2, false);
     first.outputs = vec!["example|lib/out.txt".to_owned()];
@@ -2425,41 +2481,554 @@ fn interned_shared_batch_wire_keeps_indexes_outside_shared_fields() {
 }
 
 #[test]
-fn interned_reset_values_rewrite_lists_and_overlay_index() {
+fn reset_resolver_wire_pool_form_matches_json_plain_and_interned() {
+    let updated_sources = vec![
+        "example|lib/src_a.dart".to_owned(),
+        "example|lib/src_b.dart".to_owned(),
+    ];
+    let deleted_sources = vec!["example|lib/del_src.dart".to_owned()];
+    let updated_cache = vec!["example|lib/cache_a.part".to_owned()];
+    let deleted_cache = vec!["example|lib/del_cache.part".to_owned()];
+    let blob = OverlayBlobMetadata {
+        path: Some(std::path::PathBuf::from("/workspace/blob.bin")),
+        length: 9,
+        index: BTreeMap::from([
+            (
+                "example|lib/cache_a.part".to_owned(),
+                OverlayBlobEntry {
+                    offset: 0,
+                    length: 2,
+                },
+            ),
+            (
+                "example|lib/extra_overlay.dart".to_owned(),
+                OverlayBlobEntry {
+                    offset: 2,
+                    length: 4,
+                },
+            ),
+            (
+                "example|lib/src_b.dart".to_owned(),
+                OverlayBlobEntry {
+                    offset: 6,
+                    length: 3,
+                },
+            ),
+        ]),
+    };
+
+    // Plain codec with non-empty overlay descriptor.
+    let plain_wire = reset_resolver_wire(
+        7,
+        &updated_sources,
+        &deleted_sources,
+        &updated_cache,
+        &deleted_cache,
+        None,
+        true,
+        Some(&blob),
+        &mut PlainAssetIds,
+    );
+    let expected_plain = json!({
+        "v": 1,
+        "type": "reset_resolver",
+        "id": 7,
+        "updated_sources": ["example|lib/src_a.dart", "example|lib/src_b.dart"],
+        "deleted_sources": ["example|lib/del_src.dart"],
+        "updated_cache": ["example|lib/cache_a.part"],
+        "deleted_cache": ["example|lib/del_cache.part"],
+        "incremental": true,
+        "overlay_blob": {
+            "path": "/workspace/blob.bin",
+            "length": 9,
+            "index": {
+                "example|lib/cache_a.part": {"offset": 0, "length": 2},
+                "example|lib/extra_overlay.dart": {"offset": 2, "length": 4},
+                "example|lib/src_b.dart": {"offset": 6, "length": 3},
+            },
+        },
+    });
+    let plain_json = serde_json::to_string(&plain_wire).unwrap();
+    assert_eq!(plain_json, serde_json::to_string(&expected_plain).unwrap());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&plain_json).unwrap(),
+        expected_plain
+    );
+
+    // Interned codec with non-empty overlay descriptor: lists intern first,
+    // then overlay index keys in contiguous-offset order.
     let mut dictionary = Vec::new();
     let mut index = std::collections::HashMap::new();
     let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let list = intern_asset_list(
-        &json!(["example|lib/a.dart", "example|lib/b.dart"]),
+    let interned_wire = reset_resolver_wire(
+        8,
+        &updated_sources,
+        &deleted_sources,
+        &updated_cache,
+        &deleted_cache,
+        None,
+        true,
+        Some(&blob),
         &mut interner,
     );
-    assert_eq!(list, json!([0, 1]));
-    // The overlay index reuses the indexes the list just established, and
-    // its offsets and descriptor fields pass through unchanged.
-    let blob = intern_overlay_blob(
-        &json!({
+    let expected_interned = json!({
+        "v": 1,
+        "type": "reset_resolver",
+        "id": 8,
+        "asset_dict_add": [
+            "example|lib/src_a.dart",
+            "example|lib/src_b.dart",
+            "example|lib/del_src.dart",
+            "example|lib/cache_a.part",
+            "example|lib/del_cache.part",
+            "example|lib/extra_overlay.dart",
+        ],
+        "updated_sources": [0, 1],
+        "deleted_sources": [2],
+        "updated_cache": [3],
+        "deleted_cache": [4],
+        "incremental": true,
+        "overlay_blob": {
+            "path": "/workspace/blob.bin",
+            "length": 9,
+            "index": {
+                "3": {"offset": 0, "length": 2},
+                "5": {"offset": 2, "length": 4},
+                "1": {"offset": 6, "length": 3},
+            },
+        },
+    });
+    let interned_json = serde_json::to_string(&interned_wire).unwrap();
+    assert_eq!(
+        interned_json,
+        serde_json::to_string(&expected_interned).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&interned_json).unwrap(),
+        expected_interned
+    );
+
+    // Pool single-worker in-memory transport sends explicit `"overlay_blob":null`
+    // in both plain and interned modes, and keeps empty `"asset_dict_add":[]`
+    // when all assets are already in the dictionary.
+    let plain_null_wire = reset_resolver_wire(
+        9,
+        &updated_sources,
+        &[],
+        &[],
+        &[],
+        None,
+        false,
+        None,
+        &mut PlainAssetIds,
+    );
+    let expected_plain_null = json!({
+        "v": 1,
+        "type": "reset_resolver",
+        "id": 9,
+        "updated_sources": ["example|lib/src_a.dart", "example|lib/src_b.dart"],
+        "deleted_sources": [],
+        "updated_cache": [],
+        "deleted_cache": [],
+        "incremental": false,
+        "overlay_blob": null,
+    });
+    let plain_null_json = serde_json::to_string(&plain_null_wire).unwrap();
+    assert_eq!(
+        plain_null_json,
+        serde_json::to_string(&expected_plain_null).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&plain_null_json).unwrap(),
+        expected_plain_null
+    );
+
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    let interned_null_wire = reset_resolver_wire(
+        10,
+        &updated_sources,
+        &[],
+        &[],
+        &[],
+        None,
+        false,
+        None,
+        &mut interner,
+    );
+    let expected_interned_null = json!({
+        "v": 1,
+        "type": "reset_resolver",
+        "id": 10,
+        "asset_dict_add": [],
+        "updated_sources": [0, 1],
+        "deleted_sources": [],
+        "updated_cache": [],
+        "deleted_cache": [],
+        "incremental": false,
+        "overlay_blob": null,
+    });
+    let interned_null_json = serde_json::to_string(&interned_null_wire).unwrap();
+    assert_eq!(
+        interned_null_json,
+        serde_json::to_string(&expected_interned_null).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&interned_null_json).unwrap(),
+        expected_interned_null
+    );
+}
+
+#[test]
+fn reset_resolver_wire_delta_form_matches_json_plain_and_interned() {
+    let updated_sources = vec!["example|lib/src.dart".to_owned()];
+    let deleted_sources = vec!["example|lib/del_src.dart".to_owned()];
+    let updated_cache = vec!["example|lib/cache.part".to_owned()];
+    let deleted_cache = vec!["example|lib/del_cache.part".to_owned()];
+    let released_sources = vec!["example|lib/rel_src.dart".to_owned()];
+    let released_cache = vec!["example|lib/rel_cache.part".to_owned()];
+    let blob = OverlayBlobMetadata {
+        path: Some(std::path::PathBuf::from("/workspace/delta.blob")),
+        length: 8,
+        index: BTreeMap::from([
+            (
+                "example|lib/cache.part".to_owned(),
+                OverlayBlobEntry {
+                    offset: 0,
+                    length: 2,
+                },
+            ),
+            (
+                "example|lib/extra.dart".to_owned(),
+                OverlayBlobEntry {
+                    offset: 2,
+                    length: 1,
+                },
+            ),
+            (
+                "example|lib/src.dart".to_owned(),
+                OverlayBlobEntry {
+                    offset: 3,
+                    length: 5,
+                },
+            ),
+        ]),
+    };
+
+    // Delta form, plain codec, non-empty descriptor.
+    let plain_wire = reset_resolver_wire(
+        12,
+        &updated_sources,
+        &deleted_sources,
+        &updated_cache,
+        &deleted_cache,
+        Some(ResetDeltaFields {
+            epoch: 2,
+            base: 3,
+            target: 5,
+            released_sources: &released_sources,
+            released_cache: &released_cache,
+        }),
+        true,
+        Some(&blob),
+        &mut PlainAssetIds,
+    );
+    let expected_plain = json!({
+        "v": 1,
+        "type": "reset_resolver",
+        "id": 12,
+        "epoch": 2,
+        "base": 3,
+        "target": 5,
+        "updated_sources": ["example|lib/src.dart"],
+        "deleted_sources": ["example|lib/del_src.dart"],
+        "updated_cache": ["example|lib/cache.part"],
+        "deleted_cache": ["example|lib/del_cache.part"],
+        "released_sources": ["example|lib/rel_src.dart"],
+        "released_cache": ["example|lib/rel_cache.part"],
+        "incremental": true,
+        "overlay_blob": {
+            "path": "/workspace/delta.blob",
+            "length": 8,
+            "index": {
+                "example|lib/cache.part": {"offset": 0, "length": 2},
+                "example|lib/extra.dart": {"offset": 2, "length": 1},
+                "example|lib/src.dart": {"offset": 3, "length": 5},
+            },
+        },
+    });
+    let plain_json = serde_json::to_string(&plain_wire).unwrap();
+    assert_eq!(plain_json, serde_json::to_string(&expected_plain).unwrap());
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&plain_json).unwrap(),
+        expected_plain
+    );
+
+    // Delta form, interned codec, non-empty descriptor: epoch/base/target
+    // precede asset_dict_add, released_* follow deleted_cache, and overlay
+    // index keys intern after all six lists.
+    let mut dictionary = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    let interned_wire = reset_resolver_wire(
+        13,
+        &updated_sources,
+        &deleted_sources,
+        &updated_cache,
+        &deleted_cache,
+        Some(ResetDeltaFields {
+            epoch: 2,
+            base: 3,
+            target: 5,
+            released_sources: &released_sources,
+            released_cache: &released_cache,
+        }),
+        true,
+        Some(&blob),
+        &mut interner,
+    );
+    let expected_interned = json!({
+        "v": 1,
+        "type": "reset_resolver",
+        "id": 13,
+        "epoch": 2,
+        "base": 3,
+        "target": 5,
+        "asset_dict_add": [
+            "example|lib/src.dart",
+            "example|lib/del_src.dart",
+            "example|lib/cache.part",
+            "example|lib/del_cache.part",
+            "example|lib/rel_src.dart",
+            "example|lib/rel_cache.part",
+            "example|lib/extra.dart",
+        ],
+        "updated_sources": [0],
+        "deleted_sources": [1],
+        "updated_cache": [2],
+        "deleted_cache": [3],
+        "released_sources": [4],
+        "released_cache": [5],
+        "incremental": true,
+        "overlay_blob": {
+            "path": "/workspace/delta.blob",
+            "length": 8,
+            "index": {
+                "2": {"offset": 0, "length": 2},
+                "6": {"offset": 2, "length": 1},
+                "0": {"offset": 3, "length": 5},
+            },
+        },
+    });
+    let interned_json = serde_json::to_string(&interned_wire).unwrap();
+    assert_eq!(
+        interned_json,
+        serde_json::to_string(&expected_interned).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&interned_json).unwrap(),
+        expected_interned
+    );
+
+    // Explicit empty descriptor (`path: null, length: 0, index: {}`) on delta
+    // path in both plain and interned modes.
+    let empty_blob = empty_overlay_blob_metadata();
+    let plain_empty_wire = reset_resolver_wire(
+        14,
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(ResetDeltaFields {
+            epoch: 2,
+            base: 5,
+            target: 0,
+            released_sources: &released_sources,
+            released_cache: &[],
+        }),
+        true,
+        Some(&empty_blob),
+        &mut PlainAssetIds,
+    );
+    let expected_plain_empty = json!({
+        "v": 1,
+        "type": "reset_resolver",
+        "id": 14,
+        "epoch": 2,
+        "base": 5,
+        "target": 0,
+        "updated_sources": [],
+        "deleted_sources": [],
+        "updated_cache": [],
+        "deleted_cache": [],
+        "released_sources": ["example|lib/rel_src.dart"],
+        "released_cache": [],
+        "incremental": true,
+        "overlay_blob": {
+            "path": null,
+            "length": 0,
+            "index": {},
+        },
+    });
+    let plain_empty_json = serde_json::to_string(&plain_empty_wire).unwrap();
+    assert_eq!(
+        plain_empty_json,
+        serde_json::to_string(&expected_plain_empty).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&plain_empty_json).unwrap(),
+        expected_plain_empty
+    );
+
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    let interned_empty_wire = reset_resolver_wire(
+        15,
+        &[],
+        &[],
+        &[],
+        &[],
+        Some(ResetDeltaFields {
+            epoch: 2,
+            base: 5,
+            target: 0,
+            released_sources: &released_sources,
+            released_cache: &[],
+        }),
+        true,
+        Some(&empty_blob),
+        &mut interner,
+    );
+    let expected_interned_empty = json!({
+        "v": 1,
+        "type": "reset_resolver",
+        "id": 15,
+        "epoch": 2,
+        "base": 5,
+        "target": 0,
+        "asset_dict_add": [],
+        "updated_sources": [],
+        "deleted_sources": [],
+        "updated_cache": [],
+        "deleted_cache": [],
+        "released_sources": [4],
+        "released_cache": [],
+        "incremental": true,
+        "overlay_blob": {
+            "path": null,
+            "length": 0,
+            "index": {},
+        },
+    });
+    let interned_empty_json = serde_json::to_string(&interned_empty_wire).unwrap();
+    assert_eq!(
+        interned_empty_json,
+        serde_json::to_string(&expected_interned_empty).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&interned_empty_json).unwrap(),
+        expected_interned_empty
+    );
+}
+
+#[test]
+fn interned_reset_wire_reuses_list_indexes_and_preserves_overlay_order() {
+    let updated_sources = vec![
+        "example|lib/a.dart".to_owned(),
+        "example|lib/b.dart".to_owned(),
+    ];
+    let blob = OverlayBlobMetadata {
+        path: Some(std::path::PathBuf::from("blob.bin")),
+        length: 3,
+        index: BTreeMap::from([(
+            "example|lib/b.dart".to_owned(),
+            OverlayBlobEntry {
+                offset: 0,
+                length: 3,
+            },
+        )]),
+    };
+    let mut dictionary = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    let mut framed = Vec::new();
+    let mut buffer = Vec::new();
+    let frame_size = write_reset_frame(
+        &mut framed,
+        &mut buffer,
+        4,
+        &updated_sources,
+        &[],
+        &[],
+        &[],
+        None,
+        true,
+        Some(&blob),
+        &mut interner,
+    )
+    .unwrap();
+    assert_eq!(framed.len(), frame_size);
+    let payload: serde_json::Value = serde_json::from_slice(&framed[4..]).unwrap();
+    assert_eq!(payload["updated_sources"], json!([0, 1]));
+    // The overlay index reuses the index the list just established, and its
+    // offsets and descriptor fields pass through unchanged.
+    assert_eq!(
+        payload["overlay_blob"],
+        json!({
             "path": "blob.bin",
             "length": 3,
-            "index": {"example|lib/b.dart": {"offset": 0, "length": 3}},
-        }),
-        &mut interner,
+            "index": {"1": {"offset": 0, "length": 3}},
+        })
     );
-    assert_eq!(blob["index"], json!({"1": {"offset": 0, "length": 3}}));
-    assert_eq!(blob["path"], json!("blob.bin"));
-    assert_eq!(blob["length"], json!(3));
     // The blob introduced no additions beyond the list's own two ids.
     assert_eq!(
-        interner.additions,
-        vec!["example|lib/a.dart", "example|lib/b.dart"]
+        payload["asset_dict_add"],
+        json!(["example|lib/a.dart", "example|lib/b.dart"])
     );
-    // Null and index-less descriptors pass through untouched.
-    assert_eq!(
-        intern_overlay_blob(&serde_json::Value::Null, &mut interner),
-        serde_json::Value::Null
+    assert_eq!(dictionary, vec!["example|lib/a.dart", "example|lib/b.dart"]);
+
+    // Multi-digit dictionary indexes must keep contiguous offset order
+    // (e.g. "2" before "10"), not lexicographical key order.
+    let many_assets: Vec<String> = (0..11)
+        .map(|i| format!("example|lib/f{i:02}.dart"))
+        .collect();
+    let mut many_index = BTreeMap::new();
+    for (i, asset) in many_assets.iter().enumerate() {
+        many_index.insert(
+            asset.clone(),
+            OverlayBlobEntry {
+                offset: i as u64,
+                length: 1,
+            },
+        );
+    }
+    let many_blob = OverlayBlobMetadata {
+        path: Some(std::path::PathBuf::from("/workspace/many.blob")),
+        length: many_assets.len() as u64,
+        index: many_index,
+    };
+    let mut many_dict = Vec::new();
+    let mut many_dict_index = std::collections::HashMap::new();
+    let mut many_interner = AssetInterner::new(&mut many_dict, &mut many_dict_index);
+    let many_wire = reset_resolver_wire(
+        5,
+        &many_assets,
+        &[],
+        &[],
+        &[],
+        None,
+        true,
+        Some(&many_blob),
+        &mut many_interner,
     );
+    let many_value = serde_json::to_value(&many_wire).unwrap();
+    let keys: Vec<&str> = many_value["overlay_blob"]["index"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
     assert_eq!(
-        intern_overlay_blob(&json!({"path": "blob.bin", "length": 0}), &mut interner),
-        json!({"path": "blob.bin", "length": 0})
+        keys,
+        vec!["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]
     );
 }
 
