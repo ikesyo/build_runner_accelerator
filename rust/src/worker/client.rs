@@ -7,7 +7,8 @@ use super::request::{
 use super::wire::{
     ApiUnitEvidence, AssetInterner, BlockedAssetsCache, PlainAssetIds, ResetDeltaFields,
     batch_shared_fields, compute_asset_digest_delta, decode_api_unit_evidence,
-    rollback_asset_dictionary, write_batch_frame, write_reset_frame,
+    encode_batch_frame_into_buffer, rollback_asset_dictionary, write_batch_frame,
+    write_reset_frame,
 };
 use crate::protocol::{
     BINARY_BUILD_RESULT_MAGIC, BinaryFrame, BuildBatchResultCollector, BuildResult,
@@ -70,6 +71,7 @@ pub(super) struct PreparedBatchFrame {
     bytes: Vec<u8>,
     digest_delta: Vec<(String, Option<String>)>,
     dictionary_checkpoint: usize,
+    wall: Option<crate::wall::Span>,
 }
 
 #[cfg(test)]
@@ -738,7 +740,7 @@ impl WorkerClient {
         requests: &[BuildRequest],
         visibility: &AssetVisibility,
         mut deleted_overlay: D,
-        prepared: Option<PreparedBatchFrame>,
+        mut prepared: Option<PreparedBatchFrame>,
         mut on_asset_request: F,
     ) -> io::Result<Vec<BuildResult>>
     where
@@ -746,11 +748,20 @@ impl WorkerClient {
         F: FnMut(&mut Self, &mut D, &AssetRequest, &BuildRequest, u64) -> io::Result<()>,
     {
         let started = Instant::now();
-        let id = match &prepared {
-            Some(prepared) => prepared.id,
-            None => self.next_id(),
+        let (id, _wall) = match prepared.as_mut() {
+            Some(prepared) => (
+                prepared.id,
+                prepared
+                    .wall
+                    .take()
+                    .expect("prepared batch frame must hold its worker_batch wall span"),
+            ),
+            None => {
+                let id = self.next_id();
+                let wall = self.wall_span(wall_stage, Some(id));
+                (id, wall)
+            }
         };
-        let _wall = self.wall_span(wall_stage, Some(id));
         let metrics_before = self.metrics;
         match prepared {
             Some(prepared) => {
@@ -994,7 +1005,8 @@ impl WorkerClient {
     ) -> io::Result<PreparedBatchFrame> {
         let started = Instant::now();
         let id = self.next_id();
-        let _encoding = self.wall_span("request_pre_encode", Some(id));
+        let wall = self.wall_span("worker_batch", Some(id));
+        let encoding = self.wall_span("request_pre_encode", Some(id));
         let (blocked_assets, blocked_assets_reuse) =
             match self
                 .blocked_assets_cache
@@ -1008,9 +1020,8 @@ impl WorkerClient {
             };
         let digest_delta = self.asset_digest_delta();
         let dictionary_checkpoint = self.asset_dictionary.len();
-        let mut bytes = Vec::new();
-        if let Err(error) = encode_batch_frame(
-            &mut bytes,
+        let frame_size = match encode_batch_frame(
+            None::<&mut io::Sink>,
             &mut self.send_buffer,
             self.batch_shared_fields_capable,
             self.asset_interning_capable,
@@ -1022,10 +1033,16 @@ impl WorkerClient {
             blocked_assets_reuse,
             &digest_delta,
         ) {
-            // `encode_batch_frame` already rolled back any dictionary additions.
-            self.blocked_assets_cache.forget_last();
-            return Err(error);
-        }
+            Ok(frame_size) => frame_size,
+            Err(error) => {
+                // `encode_batch_frame` already rolled back any dictionary additions.
+                self.blocked_assets_cache.forget_last();
+                return Err(error);
+            }
+        };
+        let bytes = std::mem::take(&mut self.send_buffer);
+        debug_assert_eq!(bytes.len(), frame_size);
+        drop(encoding);
         let encode_us = started.elapsed().as_micros() as u64;
         self.metrics.batch_pre_encoded += 1;
         self.metrics.batch_pre_encode_us += encode_us;
@@ -1034,6 +1051,7 @@ impl WorkerClient {
             bytes,
             digest_delta,
             dictionary_checkpoint,
+            wall: Some(wall),
         })
     }
 
@@ -1045,40 +1063,61 @@ impl WorkerClient {
         &mut self,
         prepared: PreparedBatchFrame,
     ) -> io::Result<()> {
+        let PreparedBatchFrame {
+            bytes,
+            digest_delta,
+            dictionary_checkpoint,
+            ..
+        } = prepared;
         let write_result = self
             .input
-            .write_all(&prepared.bytes)
+            .write_all(&bytes)
             .and_then(|()| self.input.flush());
         if let Err(error) = write_result {
             if self.asset_interning_capable {
                 rollback_asset_dictionary(
                     &mut self.asset_dictionary,
                     &mut self.asset_dictionary_index,
-                    prepared.dictionary_checkpoint,
+                    dictionary_checkpoint,
                 );
             }
             return Err(error);
         }
         self.metrics.ipc_frames_sent += 1;
-        self.metrics.ipc_bytes_sent += prepared.bytes.len() as u64;
-        self.apply_asset_digest_delta(&prepared.digest_delta);
+        self.metrics.ipc_bytes_sent += bytes.len() as u64;
+        self.apply_asset_digest_delta(&digest_delta);
+        self.recycle_send_buffer(bytes);
         Ok(())
     }
 
     /// Rolls back connection state mutated by [`Self::prepare_batch_frame`]
     /// without writing anything to the worker.
     pub(super) fn discard_prepared_batch_frame(&mut self, prepared: PreparedBatchFrame) {
+        let PreparedBatchFrame {
+            id,
+            bytes,
+            dictionary_checkpoint,
+            ..
+        } = prepared;
         if self.asset_interning_capable {
             rollback_asset_dictionary(
                 &mut self.asset_dictionary,
                 &mut self.asset_dictionary_index,
-                prepared.dictionary_checkpoint,
+                dictionary_checkpoint,
             );
         }
-        if self.next_id == prepared.id + 1 {
-            self.next_id = prepared.id;
+        if self.next_id == id + 1 {
+            self.next_id = id;
         }
         self.blocked_assets_cache.forget_last();
+        self.recycle_send_buffer(bytes);
+    }
+
+    fn recycle_send_buffer(&mut self, mut bytes: Vec<u8>) {
+        reset_retained_buffer(&mut bytes);
+        if self.send_buffer.is_empty() && bytes.capacity() > self.send_buffer.capacity() {
+            self.send_buffer = bytes;
+        }
     }
 
     /// Sends one `build_batch` envelope, using the shared-fields form when
@@ -1093,7 +1132,7 @@ impl WorkerClient {
     ) -> io::Result<()> {
         let digest_delta = self.asset_digest_delta();
         let frame_size = encode_batch_frame(
-            &mut self.input,
+            Some(&mut self.input),
             &mut self.send_buffer,
             self.batch_shared_fields_capable,
             self.asset_interning_capable,
@@ -1282,7 +1321,7 @@ impl WorkerClient {
 
 #[expect(clippy::too_many_arguments)]
 fn encode_batch_frame<W: io::Write>(
-    writer: &mut W,
+    writer: Option<&mut W>,
     send_buffer: &mut Vec<u8>,
     batch_shared_fields_capable: bool,
     asset_interning_capable: bool,
@@ -1300,33 +1339,57 @@ fn encode_batch_frame<W: io::Write>(
     if asset_interning_capable {
         let checkpoint = asset_dictionary.len();
         let mut interner = AssetInterner::new(asset_dictionary, asset_dictionary_index);
-        let result = write_batch_frame(
-            writer,
-            send_buffer,
-            id,
-            requests,
-            blocked_assets,
-            blocked_assets_reuse,
-            digest_delta,
-            shared,
-            &mut interner,
-        );
+        let result = match writer {
+            Some(writer) => write_batch_frame(
+                writer,
+                send_buffer,
+                id,
+                requests,
+                blocked_assets,
+                blocked_assets_reuse,
+                digest_delta,
+                shared,
+                &mut interner,
+            ),
+            None => encode_batch_frame_into_buffer(
+                send_buffer,
+                id,
+                requests,
+                blocked_assets,
+                blocked_assets_reuse,
+                digest_delta,
+                shared,
+                &mut interner,
+            ),
+        };
         if result.is_err() {
             rollback_asset_dictionary(asset_dictionary, asset_dictionary_index, checkpoint);
         }
         result
     } else {
-        write_batch_frame(
-            writer,
-            send_buffer,
-            id,
-            requests,
-            blocked_assets,
-            blocked_assets_reuse,
-            digest_delta,
-            shared,
-            &mut PlainAssetIds,
-        )
+        match writer {
+            Some(writer) => write_batch_frame(
+                writer,
+                send_buffer,
+                id,
+                requests,
+                blocked_assets,
+                blocked_assets_reuse,
+                digest_delta,
+                shared,
+                &mut PlainAssetIds,
+            ),
+            None => encode_batch_frame_into_buffer(
+                send_buffer,
+                id,
+                requests,
+                blocked_assets,
+                blocked_assets_reuse,
+                digest_delta,
+                shared,
+                &mut PlainAssetIds,
+            ),
+        }
     }
 }
 

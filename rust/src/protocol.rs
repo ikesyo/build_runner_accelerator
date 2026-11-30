@@ -187,27 +187,45 @@ pub fn write_frame_buffered<W: Write, T: Serialize>(
     result
 }
 
+/// Serializes one length-prefixed JSON IPC frame into `buffer`, leaving the
+/// complete frame (4-byte big-endian length header + JSON payload) in `buffer`
+/// on success. On error, `buffer` is reset so partial or oversized allocations
+/// are not retained.
+pub(crate) fn encode_frame_into_buffer<T: Serialize>(
+    message: &T,
+    buffer: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let result = (|| {
+        buffer.clear();
+        buffer.resize(4, 0);
+        serde_json::to_writer(&mut *buffer, message).map_err(io::Error::other)?;
+        let payload_len = buffer.len() - 4;
+        if payload_len > MAX_FRAME_LENGTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "IPC frame exceeds the 256 MiB safety limit",
+            ));
+        }
+        let length = u32::try_from(payload_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "IPC frame is too large"))?;
+        buffer[..4].copy_from_slice(&length.to_be_bytes());
+        Ok(buffer.len())
+    })();
+    if result.is_err() {
+        reset_retained_buffer(buffer);
+    }
+    result
+}
+
 fn write_frame_into_buffer<W: Write, T: Serialize>(
     writer: &mut W,
     message: &T,
     buffer: &mut Vec<u8>,
 ) -> io::Result<usize> {
-    buffer.clear();
-    buffer.resize(4, 0);
-    serde_json::to_writer(&mut *buffer, message).map_err(io::Error::other)?;
-    let payload_len = buffer.len() - 4;
-    if payload_len > MAX_FRAME_LENGTH {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "IPC frame exceeds the 256 MiB safety limit",
-        ));
-    }
-    let length = u32::try_from(payload_len)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "IPC frame is too large"))?;
-    buffer[..4].copy_from_slice(&length.to_be_bytes());
+    let frame_size = encode_frame_into_buffer(message, buffer)?;
     writer.write_all(buffer)?;
     writer.flush()?;
-    Ok(buffer.len())
+    Ok(frame_size)
 }
 
 #[cfg(test)]

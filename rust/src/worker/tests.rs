@@ -1654,12 +1654,13 @@ done
 "#
                 }
                 Case::WrongTarget | Case::WrongId => {
-                    // After reading the reset frame (step 2) and BEFORE sending
-                    // the wrong ACK, probe stdin with a timed read so any
-                    // premature batch frame is recorded deterministically as
-                    // request-3.json before the client can retire/kill us.
+                    // After reading the reset frame (step 2), probe stdin with
+                    // a bounded POSIX-only read both before and after sending
+                    // the wrong ACK so any premature or post-ACK batch frame is
+                    // recorded deterministically as request-3.json.
                     r#"#!/bin/sh
 set -eu
+exec 3<&0
 read_frame() {
     out="$1"
     header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
@@ -1670,16 +1671,38 @@ read_frame() {
     length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
     dd bs=1 count="$length" of="$out" 2>/dev/null
 }
+probe_stdin() {
+    out="$1"
+    status_file="$2"
+    probe_pid=
+    dd bs=1 count=4 of="$out" <&3 2>/dev/null & probe_pid=$!
+    probe_status=0
+    waited=0
+    while kill -0 "$probe_pid" 2>/dev/null; do
+        if [ "$waited" -ge 2 ]; then
+            kill "$probe_pid" 2>/dev/null || true
+            wait "$probe_pid" 2>/dev/null || true
+            probe_status=124
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if [ "$probe_status" -eq 0 ]; then
+        wait "$probe_pid" || probe_status=$?
+    fi
+    printf '%s' "$probe_status" > "$status_file.tmp"
+    mv "$status_file.tmp" "$status_file"
+    if [ -s "$out" ]; then
+        cp "$out" "request-3.json"
+    fi
+}
 read_frame request-1.json
 cat response-1.bin
 read_frame request-2.json
-probe_status=0
-timeout 2 dd bs=1 count=4 of="probe.bin" 2>/dev/null || probe_status=$?
-printf '%s' "$probe_status" > "probe_status"
-if [ -s "probe.bin" ]; then
-    cp "probe.bin" "request-3.json"
-fi
+probe_stdin probe.bin probe_status
 cat response-2.bin
+probe_stdin probe2.bin probe2_status
 exit 0
 "#
                 }
@@ -1803,6 +1826,17 @@ exit 0
                         matches!(probe_status, 0 | 124),
                         "expected probe exit status 0 or 124, got: {probe_status}"
                     );
+                    let probe2_status_path = root.0.join("probe2_status");
+                    if probe2_status_path.exists() {
+                        let probe2_status: i32 = fs::read_to_string(&probe2_status_path)?
+                            .trim()
+                            .parse()
+                            .expect("probe2_status should be an integer exit code");
+                        assert!(
+                            matches!(probe2_status, 0 | 124),
+                            "expected post-ACK probe exit status 0 or 124, got: {probe2_status}"
+                        );
+                    }
                     assert!(
                         !root.0.join("request-3.json").exists(),
                         "batch frame must not be sent after a rejected reset ACK"
