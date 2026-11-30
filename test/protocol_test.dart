@@ -553,6 +553,187 @@ void main() {
       expect(reset.overlayBlob?['index'], {
         'app|lib/b.dart': {'offset': 0, 'length': 2},
       });
+      expect(reset.workspaceDelta, isNull);
+    });
+
+    test(
+      'rejects interned overlay blob index keys that resolve to duplicates',
+      () {
+        expect(
+          () => WorkerMessage.decode(<String, dynamic>{
+            'v': 1,
+            'type': 'reset_resolver',
+            'id': 35,
+            'asset_dict_add': ['app|lib/a.dart'],
+            'updated_sources': [0],
+            'deleted_sources': <int>[],
+            'updated_cache': <int>[],
+            'deleted_cache': <int>[],
+            'incremental': false,
+            'overlay_blob': {
+              'path': '/tmp/reset.blob',
+              'length': 4,
+              'index': {
+                '0': {'offset': 0, 'length': 2},
+                '00': {'offset': 2, 'length': 2},
+              },
+            },
+          }, assetDictionary: <String>[]),
+          throwsFormatException,
+        );
+        expect(
+          () => WorkerMessage.decode(<String, dynamic>{
+            'v': 1,
+            'type': 'reset_resolver',
+            'id': 36,
+            'asset_dict_add': ['app|lib/a.dart', 'app|lib/a.dart'],
+            'updated_sources': [0],
+            'deleted_sources': <int>[],
+            'updated_cache': <int>[],
+            'deleted_cache': <int>[],
+            'incremental': false,
+            'overlay_blob': {
+              'path': '/tmp/reset.blob',
+              'length': 4,
+              'index': {
+                '0': {'offset': 0, 'length': 2},
+                '1': {'offset': 2, 'length': 2},
+              },
+            },
+          }, assetDictionary: <String>[]),
+          throwsFormatException,
+        );
+      },
+    );
+
+    test(
+      'decodes workspace delta resolver resets in plain and interned forms',
+      () {
+        final plain =
+            WorkerMessage.decode(<String, dynamic>{
+                  'v': 1,
+                  'type': 'reset_resolver',
+                  'id': 35,
+                  'epoch': 2,
+                  'base': 1,
+                  'target': 4,
+                  'updated_sources': ['app|lib/a.dart'],
+                  'deleted_sources': ['app|lib/del.dart'],
+                  'updated_cache': <String>[],
+                  'deleted_cache': ['app|lib/del.json'],
+                  'released_sources': ['app|lib/rel.dart'],
+                  'released_cache': ['app|lib/rel.json'],
+                  'incremental': true,
+                  'overlay_blob': {
+                    'path': '/tmp/delta.blob',
+                    'length': 3,
+                    'index': {
+                      'app|lib/a.dart': {'offset': 0, 'length': 3},
+                    },
+                  },
+                })
+                as WorkerResetResolverMessage;
+        final delta = plain.workspaceDelta!;
+        expect(delta.epoch, 2);
+        expect(delta.base, 1);
+        expect(delta.target, 4);
+        expect(delta.updatedSources, ['app|lib/a.dart']);
+        expect(delta.deletedSources, ['app|lib/del.dart']);
+        expect(delta.deletedCache, ['app|lib/del.json']);
+        expect(delta.releasedSources, ['app|lib/rel.dart']);
+        expect(delta.releasedCache, ['app|lib/rel.json']);
+
+        final dictionary = <String>[];
+        final interned =
+            WorkerMessage.decode(<String, dynamic>{
+                  'v': 1,
+                  'type': 'reset_resolver',
+                  'id': 36,
+                  'epoch': 1,
+                  'base': 0,
+                  'target': 2,
+                  'asset_dict_add': [
+                    'app|lib/put.dart',
+                    'app|lib/rel_s.dart',
+                    'app|lib/rel_c.json',
+                  ],
+                  'updated_sources': [0],
+                  'deleted_sources': <int>[],
+                  'updated_cache': <int>[],
+                  'deleted_cache': <int>[],
+                  'released_sources': [1],
+                  'released_cache': [2],
+                  'incremental': true,
+                  'overlay_blob': {
+                    'path': null,
+                    'length': 0,
+                    'index': <String, Object?>{},
+                  },
+                }, assetDictionary: dictionary)
+                as WorkerResetResolverMessage;
+        expect(interned.workspaceDelta!.updatedSources, ['app|lib/put.dart']);
+        expect(interned.workspaceDelta!.releasedSources, [
+          'app|lib/rel_s.dart',
+        ]);
+        expect(interned.workspaceDelta!.releasedCache, ['app|lib/rel_c.json']);
+        expect(interned.overlayBlob, {
+          'path': null,
+          'length': 0,
+          'index': <String, Object?>{},
+        });
+      },
+    );
+
+    test('rejects malformed workspace delta resolver resets', () {
+      final valid = <String, dynamic>{
+        'v': 1,
+        'type': 'reset_resolver',
+        'id': 37,
+        'epoch': 1,
+        'base': 0,
+        'target': 1,
+        'updated_sources': <String>[],
+        'deleted_sources': <String>[],
+        'updated_cache': <String>[],
+        'deleted_cache': <String>[],
+        'released_sources': <String>[],
+        'released_cache': <String>[],
+        'incremental': true,
+        'overlay_blob': {
+          'path': null,
+          'length': 0,
+          'index': <String, Object?>{},
+        },
+      };
+      // Null overlay_blob is rejected on workspace delta resets.
+      expect(
+        () => WorkerMessage.decode({...valid, 'overlay_blob': null}),
+        throwsFormatException,
+      );
+      // Partial delta fields are rejected.
+      for (final omitted in [
+        'epoch',
+        'base',
+        'target',
+        'released_sources',
+        'released_cache',
+      ]) {
+        final partial = Map<String, dynamic>.of(valid)..remove(omitted);
+        expect(() => WorkerMessage.decode(partial), throwsFormatException);
+      }
+      // Invalid epoch/base/target bounds are rejected.
+      expect(
+        () => WorkerMessage.decode({...valid, 'epoch': 0}),
+        throwsFormatException,
+      );
+      expect(
+        () => WorkerMessage.decode({...valid, 'base': -1}),
+        throwsFormatException,
+      );
+      expect(
+        () => WorkerMessage.decode({...valid, 'target': -1}),
+        throwsFormatException,
+      );
     });
 
     test('batch reuse preserves the prior list without global state', () {

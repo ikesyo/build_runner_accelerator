@@ -137,6 +137,7 @@ Future<void> runWorker({
                 'asset-digests-v1',
                 'api-fingerprints-v1',
                 'reset-overlay-blob-v1',
+                'workspace-reset-delta-v1',
                 'build-runner-current-v1',
                 'retained-output-guard-v1',
                 'set-package-v1',
@@ -164,27 +165,43 @@ Future<void> runWorker({
               'id': reset.id,
             });
           case WorkerResetResolverMessage resetResolver:
-            await runtime.resetResolver(
-              updatedSources: resetResolver.updatedSources
-                  .map(AssetId.parse)
-                  .toSet(),
-              deletedSources: resetResolver.deletedSources
-                  .map(AssetId.parse)
-                  .toSet(),
-              updatedCache: resetResolver.updatedCache
-                  .map(AssetId.parse)
-                  .toSet(),
-              deletedCache: resetResolver.deletedCache
-                  .map(AssetId.parse)
-                  .toSet(),
-              incremental: resetResolver.incremental,
-              overlayBlob: resetResolver.overlayBlob,
-            );
-            await writer.send(<String, dynamic>{
-              'v': 1,
-              'type': 'reset_resolver',
-              'id': resetResolver.id,
-            });
+            final delta = resetResolver.workspaceDelta;
+            if (delta != null) {
+              await runtime.resetResolverDelta(
+                delta: delta,
+                incremental: resetResolver.incremental,
+                overlayBlob: resetResolver.overlayBlob!,
+              );
+              await writer.send(<String, dynamic>{
+                'v': 1,
+                'type': 'reset_resolver',
+                'id': resetResolver.id,
+                'epoch': delta.epoch,
+                'target': delta.target,
+              });
+            } else {
+              await runtime.resetResolver(
+                updatedSources: resetResolver.updatedSources
+                    .map(AssetId.parse)
+                    .toSet(),
+                deletedSources: resetResolver.deletedSources
+                    .map(AssetId.parse)
+                    .toSet(),
+                updatedCache: resetResolver.updatedCache
+                    .map(AssetId.parse)
+                    .toSet(),
+                deletedCache: resetResolver.deletedCache
+                    .map(AssetId.parse)
+                    .toSet(),
+                incremental: resetResolver.incremental,
+                overlayBlob: resetResolver.overlayBlob,
+              );
+              await writer.send(<String, dynamic>{
+                'v': 1,
+                'type': 'reset_resolver',
+                'id': resetResolver.id,
+              });
+            }
           case WorkerApiFingerprintQueryMessage query:
             // The query reads assets through the same RPC channel as a
             // build action, so it runs inside an IO action scope; with

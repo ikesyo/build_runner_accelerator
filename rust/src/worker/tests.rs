@@ -78,7 +78,7 @@ mod batch_transport {
     #[test]
     fn workspace_lease_after_skipped_reset_sends_updates_and_known_deletions() -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -105,7 +105,8 @@ done
                 "v": 1, "type": "initialized", "id": 1,
                 "accelerator_version": env!("CARGO_PKG_VERSION"),
                 "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
-                    "shared-blocked-assets-v1", "reset-overlay-blob-v1"]
+                    "shared-blocked-assets-v1", "reset-overlay-blob-v1",
+                    "workspace-reset-delta-v1"]
             }),
         )?;
         for id in [3, 4, 6] {
@@ -125,12 +126,6 @@ done
                 &[],
             )?;
         }
-        for id in [2, 5] {
-            write_frame(
-                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
-                &json!({"v": 1, "type": "reset_resolver", "id": id}),
-            )?;
-        }
 
         let updated = "example|lib/updated.dart";
         let removed = "example|lib/removed.dart";
@@ -138,21 +133,25 @@ done
         let visibility = AssetVisibility::default();
         let empty = BTreeSet::new();
         let initial = WorkspaceBaseline::new(
-            &workspace,
             &BTreeMap::from([(removed.into(), Arc::from(&b"previously generated"[..]))]),
             &empty,
             &empty,
             &visibility,
             &empty,
-        )?;
+        );
         let changed = WorkspaceBaseline::new(
-            &workspace,
             &BTreeMap::from([(updated.into(), Arc::from(&b"generated"[..]))]),
             &BTreeSet::from([removed.into(), missing.into()]),
             &BTreeSet::from([removed.into()]),
             &visibility,
             &empty,
-        )?;
+        );
+        for (id, target) in [(2, initial.id()), (5, changed.id())] {
+            write_frame(
+                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
+                &json!({"v": 1, "type": "reset_resolver", "id": id, "epoch": 1, "target": target}),
+            )?;
+        }
         let requests = Arc::new(vec![
             build_request(0, false),
             build_request(1, true),
@@ -160,7 +159,10 @@ done
         ]);
         let (leases, work) = mpsc::sync_channel(3);
         let (completed, results) = mpsc::channel();
-        for (index, baseline) in [initial, changed.clone(), changed].into_iter().enumerate() {
+        for (index, baseline) in [initial.clone(), changed.clone(), changed.clone()]
+            .into_iter()
+            .enumerate()
+        {
             leases
                 .send(WorkspaceLease {
                     trace_context: None,
@@ -177,6 +179,7 @@ done
         let outcome = run_worker(
             0,
             &WorkspaceWorkerFactory {
+                reset_blobs: ResetBlobCache::default(),
                 workspace: &workspace,
                 dart_binary: "unused",
                 worker_executable: "unused",
@@ -203,13 +206,22 @@ done
                 root.0.join(format!("request-{id}.json")),
             )?)?)
         };
-        assert_eq!(read_request(2)?["updated_sources"], json!([removed]));
+        let first_reset = read_request(2)?;
+        assert_eq!(first_reset["epoch"], 1);
+        assert_eq!(first_reset["base"], 0);
+        assert_eq!(first_reset["target"], initial.id());
+        assert_eq!(first_reset["updated_sources"], json!([removed]));
         assert_eq!(read_request(4)?["type"], "build_batch");
         let reset = read_request(5)?;
         assert_eq!(reset["type"], "reset_resolver");
+        assert_eq!(reset["epoch"], 1);
+        assert_eq!(reset["base"], initial.id());
+        assert_eq!(reset["target"], changed.id());
         assert_eq!(reset["updated_sources"], json!([updated]));
         assert_eq!(reset["deleted_sources"], json!([removed]));
         assert_eq!(reset["deleted_cache"], json!([]));
+        assert_eq!(reset["released_sources"], json!([]));
+        assert_eq!(reset["released_cache"], json!([]));
         assert_eq!(
             read_request(6)?["blocked_assets"],
             json!([missing, removed])
@@ -222,7 +234,7 @@ done
         switch_fails: bool,
     ) -> io::Result<()> {
         use super::super::workspace::{
-            WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -248,6 +260,7 @@ done
             "build-result-binary-v1",
             "shared-blocked-assets-v1",
             "reset-overlay-blob-v1",
+            "workspace-reset-delta-v1",
         ];
         if set_package_capable {
             capabilities.push("set-package-v1");
@@ -295,22 +308,10 @@ done
 
         let visibility = AssetVisibility::default();
         let empty = BTreeSet::new();
-        let first_baseline = WorkspaceBaseline::new(
-            &workspace,
-            &BTreeMap::new(),
-            &empty,
-            &empty,
-            &visibility,
-            &empty,
-        )?;
-        let second_baseline = WorkspaceBaseline::new(
-            &workspace,
-            &BTreeMap::new(),
-            &empty,
-            &empty,
-            &visibility,
-            &empty,
-        )?;
+        let first_baseline =
+            WorkspaceBaseline::new(&BTreeMap::new(), &empty, &empty, &visibility, &empty);
+        let second_baseline =
+            WorkspaceBaseline::new(&BTreeMap::new(), &empty, &empty, &visibility, &empty);
         let requests = Arc::new(vec![build_request(0, false), build_request(0, false)]);
         let (leases, work) = mpsc::sync_channel(2);
         let (completed, results) = mpsc::channel();
@@ -336,6 +337,7 @@ done
         let outcome = run_worker(
             0,
             &WorkspaceWorkerFactory {
+                reset_blobs: ResetBlobCache::default(),
                 workspace: &workspace,
                 dart_binary: "unused",
                 worker_executable: "unused",
@@ -404,6 +406,921 @@ done
     #[test]
     fn workspace_lease_retires_worker_after_failed_set_package() -> io::Result<()> {
         run_workspace_package_switch(true, true)
+    }
+
+    fn write_empty_batch_response(path: &std::path::Path, id: u64) -> io::Result<()> {
+        write_binary_frame_with_magic(
+            &mut std::fs::File::create(path)?,
+            BINARY_BUILD_RESULT_MAGIC,
+            &json!({
+                "v": 1, "type": "build_batch_result", "id": id, "encoding": "raw",
+                "results": [{
+                    "v": 1, "type": "build_result", "id": 0, "status": "success",
+                    "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
+                    "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+                    "glob_reads": [], "diagnostics": []
+                }],
+                "dep_graph": {}
+            }),
+            &[],
+        )?;
+        Ok(())
+    }
+
+    fn write_capturing_worker_script(
+        executable: &std::path::Path,
+        count: usize,
+        disconnect_at: Option<usize>,
+    ) -> io::Result<()> {
+        let mut script = String::from("#!/bin/sh\nset -eu\n");
+        for id in 1..=count {
+            script.push_str(&format!(
+                r#"set -- $(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+dd bs=1 count="$length" of="request-{id}.json" 2>/dev/null
+blob_path=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' "request-{id}.json")
+if [ -n "$blob_path" ] && [ -f "$blob_path" ]; then
+    cp "$blob_path" "blob-{id}.bin"
+fi
+"#
+            ));
+            if disconnect_at == Some(id) {
+                script.push_str("exit 0\n");
+            } else {
+                script.push_str(&format!("cat \"response-{id}.bin\"\n"));
+            }
+        }
+        std::fs::write(executable, script)?;
+        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700))
+    }
+
+    #[test]
+    fn workspace_delta_rejects_worker_without_capability() -> io::Result<()> {
+        use super::super::workspace::{
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+        };
+        use std::fs;
+        use std::sync::{OnceLock, mpsc};
+
+        let (root, workspace) = TemporaryRoot::workspace()?;
+        let executable = root.0.join("worker.sh");
+        write_capturing_worker_script(&executable, 1, None)?;
+        write_frame(
+            &mut fs::File::create(root.0.join("response-1.bin"))?,
+            &json!({
+                "v": 1, "type": "initialized", "id": 1,
+                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
+                    "shared-blocked-assets-v1", "reset-overlay-blob-v1"]
+            }),
+        )?;
+
+        let visibility = AssetVisibility::default();
+        let empty = BTreeSet::new();
+        let baseline =
+            WorkspaceBaseline::new(&BTreeMap::new(), &empty, &empty, &visibility, &empty);
+        let requests = Arc::new(vec![build_request(0, false)]);
+        let (leases, work) = mpsc::sync_channel(1);
+        let (completed, results) = mpsc::channel();
+        leases
+            .send(WorkspaceLease {
+                trace_context: None,
+                queued: None,
+                application: 0,
+                package: "example".into(),
+                requests,
+                range: 0..1,
+                baseline,
+            })
+            .unwrap();
+        drop(leases);
+
+        let outcome = run_worker(
+            0,
+            &WorkspaceWorkerFactory {
+                reset_blobs: ResetBlobCache::default(),
+                workspace: &workspace,
+                dart_binary: "unused",
+                worker_executable: "unused",
+                auto_worker_artifact: false,
+                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                phase_count: 1,
+                restrictions: BTreeMap::new(),
+                retained_output_guard: false,
+                asset_digests: None,
+                visibility: &visibility,
+            },
+            work,
+            completed,
+        );
+        let completion = results.recv().unwrap();
+        let error = completion.results.unwrap_err().to_string();
+        assert!(error.contains("workspace-reset-delta-v1"), "{error}");
+        assert!(outcome.worker.is_none());
+        assert_eq!(outcome.initializes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_delta_first_reset_reuse_multi_skip_empty_blob_and_metrics() -> io::Result<()> {
+        use super::super::workspace::{
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+        };
+        use std::fs;
+        use std::sync::{OnceLock, mpsc};
+
+        let (root, workspace) = TemporaryRoot::workspace()?;
+        let executable = root.0.join("worker.sh");
+        // Frames:
+        // 1: initialize
+        // 2: reset (0 -> A), 3: batch (lease 0, normal A)
+        // 4: batch (lease 1, Reuse A - no reset!)
+        // 5: batch (lease 2, Skip B - post_process)
+        // 6: batch (lease 3, Skip C - post_process)
+        // 7: reset (A -> D), 8: batch (lease 4, normal D)
+        // 9: reset (D -> E, empty puts!), 10: batch (lease 5, normal E)
+        write_capturing_worker_script(&executable, 10, None)?;
+        write_frame(
+            &mut fs::File::create(root.0.join("response-1.bin"))?,
+            &json!({
+                "v": 1, "type": "initialized", "id": 1,
+                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
+                    "shared-blocked-assets-v1", "reset-overlay-blob-v1",
+                    "workspace-reset-delta-v1"]
+            }),
+        )?;
+
+        let keep_arc = "example|lib/keep_arc.dart";
+        let keep_bytes = "example|lib/keep_bytes.dart";
+        let modified = "example|lib/modified.dart";
+        let released = "example|lib/released.dart";
+        let added = "example|lib/added.dart";
+        let empty_file = "example|lib/empty.dart";
+        let unnotified = "example|lib/unnotified.dart";
+
+        let visibility = AssetVisibility::default();
+        let empty = BTreeSet::new();
+        let shared = Arc::<[u8]>::from(&b"unchanged-arc"[..]);
+
+        let baseline_a = WorkspaceBaseline::new(
+            &BTreeMap::from([
+                (keep_arc.into(), Arc::clone(&shared)),
+                (keep_bytes.into(), Arc::<[u8]>::from(&b"same-bytes"[..])),
+                (modified.into(), Arc::<[u8]>::from(&b"old"[..])),
+                (released.into(), Arc::<[u8]>::from(&b"drop"[..])),
+                (empty_file.into(), Arc::<[u8]>::from(&b""[..])),
+            ]),
+            &BTreeSet::from([unnotified.into()]),
+            &empty,
+            &visibility,
+            &empty,
+        );
+        let baseline_b = WorkspaceBaseline::new(
+            &BTreeMap::from([(added.into(), Arc::<[u8]>::from(&b"intermediate-b"[..]))]),
+            &BTreeSet::from(["example|lib/skip_b_del.dart".into()]),
+            &empty,
+            &visibility,
+            &empty,
+        );
+        let baseline_c = WorkspaceBaseline::new(
+            &BTreeMap::from([(added.into(), Arc::<[u8]>::from(&b"intermediate-c"[..]))]),
+            &BTreeSet::from(["example|lib/skip_c_del.dart".into()]),
+            &empty,
+            &visibility,
+            &empty,
+        );
+        let baseline_d = WorkspaceBaseline::new(
+            &BTreeMap::from([
+                (keep_arc.into(), Arc::clone(&shared)),
+                (keep_bytes.into(), Arc::<[u8]>::from(&b"same-bytes"[..])),
+                (modified.into(), Arc::<[u8]>::from(&b"new-content"[..])),
+                (added.into(), Arc::<[u8]>::from(&b"fresh"[..])),
+                (empty_file.into(), Arc::<[u8]>::from(&b""[..])),
+            ]),
+            &BTreeSet::from([unnotified.into()]),
+            &empty,
+            &visibility,
+            &empty,
+        );
+        let baseline_e = WorkspaceBaseline::new(
+            &BTreeMap::from([
+                (keep_arc.into(), Arc::clone(&shared)),
+                (keep_bytes.into(), Arc::<[u8]>::from(&b"same-bytes"[..])),
+                (added.into(), Arc::<[u8]>::from(&b"fresh"[..])),
+                (empty_file.into(), Arc::<[u8]>::from(&b""[..])),
+            ]),
+            &BTreeSet::from([modified.into(), unnotified.into()]),
+            &BTreeSet::from([modified.into()]),
+            &visibility,
+            &empty,
+        );
+
+        for (id, target) in [
+            (2, baseline_a.id()),
+            (7, baseline_d.id()),
+            (9, baseline_e.id()),
+        ] {
+            write_frame(
+                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
+                &json!({"v": 1, "type": "reset_resolver", "id": id, "epoch": 1, "target": target}),
+            )?;
+        }
+        for id in [3, 4, 5, 6, 8, 10] {
+            write_empty_batch_response(&root.0.join(format!("response-{id}.bin")), id)?;
+        }
+
+        let requests = Arc::new(vec![
+            build_request(0, false),
+            build_request(0, false),
+            build_request(1, true),
+            build_request(1, true),
+            build_request(1, false),
+            build_request(2, false),
+        ]);
+        let (leases, work) = mpsc::sync_channel(6);
+        let (completed, results) = mpsc::channel();
+        for (index, baseline) in [
+            baseline_a.clone(),
+            baseline_a.clone(),
+            baseline_b,
+            baseline_c,
+            baseline_d.clone(),
+            baseline_e.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            leases
+                .send(WorkspaceLease {
+                    trace_context: None,
+                    queued: None,
+                    application: index,
+                    package: "example".into(),
+                    requests: requests.clone(),
+                    range: index..index + 1,
+                    baseline,
+                })
+                .unwrap();
+        }
+        drop(leases);
+
+        let outcome = run_worker(
+            0,
+            &WorkspaceWorkerFactory {
+                reset_blobs: ResetBlobCache::default(),
+                workspace: &workspace,
+                dart_binary: "unused",
+                worker_executable: "unused",
+                auto_worker_artifact: false,
+                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                phase_count: 3,
+                restrictions: BTreeMap::new(),
+                retained_output_guard: false,
+                asset_digests: None,
+                visibility: &visibility,
+            },
+            work,
+            completed,
+        );
+        for index in 0..6 {
+            let completion = results.recv().unwrap();
+            assert_eq!(completion.application, index);
+            assert_eq!(completion.results?.len(), 1);
+        }
+        assert_eq!(outcome.resets, 3);
+
+        let read_request = |id| -> io::Result<Value> {
+            Ok(serde_json::from_reader(fs::File::open(
+                root.0.join(format!("request-{id}.json")),
+            )?)?)
+        };
+
+        // Reset 1 (id=2): empty -> A
+        let r1 = read_request(2)?;
+        assert_eq!(r1["epoch"], 1);
+        assert_eq!(r1["base"], 0);
+        assert_eq!(r1["target"], baseline_a.id());
+        assert_eq!(
+            r1["updated_sources"],
+            json!([empty_file, keep_arc, keep_bytes, modified, released])
+        );
+        let r1_index = r1["overlay_blob"]["index"].as_object().unwrap();
+        assert_eq!(r1_index.len(), 5);
+        assert_eq!(r1_index[empty_file]["length"], 0);
+        assert_eq!(
+            fs::read(root.0.join("blob-2.bin"))?,
+            b"unchanged-arcsame-bytesolddrop"
+        );
+        // Blob file is unlinked after ACK.
+        assert!(!std::path::Path::new(r1["overlay_blob"]["path"].as_str().unwrap()).exists());
+
+        // Lease 1 (id=4): Reuse A — no reset frame between batch 3 and batch 4.
+        assert_eq!(read_request(4)?["type"], "build_batch");
+        // Skipped leases 2 & 3 still get their own blocked_assets.
+        assert_eq!(
+            read_request(5)?["blocked_assets"],
+            json!(["example|lib/skip_b_del.dart"])
+        );
+        assert_eq!(
+            read_request(6)?["blocked_assets"],
+            json!(["example|lib/skip_c_del.dart"])
+        );
+
+        // Reset 2 (id=7): direct diff(A, D), skipping B and C.
+        let r2 = read_request(7)?;
+        assert_eq!(r2["epoch"], 1);
+        assert_eq!(r2["base"], baseline_a.id());
+        assert_eq!(r2["target"], baseline_d.id());
+        assert_eq!(r2["updated_sources"], json!([added, modified]));
+        assert_eq!(r2["deleted_sources"], json!([]));
+        assert_eq!(r2["released_sources"], json!([released]));
+        assert_eq!(r2["released_cache"], json!([]));
+        let r2_index = r2["overlay_blob"]["index"].as_object().unwrap();
+        assert_eq!(
+            r2_index.keys().cloned().collect::<Vec<_>>(),
+            vec![added.to_owned(), modified.to_owned()]
+        );
+        assert_eq!(fs::read(root.0.join("blob-7.bin"))?, b"freshnew-content");
+        assert!(!std::path::Path::new(r2["overlay_blob"]["path"].as_str().unwrap()).exists());
+
+        // Reset 3 (id=9): diff(D, E) has only a deletion (no puts) -> explicit null-path descriptor, no file.
+        let r3 = read_request(9)?;
+        assert_eq!(r3["epoch"], 1);
+        assert_eq!(r3["base"], baseline_d.id());
+        assert_eq!(r3["target"], baseline_e.id());
+        assert_eq!(r3["updated_sources"], json!([]));
+        assert_eq!(r3["deleted_sources"], json!([modified]));
+        assert_eq!(
+            r3["overlay_blob"],
+            json!({"path": null, "length": 0, "index": {}})
+        );
+        assert!(!root.0.join("blob-9.bin").exists());
+
+        // Metrics verify full-equivalent vs sent delta counts and blob file count.
+        let m = outcome.reset_metrics;
+        assert_eq!(m.full_overlay_entries, 14);
+        assert_eq!(m.full_deleted_entries, 1);
+        assert_eq!(
+            m.full_overlay_bytes,
+            (b"unchanged-arcsame-bytesolddrop".len()
+                + b"unchanged-arcsame-bytesnew-contentfresh".len()
+                + b"unchanged-arcsame-bytesfresh".len()) as u64
+        );
+        assert_eq!(m.delta_puts, 7);
+        assert_eq!(m.delta_deletes, 1);
+        assert_eq!(m.delta_releases, 1);
+        assert_eq!(
+            m.blob_bytes_written,
+            (b"unchanged-arcsame-bytesolddrop".len() + b"freshnew-content".len()) as u64
+        );
+        assert_eq!(m.blob_files_written, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_delta_different_workers_different_bases_to_same_target() -> io::Result<()> {
+        use super::super::workspace::{
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+        };
+        use std::fs;
+        use std::sync::{OnceLock, mpsc};
+
+        let a_only = "example|lib/a_only.dart";
+        let b_only = "example|lib/b_only.dart";
+        let shared_key = "example|lib/shared.dart";
+        let visibility = AssetVisibility::default();
+        let empty = BTreeSet::new();
+        let shared_bytes = Arc::<[u8]>::from(&b"common"[..]);
+
+        let base_a = WorkspaceBaseline::new(
+            &BTreeMap::from([
+                (a_only.into(), Arc::<[u8]>::from(&b"from-a"[..])),
+                (shared_key.into(), Arc::clone(&shared_bytes)),
+            ]),
+            &empty,
+            &empty,
+            &visibility,
+            &empty,
+        );
+        let base_b = WorkspaceBaseline::new(
+            &BTreeMap::from([(b_only.into(), Arc::<[u8]>::from(&b"from-b"[..]))]),
+            &empty,
+            &empty,
+            &visibility,
+            &empty,
+        );
+        let target = WorkspaceBaseline::new(
+            &BTreeMap::from([
+                (a_only.into(), Arc::<[u8]>::from(&b"from-a"[..])),
+                (b_only.into(), Arc::<[u8]>::from(&b"from-b"[..])),
+                (shared_key.into(), Arc::clone(&shared_bytes)),
+            ]),
+            &empty,
+            &empty,
+            &visibility,
+            &empty,
+        );
+
+        let run_one = |initial: Arc<WorkspaceBaseline>| -> io::Result<(Value, Vec<u8>)> {
+            let (root, workspace) = TemporaryRoot::workspace()?;
+            let executable = root.0.join("worker.sh");
+            write_capturing_worker_script(&executable, 5, None)?;
+            write_frame(
+                &mut fs::File::create(root.0.join("response-1.bin"))?,
+                &json!({
+                    "v": 1, "type": "initialized", "id": 1,
+                    "accelerator_version": env!("CARGO_PKG_VERSION"),
+                    "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
+                        "shared-blocked-assets-v1", "reset-overlay-blob-v1",
+                        "workspace-reset-delta-v1"]
+                }),
+            )?;
+            write_frame(
+                &mut fs::File::create(root.0.join("response-2.bin"))?,
+                &json!({"v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": initial.id()}),
+            )?;
+            write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
+            write_frame(
+                &mut fs::File::create(root.0.join("response-4.bin"))?,
+                &json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 1, "target": target.id()}),
+            )?;
+            write_empty_batch_response(&root.0.join("response-5.bin"), 5)?;
+
+            let requests = Arc::new(vec![build_request(0, false), build_request(1, false)]);
+            let (leases, work) = mpsc::sync_channel(2);
+            let (completed, results) = mpsc::channel();
+            for (index, baseline) in [initial, target.clone()].into_iter().enumerate() {
+                leases
+                    .send(WorkspaceLease {
+                        trace_context: None,
+                        queued: None,
+                        application: index,
+                        package: "example".into(),
+                        requests: requests.clone(),
+                        range: index..index + 1,
+                        baseline,
+                    })
+                    .unwrap();
+            }
+            drop(leases);
+            let outcome = run_worker(
+                0,
+                &WorkspaceWorkerFactory {
+                    reset_blobs: ResetBlobCache::default(),
+                    workspace: &workspace,
+                    dart_binary: "unused",
+                    worker_executable: "unused",
+                    auto_worker_artifact: false,
+                    artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                    phase_count: 2,
+                    restrictions: BTreeMap::new(),
+                    retained_output_guard: false,
+                    asset_digests: None,
+                    visibility: &visibility,
+                },
+                work,
+                completed,
+            );
+            assert_eq!(outcome.resets, 2);
+            for _ in 0..2 {
+                assert_eq!(results.recv().unwrap().results?.len(), 1);
+            }
+            let req = serde_json::from_reader(fs::File::open(root.0.join("request-4.json"))?)?;
+            let blob = fs::read(root.0.join("blob-4.bin"))?;
+            Ok((req, blob))
+        };
+
+        let (req_a, blob_a) = run_one(base_a.clone())?;
+        assert_eq!(req_a["base"], base_a.id());
+        assert_eq!(req_a["target"], target.id());
+        assert_eq!(req_a["updated_sources"], json!([b_only]));
+        assert_eq!(blob_a, b"from-b");
+
+        let (req_b, blob_b) = run_one(base_b.clone())?;
+        assert_eq!(req_b["base"], base_b.id());
+        assert_eq!(req_b["target"], target.id());
+        assert_eq!(req_b["updated_sources"], json!([a_only, shared_key]));
+        assert_eq!(blob_b, b"from-acommon");
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_delta_package_switch_and_reinitialize_restart_from_empty() -> io::Result<()> {
+        use super::super::workspace::{
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+        };
+        use std::fs;
+        use std::sync::{OnceLock, mpsc};
+
+        for set_package_capable in [true, false] {
+            let (root, workspace) = TemporaryRoot::workspace()?;
+            let executable = root.0.join("worker.sh");
+            // 1: init(example) epoch 1
+            // 2: reset(epoch 1, 0 -> A), 3: batch
+            // 4: set_package/init(other) epoch 2
+            // 5: reset(epoch 2, 0 -> B), 6: batch
+            // 7: set_package/init(example) epoch 3
+            // 8: reset(epoch 3, 0 -> A), 9: batch  (must NOT reuse epoch 1's A!)
+            write_capturing_worker_script(&executable, 9, None)?;
+            let mut capabilities = vec![
+                "asset-rpc-binary-read-v1",
+                "build-result-binary-v1",
+                "shared-blocked-assets-v1",
+                "reset-overlay-blob-v1",
+                "workspace-reset-delta-v1",
+            ];
+            if set_package_capable {
+                capabilities.push("set-package-v1");
+            }
+            write_frame(
+                &mut fs::File::create(root.0.join("response-1.bin"))?,
+                &json!({
+                    "v": 1, "type": "initialized", "id": 1,
+                    "accelerator_version": env!("CARGO_PKG_VERSION"),
+                    "capabilities": capabilities
+                }),
+            )?;
+            let visibility = AssetVisibility::default();
+            let empty = BTreeSet::new();
+            let baseline_a = WorkspaceBaseline::new(
+                &BTreeMap::from([("example|lib/a.dart".into(), Arc::<[u8]>::from(&b"aaa"[..]))]),
+                &empty,
+                &empty,
+                &visibility,
+                &empty,
+            );
+            let baseline_b = WorkspaceBaseline::new(
+                &BTreeMap::from([("other|lib/b.dart".into(), Arc::<[u8]>::from(&b"bbb"[..]))]),
+                &empty,
+                &empty,
+                &visibility,
+                &empty,
+            );
+            for (id, epoch, target) in [
+                (2, 1, baseline_a.id()),
+                (5, 2, baseline_b.id()),
+                (8, 3, baseline_a.id()),
+            ] {
+                write_frame(
+                    &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
+                    &json!({"v": 1, "type": "reset_resolver", "id": id, "epoch": epoch, "target": target}),
+                )?;
+            }
+            for (id, pkg) in [(4, "other"), (7, "example")] {
+                let switch_reply = if set_package_capable {
+                    json!({"v": 1, "type": "package_set", "id": id, "package": pkg})
+                } else {
+                    json!({
+                        "v": 1, "type": "initialized", "id": id,
+                        "accelerator_version": env!("CARGO_PKG_VERSION"),
+                        "capabilities": capabilities
+                    })
+                };
+                write_frame(
+                    &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
+                    &switch_reply,
+                )?;
+            }
+            for id in [3, 6, 9] {
+                write_empty_batch_response(&root.0.join(format!("response-{id}.bin")), id)?;
+            }
+
+            let requests = Arc::new(vec![
+                build_request(0, false),
+                build_request(0, false),
+                build_request(0, false),
+            ]);
+            let (leases, work) = mpsc::sync_channel(3);
+            let (completed, results) = mpsc::channel();
+            for (index, (pkg, baseline)) in [
+                ("example", baseline_a.clone()),
+                ("other", baseline_b.clone()),
+                ("example", baseline_a.clone()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                leases
+                    .send(WorkspaceLease {
+                        trace_context: None,
+                        queued: None,
+                        application: index,
+                        package: pkg.into(),
+                        requests: requests.clone(),
+                        range: index..index + 1,
+                        baseline,
+                    })
+                    .unwrap();
+            }
+            drop(leases);
+
+            let outcome = run_worker(
+                0,
+                &WorkspaceWorkerFactory {
+                    reset_blobs: ResetBlobCache::default(),
+                    workspace: &workspace,
+                    dart_binary: "unused",
+                    worker_executable: "unused",
+                    auto_worker_artifact: false,
+                    artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                    phase_count: 1,
+                    restrictions: BTreeMap::new(),
+                    retained_output_guard: false,
+                    asset_digests: None,
+                    visibility: &visibility,
+                },
+                work,
+                completed,
+            );
+            for _ in 0..3 {
+                assert_eq!(results.recv().unwrap().results?.len(), 1);
+            }
+            assert_eq!(outcome.resets, 3);
+            let r3: Value =
+                serde_json::from_reader(fs::File::open(root.0.join("request-8.json"))?)?;
+            assert_eq!(r3["epoch"], 3);
+            assert_eq!(r3["base"], 0);
+            assert_eq!(r3["target"], baseline_a.id());
+            assert_eq!(r3["updated_sources"], json!(["example|lib/a.dart"]));
+            assert_eq!(r3["released_sources"], json!([]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_delta_asset_interning_on_and_off() -> io::Result<()> {
+        use super::super::workspace::{
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+        };
+        use std::fs;
+        use std::sync::{OnceLock, mpsc};
+
+        for interning in [true, false] {
+            let (root, workspace) = TemporaryRoot::workspace()?;
+            let executable = root.0.join("worker.sh");
+            write_capturing_worker_script(&executable, 5, None)?;
+            let mut capabilities = vec![
+                "asset-rpc-binary-read-v1",
+                "build-result-binary-v1",
+                "shared-blocked-assets-v1",
+                "reset-overlay-blob-v1",
+                "workspace-reset-delta-v1",
+            ];
+            if interning {
+                capabilities.push("asset-id-interning-v1");
+            }
+            write_frame(
+                &mut fs::File::create(root.0.join("response-1.bin"))?,
+                &json!({
+                    "v": 1, "type": "initialized", "id": 1,
+                    "accelerator_version": env!("CARGO_PKG_VERSION"),
+                    "capabilities": capabilities
+                }),
+            )?;
+            let a = "example|lib/a.dart";
+            let b = "example|lib/b.dart";
+            let visibility = AssetVisibility::default();
+            let empty = BTreeSet::new();
+            let first = WorkspaceBaseline::new(
+                &BTreeMap::from([(a.into(), Arc::<[u8]>::from(&b"one"[..]))]),
+                &empty,
+                &empty,
+                &visibility,
+                &empty,
+            );
+            let second = WorkspaceBaseline::new(
+                &BTreeMap::from([(b.into(), Arc::<[u8]>::from(&b"two"[..]))]),
+                &empty,
+                &empty,
+                &visibility,
+                &empty,
+            );
+            write_frame(
+                &mut fs::File::create(root.0.join("response-2.bin"))?,
+                &json!({"v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": first.id()}),
+            )?;
+            write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
+            write_frame(
+                &mut fs::File::create(root.0.join("response-4.bin"))?,
+                &json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 1, "target": second.id()}),
+            )?;
+            write_empty_batch_response(&root.0.join("response-5.bin"), 5)?;
+
+            let requests = Arc::new(vec![build_request(0, false), build_request(1, false)]);
+            let (leases, work) = mpsc::sync_channel(2);
+            let (completed, results) = mpsc::channel();
+            for (index, baseline) in [first.clone(), second.clone()].into_iter().enumerate() {
+                leases
+                    .send(WorkspaceLease {
+                        trace_context: None,
+                        queued: None,
+                        application: index,
+                        package: "example".into(),
+                        requests: requests.clone(),
+                        range: index..index + 1,
+                        baseline,
+                    })
+                    .unwrap();
+            }
+            drop(leases);
+
+            let outcome = run_worker(
+                0,
+                &WorkspaceWorkerFactory {
+                    reset_blobs: ResetBlobCache::default(),
+                    workspace: &workspace,
+                    dart_binary: "unused",
+                    worker_executable: "unused",
+                    auto_worker_artifact: false,
+                    artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                    phase_count: 2,
+                    restrictions: BTreeMap::new(),
+                    retained_output_guard: false,
+                    asset_digests: None,
+                    visibility: &visibility,
+                },
+                work,
+                completed,
+            );
+            assert_eq!(outcome.resets, 2);
+            for _ in 0..2 {
+                assert_eq!(results.recv().unwrap().results?.len(), 1);
+            }
+            let r1: Value =
+                serde_json::from_reader(fs::File::open(root.0.join("request-2.json"))?)?;
+            let r2: Value =
+                serde_json::from_reader(fs::File::open(root.0.join("request-4.json"))?)?;
+            if interning {
+                assert_eq!(r1["asset_dict_add"], json!([a]));
+                assert_eq!(r1["updated_sources"], json!([0]));
+                assert!(r1["overlay_blob"]["index"].get("0").is_some());
+                // `a` was interned at index 0 in reset 1; `b` is added in reset 2.
+                let dict_add_2 = r2["asset_dict_add"].as_array().unwrap();
+                assert!(dict_add_2.iter().any(|v| v == b));
+                let b_index = r2["updated_sources"][0].as_u64().unwrap();
+                assert_eq!(r2["released_sources"], json!([0]));
+                assert!(
+                    r2["overlay_blob"]["index"]
+                        .get(b_index.to_string())
+                        .is_some()
+                );
+            } else {
+                assert!(r1.get("asset_dict_add").is_none());
+                assert_eq!(r1["updated_sources"], json!([a]));
+                assert!(r1["overlay_blob"]["index"].get(a).is_some());
+                assert_eq!(r2["updated_sources"], json!([b]));
+                assert_eq!(r2["released_sources"], json!([a]));
+                assert!(r2["overlay_blob"]["index"].get(b).is_some());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_delta_failure_injection_retires_worker_without_advancing_base() -> io::Result<()> {
+        use super::super::workspace::{
+            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+        };
+        use std::fs;
+        use std::sync::{OnceLock, mpsc};
+
+        enum Fault {
+            WrongEpoch,
+            WrongTarget,
+            MalformedAck,
+            ErrorReply,
+            Disconnect,
+        }
+
+        for fault in [
+            Fault::WrongEpoch,
+            Fault::WrongTarget,
+            Fault::MalformedAck,
+            Fault::ErrorReply,
+            Fault::Disconnect,
+        ] {
+            let (root, workspace) = TemporaryRoot::workspace()?;
+            let executable = root.0.join("worker.sh");
+            write_capturing_worker_script(
+                &executable,
+                4,
+                matches!(fault, Fault::Disconnect).then_some(4),
+            )?;
+            write_frame(
+                &mut fs::File::create(root.0.join("response-1.bin"))?,
+                &json!({
+                    "v": 1, "type": "initialized", "id": 1,
+                    "accelerator_version": env!("CARGO_PKG_VERSION"),
+                    "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
+                        "shared-blocked-assets-v1", "reset-overlay-blob-v1",
+                        "workspace-reset-delta-v1"]
+                }),
+            )?;
+            let visibility = AssetVisibility::default();
+            let empty = BTreeSet::new();
+            let first = WorkspaceBaseline::new(
+                &BTreeMap::from([("example|lib/a.dart".into(), Arc::<[u8]>::from(&b"v1"[..]))]),
+                &empty,
+                &empty,
+                &visibility,
+                &empty,
+            );
+            let second = WorkspaceBaseline::new(
+                &BTreeMap::from([("example|lib/a.dart".into(), Arc::<[u8]>::from(&b"v2"[..]))]),
+                &empty,
+                &empty,
+                &visibility,
+                &empty,
+            );
+            let third = WorkspaceBaseline::new(
+                &BTreeMap::from([("example|lib/a.dart".into(), Arc::<[u8]>::from(&b"v3"[..]))]),
+                &empty,
+                &empty,
+                &visibility,
+                &empty,
+            );
+            write_frame(
+                &mut fs::File::create(root.0.join("response-2.bin"))?,
+                &json!({"v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": first.id()}),
+            )?;
+            write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
+            let bad_reply = match fault {
+                Fault::WrongEpoch => Some(
+                    json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 99, "target": second.id()}),
+                ),
+                Fault::WrongTarget => Some(
+                    json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 1, "target": first.id()}),
+                ),
+                Fault::MalformedAck => Some(json!({"v": 1, "type": "reset_resolver", "id": 4})),
+                Fault::ErrorReply => Some(
+                    json!({"v": 1, "type": "error", "id": 4, "error": "stale base or bad blob"}),
+                ),
+                Fault::Disconnect => None,
+            };
+            if let Some(reply) = bad_reply {
+                write_frame(
+                    &mut fs::File::create(root.0.join("response-4.bin"))?,
+                    &reply,
+                )?;
+            }
+
+            let requests = Arc::new(vec![
+                build_request(0, false),
+                build_request(1, false),
+                build_request(2, false),
+            ]);
+            let (leases, work) = mpsc::sync_channel(3);
+            let (completed, results) = mpsc::channel();
+            for (index, baseline) in [first, second, third].into_iter().enumerate() {
+                leases
+                    .send(WorkspaceLease {
+                        trace_context: None,
+                        queued: None,
+                        application: index,
+                        package: "example".into(),
+                        requests: requests.clone(),
+                        range: index..index + 1,
+                        baseline,
+                    })
+                    .unwrap();
+            }
+            drop(leases);
+
+            let outcome = run_worker(
+                0,
+                &WorkspaceWorkerFactory {
+                    reset_blobs: ResetBlobCache::default(),
+                    workspace: &workspace,
+                    dart_binary: "unused",
+                    worker_executable: "unused",
+                    auto_worker_artifact: false,
+                    artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                    phase_count: 3,
+                    restrictions: BTreeMap::new(),
+                    retained_output_guard: false,
+                    asset_digests: None,
+                    visibility: &visibility,
+                },
+                work,
+                completed,
+            );
+
+            // Lease 0 succeeded; lease 1 failed; lease 2 was never attempted on the retired worker.
+            assert_eq!(results.recv().unwrap().results?.len(), 1);
+            assert!(results.recv().unwrap().results.is_err());
+            assert!(results.try_recv().is_err());
+            assert_eq!(outcome.resets, 1);
+            assert!(outcome.worker.is_none());
+            // The blob for the failed reset is still cleaned up.
+            let failed_req: Value =
+                serde_json::from_reader(fs::File::open(root.0.join("request-4.json"))?)?;
+            assert!(
+                !std::path::Path::new(failed_req["overlay_blob"]["path"].as_str().unwrap())
+                    .exists()
+            );
+        }
+        Ok(())
     }
 
     #[derive(Clone, Copy)]

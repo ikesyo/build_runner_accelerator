@@ -71,6 +71,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0057](0057-phase-visible-asset-listing-glob-cache.md) | Phase-visible package asset listing and worker-local glob cache |
 | [0058](0058-lightweight-package-switch.md) | Lightweight package switches that retain connection transport state |
 | [0059](0059-analyzer-driver-reuse-on-package-switch.md) | Analyzer driver reuse across healthy `set_package` switches |
+| [0060](0060-per-worker-delta-resolver-reset.md) | Per-worker delta resolver resets on the workspace path |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in

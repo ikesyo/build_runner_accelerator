@@ -236,13 +236,12 @@ impl Schedule<'_> {
                             )
                         }) {
                             baseline = Some(WorkspaceBaseline::new(
-                                self.workspace,
                                 &self.transaction.overlay,
                                 &self.transaction.deleted_overlay,
                                 &self.transaction.deleted_notify,
                                 &self.plan.visibility,
                                 &hidden,
-                            )?);
+                            ));
                         }
                         prepared.baseline = baseline.clone();
                     }

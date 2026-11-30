@@ -204,6 +204,7 @@ class WorkerRuntime {
     }
     currentPackage = package;
     _clearPerBuildState();
+    resetState.receivedBaseline.advanceEpoch();
     await _startBuild();
   }
 
@@ -344,6 +345,17 @@ class WorkerRuntime {
     deletedSources: deletedSources,
     updatedCache: updatedCache,
     deletedCache: deletedCache,
+    incremental: incremental,
+    overlayBlob: overlayBlob,
+  );
+
+  Future<void> resetResolverDelta({
+    required WorkspaceResetDelta delta,
+    required bool incremental,
+    required Map<String, Object?> overlayBlob,
+  }) => runResetResolverDelta(
+    runtime: this,
+    delta: delta,
     incremental: incremental,
     overlayBlob: overlayBlob,
   );

@@ -35,7 +35,22 @@ const ASSET_ID_INTERNING_CAPABILITY: &str = "asset-id-interning-v1";
 const ASSET_DIGESTS_CAPABILITY: &str = "asset-digests-v1";
 const API_FINGERPRINTS_CAPABILITY: &str = "api-fingerprints-v1";
 const SET_PACKAGE_CAPABILITY: &str = "set-package-v1";
+pub(super) const WORKSPACE_RESET_DELTA_CAPABILITY: &str = "workspace-reset-delta-v1";
 const ASSET_REQUEST_PREFIX: &[u8] = br#"{"v":1,"type":"asset_request","#;
+
+pub(super) struct WorkspaceResetDeltaRequest<'a> {
+    pub(super) epoch: u64,
+    pub(super) base: u64,
+    pub(super) target: u64,
+    pub(super) updated_sources: &'a [String],
+    pub(super) deleted_sources: &'a [String],
+    pub(super) updated_cache: &'a [String],
+    pub(super) deleted_cache: &'a [String],
+    pub(super) released_sources: &'a [String],
+    pub(super) released_cache: &'a [String],
+    pub(super) incremental: bool,
+    pub(super) overlay_blob: &'a Value,
+}
 
 pub(super) enum AssetRpcFrame {
     AssetRequest(AssetRequest),
@@ -84,6 +99,10 @@ pub struct WorkerClient {
     pub(super) dep_graph: BTreeMap<String, Vec<String>>,
     pub(super) api_fingerprints_capable: bool,
     pub(super) set_package_capable: bool,
+    pub(super) workspace_reset_delta_capable: bool,
+    /// Per-connection workspace reset epoch; incremented on initialize and
+    /// set_package so every new package context starts from base id 0.
+    pub(super) reset_epoch: u64,
     /// Unit API fingerprints reported with this client's results
     /// (ADR 0056); a `None` value marks a unit whose fingerprint is
     /// unavailable.
@@ -220,6 +239,8 @@ impl WorkerClient {
             dep_graph: BTreeMap::new(),
             api_fingerprints_capable: false,
             set_package_capable: false,
+            workspace_reset_delta_capable: false,
+            reset_epoch: 0,
             api_fingerprints: BTreeMap::new(),
             shared_parts_capable: false,
             batch_shared_fields_capable: false,
@@ -278,6 +299,7 @@ impl WorkerClient {
         self.asset_digests_capable = has_capability(&response, ASSET_DIGESTS_CAPABILITY);
         self.api_fingerprints_capable = has_capability(&response, API_FINGERPRINTS_CAPABILITY);
         self.set_package_capable = false;
+        self.workspace_reset_delta_capable = false;
         self.sent_asset_digests.clear();
         if retained_output_guard && !has_capability(&response, "retained-output-guard-v1") {
             return Err(io::Error::other("worker lacks retained-output-guard-v1"));
@@ -304,6 +326,9 @@ impl WorkerClient {
         }
         require_overlay_blob_capability(&response)?;
         self.set_package_capable = has_capability(&response, SET_PACKAGE_CAPABILITY);
+        self.workspace_reset_delta_capable =
+            has_capability(&response, WORKSPACE_RESET_DELTA_CAPABILITY);
+        self.reset_epoch += 1;
         self.metrics.worker_initialize_us += started.elapsed().as_micros() as u64;
         Ok(())
     }
@@ -337,6 +362,7 @@ impl WorkerClient {
             return Err(protocol_error("worker package switch failed", &response));
         }
         self.apply_asset_digest_delta(&delta);
+        self.reset_epoch += 1;
         // Keep asset_dictionary, sent_asset_digests, blocked_assets_cache, and
         // capability flags intact; only the Dart-side build context resets.
         self.metrics.worker_package_switch_us += started.elapsed().as_micros() as u64;
@@ -428,6 +454,86 @@ impl WorkerClient {
         drop(receive);
         if response.get("type").and_then(Value::as_str) != Some("reset_resolver")
             || response.get("id").and_then(Value::as_u64) != Some(id)
+        {
+            return Err(protocol_error("worker resolver reset failed", &response));
+        }
+        self.metrics.resolver_reset_us += started.elapsed().as_micros() as u64;
+        Ok(())
+    }
+
+    /// Sends a workspace delta reset (base -> target in the active epoch) and
+    /// validates the echoed id, epoch, and target on the worker's ACK. The
+    /// caller owns the overlay blob until this method returns.
+    pub(super) fn reset_resolver_delta(
+        &mut self,
+        request: &WorkspaceResetDeltaRequest<'_>,
+    ) -> io::Result<()> {
+        let _wall = self.wall_span("worker_resolver_reset", None);
+        let started = Instant::now();
+        let id = self.next_id();
+        let encoding = self.wall_span("reset_encode_send", Some(id));
+        if self.asset_interning_capable {
+            let checkpoint = self.asset_dictionary.len();
+            let mut interner =
+                AssetInterner::new(&mut self.asset_dictionary, &mut self.asset_dictionary_index);
+            let updated_sources = interner.intern_list(request.updated_sources);
+            let deleted_sources = interner.intern_list(request.deleted_sources);
+            let updated_cache = interner.intern_list(request.updated_cache);
+            let deleted_cache = interner.intern_list(request.deleted_cache);
+            let released_sources = interner.intern_list(request.released_sources);
+            let released_cache = interner.intern_list(request.released_cache);
+            let overlay_blob = intern_overlay_blob(request.overlay_blob, &mut interner);
+            let message = json!({
+                "v": 1,
+                "type": "reset_resolver",
+                "id": id,
+                "epoch": request.epoch,
+                "base": request.base,
+                "target": request.target,
+                "asset_dict_add": interner.additions,
+                "updated_sources": updated_sources,
+                "deleted_sources": deleted_sources,
+                "updated_cache": updated_cache,
+                "deleted_cache": deleted_cache,
+                "released_sources": released_sources,
+                "released_cache": released_cache,
+                "incremental": request.incremental,
+                "overlay_blob": overlay_blob,
+            });
+            if let Err(error) = self.send(&message) {
+                rollback_asset_dictionary(
+                    &mut self.asset_dictionary,
+                    &mut self.asset_dictionary_index,
+                    checkpoint,
+                );
+                return Err(error);
+            }
+        } else {
+            self.send(&json!({
+                "v": 1,
+                "type": "reset_resolver",
+                "id": id,
+                "epoch": request.epoch,
+                "base": request.base,
+                "target": request.target,
+                "updated_sources": request.updated_sources,
+                "deleted_sources": request.deleted_sources,
+                "updated_cache": request.updated_cache,
+                "deleted_cache": request.deleted_cache,
+                "released_sources": request.released_sources,
+                "released_cache": request.released_cache,
+                "incremental": request.incremental,
+                "overlay_blob": request.overlay_blob,
+            }))?;
+        }
+        drop(encoding);
+        let receive = self.wall_span("reset_receive", Some(id));
+        let response = self.receive_json()?;
+        drop(receive);
+        if response.get("type").and_then(Value::as_str) != Some("reset_resolver")
+            || response.get("id").and_then(Value::as_u64) != Some(id)
+            || response.get("epoch").and_then(Value::as_u64) != Some(request.epoch)
+            || response.get("target").and_then(Value::as_u64) != Some(request.target)
         {
             return Err(protocol_error("worker resolver reset failed", &response));
         }
