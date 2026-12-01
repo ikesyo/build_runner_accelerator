@@ -31,6 +31,27 @@ def session(*events, end=100):
 
 
 class WallSummaryTest(unittest.TestCase):
+    def test_worker_groups_without_dispatch(self):
+        app = dict(phase=2, builder='gen', package='app')
+        batch = dict(worker_pid=2, batch_id=3)
+        events = [event('worker_lease', 0, 30, **app),
+                  event('worker_lease', 10, 40, **app),
+                  event('worker_batch', 2, 20, **batch, **app),
+                  event('worker_batch', 10, 25, **batch, **app),
+                  event('worker_batch', 20, 30, **batch, **{**app, 'package': 'lib'}),
+                  event('worker_batch_lazy', 5, 9, **batch)]
+        result = session(*events)
+        self.assertEqual(result['phase_dispatches'], [])
+        self.assertEqual(result['worker_groups'], [
+            dict(stage='worker_batch', **app, count=2, union_us=23),
+            dict(stage='worker_batch', **{**app, 'package': 'lib'}, count=1, union_us=10),
+            dict(stage='worker_batch_lazy', phase=None, builder=None, package=None,
+                 count=1, union_us=4),
+            dict(stage='worker_lease', **app, count=2, union_us=40)])
+        reports = session(event('phase_dispatch', 0, 40), *events)['phase_dispatches'][0]['batches']
+        self.assertEqual({key: reports[0][key] for key in app}, app)
+        self.assertNotIn('package', reports[1])
+
     def test_diagnostic_json_size_partition_inside_decode(self):
         identity = {'worker_pid': 7, 'batch_id': 2}
         phase = session(event('phase_dispatch', 0, 100),

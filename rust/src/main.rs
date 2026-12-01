@@ -20,6 +20,7 @@ mod runner_compatibility;
 mod shared_library;
 mod snapshot;
 mod telemetry;
+mod trace_cap;
 mod validated_digest;
 mod visibility;
 mod wall;

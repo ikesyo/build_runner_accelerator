@@ -26,7 +26,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const MAX_SPANS: usize = 10_000;
 const MAX_REPORTS: usize = 2048;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 static ACTIVE: Mutex<Option<Arc<Build>>> = Mutex::new(None);
@@ -51,6 +50,7 @@ impl SpanProcessor for Buffer {
     }
 }
 struct Build {
+    max_spans: usize,
     provider: SdkTracerProvider,
     buffer: Buffer,
     admitted: AtomicUsize,
@@ -60,12 +60,32 @@ struct Build {
     root: Context,
 }
 
+impl Build {
+    fn try_admit_span(&self) -> bool {
+        self.admitted.fetch_add(1, Ordering::Relaxed) < self.max_spans
+    }
+
+    fn dropped_spans(&self) -> usize {
+        self.admitted
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.max_spans)
+    }
+}
+
 pub(crate) struct Session(Option<(Arc<Build>, ContextGuard)>);
 impl Session {
     pub(crate) fn new() -> Self {
         if !enabled() {
             return Self(None);
         }
+        static MAX_SPANS: OnceLock<usize> = OnceLock::new();
+        let max_spans = *MAX_SPANS.get_or_init(|| {
+            crate::trace_cap::configured_cap(
+                "BUILD_RUNNER_ACCELERATOR_OTEL_MAX_SPANS",
+                10_000,
+                50_000,
+            )
+        });
         let mut active = ACTIVE.lock().unwrap();
         if active.is_some() {
             return Self(None);
@@ -83,6 +103,7 @@ impl Session {
         root.span().set_status(Status::error("build interrupted"));
         let guard = root.clone().attach();
         let build = Arc::new(Build {
+            max_spans,
             provider,
             buffer,
             admitted: AtomicUsize::new(0),
@@ -108,10 +129,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         let Some((build, _)) = &self.0 else { return };
         *ACTIVE.lock().unwrap() = None;
-        let dropped = build
-            .admitted
-            .load(Ordering::Relaxed)
-            .saturating_sub(MAX_SPANS);
+        let dropped = build.dropped_spans();
         build
             .root
             .span()
@@ -151,7 +169,7 @@ impl Interval {
         Self::in_build(stage, &build)
     }
     fn in_build(stage: &'static str, build: &Build) -> Option<Self> {
-        if build.admitted.fetch_add(1, Ordering::Relaxed) >= MAX_SPANS {
+        if !build.try_admit_span() {
             return None;
         }
         let current = Context::current();
@@ -178,6 +196,12 @@ impl Interval {
         self.context
             .span()
             .set_attribute(KeyValue::new(key, value.min(i64::MAX as u64) as i64));
+    }
+    pub(crate) fn package(&self, package: &str) {
+        self.context.span().set_attribute(KeyValue::new(
+            "build.package",
+            package.chars().take(128).collect::<String>(),
+        ));
     }
     pub(crate) fn phase(&self, phase: u32, builder: &str) {
         self.context.span().set_attributes([
@@ -313,7 +337,7 @@ fn record_action(build: &Build, message: &Value, context: Context) -> bool {
     let Some(end) = start.checked_add(Duration::from_micros(duration)) else {
         return false;
     };
-    if build.admitted.fetch_add(1, Ordering::Relaxed) >= MAX_SPANS {
+    if !build.try_admit_span() {
         return false;
     }
     let tracer = build.provider.tracer("build_runner_accelerator.dart");
@@ -400,10 +424,7 @@ fn timed_child(
     length: u64,
 ) -> Option<TimedSpan> {
     let end = offset.checked_add(length)?;
-    if offset < parent.offset
-        || end > parent.end
-        || build.admitted.fetch_add(1, Ordering::Relaxed) >= MAX_SPANS
-    {
+    if offset < parent.offset || end > parent.end || !build.try_admit_span() {
         return None;
     }
     let tracer = build.provider.tracer("build_runner_accelerator.dart");
@@ -571,7 +592,7 @@ impl Drop for WorkspaceReads<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn build() -> Build {
+    fn build(max_spans: usize) -> Build {
         let buffer = Buffer::default();
         let provider = SdkTracerProvider::builder()
             .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOn)
@@ -583,6 +604,7 @@ mod tests {
                 .start_with_context("native_build", &Context::new()),
         );
         Build {
+            max_spans,
             provider,
             buffer,
             root,
@@ -594,9 +616,10 @@ mod tests {
     }
     #[test]
     fn parallel_context_and_early_return_close_spans() {
-        let build = build();
+        let build = build(16);
         let root = build.root.clone().attach();
         let phase = Interval::in_build("phase", &build).unwrap();
+        phase.package(&"é".repeat(130));
         let parent = phase.context.span().span_context().span_id();
         std::thread::scope(|scope| {
             for _ in 0..4 {
@@ -616,6 +639,11 @@ mod tests {
         drop(root);
         let spans = build.buffer.0.lock().unwrap();
         assert_eq!(spans.len(), 5);
+        assert!(
+            spans[4]
+                .attributes
+                .contains(&KeyValue::new("build.package", "é".repeat(128)))
+        );
         for span in &spans[..4] {
             assert_eq!(span.parent_span_id, parent);
             assert!(span.start_time <= span.end_time);
@@ -624,13 +652,14 @@ mod tests {
     }
     #[test]
     fn admission_bounds_buffer_and_fresh_build_resets_budget() {
-        let build = build();
-        for _ in 0..MAX_SPANS + 2 {
+        let build = build(16);
+        for _ in 0..build.max_spans + 2 {
             drop(Interval::in_build("test", &build));
         }
-        assert_eq!(build.buffer.0.lock().unwrap().len(), MAX_SPANS);
-        assert_eq!(build.admitted.load(Ordering::Relaxed), MAX_SPANS + 2);
-        let next = self::build();
+        assert_eq!(build.buffer.0.lock().unwrap().len(), build.max_spans);
+        assert_eq!(build.admitted.load(Ordering::Relaxed), build.max_spans + 2);
+        assert_eq!(build.dropped_spans(), 2);
+        let next = self::build(3);
         assert!(Interval::in_build("test", &next).is_some());
         assert_ne!(
             next.root.span().span_context().trace_id(),
@@ -639,7 +668,7 @@ mod tests {
     }
     #[test]
     fn worker_bridge_preserves_parent_timestamps_status_and_privacy() {
-        let build = build();
+        let build = build(16);
         let sc = build.root.span().span_context().clone();
         let (traceparent, id) = issue_report(&build, &sc).unwrap();
         let report = serde_json::json!({"traceparent": traceparent, "otel_report_id": id, "start_us": 1000000, "duration_us": 100,
@@ -674,7 +703,7 @@ mod tests {
     }
     #[test]
     fn invalid_worker_reports_and_sink_failures_are_bounded() {
-        let build = build();
+        let build = build(16);
         for value in [
             "",
             "00-00000000000000000000000000000000-0000000000000000-01",
@@ -727,13 +756,27 @@ mod tests {
     }
 
     #[test]
+    fn rust_and_worker_spans_share_one_budget() {
+        let build = build(3);
+        drop(Interval::in_build("worker_batch", &build).unwrap());
+        record_worker_report(&build, &action_report(&build));
+        record_worker_report(&build, &action_report(&build));
+        assert!(Interval::in_build("commit", &build).is_none());
+        let spans = build.buffer.0.lock().unwrap();
+        assert_eq!(spans.len(), 3);
+        for name in ["worker_batch", "dart.action", "dart.run_builder"] {
+            assert!(spans.iter().any(|s| s.name == name));
+        }
+        assert_eq!(build.dropped_spans(), 3);
+    }
+
+    #[test]
     fn duplicate_and_unsolicited_reports_cannot_spend_publication_budget() {
-        let build = build();
+        let build = build(7);
         let first = action_report(&build);
         let second = action_report(&build);
         assert_eq!(first["traceparent"], second["traceparent"]);
         assert_ne!(first["otel_report_id"], second["otel_report_id"]);
-        build.admitted.store(MAX_SPANS - 7, Ordering::Relaxed);
         record_worker_report(&build, &first);
         for _ in 0..100 {
             record_worker_report(&build, &first);
@@ -750,12 +793,12 @@ mod tests {
         assert_eq!(build.rejected_reports.load(Ordering::Relaxed), 102);
         assert_eq!(build.buffer.0.lock().unwrap().len(), 6);
         assert!(Interval::in_build("commit", &build).is_some());
-        assert_eq!(build.admitted.load(Ordering::Relaxed), MAX_SPANS);
+        assert_eq!(build.admitted.load(Ordering::Relaxed), build.max_spans);
     }
 
     #[test]
     fn malformed_reports_consume_tickets_and_issued_tickets_are_bounded() {
-        let build = build();
+        let build = build(16);
         let valid = action_report(&build);
         let mut malformed = valid.clone();
         malformed["duration_us"] = Value::from(u64::MAX);
@@ -773,7 +816,7 @@ mod tests {
 
     #[test]
     fn resolver_samples_must_fit_the_selected_parent_before_admission() {
-        let build = build();
+        let build = build(16);
         let mut report = action_report(&build);
         report["resolver_spans"] = serde_json::json!([
             {"offset_us": 5, "duration_us": 1},
@@ -813,7 +856,7 @@ mod tests {
 
     #[test]
     fn encoding_preserves_rust_and_dart_scope_metadata() {
-        let build = build();
+        let build = build(16);
         let scope = opentelemetry::InstrumentationScope::builder("native-test")
             .with_version("1.2.3")
             .with_schema_url("https://example.invalid/schema")

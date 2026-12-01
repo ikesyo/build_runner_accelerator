@@ -286,8 +286,9 @@ Each line is a standard OTLP JSON `ExportTraceServiceRequest`, one build, with
 trace_dir=$(mktemp -d)
 BUILD_RUNNER_ACCELERATOR_OTEL_FILE="$trace_dir/build.ndjson" \
   dart run build_runner_accelerator build
-# Existing wall analysis can be requested independently:
+# Allow up to 250,000 wall events per build for a large workspace:
 BUILD_RUNNER_ACCELERATOR_WALL_TRACE=1 \
+BUILD_RUNNER_ACCELERATOR_WALL_TRACE_MAX_EVENTS=250000 \
   dart run build_runner_accelerator build 2>"$trace_dir/wall.log"
 python3 scripts/summarize_frontend_wall.py "$trace_dir/wall.log"
 python3 scripts/check_otel_trace.py "$trace_dir/build.ndjson"

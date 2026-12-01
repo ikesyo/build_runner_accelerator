@@ -39,7 +39,8 @@ def check(path):
             raise ValueError('trace ID reused across builds')
         trace_ids.add(root['traceId'])
         ids = {span['spanId']: span for span in spans}
-        if len(ids) != len(spans) or len(spans) > 10001:
+        # The OTel cap ceiling allows 50,000 non-root spans plus the build root.
+        if len(ids) != len(spans) or len(spans) > 50_001:
             raise ValueError('duplicate IDs or span budget exceeded')
         for span in spans:
             names[span['name']] = names.get(span['name'], 0) + 1

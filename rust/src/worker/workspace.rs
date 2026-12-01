@@ -542,7 +542,11 @@ pub(super) fn run_worker(
     let mut retire_worker = false;
     while let Ok(lease) = leases.recv() {
         let _context = crate::telemetry::attach(lease.trace_context.clone());
-        let interval = crate::wall::Span::new("worker_lease");
+        let interval = super::request::annotate_batch(
+            crate::wall::Span::new("worker_lease"),
+            lease.requests.get(lease.range.clone()).unwrap_or_default(),
+            Some(&lease.package),
+        );
         if let Some(queued) = lease.queued {
             interval.attribute("queue.wait.us", queued.elapsed().as_micros() as u64);
         }
