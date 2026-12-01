@@ -87,7 +87,9 @@ JSON sizing, activity snapshots or detailed path diagnostics.
 - Both caps accept positive ASCII decimal integers. An unset cap uses its
   default. Empty, malformed and zero values use the default. Values above
   the ceiling, including decimal overflow, clamp to the ceiling. Each enabled
-  sink warns once per process on stderr for fallback or clamping. Setting a
+  sink warns once per process for fallback or clamping through a bounded
+  warning worker that delivers to stderr best-effort and may drop warnings
+  if stderr stalls. Setting a
   cap alone leaves that sink disabled.
 - `BUILD_RUNNER_ACCELERATOR_OTEL_MAX_SPANS` defaults to 10,000 non-root SDK
   spans per build and clamps at 50,000. Admission happens at span start, with

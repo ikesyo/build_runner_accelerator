@@ -1,4 +1,27 @@
 use std::io::Write;
+use std::sync::OnceLock;
+use std::sync::mpsc::{SyncSender, sync_channel};
+
+fn warning_sender() -> &'static SyncSender<String> {
+    static SENDER: OnceLock<SyncSender<String>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (sender, receiver) = sync_channel(4);
+        let _ = std::thread::Builder::new()
+            .name("trace-cap-warning".into())
+            .spawn(move || {
+                for message in receiver {
+                    if writeln!(std::io::stderr(), "{message}").is_err() {
+                        break;
+                    }
+                }
+            });
+        sender
+    })
+}
+
+fn try_warn(sender: &SyncSender<String>, message: String) {
+    let _ = sender.try_send(message);
+}
 
 fn parse_cap(raw: Option<&str>, default: usize, ceiling: usize) -> (usize, Option<&'static str>) {
     let Some(raw) = raw else {
@@ -22,7 +45,7 @@ pub(crate) fn configured_cap(name: &str, default: usize, ceiling: usize) -> usiz
         ceiling,
     );
     if let Some(reason) = warning {
-        let _ = writeln!(std::io::stderr(), "{name}: {reason}, using {cap}");
+        try_warn(warning_sender(), format!("{name}: {reason}, using {cap}"));
     }
     cap
 }
@@ -49,5 +72,16 @@ mod tests {
         ] {
             assert_eq!(parse_cap(raw, 3, 8), (cap, warning), "{raw:?}");
         }
+    }
+
+    #[test]
+    fn full_warning_queue_drops_warning() {
+        let (sender, receiver) = sync_channel(1);
+        sender.try_send("first".into()).unwrap();
+        let worker = std::thread::spawn(move || try_warn(&sender, "second".into()));
+        // Keep the queue full until the sender finishes.
+        worker.join().unwrap();
+        assert_eq!(receiver.recv().unwrap(), "first");
+        assert!(receiver.recv().is_err());
     }
 }
