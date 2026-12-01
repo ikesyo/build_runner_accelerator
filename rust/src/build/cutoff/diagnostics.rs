@@ -16,6 +16,7 @@ pub(in crate::build) struct CutoffDiagnostics {
     pub(in crate::build) changed_units: usize,
     pub(in crate::build) generated_assets: usize,
     pub(in crate::build) query_units: usize,
+    pub(in crate::build) baseline_units: usize,
     /// Set when assess proved every candidate blocked from the
     /// recorded graph alone, so `prepare_cutoff` prints the
     /// evaluate counters even though no preflight ran.
@@ -25,6 +26,8 @@ pub(in crate::build) struct CutoffDiagnostics {
 #[derive(Debug, Default)]
 pub(in crate::build) struct AssessCounts {
     pub(in crate::build) candidates: usize,
+    pub(in crate::build) potentially_deferrable: usize,
+    pub(in crate::build) non_leaf: usize,
     pub(in crate::build) no_recorded_action: usize,
     pub(in crate::build) ast_or_content_read: usize,
     pub(in crate::build) own_input_or_direct_read_changed: usize,
@@ -46,6 +49,7 @@ pub(in crate::build) struct EvaluateCounts {
     /// (a changed glob, a missing output), so this counts proven
     /// unchanged signatures, not final skips.
     pub(in crate::build) signature_unchanged: usize,
+    pub(in crate::build) deferred: usize,
     pub(in crate::build) generated_asset: usize,
     pub(in crate::build) deleted_or_appeared: usize,
     pub(in crate::build) unanswered_unit: usize,
@@ -65,19 +69,21 @@ impl CutoffDiagnostics {
         // refreshed edge), so the header marks them as such.
         if self.preflight_skipped {
             eprintln!(
-                "Rust cutoff metrics: changed_units={} generated_assets={} query_units={} preflight_skipped=1",
-                self.changed_units, self.generated_assets, self.query_units,
+                "Rust cutoff metrics: changed_units={} generated_assets={} query_units={} baseline_units={} preflight_skipped=1",
+                self.changed_units, self.generated_assets, self.query_units, self.baseline_units,
             );
         } else {
             eprintln!(
-                "Rust cutoff metrics: changed_units={} generated_assets={} query_units={}",
-                self.changed_units, self.generated_assets, self.query_units,
+                "Rust cutoff metrics: changed_units={} generated_assets={} query_units={} baseline_units={}",
+                self.changed_units, self.generated_assets, self.query_units, self.baseline_units,
             );
         }
         for (builder, counts) in &self.assess {
             eprintln!(
-                "Rust cutoff metrics: stage=assess builder={builder} candidates={} no_recorded_action={} ast_or_content_read={} own_input_or_direct_read_changed={} no_resolver_observation={} not_reached_by_change={} no_roots={} no_query_generated_asset={} no_query_deleted_or_appeared={}",
+                "Rust cutoff metrics: stage=assess builder={builder} candidates={} potentially_deferrable={} non_leaf={} no_recorded_action={} ast_or_content_read={} own_input_or_direct_read_changed={} no_resolver_observation={} not_reached_by_change={} no_roots={} no_query_generated_asset={} no_query_deleted_or_appeared={}",
                 counts.candidates,
+                counts.potentially_deferrable,
+                counts.non_leaf,
                 counts.no_recorded_action,
                 counts.ast_or_content_read,
                 counts.own_input_or_direct_read_changed,
@@ -93,8 +99,9 @@ impl CutoffDiagnostics {
     pub(in crate::build) fn print_evaluate(&self) {
         for (builder, counts) in &self.evaluate {
             eprintln!(
-                "Rust cutoff metrics: stage=evaluate builder={builder} signature_unchanged={} generated_asset={} deleted_or_appeared={} unanswered_unit={} missing_evidence={} signature_changed={}",
+                "Rust cutoff metrics: stage=evaluate builder={builder} signature_unchanged={} deferred={} generated_asset={} deleted_or_appeared={} unanswered_unit={} missing_evidence={} signature_changed={}",
                 counts.signature_unchanged,
+                counts.deferred,
                 counts.generated_asset,
                 counts.deleted_or_appeared,
                 counts.unanswered_unit,
@@ -102,5 +109,29 @@ impl CutoffDiagnostics {
                 counts.signature_changed,
             );
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::build) enum BoundaryOutcome {
+    WaivedIdentical,
+    RanChangedBytes,
+    RanMissingOutcome,
+    RanOtherDirty,
+}
+
+#[derive(Default)]
+pub(in crate::build) struct BoundaryCounts([usize; 4]);
+
+impl BoundaryCounts {
+    pub(in crate::build) fn record(&mut self, outcome: BoundaryOutcome) {
+        self.0[outcome as usize] += 1;
+    }
+
+    pub(in crate::build) fn print(&self, builder: &str) {
+        let [waived, changed, missing, other] = self.0;
+        eprintln!(
+            "Rust cutoff metrics: stage=boundary builder={builder} waived_identical={waived} ran_changed_bytes={changed} ran_missing_outcome={missing} ran_other_dirty={other}",
+        );
     }
 }

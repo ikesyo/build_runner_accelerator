@@ -29,6 +29,9 @@ pub(super) fn reverse_reachable_sets<const N: usize>(
     reachable: &BTreeSet<String>,
     target_sets: [&BTreeSet<&str>; N],
 ) -> [BTreeSet<String>; N] {
+    if target_sets.iter().all(|targets| targets.is_empty()) {
+        return std::array::from_fn(|_| BTreeSet::new());
+    }
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
     for asset in reachable {
         for dep in graph.deps(asset) {
