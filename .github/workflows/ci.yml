@@ -187,7 +187,7 @@ jobs:
       - name: Resolve fixture dependencies once before parallel checks
         shell: bash
         run: |
-          for fixture in build_filter_app; do
+          for fixture in build_filter_app arbitrary_builder_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -202,12 +202,13 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@selection-cache env BUILD_FILTER_CASE_GROUP=selection-cache bash scripts/correctness_build_filter.sh
-          - name: Package selection and narrow scope
+          - name: Package selection, narrow scope, and capture builder
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@selection-packages env BUILD_FILTER_CASE_GROUP=selection-packages bash scripts/correctness_build_filter.sh
               run_timed correctness_nested_packages@narrow env NESTED_PACKAGE_CASE_GROUP=narrow bash scripts/correctness_nested_packages.sh
+              run_timed correctness_capture_builder env PUB_GET_OFFLINE=1 bash scripts/correctness_capture_builder.sh
           - name: Globs and nested state recovery
             shell: bash
             run: |
@@ -282,7 +283,7 @@ jobs:
       - name: Resolve fixture dependencies once before parallel checks
         shell: bash
         run: |
-          for fixture in build_filter_app optional_builder_app post_process_builder_app; do
+          for fixture in build_filter_app optional_builder_app post_process_builder_app api_cutoff_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -291,13 +292,14 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@watch-source env BUILD_FILTER_CASE_GROUP=watch-source bash scripts/correctness_build_filter.sh
-          - name: Cache watch, nested native watch, and failure/cancel recovery
+          - name: Cache watch, nested native watch, failure/cancel recovery, and API cutoff watch
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@watch-cache env BUILD_FILTER_CASE_GROUP=watch-cache bash scripts/correctness_build_filter.sh
               run_timed correctness_nested_packages@watch-native env NESTED_PACKAGE_CASE_GROUP=watch-native bash scripts/correctness_nested_packages.sh
               run_timed correctness_nested_packages@recovery-actions env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=failure-cancel bash scripts/correctness_nested_packages.sh
+              run_timed correctness_api_cutoff_watch env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_watch.sh
           - name: Classification, watch boundary, and runner 2.16.0 / Analyzer 14.5
             shell: bash
             run: |
@@ -351,11 +353,12 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_settings@compact,watch-reserved,watch-topology env SETTINGS_CASE_GROUP=compact,watch-reserved,watch-topology bash scripts/correctness_settings.sh
               run_timed correctness_manifest_snapshot bash scripts/correctness_manifest_snapshot.sh
-          - name: Config paths and normalized dot/ancestor watch
+          - name: Config paths, normalized dot/ancestor watch, and early catalog
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@paths,watch-dot,watch-package env SETTINGS_CASE_GROUP=paths,watch-dot,watch-package bash scripts/correctness_settings.sh
+              run_timed correctness_early_catalog env PUB_GET_OFFLINE=1 bash scripts/correctness_early_catalog.sh
           - name: Config files, nested watch, and obsolete state
             shell: bash
             run: |
@@ -408,13 +411,12 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@compile env SETTINGS_CASE_GROUP=compile bash scripts/correctness_settings.sh
-          - name: Trigger lifecycle, JSON workspace, and compile isolation
+          - name: Trigger lifecycle and JSON workspace
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_trigger_builder bash scripts/correctness_trigger_builder.sh
               run_timed correctness_workspace_json bash scripts/correctness_workspace_json.sh
-              run_timed correctness_compile_isolation python3 scripts/correctness_compile_isolation.py
 
   integration-output-policies:
     needs: changes
@@ -441,12 +443,11 @@ jobs:
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
-          - name: Source output policies and package smoke
+          - name: Source output policies
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_output_policies@source env OUTPUT_POLICY_CASE_GROUP=source bash scripts/correctness_output_policies.sh
-              run_timed package_smoke bash scripts/package_smoke.sh
           - name: Cache output policies
             shell: bash
             run: |
@@ -485,7 +486,7 @@ jobs:
       - name: Resolve fixture dependencies once before parallel checks
         shell: bash
         run: |
-          for fixture in json_serializable_app current_json_app arbitrary_builder_app; do
+          for fixture in json_serializable_app current_json_app arbitrary_builder_app api_cutoff_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -495,21 +496,24 @@ jobs:
               source scripts/ci_timing.sh
               run_timed smoke env SMOKE_SKIP_RUST_TESTS=1 bash scripts/smoke.sh
               run_timed correctness_single_package_scheduler bash scripts/correctness_single_package_scheduler.sh
-          - name: CLI compatibility
+          - name: CLI compatibility and compile isolation
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_cli bash scripts/correctness_cli.sh
-          - name: Workspace scheduler
+              run_timed correctness_compile_isolation python3 scripts/correctness_compile_isolation.py
+          - name: Workspace scheduler and API cutoff generated part
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_workspace_scheduler env SCHEDULER_SUBPROBES=0 bash scripts/correctness_workspace_scheduler.sh
-          - name: Setup prewarm
+              run_timed correctness_api_cutoff_generated_part env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_generated_part.sh
+          - name: Setup prewarm and package smoke
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_prewarm bash scripts/correctness_prewarm.sh
+              run_timed package_smoke bash scripts/package_smoke.sh
 
   integration-codegen:
     needs: changes
@@ -536,33 +540,28 @@ jobs:
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
-          - name: Freezed with one shared baseline and API cutoff watch
+          - name: Freezed with one shared baseline
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_freezed bash scripts/correctness_freezed.sh
               run_timed watch_smoke_empty_input_mapping bash scripts/watch_smoke_empty_input_mapping.sh
-              run_timed correctness_api_cutoff_watch bash scripts/correctness_api_cutoff_watch.sh
             env:
               PUB_GET_OFFLINE: '1'
-          - name: Riverpod lifecycle, watch, multiple mappings, and API cutoff matrices
+          - name: Riverpod lifecycle, watch, and multiple mappings
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_riverpod bash scripts/correctness_riverpod.sh
               run_timed watch_smoke_riverpod bash scripts/watch_smoke_riverpod.sh
               run_timed correctness_multi_mapping_builder bash scripts/correctness_multi_mapping_builder.sh
-              run_timed correctness_api_cutoff_diff bash scripts/correctness_api_cutoff_diff.sh
-              run_timed correctness_api_cutoff_generated_part bash scripts/correctness_api_cutoff_generated_part.sh
             env:
               PUB_GET_OFFLINE: '1'
-          - name: JSON Serializable shared baseline, capture mapping, and early catalog
+          - name: JSON Serializable shared baseline
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_json_serializable env CASE_FILTER=shared-baseline bash scripts/correctness_json_serializable.sh
-              run_timed correctness_capture_builder bash scripts/correctness_capture_builder.sh
-              run_timed correctness_early_catalog bash scripts/correctness_early_catalog.sh
             env:
               PUB_GET_OFFLINE: '1'
           - name: Freezed watch and generic mappings
@@ -644,7 +643,7 @@ jobs:
       - name: Resolve shared output-policy and built_value dependencies
         shell: bash
         run: |
-          for fixture in build_filter_app built_value_app; do
+          for fixture in build_filter_app built_value_app api_cutoff_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -653,6 +652,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_web_compilers bash scripts/correctness_web_compilers.sh
+              run_timed correctness_api_cutoff_diff env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_diff.sh
           - name: dart2js watch
             shell: bash
             run: |
