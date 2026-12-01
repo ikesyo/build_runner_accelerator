@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'metrics_mode.dart';
 
 /// Per-action resolver diagnostics, enabled by
 /// `BUILD_RUNNER_ACCELERATOR_METRICS=1`.
@@ -7,8 +8,7 @@ import 'dart:io';
 /// the worker resets it when an action starts and reads it when the action
 /// finishes. Nothing here prints; the build profile serializes it to stderr.
 final class ResolverActionMetrics {
-  ResolverActionMetrics()
-    : enabled = Platform.environment['BUILD_RUNNER_ACCELERATOR_METRICS'] == '1';
+  ResolverActionMetrics() : enabled = fullMetricsEnabled;
 
   final bool enabled;
 

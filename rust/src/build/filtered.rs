@@ -8,7 +8,7 @@ use crate::{
     builder::RustBuildConfig,
     cli::Options,
     graph::GraphState,
-    metrics::{print_pool_metrics, runtime_metrics_enabled},
+    metrics::{print_pool_metrics, summary_enabled},
     plan::BuildSpec,
     worker::{LazyBuildState, PoolMetrics, WorkerPool},
     workspace::Workspace,
@@ -366,8 +366,8 @@ pub(super) fn run(
             transaction,
         },
     )?;
-    if runtime_metrics_enabled() {
-        print_pool_metrics(pool_metrics);
+    if summary_enabled() {
+        print_pool_metrics(pool_metrics, crate::metrics::full_enabled());
     }
     super::print_result_line(false, commit_metrics.written_outputs, started);
     Ok(())

@@ -9,6 +9,7 @@ import 'package:build_runner/src/logging/build_log.dart' show buildLog;
 import 'package:logging/logging.dart';
 import 'package:package_config/package_config.dart';
 
+import 'metrics_mode.dart';
 import 'compiler_package_config.dart';
 import 'frontend_binary_resolver.dart' show buildRunnerAcceleratorVersion;
 import 'manifest/trigger_worker.dart' show writeManifestTriggers;
@@ -19,9 +20,6 @@ import 'worker_factory_probe.dart';
 import 'worker_runtime.dart';
 
 export 'worker_runtime.dart' show SharedPartEncoder, SharedPartStepFactory;
-
-final _metricsEnabled =
-    Platform.environment['BUILD_RUNNER_ACCELERATOR_METRICS'] == '1';
 
 /// Serves framed builder IPC, or the manifest/probe mode selected by arguments.
 Future<void> runWorker({
@@ -74,10 +72,10 @@ Future<void> runWorker({
       }
     };
   });
-  final packageConfigTimer = _metricsEnabled ? (Stopwatch()..start()) : null;
+  final packageConfigTimer = fullMetricsEnabled ? (Stopwatch()..start()) : null;
   final packageConfig = await _loadPackageConfig();
   final resolverProfile = ResolverInitializationProfile(
-    enabled: _metricsEnabled,
+    enabled: fullMetricsEnabled,
   )..packageConfigLoadUs = packageConfigTimer?.elapsedMicroseconds ?? 0;
   final runtime = WorkerRuntime(
     packageConfig,

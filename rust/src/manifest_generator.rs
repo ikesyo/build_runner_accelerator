@@ -36,7 +36,7 @@ pub(crate) fn resolve<F: FnOnce()>(
     let start = std::time::Instant::now();
     match prepare(root, dart, generator, &mut before_compile) {
         Ok((path, hit)) => {
-            if std::env::var("BUILD_RUNNER_ACCELERATOR_METRICS").as_deref() == Ok("1") {
+            if crate::metrics::full_enabled() {
                 eprintln!(
                     "Rust manifest snapshot: cache={} elapsed_us={}",
                     if hit { "hit" } else { "miss" },

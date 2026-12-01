@@ -21,8 +21,7 @@ use crate::frontend::{NativeFrontend, prepare_native_frontend};
 use crate::graph::GraphState;
 use crate::metrics::{
     FilesystemMetrics, graph_file_size, print_filesystem_metrics, print_graph_metrics,
-    print_pool_metrics, print_scheduler_metrics, print_workspace_read_metrics,
-    runtime_metrics_enabled,
+    print_pool_metrics, print_scheduler_metrics, print_workspace_read_metrics, summary_enabled,
 };
 use crate::worker::WorkerPool;
 use crate::workspace::Workspace;
@@ -365,7 +364,7 @@ pub(crate) fn run_with_config_session(
             graph_load_bytes,
         )?;
         print_result_line(true, 0, started);
-        if runtime_metrics_enabled() {
+        if summary_enabled() {
             print_filesystem_metrics(&filesystem_metrics);
             print_graph_metrics(
                 graph_load_us,
@@ -453,12 +452,12 @@ pub(crate) fn run_with_config_session(
     filesystem_metrics.post_scan_us = graph_metrics.post_scan_us;
     filesystem_metrics.post_assets_us = graph_metrics.post_assets_us;
 
-    if runtime_metrics_enabled() {
+    if summary_enabled() {
         if let Some(metrics) = scheduler_metrics {
             print_scheduler_metrics(metrics);
         }
         if let Some(pool_metrics) = pool_metrics {
-            print_pool_metrics(pool_metrics);
+            print_pool_metrics(pool_metrics, crate::metrics::full_enabled());
         }
         print_filesystem_metrics(&filesystem_metrics);
         print_graph_metrics(
@@ -611,7 +610,7 @@ fn prepare_cutoff(
     }
     let generated = state.recorded_generated_assets();
     let mut diagnostics = cutoff::CutoffDiagnostics {
-        enabled: runtime_metrics_enabled(),
+        enabled: crate::metrics::full_enabled(),
         ..Default::default()
     };
     let assessment = cutoff::assess(
