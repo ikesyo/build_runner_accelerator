@@ -495,7 +495,7 @@ fn generate_manifest(
                             readiness.as_deref(),
                         );
                     }
-                    if std::env::var("BUILD_RUNNER_ACCELERATOR_METRICS").as_deref() == Ok("1") {
+                    if crate::metrics::full_enabled() {
                         eprintln!(
                             "Rust manifest early catalog: elapsed_us={} aot_started={}",
                             generation_start.elapsed().as_micros(),

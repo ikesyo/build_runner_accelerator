@@ -530,6 +530,40 @@ void main() {
       sharedCacheDir.deleteSync(recursive: true);
     });
 
+    test('summary preserves resolver results and skips Dart metrics', () async {
+      const input = 'build_runner_accelerator|lib/entry.dart';
+      final file = File('${sharedCacheDir.path}/entry.dart')
+        ..writeAsStringSync('final inferred = 1;');
+      Future<JsonMap> build(String mode) async {
+        final worker = await _WorkerSession.start(
+          helper: workerEntrypoint,
+          cacheDir: sharedCacheDir.absolute.path,
+          diskFiles: {input: file.absolute.path},
+          metricsMode: mode,
+        );
+        late JsonMap reply;
+        try {
+          await worker.initialize('build_runner_accelerator');
+          final action = await worker.runBuilder(
+            builder: 'reset_directives_test:inferred_type',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.types',
+            waitForMetrics: mode == '1',
+          );
+          expect(action.output, 'inferred:int');
+          reply = action.reply;
+        } finally {
+          await worker.close();
+        }
+        expect(worker.metricsLines, mode == '1' ? 1 : 0);
+        expect(worker.actionMetricsLines, mode == '1' ? 1 : 0);
+        (reply['results'] as List).single.remove('execution_us');
+        return reply;
+      }
+
+      expect(await build('summary'), await build('1'));
+    }, timeout: const Timeout(Duration(minutes: 2)));
+
     test(
       'reuses analysis driver on set_package while reflecting shared dependency type changes',
       () async {
@@ -1124,17 +1158,20 @@ class _WorkerSession {
        _writer = FrameWriter(process.stdin) {
     _resetTraces = StreamQueue(_resetTraceController.stream);
     _actionMetrics = StreamQueue(_actionMetricsController.stream);
-    _stderrSub = process.stderr
+    _stderrDone = process.stderr
         .transform(utf8.decoder)
         .transform(const LineSplitter())
-        .listen((line) {
+        .forEach((line) {
           if (line.startsWith('BRA_RESET_TRACE ')) {
             final parsed =
                 jsonDecode(line.substring('BRA_RESET_TRACE '.length))
                     as Map<String, dynamic>;
             resetTraces.add(parsed);
             _resetTraceController.add(parsed);
+          } else if (line.startsWith('Dart metrics: ')) {
+            metricsLines++;
           } else if (line.startsWith('Dart action metrics: ')) {
+            actionMetricsLines++;
             final parsed =
                 jsonDecode(line.substring('Dart action metrics: '.length))
                     as Map<String, dynamic>;
@@ -1148,6 +1185,7 @@ class _WorkerSession {
     required String cacheDir,
     required Map<String, String> diskFiles,
     Map<String, String>? overlay,
+    String metricsMode = '1',
   }) async {
     final child = await Process.start(
       Platform.resolvedExecutable,
@@ -1157,7 +1195,7 @@ class _WorkerSession {
       ],
       environment: {
         'BUILD_RUNNER_ACCELERATOR_WALL_TRACE': '1',
-        'BUILD_RUNNER_ACCELERATOR_METRICS': '1',
+        'BUILD_RUNNER_ACCELERATOR_METRICS': metricsMode,
         'BUILD_RUNNER_ACCELERATOR_CACHE': cacheDir,
       },
     );
@@ -1175,7 +1213,9 @@ class _WorkerSession {
   final FrameWriter _writer;
   final _resetTraceController = StreamController<Map<String, dynamic>>();
   final _actionMetricsController = StreamController<Map<String, dynamic>>();
-  late final StreamSubscription<String> _stderrSub;
+  late final Future<void> _stderrDone;
+  int metricsLines = 0;
+  int actionMetricsLines = 0;
   late final StreamQueue<Map<String, dynamic>> _resetTraces;
   late final StreamQueue<Map<String, dynamic>> _actionMetrics;
   final List<Map<String, dynamic>> resetTraces = <Map<String, dynamic>>[];
@@ -1330,6 +1370,7 @@ class _WorkerSession {
     required String input,
     required String output,
     bool apiCutoff = false,
+    bool waitForMetrics = true,
   }) async {
     final reply = await send({
       'type': 'build_batch',
@@ -1355,9 +1396,9 @@ class _WorkerSession {
     expect(result['status'], 'success', reason: '$result');
     final outputs = (result['outputs'] as List).cast<JsonMap>();
     final content = outputs.single['content'] as String;
-    final metrics = await _actionMetrics.next.timeout(
-      const Duration(seconds: 60),
-    );
+    final metrics = waitForMetrics
+        ? await _actionMetrics.next.timeout(const Duration(seconds: 60))
+        : <String, dynamic>{};
     return (reply: reply, output: content, metrics: metrics);
   }
 
@@ -1367,7 +1408,7 @@ class _WorkerSession {
   Future<void> close() async {
     _process.kill();
     await _process.exitCode;
-    await _stderrSub.cancel();
+    await _stderrDone;
     await _resetTraces.cancel(immediate: true);
     await _actionMetrics.cancel(immediate: true);
     await _resetTraceController.close();

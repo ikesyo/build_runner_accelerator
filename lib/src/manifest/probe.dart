@@ -8,6 +8,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:yaml/yaml.dart';
 
+import '../metrics_mode.dart';
 import 'mapping.dart';
 import '../cache_directory.dart';
 import '../compiler_package_config.dart';
@@ -103,7 +104,7 @@ Future<ManifestTriggers> loadManifestTriggers(
         );
       },
     );
-    if (Platform.environment['BUILD_RUNNER_ACCELERATOR_METRICS'] == '1') {
+    if (fullMetricsEnabled) {
       stderr.writeln(
         'Dart manifest triggers: executor=${usedWorker ? 'worker-aot' : 'source'}',
       );
@@ -342,7 +343,7 @@ Future<Map<String, List<FactoryMapping>>> probeFactoryMappings(
         }
         rethrow;
       }
-      if (Platform.environment['BUILD_RUNNER_ACCELERATOR_METRICS'] == '1') {
+      if (fullMetricsEnabled) {
         stderr.writeln('Dart manifest probe: executor=source');
       }
     }
@@ -500,7 +501,7 @@ Future<String> runFactoryProbeProcess(
 }
 
 void _probeMetric(String phase, Duration elapsed, {String? cache}) {
-  if (Platform.environment['BUILD_RUNNER_ACCELERATOR_METRICS'] == '1') {
+  if (fullMetricsEnabled) {
     stderr.writeln(
       'Dart manifest probe: phase=$phase elapsed_ms=${elapsed.inMilliseconds}'
       '${cache == null ? '' : ' cache=$cache'}',
@@ -646,7 +647,7 @@ Future<String?> _probeWithWorkerAot(
       result: resultFile,
       requests: requests,
     );
-    if (Platform.environment['BUILD_RUNNER_ACCELERATOR_METRICS'] == '1') {
+    if (fullMetricsEnabled) {
       stderr.writeln('Dart manifest probe: executor=worker-aot');
     }
     return text;

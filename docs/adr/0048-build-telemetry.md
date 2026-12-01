@@ -10,9 +10,9 @@ language and thread boundaries.
 | Existing diagnostic | Coverage and cost | Destination / scope |
 | --- | --- | --- |
 | `WALL_TRACE=1` | RAII Rust intervals: workspace/manifest, scan, dirty check, planning, phases, worker lifecycle/dispatch, asset RPC, decode, cache reconciliation, publication and undo recovery. The disabled check is cached. Recording uses timestamps, strings and a mutex per interval, with a configurable limit of 100,000 records by default. | Buffered until build end, JSON on stderr; `scripts/summarize_frontend_wall.py` computes unions and gaps. No explicit parent IDs or Dart intervals. |
-| `METRICS=1` | Rust pool/client counters, filesystem/graph timings, workspace read-cache counters, scheduler/watch diagnostics. Some counters/timers are always maintained; enabling also computes hypothetical JSON result sizes. | stderr. Pool/client totals include the resident worker lifetime, not just the latest watch build. Filesystem summaries concern the current build. |
+| Rust `METRICS=summary` or `1` | Rust pool/client counters, filesystem/graph timings, workspace read-cache counters, scheduler/watch diagnostics. Some counters/timers are always maintained; Full also computes hypothetical JSON result sizes. | stderr. Pool/client totals include the resident worker lifetime, not just the latest watch build. Filesystem summaries concern the current build. |
 | Dart `METRICS=1` | Action, builder/factory, resolver initialization/get/read, cache/IPC and analyzer activity diagnostics; some existing action timers run without metrics. | stderr. Action counters reset at action start; resolver initialization and activity totals have different lifetimes. |
-| `ANALYSIS_TRACE=1` with metrics | Detailed dependency loads, file/asset paths, CPU/cache details. Potentially much larger output and additional collection. | stderr; intentionally separate from normal timing and from OTel. |
+| `ANALYSIS_TRACE=1` with `METRICS=1` | Detailed dependency loads, file/asset paths, CPU/cache details. Potentially much larger output and additional collection. | stderr; intentionally separate from normal timing and from OTel. |
 | `PLAN_ONLY=1` | Planning diagnostics without executing actions; implies plan metrics. | stderr. |
 
 Environment variables above have the prefix `BUILD_RUNNER_ACCELERATOR_`.
@@ -20,6 +20,16 @@ The existing wall analyzer remains useful for Rust wall-time attribution.
 Converting its logs alone cannot recover correct causal parents across threads,
 or Dart execution/resolver intervals. Inferring parents by interval containment
 would misclassify overlapping workers and controller waits.
+
+### Metrics modes
+
+| Mode | `BUILD_RUNNER_ACCELERATOR_METRICS` | Diagnostics |
+| --- | --- | --- |
+| Off | Unset, `0`, or any unrecognized value | Metrics disabled. |
+| Summary | `summary` | Rust build/watch aggregates, scheduler idle time, and actual IPC frame and byte counts. Omits `build_result_json_bytes` and Dart metrics. |
+| Full | `1` | Summary plus hypothetical JSON result sizes, plan and cutoff diagnostics, catalog and worker-kernel detail, and Dart action, resolver and manifest diagnostics. |
+
+`BUILD_RUNNER_ACCELERATOR_PLAN_ONLY=1` enables plan diagnostics in every mode.
 
 ## Decision
 

@@ -9,18 +9,41 @@ use std::env;
 use std::fmt::Display;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
-pub(crate) fn runtime_metrics_enabled() -> bool {
-    env::var("BUILD_RUNNER_ACCELERATOR_METRICS")
-        .map(|value| value == "1")
-        .unwrap_or(false)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetricsMode {
+    Off,
+    Summary,
+    Full,
+}
+
+fn parse_mode(value: Option<&str>) -> MetricsMode {
+    match value {
+        Some("1") => MetricsMode::Full,
+        Some("summary") => MetricsMode::Summary,
+        _ => MetricsMode::Off,
+    }
+}
+
+fn metrics_mode() -> MetricsMode {
+    static MODE: OnceLock<MetricsMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_mode(env::var("BUILD_RUNNER_ACCELERATOR_METRICS").ok().as_deref()))
+}
+
+pub(crate) fn summary_enabled() -> bool {
+    metrics_mode() != MetricsMode::Off
+}
+
+pub(crate) fn full_enabled() -> bool {
+    metrics_mode() == MetricsMode::Full
 }
 
 /// Enables the pre-worker plan diagnostics used to investigate unexpectedly
 /// large action graphs. The plan-only mode implies metrics so one environment
 /// variable is sufficient when reproducing a large workspace.
 pub(crate) fn plan_metrics_enabled() -> bool {
-    runtime_metrics_enabled() || plan_only_enabled()
+    full_enabled() || plan_only_enabled()
 }
 
 pub(crate) fn plan_only_enabled() -> bool {
@@ -189,9 +212,21 @@ pub(crate) fn print_scheduler_metrics(metrics: SchedulerMetrics) {
     );
 }
 
-pub(crate) fn print_pool_metrics(metrics: PoolMetrics) {
-    eprintln!(
-        "Rust metrics: workers_active={} worker_starts_total={} worker_initializes_total={} worker_package_switches_total={} worker_resets_total={} resolver_resets_total={} worker_start_us={} worker_initialize_us={} worker_package_switch_us={} worker_reset_us={} resolver_reset_us={} build_us={} asset_rpc_us={} ipc_frames_sent={} ipc_frames_received={} ipc_bytes_sent={} ipc_bytes_received={} build_result_frames={} build_result_bytes={} build_result_json_bytes={} batch_pre_encoded={} batch_pre_encode_us={} asset_requests={} read_requests={} read_bytes={} binary_read_responses={} path_read_responses={} can_read_requests={} find_assets_requests={} find_assets_results={} list_visible_assets_requests={} list_visible_assets_results={} resolve_assets_requests={} resolve_assets_results={} workspace_reset_full_overlay_entries={} workspace_reset_full_deleted_entries={} workspace_reset_full_overlay_bytes={} workspace_reset_delta_puts={} workspace_reset_delta_deletes={} workspace_reset_delta_releases={} workspace_reset_blob_bytes_written={} workspace_reset_blob_files_written={}",
+pub(crate) fn print_pool_metrics(metrics: PoolMetrics, full: bool) {
+    eprintln!("{}", format_pool_metrics(metrics, full));
+}
+
+fn format_pool_metrics(metrics: PoolMetrics, full: bool) -> String {
+    let json_size = if full {
+        format!(
+            " build_result_json_bytes={}",
+            metrics.client.build_result_json_bytes
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Rust metrics: workers_active={} worker_starts_total={} worker_initializes_total={} worker_package_switches_total={} worker_resets_total={} resolver_resets_total={} worker_start_us={} worker_initialize_us={} worker_package_switch_us={} worker_reset_us={} resolver_reset_us={} build_us={} asset_rpc_us={} ipc_frames_sent={} ipc_frames_received={} ipc_bytes_sent={} ipc_bytes_received={} build_result_frames={} build_result_bytes={}{json_size} batch_pre_encoded={} batch_pre_encode_us={} asset_requests={} read_requests={} read_bytes={} binary_read_responses={} path_read_responses={} can_read_requests={} find_assets_requests={} find_assets_results={} list_visible_assets_requests={} list_visible_assets_results={} resolve_assets_requests={} resolve_assets_results={} workspace_reset_full_overlay_entries={} workspace_reset_full_deleted_entries={} workspace_reset_full_overlay_bytes={} workspace_reset_delta_puts={} workspace_reset_delta_deletes={} workspace_reset_delta_releases={} workspace_reset_blob_bytes_written={} workspace_reset_blob_files_written={}",
         metrics.active_workers,
         metrics.worker_starts,
         metrics.worker_initializes,
@@ -211,7 +246,6 @@ pub(crate) fn print_pool_metrics(metrics: PoolMetrics) {
         metrics.client.ipc_bytes_received,
         metrics.client.build_result_frames,
         metrics.client.build_result_bytes,
-        metrics.client.build_result_json_bytes,
         metrics.client.batch_pre_encoded,
         metrics.client.batch_pre_encode_us,
         metrics.client.asset_requests,
@@ -234,7 +268,7 @@ pub(crate) fn print_pool_metrics(metrics: PoolMetrics) {
         metrics.workspace_reset.delta_releases,
         metrics.workspace_reset.blob_bytes_written,
         metrics.workspace_reset.blob_files_written,
-    );
+    )
 }
 
 pub(crate) fn print_workspace_read_metrics(metrics: WorkspaceReadMetrics) {
@@ -296,4 +330,40 @@ pub(crate) fn print_graph_metrics(
         "Rust graph metrics: load_us={} save_us={} load_bytes={} save_bytes={} save_skipped={}",
         load_us, save_us, load_bytes, save_bytes, save_skipped
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_exact_metrics_modes() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("SUMMARY"),
+            Some("2"),
+            Some("garbage"),
+        ] {
+            assert_eq!(parse_mode(value), MetricsMode::Off);
+        }
+        assert_eq!(parse_mode(Some("1")), MetricsMode::Full);
+        assert_eq!(parse_mode(Some("summary")), MetricsMode::Summary);
+    }
+
+    #[test]
+    fn summary_omits_only_hypothetical_json_bytes() {
+        let mut metrics = PoolMetrics::default();
+        metrics.client.build_result_bytes = 17;
+        metrics.client.build_result_json_bytes = 31;
+        let full = format_pool_metrics(metrics, true);
+        assert!(
+            full.contains(" build_result_bytes=17 build_result_json_bytes=31 batch_pre_encoded=")
+        );
+        assert_eq!(
+            format_pool_metrics(metrics, false),
+            full.replace(" build_result_json_bytes=31", "")
+        );
+    }
 }

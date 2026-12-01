@@ -269,7 +269,7 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
 /// These reloads happen outside build metrics, including the graph held while
 /// waiting for source events. Keep their cost visible before changing ownership.
 fn load_watch_graph(path: &Path, purpose: &str) -> io::Result<GraphState> {
-    let started = crate::metrics::runtime_metrics_enabled().then(Instant::now);
+    let started = crate::metrics::summary_enabled().then(Instant::now);
     let result = crate::build::recovery::recover_and_load(path);
     if let Some(started) = started {
         eprintln!(
@@ -336,7 +336,7 @@ fn run_watch_build_inner(
 ) -> io::Result<()> {
     let started = Instant::now();
     let mut cycle_metrics = WatchCycleMetrics {
-        started: crate::metrics::runtime_metrics_enabled().then(Instant::now),
+        started: crate::metrics::summary_enabled().then(Instant::now),
         success: false,
     };
     let workspace = Workspace::load(options.root.clone())?;

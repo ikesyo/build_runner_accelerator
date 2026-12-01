@@ -1286,7 +1286,7 @@ impl WorkerClient {
     }
 
     pub(super) fn record_json_build_result_size(&mut self, result: &BuildResult) -> io::Result<()> {
-        if crate::metrics::runtime_metrics_enabled() {
+        if crate::metrics::full_enabled() {
             let _wall = self.wall_span("diagnostic_json_size", None);
             self.metrics.build_result_json_bytes += json_build_result_frame_size(result)?;
         }
@@ -1298,7 +1298,7 @@ impl WorkerClient {
         id: u64,
         results: &[BuildResult],
     ) -> io::Result<()> {
-        if crate::metrics::runtime_metrics_enabled() {
+        if crate::metrics::full_enabled() {
             let _wall = self.wall_span("diagnostic_json_size", None);
             self.metrics.build_result_json_bytes +=
                 json_build_batch_result_frame_size(id, results)?;

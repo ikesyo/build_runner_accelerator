@@ -130,7 +130,7 @@ pub(super) fn wait_for_aot_winner(
     let wait_start = Instant::now();
     loop {
         if let Some(aot) = current_aot_from_context(context)? {
-            if env::var("BUILD_RUNNER_ACCELERATOR_METRICS").as_deref() == Ok("1") {
+            if crate::metrics::full_enabled() {
                 eprintln!(
                     "Rust worker AOT wait: elapsed_us={}",
                     wait_start.elapsed().as_micros()

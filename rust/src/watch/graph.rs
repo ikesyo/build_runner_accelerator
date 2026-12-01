@@ -98,7 +98,7 @@ impl ResidentGraph {
         if let Some(entry) = self.0.take() {
             let stamp = Stamp::read(&path)?;
             if stamp.is_some() && entry.stamp == stamp {
-                if crate::metrics::runtime_metrics_enabled() {
+                if crate::metrics::summary_enabled() {
                     eprintln!(
                         "Rust watch graph metrics: purpose=build source=resident load_us=0 load_bytes={}",
                         stamp.as_ref().map_or(0, |stamp| stamp.length)

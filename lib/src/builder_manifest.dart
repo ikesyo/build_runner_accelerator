@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:build_config/build_config.dart';
 
+import 'metrics_mode.dart';
 import 'manifest/emitter.dart';
 import 'manifest/mapping.dart';
 import 'manifest/model.dart';
@@ -18,8 +19,7 @@ Future<void> generateBuilderManifest(
   List<String> arguments, {
   bool buildWorkspace = false,
 }) async {
-  final metrics =
-      Platform.environment['BUILD_RUNNER_ACCELERATOR_METRICS'] == '1';
+  final metrics = fullMetricsEnabled;
   final timer = Stopwatch()..start();
   var previousMicros = 0;
   void reportStage(String stage) {

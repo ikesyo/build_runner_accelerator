@@ -10,7 +10,7 @@ use super::workspace_ready::ReadyApplications;
 use crate::builder::{BuilderKind, ConfiguredBuilder};
 use crate::frontend::worker_executable;
 use crate::graph::GraphState;
-use crate::metrics::{SchedulerMetrics, runtime_metrics_enabled};
+use crate::metrics::{SchedulerMetrics, summary_enabled};
 use crate::plan::BuildSpec;
 use crate::worker::{
     BuildRequest, InputQueue, WorkerPool, WorkspaceBaseline, WorkspaceDispatch, WorkspaceLease,
@@ -177,7 +177,7 @@ impl Schedule<'_> {
         }
         let mut metrics = SchedulerMetrics::default();
         let phases = execution_phases(self.builders);
-        let last_dirty_normal = if runtime_metrics_enabled() {
+        let last_dirty_normal = if summary_enabled() {
             phases.iter().rposition(|phase| {
                 phase.iter().any(|&index| {
                     let builder = &self.builders[index];

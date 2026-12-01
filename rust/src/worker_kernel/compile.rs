@@ -349,7 +349,7 @@ pub(super) fn prepare_worker_aot(
         .map_err(|error| aot_compile_error(&context.worker_path, error))?;
     relay_compiler_stderr(&output.stderr);
     drop(analysis_prewarm);
-    if env::var("BUILD_RUNNER_ACCELERATOR_METRICS").as_deref() == Ok("1") {
+    if crate::metrics::full_enabled() {
         eprintln!(
             "Rust worker AOT compile: elapsed_us={}",
             compile_start.elapsed().as_micros()
