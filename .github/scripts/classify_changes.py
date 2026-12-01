@@ -69,7 +69,8 @@ NO_CI_SCRIPTS = {
     'measure_process.py', 'prepare_cycle_read_fixture.py',
     'prepare_resolver_digest_fixture.py', 'probe_fvm.py',
     'probe_worker_dependencies.py',
-    'summarize_ci_timings.py', 'summarize_frontend_wall.py', 'verify.sh',
+    'summarize_ci_timings.py', 'summarize_frontend_wall.py',
+    'summarize_sync_shadow.py', 'verify.sh',
     'watch_smoke_current_json.sh',
 }
 

@@ -20,6 +20,7 @@ import 'protocol.dart';
 import 'remote_build_step.dart';
 import 'resolver_host.dart';
 import 'resolver_reads.dart';
+import 'sync_shadow.dart';
 import 'worker_reset.dart';
 import 'worker_resolvers.dart' show WorkerResolversImpl;
 
@@ -91,11 +92,16 @@ class WorkerRuntime {
     this.sharedPartEncoder,
     this.sharedPartStepFactory,
   }) : resolver = createResolver(packageConfig, resolverProfile) {
-    resolver.onBeforeUse = ensureResolverCurrent;
+    resolver.onBeforeUse = syncShadowEnabled
+        ? _beforeResolverUse
+        : ensureResolverCurrent;
   }
 
   final WorkerTransportState transport = WorkerTransportState();
   final WorkerResetState resetState = WorkerResetState();
+  final SyncShadowSession? syncShadow = syncShadowEnabled
+      ? SyncShadowSession()
+      : null;
 
   final PackageConfig packageConfig;
   final ResolverInitializationProfile resolverProfile;
@@ -366,6 +372,7 @@ class WorkerRuntime {
   /// arrives; Analyzer synchronization is deferred until the pending reset is
   /// applied.
   void refreshActionFilesystem() {
+    syncShadow?.evictedGlobKeys.addAll(visibleAssetsCache.keys);
     visibleAssetsCache.clear();
     buildState = RemoteBuildState(
       buildPackages.packages.keys.toSet(),
@@ -381,18 +388,25 @@ class WorkerRuntime {
     );
   }
 
+  Future<void> _beforeResolverUse() {
+    io.shadow?.record('resolver');
+    return ensureResolverCurrent();
+  }
+
   Future<void> ensureResolverCurrent() {
     final inFlight = _pendingApplyFuture;
     if (inFlight != null) return inFlight;
     if (resetState.pendingReset == null && !resetState.resolverPoisoned) {
       return Future<void>.value();
     }
+    io.shadow?.record('resolver');
     return _pendingApplyFuture = applyPendingReset(
       this,
     ).whenComplete(() => _pendingApplyFuture = null);
   }
 
   Future<void> restartCleanAfterReset() async {
+    syncShadow?.evictedGlobKeys.addAll(visibleAssetsCache.keys);
     _replaceResolver();
     _buildStarted = false;
     await _startBuild(clearReadCaches: false, clearBuilders: false);
@@ -420,6 +434,7 @@ class WorkerRuntime {
       if (resolver.phasedAssetDeps().assetDeps.isEmpty) {
         return (reads: const <AssetId>{}, resolverReads: const <AssetId>{});
       }
+      io.shadow?.record('dep_drain');
       await ensureResolverCurrent();
     }
     _lastDepDrainPhase = phase;
@@ -519,7 +534,9 @@ class WorkerRuntime {
     if (resolverProfile.enabled) resolverProfile.resolverReplacements++;
     resolver.reset();
     resolver = createResolver(packageConfig, resolverProfile);
-    resolver.onBeforeUse = ensureResolverCurrent;
+    resolver.onBeforeUse = syncShadowEnabled
+        ? _beforeResolverUse
+        : ensureResolverCurrent;
   }
 
   void _clearPerBuildState() {
@@ -527,6 +544,7 @@ class WorkerRuntime {
     pathCache.clear();
     readableCache.clear();
     visibleAssetsCache.clear();
+    syncShadow?.clear();
     resolverDependencyCache.clear();
     producedOutputs.clear();
     resetState.clearForNewBuild();
@@ -568,6 +586,7 @@ class WorkerRuntime {
       readableCache: readableCache,
       pathCache: pathCache,
       visibleAssetsCache: visibleAssetsCache,
+      syncShadow: syncShadow,
     );
     buildState = RemoteBuildState(
       buildPackages.packages.keys.toSet(),
