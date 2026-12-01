@@ -256,14 +256,12 @@ void main() {
       final first = utf8.encode('class A {}');
       await receive(runtime, sources: {a: first});
       final pending = runtime.resetState.pendingReset!;
-      final extraction = pending.receiptExtractions[a];
       await receive(
         runtime,
         sources: {
           b: [2],
         },
       );
-      expect(pending.receiptExtractions[a], same(extraction));
       await receive(runtime, deletedSources: {a});
       expect(pending.updated, {b});
       expect(pending.deleted, {a});

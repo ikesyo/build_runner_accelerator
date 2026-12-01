@@ -39,12 +39,6 @@ class PendingResolverReset {
   bool fromBlob = false;
   int receipts = 0;
 
-  /// Directive baselines captured at reset receipt time for Dart assets that
-  /// had no entry in [WorkerResetState.committedDartDirectives]. A `null`
-  /// value means the baseline was captured as "no file on disk".
-  final Map<AssetId, Set<String>?> directiveBaselines =
-      <AssetId, Set<String>?>{};
-
   /// Contents of updates that a later reset in the same pending window
   /// superseded with a deletion, captured from the filesystem generation
   /// the update produced. The apply-time diff compares them against the
@@ -52,14 +46,6 @@ class PendingResolverReset {
   /// even though the asset itself is gone by then.
   final Map<AssetId, AssetContent> supersededContents =
       <AssetId, AssetContent>{};
-
-  /// Directive extractions computed at receipt time while capturing
-  /// baselines, kept so the deferred diff can reuse one when the final
-  /// content is byte-identical instead of scanning the same text again.
-  /// Bounded like the overlay extraction cache.
-  final Map<AssetId, ResetDirectiveContent> receiptExtractions =
-      <AssetId, ResetDirectiveContent>{};
-  int receiptExtractionCodeUnits = 0;
 }
 
 /// Tracks the `(O, N)` state of the last ACKed workspace delta reset, separate
@@ -509,33 +495,7 @@ Future<void> _runResetResolverWithTransported({
   pending.fromBlob = pending.fromBlob || (transported != null);
   pending.receipts++;
 
-  for (final id in updatedAll) {
-    if (!_isDartAsset(id)) continue;
-    final key = _directiveKey(id);
-    if (state.committedDartDirectives.containsKey(key) ||
-        pending.directiveBaselines.containsKey(id)) {
-      continue;
-    }
-    try {
-      final captured = differ.captureBaseline(
-        id,
-        runtime.producedOutputs[id]!,
-        fromBlob: transported != null,
-      );
-      pending.directiveBaselines[id] = captured.baseline;
-      final codeUnits = captured.current.content.length;
-      if (pending.receiptExtractions.length < _maxOverlayExtractions &&
-          codeUnits <=
-              _maxOverlayCodeUnits - pending.receiptExtractionCodeUnits) {
-        pending.receiptExtractions[id] = captured.current;
-        pending.receiptExtractionCodeUnits += codeUnits;
-      }
-    } catch (_) {
-      state.unknownDirectiveKeys.add(key);
-      pending.directiveBaselines[id] = null;
-    }
-  }
-  differ.mark('baseline_capture');
+  differ.mark('receipt_end');
   differ.emitTrace(
     updatedCount: updatedSources.length + updatedCache.length,
     deletedCount: deletedSources.length + deletedCache.length,
@@ -578,10 +538,8 @@ Future<void> applyPendingReset(WorkerRuntime runtime) async {
       producedOutputs: snapshotOutputs,
       fromBlob: pending.fromBlob,
       loadDepGraph: runtime.resolver.phasedAssetDeps,
-      capturedBaselines: pending.directiveBaselines,
       forceClearKeys: state.unknownDirectiveKeys,
       supersededContents: pending.supersededContents,
-      receiptExtractions: pending.receiptExtractions,
     );
     final endStart = differ.tick();
     runtime.resolver.reset(clearGraph: diff.dartGraphChanged);
@@ -694,11 +652,9 @@ class _ResetDirectiveDiffer {
 
   Set<String>? _onDisk(AssetId id, ResetDirectiveContent current) {
     final start = tick();
-    final package = _packageConfig.packages
-        .where((p) => p.name == id.package && p.root.isScheme('file'))
-        .firstOrNull;
+    final package = _packageConfig[id.package];
     timed('old_lookup_us', start);
-    if (package == null) return null;
+    if (package == null || !package.root.isScheme('file')) return null;
     final existsStart = tick();
     final file = File.fromUri(package.root.resolve(id.path));
     final exists = file.existsSync();
@@ -716,17 +672,17 @@ class _ResetDirectiveDiffer {
     ).directives;
   }
 
-  ({Set<String>? baseline, ResetDirectiveContent current}) captureBaseline(
+  ({Set<String>? directives, bool failed}) _baseline(
+    Set<String>? committed,
     AssetId id,
-    AssetContent content, {
-    required bool fromBlob,
-  }) {
-    final current = _extract(
-      content,
-      'updated',
-      equivalent: fromBlob ? _state.previousOverlayExtractions[id] : null,
-    );
-    return (baseline: _onDisk(id, current), current: current);
+    ResetDirectiveContent current,
+  ) {
+    if (committed != null) return (directives: committed, failed: false);
+    try {
+      return (directives: _onDisk(id, current), failed: false);
+    } catch (_) {
+      return (directives: null, failed: true);
+    }
   }
 
   ({
@@ -740,10 +696,8 @@ class _ResetDirectiveDiffer {
     required Map<AssetId, AssetContent> producedOutputs,
     required bool fromBlob,
     required PhasedAssetDeps Function() loadDepGraph,
-    Map<AssetId, Set<String>?> capturedBaselines = const {},
     Set<String> forceClearKeys = const {},
     Map<AssetId, AssetContent> supersededContents = const {},
-    Map<AssetId, ResetDirectiveContent> receiptExtractions = const {},
   }) {
     final overlayExtractions = <AssetId, ResetDirectiveContent>{};
     final committedDirectives = Map<String, Set<String>>.of(
@@ -766,9 +720,7 @@ class _ResetDirectiveDiffer {
       final current = _extract(
         producedOutputs[id]!,
         'updated',
-        equivalent:
-            receiptExtractions[id] ??
-            (fromBlob ? _state.previousOverlayExtractions[id] : null),
+        equivalent: fromBlob ? _state.previousOverlayExtractions[id] : null,
       );
       final codeUnits = current.content.length;
       if (fromBlob &&
@@ -785,15 +737,10 @@ class _ResetDirectiveDiffer {
       if (forceClearKeys.contains(key)) {
         dartGraphChanged = true;
       } else {
-        final Set<String>? previous;
-        if (cached != null) {
-          previous = cached;
-        } else if (capturedBaselines.containsKey(id)) {
-          previous = capturedBaselines[id];
-        } else {
-          previous = _onDisk(id, current);
-        }
-        if (previous != null) {
+        final baseline = _baseline(cached, id, current);
+        if (baseline.failed) {
+          dartGraphChanged = true;
+        } else if (baseline.directives case final previous?) {
           final compareStart = tick();
           final same = _sameDirectives(previous, directives);
           timed('compare_us', compareStart);
@@ -835,20 +782,22 @@ class _ResetDirectiveDiffer {
         dartGraphChanged = true;
         continue;
       }
-      final current = _extract(
-        entry.value,
-        'superseded',
-        equivalent: fromBlob ? _state.previousOverlayExtractions[id] : null,
-      );
-      final Set<String>? previous;
-      if (committedDirectives.containsKey(key)) {
-        previous = committedDirectives[key];
-      } else if (capturedBaselines.containsKey(id)) {
-        previous = capturedBaselines[id];
-      } else {
-        previous = _onDisk(id, current);
+      final ResetDirectiveContent current;
+      try {
+        current = _extract(
+          entry.value,
+          'superseded',
+          equivalent: fromBlob ? _state.previousOverlayExtractions[id] : null,
+        );
+      } catch (_) {
+        dartGraphChanged = true;
+        continue;
       }
-      if (previous != null && !_sameDirectives(previous, current.directives)) {
+      final baseline = _baseline(committedDirectives[key], id, current);
+      final previous = baseline.directives;
+      if (baseline.failed ||
+          (previous != null &&
+              !_sameDirectives(previous, current.directives))) {
         dartGraphChanged = true;
       }
     }
