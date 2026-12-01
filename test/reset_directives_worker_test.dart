@@ -595,6 +595,177 @@ void main() {
       sharedCacheDir.deleteSync(recursive: true);
     });
 
+    test('sync shadow records first operation and respects the gate', () async {
+      const input = 'build_runner_accelerator|lib/entry.dart';
+      const source = 'final inferred = 1;';
+      final file = File('${sharedCacheDir.path}/shadow.dart')
+        ..writeAsStringSync(source);
+      for (final enabled in [true, false]) {
+        final worker = await _WorkerSession.start(
+          helper: workerEntrypoint,
+          cacheDir: sharedCacheDir.absolute.path,
+          diskFiles: {input: file.absolute.path},
+          syncShadow: enabled,
+        );
+        try {
+          await worker.initialize('build_runner_accelerator');
+          await worker.send({
+            'type': 'reset_resolver',
+            'epoch': 1,
+            'base': 0,
+            'target': 7,
+            'updated_sources': [],
+            'updated_cache': [],
+            'deleted_sources': [],
+            'deleted_cache': [],
+            'released_sources': [],
+            'released_cache': [],
+            'incremental': true,
+            'overlay_blob': {'path': null, 'length': 0, 'index': {}},
+          });
+          final copy = await worker.runBuilder(
+            builder: 'reset_directives_test:copy',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.copy',
+            kind: 'post_process',
+          );
+          expect(copy.output, source);
+          await worker.runBuilder(
+            builder: 'reset_directives_test:inferred_type',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.types',
+          );
+        } finally {
+          await worker.close();
+        }
+        if (enabled) {
+          final reset = worker.shadowEvents.first;
+          expect(reset, {
+            'event': 'reset',
+            'pid': worker._process.pid,
+            'epoch': 1,
+            'base': 0,
+            'target': 7,
+            'updated': 0,
+            'deleted': 0,
+            'released': 0,
+            'elapsed_us': greaterThanOrEqualTo(0),
+          });
+          final batches = worker.shadowEvents.skip(1);
+          expect(batches.map((e) => e['received_target']), [7, 7]);
+          final actions = batches.map((e) => e['actions'].single);
+          expect(actions.map((a) => a['first_sync_op']), [null, 'resolver']);
+          expect(actions.map((a) => a['resolver_used']), [false, true]);
+          expect(actions.map((a) => a['post_process']), [true, false]);
+        } else {
+          expect(worker.shadowEvents, isEmpty);
+        }
+      }
+    }, timeout: const Timeout(Duration(minutes: 2)));
+
+    test(
+      'sync shadow classifies evicted canRead and post-reset glob misses',
+      () async {
+        const input = 'build_runner_accelerator|lib/entry.dart';
+        const probe = 'build_runner_accelerator|lib/entry.txt';
+        final file = File('${sharedCacheDir.path}/evicted.dart')
+          ..writeAsStringSync('final x = 1;');
+        final probeFile = File('${sharedCacheDir.path}/evicted.txt')
+          ..writeAsStringSync('ok');
+        final diskFiles = <String, String>{
+          input: file.absolute.path,
+          probe: probeFile.absolute.path,
+        };
+        final worker = await _WorkerSession.start(
+          helper: workerEntrypoint,
+          cacheDir: sharedCacheDir.absolute.path,
+          diskFiles: diskFiles,
+          syncShadow: true,
+        );
+        try {
+          await worker.initialize('build_runner_accelerator');
+          // Populate readableCache and visibleAssetsCache (2nd glob populates).
+          final read1 = await worker.runBuilder(
+            builder: 'reset_directives_test:can_read',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.readable',
+          );
+          expect(read1.output, 'true');
+          await worker.runBuilder(
+            builder: 'reset_directives_test:glob',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.glob',
+          );
+          await worker.runBuilder(
+            builder: 'reset_directives_test:glob',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.glob',
+          );
+          // Evict probe and clear visibleAssetsCache via a delta reset.
+          await worker.send({
+            'type': 'reset_resolver',
+            'epoch': 1,
+            'base': 0,
+            'target': 1,
+            'updated_sources': [],
+            'updated_cache': [],
+            'deleted_sources': [probe],
+            'deleted_cache': [],
+            'released_sources': [],
+            'released_cache': [],
+            'incremental': true,
+            'overlay_blob': {'path': null, 'length': 0, 'index': {}},
+          });
+          // Remove from diskFiles so canRead misses cache and hits RPC.
+          diskFiles.remove(probe);
+          final read2 = await worker.runBuilder(
+            builder: 'reset_directives_test:can_read',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.readable',
+          );
+          expect(read2.output, 'false');
+          final globAfterReset = await worker.runBuilder(
+            builder: 'reset_directives_test:glob',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.glob',
+          );
+          expect(globAfterReset.output, '1');
+          // A new build clears the evicted shadow sets.
+          await worker.send({'type': 'reset'});
+          await worker.runBuilder(
+            builder: 'reset_directives_test:can_read',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.readable',
+          );
+          await worker.runBuilder(
+            builder: 'reset_directives_test:glob',
+            input: input,
+            output: 'build_runner_accelerator|lib/entry.glob',
+          );
+        } finally {
+          await worker.close();
+        }
+        final batchOps = [
+          for (final event in worker.shadowEvents)
+            if (event['event'] == 'batch')
+              (event['actions'] as List).single['first_sync_op'],
+        ];
+        // Batch 0 hits pathCache during BuildStepImpl.canRead preload; batches
+        // 3 and 4 miss cleared caches but match evictedIds/evictedGlobKeys;
+        // batches 5 and 6 run the same misses after a build reset clears them.
+        expect(batchOps, [
+          'cached_read',
+          null,
+          null,
+          'cached_read',
+          'glob',
+          null,
+          null,
+        ]);
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+
     test('summary preserves resolver results and skips Dart metrics', () async {
       const input = 'build_runner_accelerator|lib/entry.dart';
       final file = File('${sharedCacheDir.path}/entry.dart')
@@ -1227,7 +1398,11 @@ class _WorkerSession {
         .transform(utf8.decoder)
         .transform(const LineSplitter())
         .forEach((line) {
-          if (line.startsWith('BRA_RESET_TRACE ')) {
+          if (line.startsWith('BRA_SYNC_SHADOW ')) {
+            shadowEvents.add(
+              jsonDecode(line.substring('BRA_SYNC_SHADOW '.length)) as JsonMap,
+            );
+          } else if (line.startsWith('BRA_RESET_TRACE ')) {
             final parsed =
                 jsonDecode(line.substring('BRA_RESET_TRACE '.length))
                     as Map<String, dynamic>;
@@ -1251,6 +1426,7 @@ class _WorkerSession {
     required Map<String, String> diskFiles,
     Map<String, String>? overlay,
     String metricsMode = '1',
+    bool syncShadow = false,
   }) async {
     final child = await Process.start(
       Platform.resolvedExecutable,
@@ -1261,6 +1437,7 @@ class _WorkerSession {
       environment: {
         'BUILD_RUNNER_ACCELERATOR_WALL_TRACE': '1',
         'BUILD_RUNNER_ACCELERATOR_METRICS': metricsMode,
+        'BUILD_RUNNER_ACCELERATOR_SYNC_SHADOW': syncShadow ? '1' : '0',
         'BUILD_RUNNER_ACCELERATOR_CACHE': cacheDir,
       },
     );
@@ -1279,6 +1456,7 @@ class _WorkerSession {
   final _resetTraceController = StreamController<Map<String, dynamic>>();
   final _actionMetricsController = StreamController<Map<String, dynamic>>();
   late final Future<void> _stderrDone;
+  final shadowEvents = <JsonMap>[];
   int metricsLines = 0;
   int actionMetricsLines = 0;
   late final StreamQueue<Map<String, dynamic>> _resetTraces;
@@ -1411,6 +1589,35 @@ class _WorkerSession {
           'assets': entries,
         });
       }
+    } else if (op == 'list_visible_assets') {
+      final package = response['package'] as String;
+      final prefix = '$package|';
+      final sources = [
+        for (final asset in _diskFiles.keys)
+          if (asset.startsWith(prefix)) asset.substring(prefix.length),
+      ]..sort();
+      await _writer.send({
+        'v': 1,
+        'type': 'asset_response',
+        'id': reqId,
+        'ok': true,
+        'sources': sources,
+        'generated': <String>[],
+      });
+    } else if (op == 'find_assets') {
+      final package = response['package'] as String;
+      final prefix = '$package|';
+      final assets = [
+        for (final asset in _diskFiles.keys)
+          if (asset.startsWith(prefix)) asset,
+      ]..sort();
+      await _writer.send({
+        'v': 1,
+        'type': 'asset_response',
+        'id': reqId,
+        'ok': true,
+        'assets': assets,
+      });
     } else {
       fail('Unexpected asset RPC op: $response');
     }
@@ -1436,6 +1643,7 @@ class _WorkerSession {
     required String output,
     bool apiCutoff = false,
     bool waitForMetrics = true,
+    String kind = 'normal',
   }) async {
     final reply = await send({
       'type': 'build_batch',
@@ -1444,7 +1652,7 @@ class _WorkerSession {
         {
           'id': 0,
           'builder': builder,
-          'kind': 'normal',
+          'kind': kind,
           'instance_key': builder,
           'input': input,
           'phase': 0,

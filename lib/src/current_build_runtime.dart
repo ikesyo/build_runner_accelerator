@@ -224,6 +224,7 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
   Future<AssetContent> contentOf(AssetId id) async {
     final committed = _remoteState.committedContentOf(id);
     if (committed != null) {
+      _remoteReaderWriter.shadow?.record('committed_content');
       _remoteState.exposedCommittedIds.add(id);
       return committed;
     }
@@ -260,6 +261,7 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
   Future<AssetContent> _contentOfForDeps(AssetId id) async {
     final committed = _remoteState.committedContentOf(id);
     if (committed != null) {
+      _remoteReaderWriter.shadow?.record('committed_content');
       _remoteState.exposedCommittedIds.add(id);
       return committed;
     }

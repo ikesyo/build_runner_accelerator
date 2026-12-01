@@ -12,6 +12,7 @@ import 'package:package_config/package_config.dart';
 import 'overlay_blob.dart';
 import 'protocol.dart' show WorkspaceResetDelta;
 import 'reset_directives.dart';
+import 'sync_shadow.dart';
 import 'worker_runtime.dart';
 
 final _resetTraceEnabled =
@@ -173,6 +174,7 @@ Future<void> runResetResolverDelta({
   required bool incremental,
   required Map<String, Object?> overlayBlob,
 }) async {
+  final shadowTimer = syncShadowEnabled ? (Stopwatch()..start()) : null;
   final prepareTimer = _resetTraceEnabled ? (Stopwatch()..start()) : null;
   final state = runtime.resetState;
   final ledger = state.receivedBaseline;
@@ -317,6 +319,18 @@ Future<void> runResetResolverDelta({
     publishedOutputs: ledger.publishedOutputs,
     supersededContentOverrides: supersededContentOverrides,
   );
+  if (syncShadowEnabled) {
+    emitSyncShadow({
+      'event': 'reset',
+      'epoch': delta.epoch,
+      'base': delta.base,
+      'target': delta.target,
+      'updated': delta.updatedSources.length + delta.updatedCache.length,
+      'deleted': delta.deletedSources.length + delta.deletedCache.length,
+      'released': delta.releasedSources.length + delta.releasedCache.length,
+      'elapsed_us': shadowTimer!.elapsedMicroseconds,
+    });
+  }
 }
 
 Future<void> _runResetResolverWithTransported({
@@ -375,10 +389,14 @@ Future<void> _runResetResolverWithTransported({
     // producedOutputs eviction below is limited to reset-owned entries.
     ...releasedUnknownDirectiveAssets,
   };
+  final shadowSession = runtime.syncShadow;
   for (final id in changedAssets) {
-    runtime.readCache.remove(id);
-    runtime.pathCache.remove(id);
-    runtime.readableCache.remove(id);
+    final hadRead = runtime.readCache.remove(id) != null;
+    final hadPath = runtime.pathCache.remove(id) != null;
+    final hadReadable = runtime.readableCache.remove(id);
+    if (shadowSession != null && (hadRead || hadPath || hadReadable)) {
+      shadowSession.evictedIds.add(id);
+    }
   }
   runtime.resolver.invalidatePendingFingerprints(changedAssets);
   // The frontend drops the recorded fingerprints for these
@@ -389,10 +407,14 @@ Future<void> _runResetResolverWithTransported({
     runtime.sentApiFingerprints.remove(id.toString());
   }
   for (final id in deletedAll) {
-    runtime.producedOutputs.remove(id);
+    if (runtime.producedOutputs.remove(id) != null) {
+      shadowSession?.evictedIds.add(id);
+    }
   }
   for (final id in releasedAssets) {
-    runtime.producedOutputs.remove(id);
+    if (runtime.producedOutputs.remove(id) != null) {
+      shadowSession?.evictedIds.add(id);
+    }
   }
   differ.mark('cache_invalidation');
   if (transported != null) {
@@ -404,7 +426,9 @@ Future<void> _runResetResolverWithTransported({
         publishedOutputs?[id] = content;
       } else {
         // An absent index entry must not resurrect a previous overlay value.
-        runtime.producedOutputs.remove(id);
+        if (runtime.producedOutputs.remove(id) != null) {
+          shadowSession?.evictedIds.add(id);
+        }
         publishedOutputs?.remove(id);
       }
     }

@@ -16,6 +16,7 @@ import 'package:path/path.dart' as p;
 import 'asset_read_cache.dart';
 import 'protocol.dart';
 import 'resolver_metrics.dart';
+import 'sync_shadow.dart';
 
 /// Zone key carrying the token of the action that opened a
 /// resolver read scope, so recordings on that asynchronous call
@@ -89,6 +90,8 @@ class VisiblePackageAssetsCache {
     _declined.add(key);
   }
 
+  Iterable<VisibleAssetsCacheKey> get keys => _entries.keys;
+
   void clear() {
     _entries.clear();
     _declined.clear();
@@ -146,8 +149,11 @@ class _RemoteIoState {
     required this.readableCache,
     required this.pathCache,
     required this.visibleAssetsCache,
+    this.syncShadow,
   });
 
+  SyncShadowAction? shadow;
+  final SyncShadowSession? syncShadow;
   final AssetReadCache readCache;
   final Map<AssetId, String> pathCache;
   final Set<AssetId> readableCache;
@@ -256,12 +262,14 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     required Set<AssetId> readableCache,
     Map<AssetId, String>? pathCache,
     VisiblePackageAssetsCache? visibleAssetsCache,
+    SyncShadowSession? syncShadow,
   }) {
     final state = _RemoteIoState(
       readCache: readCache,
       readableCache: readableCache,
       pathCache: pathCache ?? <AssetId, String>{},
       visibleAssetsCache: visibleAssetsCache ?? VisiblePackageAssetsCache(),
+      syncShadow: syncShadow,
     );
     return RemoteAssetReaderWriter._(state);
   }
@@ -274,6 +282,9 @@ class RemoteAssetReaderWriter extends ReaderWriter {
       );
 
   final _RemoteIoState _state;
+
+  SyncShadowAction? get shadow => _state.shadow;
+  set shadow(SyncShadowAction? value) => _state.shadow = value;
 
   Map<AssetId, Uint8List> get outputs => _state.outputs;
   Set<AssetId> get observedReads => _state.observedReads;
@@ -340,7 +351,10 @@ class RemoteAssetReaderWriter extends ReaderWriter {
   /// negative or failed resolution replays the sequential path — including
   /// its exceptions — unchanged. `observedReads` is untouched: it is filled
   /// by the real calls during the walk, exactly as without prefetching.
-  Future<void> prefetchAssets(Iterable<AssetId> ids) async {
+  Future<void> prefetchAssets(
+    Iterable<AssetId> ids, {
+    SyncShadowAction? batchShadow,
+  }) async {
     if (!_depPrefetchEnabled ||
         !_state.hasActiveAction ||
         // Post-process actions gate every non-input read before the caches,
@@ -365,6 +379,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
       requestIds.add(key);
     }
     if (requestIds.isEmpty) return;
+    batchShadow?.record('prefetch');
     JsonMap response;
     try {
       response = await _state.activeRpc.call(
@@ -440,8 +455,14 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     if (_state.readCache.containsKey(id) ||
         _state.pathCache.containsKey(id) ||
         _state.readableCache.contains(id)) {
+      if (primaryInput == null) _state.shadow?.record('cached_read');
       resolverActionMetrics.ipcCanReadCacheHits++;
       return true;
+    }
+    if (primaryInput == null &&
+        _state.shadow != null &&
+        (_state.syncShadow?.evictedIds.contains(id) ?? false)) {
+      _state.shadow!.record('cached_read');
     }
     final timer = resolverActionMetrics.enabled ? (Stopwatch()..start()) : null;
     if (resolverActionMetrics.enabled && resolverActionMetrics.traceEnabled) {
@@ -499,11 +520,13 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     if (_isBlocked(id)) throw AssetNotFoundException(id);
     final cached = _state.readCache.contentFor(id);
     if (cached != null) {
+      if (primaryInput == null) _state.shadow?.record('cached_read');
       resolverActionMetrics.ipcReadCacheHits++;
       return cached;
     }
     final cachedPath = _state.pathCache[id];
     if (cachedPath != null) {
+      if (primaryInput == null) _state.shadow?.record('cached_read');
       try {
         final bytes = File(cachedPath).readAsBytesSync();
         _state.pathCache.remove(id);
@@ -514,6 +537,11 @@ class RemoteAssetReaderWriter extends ReaderWriter {
         _state.readableCache.remove(id);
         throw AssetNotFoundException(id);
       }
+    }
+    if (primaryInput == null &&
+        _state.shadow != null &&
+        (_state.syncShadow?.evictedIds.contains(id) ?? false)) {
+      _state.shadow!.record('cached_read');
     }
     try {
       final timer = resolverActionMetrics.enabled
@@ -636,8 +664,13 @@ class _RemoteAssetFinder implements AssetFinder {
     final blockedAssets = _state.blockedAssets;
     var entry = cache.lookup(key, blockedAssets);
     if (entry != null) {
+      _state.shadow?.record('glob');
       resolverActionMetrics.ipcFindAssetsCacheHits++;
       return _matchVisiblePackagePaths(entry, package, glob);
+    }
+    if (_state.shadow != null &&
+        (_state.syncShadow?.evictedGlobKeys.contains(key) ?? false)) {
+      _state.shadow!.record('glob');
     }
     if (cache.isDeclined(key)) return null;
     final calls = cache.recordFindCall(key);

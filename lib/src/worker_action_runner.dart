@@ -17,6 +17,7 @@ import 'remote_build_step.dart';
 import 'resolver_host.dart' show ResolverInitializationProfile;
 import 'resolver_metrics.dart';
 import 'resolver_reads.dart';
+import 'sync_shadow.dart';
 import 'trigger_evaluator.dart';
 import 'worker_runtime.dart';
 
@@ -84,6 +85,7 @@ class WorkerActionRunner {
   Future<void> _prefetchBatchInputs(
     WorkerBuildBatchMessage message,
     Set<AssetId> blockedAssets,
+    SyncShadowAction? shadow,
   ) async {
     if (!runtime.buildStarted ||
         message.requests.length < 2 ||
@@ -128,7 +130,7 @@ class WorkerActionRunner {
       blockedAssets: blockedAssets,
     );
     try {
-      await runtime.io.prefetchAssets(candidates);
+      await runtime.io.prefetchAssets(candidates, batchShadow: shadow);
     } finally {
       runtime.io.endAction();
     }
@@ -141,20 +143,44 @@ class WorkerActionRunner {
     );
     final preferGlobCache = message.requests.length >= 2;
     runtime.batchResolverEntrypoints.clear();
-    await _prefetchBatchInputs(message, blockedAssets);
+    final actions = syncShadowEnabled ? <JsonMap>[] : null;
+    final target = actions == null
+        ? null
+        : runtime.resetState.receivedBaseline.baselineId;
+    final prefetch = actions == null ? null : SyncShadowAction();
+    await _prefetchBatchInputs(message, blockedAssets, prefetch);
     for (final request in message.requests) {
-      results.add(
-        await _runBuild(
-          request,
-          inheritedBlockedAssets: blockedAssets,
-          preferGlobCache: preferGlobCache,
-        ),
-      );
+      final shadow = actions == null
+          ? null
+          : (SyncShadowAction()..first = prefetch?.first);
+      // Nested builds triggered by optional-output demand share the enclosing
+      // action's tracker; their sync operations are attributed to the
+      // enclosing action, which is conservative for batch-level replay.
+      if (shadow != null) runtime.io.shadow = shadow;
+      try {
+        results.add(
+          await _runBuild(
+            request,
+            inheritedBlockedAssets: blockedAssets,
+            preferGlobCache: preferGlobCache,
+          ),
+        );
+        actions?.add({
+          'builder': request.builder,
+          'instance': request.instanceKey,
+          'phase': request.phase,
+          'post_process': request.isPostProcess,
+          'first_sync_op': shadow?.first,
+          'resolver_used': results.last['resolver_used'],
+        });
+      } finally {
+        if (shadow != null) runtime.io.shadow = null;
+      }
     }
     final postProcessOnly =
         message.requests.isNotEmpty &&
         message.requests.every((request) => request.isPostProcess);
-    await writer.sendBuildResult(<String, dynamic>{
+    final result = <String, dynamic>{
       'v': 1,
       'type': 'build_batch_result',
       'id': message.id,
@@ -165,7 +191,16 @@ class WorkerActionRunner {
       'api_fingerprints': postProcessOnly
           ? <String, Object?>{}
           : runtime.encodeApiFingerprintsDelta(),
-    });
+    };
+    if (actions != null) {
+      emitSyncShadow({
+        'event': 'batch',
+        'batch': message.id,
+        'received_target': target,
+        'actions': actions,
+      });
+    }
+    await writer.sendBuildResult(result);
   }
 
   Future<JsonMap> _runBuild(
@@ -371,6 +406,7 @@ class WorkerActionRunner {
       primaryInput: input,
       builderLabel: builderId,
     );
+    if (triggers.isNotEmpty) runtime.io.shadow?.record('trigger');
     final triggered = await evaluateBuildTriggers(
       triggers: triggers,
       primaryInput: input,
