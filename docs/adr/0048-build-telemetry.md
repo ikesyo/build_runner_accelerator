@@ -9,7 +9,7 @@ language and thread boundaries.
 
 | Existing diagnostic | Coverage and cost | Destination / scope |
 | --- | --- | --- |
-| `WALL_TRACE=1` | RAII Rust intervals: workspace/manifest, scan, dirty check, planning, phases, worker lifecycle/dispatch, asset RPC, decode, cache reconciliation, publication and undo recovery. Disabled check is cached; enabled timestamps, strings and mutex per interval, up to 100,000 records. | Buffered until build end, JSON on stderr; `scripts/summarize_frontend_wall.py` computes unions and gaps. No explicit parent IDs or Dart intervals. |
+| `WALL_TRACE=1` | RAII Rust intervals: workspace/manifest, scan, dirty check, planning, phases, worker lifecycle/dispatch, asset RPC, decode, cache reconciliation, publication and undo recovery. The disabled check is cached. Recording uses timestamps, strings and a mutex per interval, with a configurable limit of 100,000 records by default. | Buffered until build end, JSON on stderr; `scripts/summarize_frontend_wall.py` computes unions and gaps. No explicit parent IDs or Dart intervals. |
 | `METRICS=1` | Rust pool/client counters, filesystem/graph timings, workspace read-cache counters, scheduler/watch diagnostics. Some counters/timers are always maintained; enabling also computes hypothetical JSON result sizes. | stderr. Pool/client totals include the resident worker lifetime, not just the latest watch build. Filesystem summaries concern the current build. |
 | Dart `METRICS=1` | Action, builder/factory, resolver initialization/get/read, cache/IPC and analyzer activity diagnostics; some existing action timers run without metrics. | stderr. Action counters reset at action start; resolver initialization and activity totals have different lifetimes. |
 | `ANALYSIS_TRACE=1` with metrics | Detailed dependency loads, file/asset paths, CPU/cache details. Potentially much larger output and additional collection. | stderr; intentionally separate from normal timing and from OTel. |
@@ -80,8 +80,20 @@ JSON sizing, activity snapshots or detailed path diagnostics.
 - Without that variable, no SDK provider, contexts, queue, exporter thread,
   worker diagnostic frames or trace strings are created. Existing wall/metrics
   flags keep their independent behavior.
-- At most 10,000 non-root SDK spans per build, plus the root. Admit at start,
-  not just at end, to bound the buffer. Root `diagnostic.dropped_spans` reports
+- `BUILD_RUNNER_ACCELERATOR_WALL_TRACE_MAX_EVENTS` defaults to 100,000 per build
+  and clamps at 1,000,000. Wall tracing keeps the first intervals to finish
+  and writes the terminal root separately with the count of omitted intervals
+  in `dropped_events`. The wall summarizer rejects sessions with omissions.
+- Both caps accept positive ASCII decimal integers. An unset cap uses its
+  default. Empty, malformed and zero values use the default. Values above
+  the ceiling, including decimal overflow, clamp to the ceiling. Each enabled
+  sink warns once per process for fallback or clamping through a bounded
+  warning worker that delivers to stderr best-effort and may drop warnings
+  if stderr stalls. Setting a
+  cap alone leaves that sink disabled.
+- `BUILD_RUNNER_ACCELERATOR_OTEL_MAX_SPANS` defaults to 10,000 non-root SDK
+  spans per build and clamps at 50,000. Admission happens at span start, with
+  the root reserved separately. Root `diagnostic.dropped_spans` reports
   rejected span attempts. This is a prefix budget, not statistical sampling.
 - At most 2,048 action timing reports are requested per build, with at most
   16 resolver get intervals each. Remaining actions still build normally;
@@ -101,9 +113,12 @@ JSON sizing, activity snapshots or detailed path diagnostics.
   enqueue a best-effort stderr diagnostic through a separate warning worker.
   They do not change build results. A stalled filesystem may leave an exporter thread pending until process termination.
 - No options, source content, asset/input names, absolute paths,
-  PID or exception text are exported. Builder IDs have configuration-bounded
-  cardinality and are recorded on phase spans. The service/scope names are
-  fixed. The explicitly selected destination appears only in local configuration.
+  PID or exception text are exported. Configuration bounds the cardinality of
+  builder IDs and package names. Wall and OTel lease and batch spans record the active package
+  and the common phase and builder when all requests agree. OTel exports
+  `build.package` and `build.builder` truncated to 128 characters. Package
+  names may identify internal projects. Phase spans also record builder IDs.
+  The service/scope names are fixed. The explicitly selected destination appears only in local configuration.
 - Abrupt process termination (including SIGKILL or native default signal
   termination) cannot execute RAII/export. A killed worker yields a failed root
   and closed Rust intervals when the frontend handles EOF, but cannot return

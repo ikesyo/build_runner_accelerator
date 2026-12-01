@@ -400,6 +400,57 @@ done
     }
 
     #[test]
+    fn batch_trace_follows_package_switch_and_batch_creation_paths() -> io::Result<()> {
+        // Isolate the process-cached sink settings and capture the real wall stream.
+        const CHILD: &str = "BRA_TEST_BATCH_TRACE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let _session = crate::wall::Session::new();
+            run_workspace_package_switch(true, false)?;
+            discarded_prepared_batch_frame_rolls_back_dictionary_and_preserves_digest_delta()?;
+            return check_response(true, BatchReply::Complete);
+        }
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("BUILD_RUNNER_ACCELERATOR_WALL_TRACE", "1")
+            .env_remove("BUILD_RUNNER_ACCELERATOR_WALL_TRACE_MAX_EVENTS")
+            .env_remove("BUILD_RUNNER_ACCELERATOR_OTEL_FILE")
+            .output()?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let records = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("Rust wall trace: "))
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        for (stage, expected_packages) in [
+            ("worker_lease", vec![Some("example"), Some("other")]),
+            ("worker_batch", vec![Some("example"), Some("other"), None]),
+            ("worker_batch_lazy", vec![None]),
+        ] {
+            let spans = records
+                .iter()
+                .filter(|e| e["stage"] == stage)
+                .collect::<Vec<_>>();
+            assert_eq!(spans.len(), expected_packages.len(), "{stage}");
+            for (span, package) in spans.into_iter().zip(expected_packages) {
+                assert_eq!(span["package"].as_str(), package);
+                if stage == "worker_batch" && package.is_none() {
+                    assert!(span.get("builder").is_none() && span.get("phase").is_none());
+                } else {
+                    assert_eq!(span["phase"], 0);
+                    assert_eq!(span["builder"], "example:builder");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn workspace_lease_falls_back_to_initialize_without_set_package_capability() -> io::Result<()> {
         run_workspace_package_switch(false, false)
     }
@@ -1521,7 +1572,7 @@ fi
         assert_eq!(checkpoint, 1);
 
         let visibility = AssetVisibility::default();
-        let discarded_requests = [
+        let mut discarded_requests = [
             make_request(
                 0,
                 "example|lib/discard_a.dart",
@@ -1533,6 +1584,7 @@ fi
                 "example|lib/discard_b.g.dart",
             ),
         ];
+        discarded_requests[1].builder = "example:other".into();
         let discarded_deleted = BTreeSet::from(["example|lib/discard_del.dart".to_owned()]);
         let frames_before = discarded.metrics.ipc_frames_sent;
 
@@ -2211,6 +2263,22 @@ fn build_request(phase: u32, post_process: bool) -> BuildRequest {
         post_process,
         triggers: Vec::new(),
     }
+}
+
+#[test]
+fn batch_trace_requires_common_phase_and_builder() {
+    use super::request::common_phase_builder;
+    assert_eq!(common_phase_builder(&[]), None);
+    let mut requests = [build_request(2, false), build_request(2, false)];
+    assert_eq!(
+        common_phase_builder(&requests),
+        Some((2, "example:builder"))
+    );
+    requests[1].phase = 1;
+    assert_eq!(common_phase_builder(&requests), None);
+    requests[1].phase = 2;
+    requests[1].builder.push('2');
+    assert_eq!(common_phase_builder(&requests), None);
 }
 
 #[test]

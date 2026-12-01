@@ -127,6 +127,8 @@ pub struct WorkerClient {
     /// Resolver dependency edges reported with this client's batch or single results.
     pub(super) dep_graph: BTreeMap<String, Vec<String>>,
     pub(super) api_fingerprints_capable: bool,
+    // Acknowledged package shared by ordinary, prepared, and demand batch spans.
+    trace_package: Option<String>,
     pub(super) set_package_capable: bool,
     pub(super) workspace_reset_delta_capable: bool,
     /// Per-connection workspace reset epoch; incremented on initialize and
@@ -271,6 +273,7 @@ impl WorkerClient {
             },
             dep_graph: BTreeMap::new(),
             api_fingerprints_capable: false,
+            trace_package: None,
             set_package_capable: false,
             workspace_reset_delta_capable: false,
             reset_epoch: 0,
@@ -362,6 +365,7 @@ impl WorkerClient {
         self.workspace_reset_delta_capable =
             has_capability(&response, WORKSPACE_RESET_DELTA_CAPABILITY);
         self.reset_epoch += 1;
+        self.trace_package = crate::wall::tracing_enabled().then(|| package.to_owned());
         self.metrics.worker_initialize_us += started.elapsed().as_micros() as u64;
         Ok(())
     }
@@ -394,6 +398,7 @@ impl WorkerClient {
         {
             return Err(protocol_error("worker package switch failed", &response));
         }
+        self.trace_package = crate::wall::tracing_enabled().then(|| package.to_owned());
         self.apply_asset_digest_delta(&delta);
         self.reset_epoch += 1;
         // Keep asset_dictionary, sent_asset_digests, blocked_assets_cache, and
@@ -758,7 +763,11 @@ impl WorkerClient {
             ),
             None => {
                 let id = self.next_id();
-                let wall = self.wall_span(wall_stage, Some(id));
+                let wall = super::request::annotate_batch(
+                    self.wall_span(wall_stage, Some(id)),
+                    requests,
+                    self.trace_package.as_deref(),
+                );
                 (id, wall)
             }
         };
@@ -1005,7 +1014,11 @@ impl WorkerClient {
     ) -> io::Result<PreparedBatchFrame> {
         let started = Instant::now();
         let id = self.next_id();
-        let wall = self.wall_span("worker_batch", Some(id));
+        let wall = super::request::annotate_batch(
+            self.wall_span("worker_batch", Some(id)),
+            requests,
+            self.trace_package.as_deref(),
+        );
         let encoding = self.wall_span("request_pre_encode", Some(id));
         let (blocked_assets, blocked_assets_reuse) =
             match self

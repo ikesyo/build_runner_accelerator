@@ -5,7 +5,9 @@ use std::io::{self, BufWriter, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-const MAX_EVENTS: usize = 100_000;
+pub(crate) fn tracing_enabled() -> bool {
+    enabled() || crate::telemetry::enabled()
+}
 static ACTIVE: Mutex<Option<Arc<Recorder>>> = Mutex::new(None);
 
 fn enabled() -> bool {
@@ -15,6 +17,7 @@ fn enabled() -> bool {
 }
 
 struct Recorder {
+    max_events: usize,
     origin: Instant,
     events: Mutex<(Vec<Event>, usize)>,
 }
@@ -29,6 +32,8 @@ struct Event {
     phase: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     builder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     worker_pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,11 +53,20 @@ impl Session {
         if !enabled() {
             return Self(None, otel);
         }
+        static MAX_EVENTS: OnceLock<usize> = OnceLock::new();
+        let max_events = *MAX_EVENTS.get_or_init(|| {
+            crate::trace_cap::configured_cap(
+                "BUILD_RUNNER_ACCELERATOR_WALL_TRACE_MAX_EVENTS",
+                100_000,
+                1_000_000,
+            )
+        });
         let mut active = ACTIVE.lock().unwrap();
         if active.is_some() {
             return Self(None, otel);
         }
         let recorder = Arc::new(Recorder {
+            max_events,
             origin: Instant::now(),
             events: Mutex::new((Vec::new(), 0)),
         });
@@ -121,6 +135,7 @@ impl Span {
                     thread: format!("{:?}", std::thread::current().id()),
                     phase: None,
                     builder: None,
+                    package: None,
                     worker_pid: None,
                     batch_id: None,
                 };
@@ -146,6 +161,20 @@ impl Span {
         self
     }
 
+    pub(crate) fn is_recording(&self) -> bool {
+        self.0.is_some() || self.1.is_some()
+    }
+
+    pub(crate) fn package(mut self, package: &str) -> Self {
+        if let Some(interval) = &self.1 {
+            interval.package(package);
+        }
+        if let Some((_, event)) = &mut self.0 {
+            event.package = Some(package.to_owned());
+        }
+        self
+    }
+
     pub(crate) fn worker(mut self, pid: u32, batch_id: Option<u64>) -> Self {
         if let Some((_, event)) = &mut self.0 {
             event.worker_pid = Some(pid);
@@ -162,7 +191,7 @@ impl Drop for Span {
         };
         event.end_us = recorder.origin.elapsed().as_micros();
         let (events, dropped) = &mut *recorder.events.lock().unwrap();
-        if events.len() < MAX_EVENTS {
+        if events.len() < recorder.max_events {
             events.push(event);
         } else {
             *dropped += 1;
@@ -185,6 +214,7 @@ mod tests {
                     thread: format!("{:?}", std::thread::current().id()),
                     phase: None,
                     builder: None,
+                    package: None,
                     worker_pid: None,
                     batch_id: None,
                 },
@@ -196,6 +226,7 @@ mod tests {
     #[test]
     fn concurrent_and_error_spans_share_origin_and_close() {
         let recorder = Arc::new(Recorder {
+            max_events: 5,
             origin: Instant::now(),
             events: Mutex::new((Vec::new(), 0)),
         });
@@ -205,7 +236,10 @@ mod tests {
                 let recorder = &recorder;
                 scope.spawn(move || {
                     let fail = || -> Result<(), ()> {
-                        let _span = span(recorder).worker(pid, Some(9)).phase(2, "builder");
+                        let _span = span(recorder)
+                            .worker(pid, Some(9))
+                            .phase(2, "builder")
+                            .package("app");
                         Err(())
                     };
                     assert!(fail().is_err());
@@ -216,12 +250,19 @@ mod tests {
         let events = recorder.events.lock().unwrap();
         assert_eq!(events.0.len(), 5);
         let parent = events.0.last().unwrap();
+        let bare = serde_json::to_value(parent).unwrap();
+        for key in ["phase", "builder", "package"] {
+            assert!(bare.get(key).is_none());
+        }
         for child in &events.0[..4] {
             assert!(parent.start_us <= child.start_us);
             assert!(child.start_us <= child.end_us);
             assert!(child.end_us <= parent.end_us);
             assert_eq!(child.batch_id, Some(9));
-            assert_eq!(child.phase, Some(2));
+            let tagged = serde_json::to_value(child).unwrap();
+            assert_eq!(tagged["phase"], 2);
+            assert_eq!(tagged["builder"], "builder");
+            assert_eq!(tagged["package"], "app");
         }
         assert_eq!(events.1, 0);
     }
@@ -229,15 +270,24 @@ mod tests {
     #[test]
     fn trace_cap_reports_missing_intervals() {
         let recorder = Arc::new(Recorder {
+            max_events: 3,
             origin: Instant::now(),
             events: Mutex::new((Vec::new(), 0)),
         });
-        for _ in 0..MAX_EVENTS + 2 {
+        for _ in 0..5 {
             drop(span(&recorder));
         }
         let events = recorder.events.lock().unwrap();
-        assert_eq!(events.0.len(), MAX_EVENTS);
-        assert_eq!(events.1, 2);
+        assert_eq!(events.0.len(), 3);
+        let mut trace = Vec::new();
+        write_trace(&mut trace, &events.0, events.1, 100).unwrap();
+        let lines = std::str::from_utf8(&trace)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[3].contains(r#""stage":"native_build""#));
+        assert!(lines[3].contains(r#""dropped_events":2"#));
     }
 
     #[test]

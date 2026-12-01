@@ -35,6 +35,16 @@ class TraceValidationTest(unittest.TestCase):
         spans(first)[1]['parentSpanId'] = spans(first)[0]['spanId'].upper()
         self.assertEqual(inspect(first, batch('3' * 32))['builds'], 2)
 
+    def test_span_budget(self):
+        item = batch()
+        entries = spans(item)
+        child = entries[1]
+        entries.extend({**child, 'spanId': f'{i:016x}'} for i in range(1, 50_000))
+        self.assertEqual(inspect(item)['spans'], 50_001)
+        entries.append({**child, 'spanId': f'{50_000:016x}'})
+        with self.assertRaisesRegex(ValueError, 'span budget exceeded'):
+            inspect(item)
+
     def test_invalid_trace_and_span_ids(self):
         for key, length in [('traceId', 32), ('spanId', 16), ('parentSpanId', 16)]:
             for value in ['bad', '0' * length, 'g' * length, '1' * (length - 1), None, 42]:

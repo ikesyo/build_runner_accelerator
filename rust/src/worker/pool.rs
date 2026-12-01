@@ -851,6 +851,10 @@ impl WorkerPool {
             return result;
         }
 
+        let package = self
+            .initialized
+            .as_ref()
+            .map(|signature| signature.package.as_str());
         use super::scheduling::InputQueue;
         use std::sync::mpsc;
         use std::time::Instant;
@@ -867,7 +871,11 @@ impl WorkerPool {
                 handles.push(scope.spawn(move || {
                     let _context = crate::telemetry::attach(context);
                     while let Ok((range, queued)) = receiver.recv() {
-                        let lease = crate::wall::Span::new("worker_lease");
+                        let lease = super::request::annotate_batch(
+                            crate::wall::Span::new("worker_lease"),
+                            &requests[range.clone()],
+                            package,
+                        );
                         if let Some(queued) = queued {
                             lease.attribute("queue.wait.us", queued.elapsed().as_micros() as u64);
                         }

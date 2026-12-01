@@ -33,6 +33,29 @@ pub(super) fn build_request_kind(request: &BuildRequest) -> BuilderKind {
     }
 }
 
+pub(super) fn common_phase_builder(requests: &[BuildRequest]) -> Option<(u32, &str)> {
+    let (first, rest) = requests.split_first()?;
+    rest.iter()
+        .all(|r| r.phase == first.phase && r.builder == first.builder)
+        .then_some((first.phase, first.builder.as_str()))
+}
+
+pub(super) fn annotate_batch(
+    mut span: crate::wall::Span,
+    requests: &[BuildRequest],
+    package: Option<&str>,
+) -> crate::wall::Span {
+    if span.is_recording() {
+        if let Some((phase, builder)) = common_phase_builder(requests) {
+            span = span.phase(phase, builder);
+        }
+        if let Some(package) = package {
+            span = span.package(package);
+        }
+    }
+    span
+}
+
 /// The one visibility context shared by every request in a batch, or `None`
 /// for an empty batch. Mixed phases or normal/post-process kinds are
 /// rejected because one blocked set cannot describe two visibility policies.

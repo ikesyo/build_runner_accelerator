@@ -135,8 +135,9 @@ def _validate(event):
         for key in ('phase', 'worker_pid', 'batch_id'):
             if key in event:
                 _integer(event, key, 1 if key == 'worker_pid' else 0)
-        if 'builder' in event and not isinstance(event['builder'], str):
-            raise ValueError('builder must be a string')
+        for key in ('builder', 'package'):
+            if key in event and not isinstance(event[key], str):
+                raise ValueError(f'{key} must be a string')
         if event['stage'] in BATCH_STAGES:
             _integer(event, 'worker_pid', 1)
             _integer(event, 'batch_id')
@@ -199,6 +200,7 @@ def _batch_report(batch, child_index):
         **{key: batch[key] for key in
            ('stage', 'start_us', 'end_us', 'thread', 'worker_pid', 'batch_id')},
         'wall_us': end - start,
+        **{key: batch[key] for key in ('phase', 'builder', 'package') if key in batch},
         'children': {name: {**unions[name],
                             'union_intervals': unions[name]['intervals'],
                             **exclusive[name]}
@@ -272,7 +274,19 @@ def _session_report(root, events):
                                              [(e['stage'], e['start_us'], e['end_us'])
                                               for e in children], RESET_PRIORITY),
                        'workers': workers})
+    dimensions = ('stage', 'phase', 'builder', 'package')
+    groups = defaultdict(list)
+    for event in events:
+        if event['stage'] in ('worker_lease', *BATCH_STAGES):
+            key = tuple(event.get(field) for field in dimensions)
+            groups[key].append((event['start_us'], event['end_us']))
     return {
+        'worker_groups': [
+            {**dict(zip(dimensions, key)), 'count': len(intervals),
+             'union_us': duration(union_intervals(intervals))}
+            for key, intervals in sorted(groups.items(),
+                key=lambda item: tuple((v is not None, v) for v in item[0]))
+        ],
         **root, 'wall_us': root['end_us'], 'event_count': len(events),
         'categories': partition(0, root['end_us'],
                                 [(e['stage'], e['start_us'], e['end_us'])
