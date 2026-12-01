@@ -85,7 +85,7 @@ void main() {
         '$package|$relDir/trigger.dart': triggerFile.absolute.path,
         'build_runner|$relDir/trigger.dart': triggerFile.absolute.path,
       };
-      final overlay = <String, String>{};
+      final overlay = <String, List<int>>{};
       final child = await Process.start(
         Platform.resolvedExecutable,
         [
@@ -113,7 +113,7 @@ void main() {
         dir.deleteSync(recursive: true);
       });
       var sequence = 0;
-      Future<JsonMap> send(JsonMap message) async {
+      Future<JsonMap> send(JsonMap message, {String? expectedError}) async {
         final request = ++sequence;
         await writer.send({'v': 1, 'id': request, ...message});
         while (true) {
@@ -163,7 +163,7 @@ void main() {
                 ],
               });
             } else if (op == 'read' && overlay.containsKey(response['asset'])) {
-              final bytes = utf8.encode(overlay[response['asset']]!);
+              final bytes = overlay[response['asset']]!;
               final metadata = utf8.encode(
                 jsonEncode({
                   'v': 1,
@@ -188,6 +188,11 @@ void main() {
             continue;
           }
           expect(response['id'], request);
+          if (expectedError != null) {
+            expect(response['type'], 'error', reason: '$response');
+            expect(response['error'], contains(expectedError));
+            return response;
+          }
           final expectedType = switch (message['type']) {
             'initialize' => 'initialized',
             'build_batch' => 'build_batch_result',
@@ -220,27 +225,30 @@ void main() {
 
       Future<Map<String, dynamic>> resetOnly({
         String? content,
+        List<int>? contentBytes,
         bool deleted = false,
         bool cache = false,
       }) async {
-        if (content != null) {
-          overlay[id] = content;
+        final bytes =
+            contentBytes ?? (content == null ? null : utf8.encode(content));
+        if (bytes != null) {
+          overlay[id] = bytes;
         } else if (deleted) {
           overlay.remove(id);
         }
-        final bytes = utf8.encode(content ?? '');
-        final blob = File('${dir.path}/reset.blob')..writeAsBytesSync(bytes);
+        final blob = File('${dir.path}/reset.blob')
+          ..writeAsBytesSync(bytes ?? []);
         await send({
           'type': 'reset_resolver',
           'incremental': true,
-          'updated_sources': content != null && !cache ? [id] : [],
-          'updated_cache': content != null && cache ? [id] : [],
+          'updated_sources': bytes != null && !cache ? [id] : [],
+          'updated_cache': bytes != null && cache ? [id] : [],
           'deleted_sources': deleted ? [id] : [],
           'deleted_cache': [],
           'overlay_blob': {
             'path': blob.absolute.path,
-            'length': bytes.length,
-            'index': content == null
+            'length': bytes?.length ?? 0,
+            'index': bytes == null
                 ? {}
                 : {
                     id: {'offset': 0, 'length': bytes.length},
@@ -249,10 +257,23 @@ void main() {
         });
         final receipt = await nextTrace();
         expect(receipt['deferred'], true, reason: '$receipt');
+        expect(receipt['elapsed_us'], contains('receipt_end'));
+        for (final counter in [
+          'old_exists_checks',
+          'old_reads',
+          'updated_extracts',
+          'old_extracts',
+        ]) {
+          expect(receipt['directive_stats'][counter] ?? 0, 0, reason: counter);
+        }
         return receipt;
       }
 
-      Future<JsonMap> resolveAction(String input, String output) async {
+      Future<JsonMap> resolveAction(
+        String input,
+        String output, {
+        String? expectedError,
+      }) async {
         final reply = await send({
           'type': 'build_batch',
           'blocked_assets': <String>[output],
@@ -270,7 +291,8 @@ void main() {
               'allowed_outputs': [output],
             },
           ],
-        });
+        }, expectedError: expectedError);
+        if (expectedError != null) return reply;
         final results = (reply['results'] as List).cast<JsonMap>();
         expect(
           results.single['status'],
@@ -308,13 +330,16 @@ void main() {
         return (receipt: receipt, apply: apply);
       }
 
+      await resetOnly(content: "import 'discarded.dart';");
+      await send({'type': 'reset'});
+
       final first = await resetAndApply(
         content: "import 'a.dart';\nclass First {}",
       );
       expect(first.apply['graph_cleared'], false);
-      expect(first.receipt['directive_stats']['old_reads'], 1);
-      expect(first.receipt['directive_stats']['old_same_content_reuses'], 1);
-      expect(first.receipt['directive_stats']['old_extracts'] ?? 0, 0);
+      expect(first.apply['directive_stats']['old_reads'], 1);
+      expect(first.apply['directive_stats']['old_same_content_reuses'], 1);
+      expect(first.apply['directive_stats']['old_extracts'] ?? 0, 0);
 
       final same = await resetAndApply(
         content: "import 'a.dart';\nclass First {}",
@@ -334,7 +359,7 @@ void main() {
       );
       expect(replay.apply['graph_cleared'], false);
       expect(replay.apply['directive_stats']['updated_same_content_reuses'], 1);
-      expect(replay.receipt['directive_stats']['old_reads'], 1);
+      expect(replay.apply['directive_stats']['old_reads'], 1);
       expect(replay.apply['directive_stats']['old_cache_hits'], isNull);
 
       for (final incremental in [false, true]) {
@@ -422,6 +447,7 @@ void main() {
 
       // Coalesce two consecutive resets without resolver use in between:
       // a single action applies both in one apply trace.
+      await send({'type': 'reset'});
       final coalesce1 = await resetOnly(
         content: "import 'b.dart';\nclass Coalesce1 {}",
       );
@@ -433,19 +459,19 @@ void main() {
       expect(coalesce2['resets_coalesced'], greaterThanOrEqualTo(1));
       final coalescedApply = await applyViaResolveAction();
       expect(coalescedApply['coalesced_receipts'], 2);
+      expect(coalescedApply['directive_stats']['old_reads'], 1);
       expect(coalescedApply['graph_cleared'], false);
 
       // An update superseded by a deletion within the same pending window
       // still clears the graph when its directives changed: applied on its
       // own, the update would have cleared it before the deletion arrived.
+      await send({'type': 'reset'});
       await resetOnly(content: "import 'b.dart';\nclass Superseded {}");
       await resetOnly(deleted: true);
       final supersededApply = await applyViaResolveAction();
       expect(supersededApply['graph_cleared'], true);
 
       // The same sequence with unchanged directives does not clear.
-      await resetOnly(content: "import 'a.dart';\nclass Restored {}");
-      await applyViaResolveAction();
       await resetOnly(content: "import 'a.dart';\nclass SupersededSame {}");
       await resetOnly(deleted: true);
       final supersededSameApply = await applyViaResolveAction();
@@ -455,10 +481,7 @@ void main() {
         content: "import 'a.dart';\nclass Body {}",
       );
       expect(body.apply['graph_cleared'], false);
-      // The receipt-time baseline capture already scanned this content, so
-      // the apply reuses that extraction instead of scanning it again.
-      expect(body.apply['directive_stats']['updated_extracts'] ?? 0, 0);
-      expect(body.apply['directive_stats']['updated_same_content_reuses'], 1);
+      expect(body.apply['directive_stats']['updated_extracts'], 1);
 
       final changed = await resetAndApply(
         content: "import 'b.dart';\nclass Body {}",
@@ -475,21 +498,51 @@ void main() {
       );
       expect(recreated.apply['graph_cleared'], true);
       expect(recreated.apply['directive_stats']['old_cache_misses'], 1);
-      expect(recreated.receipt['directive_stats']['old_extracts'], 1);
+      expect(recreated.apply['directive_stats']['old_extracts'], 1);
 
+      File(path).writeAsStringSync("import 'b.dart';\nclass OnDisk {}");
       // A watch build replaces the resolver and discards build-scoped extraction.
       await send({'type': 'reset'});
       final next = await resetAndApply(
         content: "import 'b.dart';\nclass Body {}",
       );
-      expect(next.apply['graph_cleared'], true);
-      expect(next.apply['directive_stats']['updated_extracts'] ?? 0, 0);
-      expect(next.apply['directive_stats']['updated_same_content_reuses'], 1);
-      expect(
-        next.receipt['directive_stats']['old_same_content_reuses'] ?? 0,
-        0,
-      );
-      expect(next.receipt['directive_stats']['old_reads'], 1);
+      expect(next.apply['graph_cleared'], false);
+      expect(next.apply['directive_stats']['updated_extracts'], 1);
+      expect(next.apply['directive_stats']['old_reads'], 1);
+
+      await send({'type': 'reset'});
+      await resetOnly(contentBytes: [0xff]);
+      await resetOnly(deleted: true);
+      expect((await applyViaResolveAction())['graph_cleared'], true);
+
+      await send({'type': 'reset'});
+      await resetOnly(contentBytes: [0xff]);
+      for (final error in [
+        'FormatException',
+        'Resolver is poisoned by a failed reset apply',
+      ]) {
+        await resolveAction(
+          '$package|$relDir/trigger.dart',
+          '$package|$relDir/trigger.resolved',
+          expectedError: error,
+        );
+      }
+
+      File(path).writeAsBytesSync([0xff]);
+      for (final superseded in [false, true]) {
+        await send({'type': 'reset'});
+        await resetOnly(content: 'class Valid {}');
+        if (superseded) await resetOnly(deleted: true);
+        final applied = await applyViaResolveAction();
+        expect(applied['directive_stats']['old_reads'], 1);
+        expect(applied['graph_cleared'], true);
+        if (!superseded) {
+          final next = await resetAndApply(content: 'class StillValid {}');
+          expect(next.apply['directive_stats']['old_cache_hits'], 1);
+          expect(next.apply['directive_stats']['old_reads'] ?? 0, 0);
+          expect(next.apply['graph_cleared'], false);
+        }
+      }
 
       // A first generated asset has no old file/graph entry; nonempty directives
       // alone must not cause an unnecessary clear.
@@ -499,6 +552,18 @@ void main() {
         (await resetAndApply(content: "part of fresh;")).apply['graph_cleared'],
         false,
       );
+      // Seed fixed empty dependencies through the reader while the package
+      // path used for the disk baseline remains absent.
+      final prior = File('${dir.path}/prior.dart')
+        ..writeAsStringSync('class Prior {}');
+      diskFiles[id] = prior.absolute.path;
+      overlay.remove(id);
+      activePackage = package;
+      await send(initialize);
+      await resolveAction(id, outputResolved);
+      final newlyPresent = await resetAndApply(content: "import 'a.dart';");
+      expect(newlyPresent.apply['directive_stats']['dep_lookups'], 1);
+      expect(newlyPresent.apply['graph_cleared'], true);
     },
     timeout: const Timeout(Duration(minutes: 2)),
   );
