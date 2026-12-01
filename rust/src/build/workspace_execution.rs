@@ -10,6 +10,7 @@ use super::workspace_ready::ReadyApplications;
 use crate::builder::{BuilderKind, ConfiguredBuilder};
 use crate::frontend::worker_executable;
 use crate::graph::GraphState;
+use crate::metrics::{SchedulerMetrics, runtime_metrics_enabled};
 use crate::plan::BuildSpec;
 use crate::worker::{
     BuildRequest, InputQueue, WorkerPool, WorkspaceBaseline, WorkspaceDispatch, WorkspaceLease,
@@ -155,7 +156,7 @@ impl Schedule<'_> {
         })
     }
 
-    fn run(&mut self, dispatch: &WorkspaceDispatch) -> io::Result<()> {
+    fn run(&mut self, dispatch: &WorkspaceDispatch) -> io::Result<SchedulerMetrics> {
         let dependencies = execution_dependencies(self.builders);
         let mut applications = (0..self.builders.len())
             .map(|_| Application::default())
@@ -174,7 +175,25 @@ impl Schedule<'_> {
                 .or_default()
                 .push(spec);
         }
-        for phase in execution_phases(self.builders) {
+        let mut metrics = SchedulerMetrics::default();
+        let phases = execution_phases(self.builders);
+        let last_dirty_normal = if runtime_metrics_enabled() {
+            phases.iter().rposition(|phase| {
+                phase.iter().any(|&index| {
+                    let builder = &self.builders[index];
+                    builder.definition.kind != BuilderKind::PostProcess
+                        && dirty_by_application.contains_key(&(
+                            builder.target.as_str(),
+                            builder.definition.id.as_str(),
+                            builder.phase,
+                        ))
+                })
+            })
+        } else {
+            None
+        };
+        for (phase_index, phase) in phases.into_iter().enumerate() {
+            let measure_idle = last_dirty_normal.is_some_and(|last| phase_index < last);
             let mut ready = ReadyApplications::new(&dependencies, &phase);
             let first = &self.builders[phase[0]];
             let hidden = self
@@ -215,68 +234,83 @@ impl Schedule<'_> {
                 if remaining == 0 {
                     break;
                 }
-                for worker in 0..running.len() {
-                    if running[worker].is_some() {
-                        continue;
-                    }
-                    let Some(index) = ready.inputs.choose(worker, packages[worker].as_deref())
-                    else {
-                        continue;
-                    };
-                    ready.inputs.remove(index);
-                    let app = &mut applications[index];
-                    let prepared = app.prepared.as_mut().unwrap();
-                    if prepared.baseline.is_none() {
-                        if !baseline.as_ref().is_some_and(|baseline| {
-                            baseline.matches(
-                                &self.transaction.overlay,
-                                &self.transaction.deleted_overlay,
-                                &self.transaction.deleted_notify,
-                                &hidden,
-                            )
-                        }) {
-                            baseline = Some(WorkspaceBaseline::new(
-                                &self.transaction.overlay,
-                                &self.transaction.deleted_overlay,
-                                &self.transaction.deleted_notify,
-                                &self.plan.visibility,
-                                &hidden,
-                            ));
+                for pass in 0..2 {
+                    for worker in 0..running.len() {
+                        if running[worker].is_some() {
+                            continue;
                         }
-                        prepared.baseline = baseline.clone();
+                        let package = packages[worker].as_deref();
+                        let selection = if pass == 0 {
+                            ready.inputs.choose_matching(worker, package)
+                        } else {
+                            ready.inputs.choose(worker, package)
+                        };
+                        let Some(index) = selection else {
+                            continue;
+                        };
+                        ready.inputs.remove(index);
+                        let app = &mut applications[index];
+                        let prepared = app.prepared.as_mut().unwrap();
+                        if prepared.baseline.is_none() {
+                            if !baseline.as_ref().is_some_and(|baseline| {
+                                baseline.matches(
+                                    &self.transaction.overlay,
+                                    &self.transaction.deleted_overlay,
+                                    &self.transaction.deleted_notify,
+                                    &hidden,
+                                )
+                            }) {
+                                baseline = Some(WorkspaceBaseline::new(
+                                    &self.transaction.overlay,
+                                    &self.transaction.deleted_overlay,
+                                    &self.transaction.deleted_notify,
+                                    &self.plan.visibility,
+                                    &hidden,
+                                ));
+                            }
+                            prepared.baseline = baseline.clone();
+                        }
+                        let width = if shared_analysis { running.len() } else { 1 };
+                        let range = app.inputs.take(width).expect("ready input queue");
+                        dispatch.send(
+                            worker,
+                            WorkspaceLease {
+                                trace_context: crate::telemetry::capture(),
+                                queued: None,
+                                application: index,
+                                package: self.builders[index].package.clone(),
+                                requests: prepared.requests.clone(),
+                                range: range.clone(),
+                                baseline: prepared.baseline.as_ref().unwrap().clone(),
+                            },
+                        )?;
+                        app.owner.get_or_insert(worker);
+                        app.in_flight += 1;
+                        ready.inputs.insert(
+                            index,
+                            &self.builders[index].package,
+                            app.inputs.remaining(),
+                            app.in_flight,
+                            if shared_analysis { None } else { app.owner },
+                        );
+                        packages[worker] = Some(self.builders[index].package.clone());
+                        running[worker] = Some((index, range));
                     }
-                    let width = if shared_analysis { running.len() } else { 1 };
-                    let range = app.inputs.take(width).expect("ready input queue");
-                    dispatch.send(
-                        worker,
-                        WorkspaceLease {
-                            trace_context: crate::telemetry::capture(),
-                            queued: None,
-                            application: index,
-                            package: self.builders[index].package.clone(),
-                            requests: prepared.requests.clone(),
-                            range: range.clone(),
-                            baseline: prepared.baseline.as_ref().unwrap().clone(),
-                        },
-                    )?;
-                    app.owner.get_or_insert(worker);
-                    app.in_flight += 1;
-                    ready.inputs.insert(
-                        index,
-                        &self.builders[index].package,
-                        app.inputs.remaining(),
-                        app.in_flight,
-                        if shared_analysis { None } else { app.owner },
-                    );
-                    packages[worker] = Some(self.builders[index].package.clone());
-                    running[worker] = Some((index, range));
                 }
                 if running.iter().all(Option::is_none) {
                     return Err(io::Error::other(
                         "workspace scheduler has pending work without a runnable action",
                     ));
                 }
+                let wait = measure_idle.then(|| {
+                    let idle_slots = running.iter().filter(|slot| slot.is_none()).count() as u64;
+                    (idle_slots, std::time::Instant::now())
+                });
                 let completed = dispatch.receive()?;
+                if let Some((idle_slots, start)) = wait {
+                    metrics.normal_barrier_idle_slot_us +=
+                        idle_slots * start.elapsed().as_micros() as u64;
+                }
                 let lease = running
                     .get_mut(completed.worker)
                     .ok_or_else(|| io::Error::other("invalid workspace completion worker"))?
@@ -322,7 +356,7 @@ impl Schedule<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(metrics)
     }
 }
 
@@ -352,6 +386,7 @@ pub(super) fn run(inputs: ExecutionInputs<'_>) -> io::Result<ExecutionResult> {
     let mut transaction = PendingTransaction::new(&dirty, state, dirty_plan.deleted_actions);
     let mut part_filtered_actions = 0;
     let mut pool_metrics = None;
+    let mut scheduler_metrics = None;
     if !dirty.is_empty() {
         let command = worker_executable(options, build_config)?;
         let mut pool = WorkerPool::start_deferred(
@@ -384,7 +419,7 @@ pub(super) fn run(inputs: ExecutionInputs<'_>) -> io::Result<ExecutionResult> {
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
         };
-        pool.with_workspace_dispatch(
+        scheduler_metrics = Some(pool.with_workspace_dispatch(
             workspace,
             build_config.phase_count(),
             width,
@@ -401,13 +436,14 @@ pub(super) fn run(inputs: ExecutionInputs<'_>) -> io::Result<ExecutionResult> {
                 }
                 .run(dispatch)
             },
-        )?;
+        )?);
         pool_metrics = Some(pool.metrics());
     }
     Ok(ExecutionResult {
         transaction,
         expected_outputs: plan.expected_outputs(),
         pool_metrics,
+        scheduler_metrics,
         part_filtered_actions,
     })
 }

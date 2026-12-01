@@ -28,7 +28,11 @@ on application completion. Index runnable inputs by participation, package and
 remaining count, with a separate owner index when workers are pinned. Selecting
 a lease does not scan all applications or repeatedly evaluate dependencies.
 Prioritize applications without active participants, then package affinity and
-remaining input count.
+remaining input count. Within a dispatch round, workers with a package match in
+their best participation bucket choose first. This keeps a cold worker scanned
+earlier at a phase boundary from taking a warm worker’s match. To evaluate future
+barrier changes, measure idle worker-slot microseconds during completion waits
+while a later normal phase still has dirty work.
 
 Share an adaptive input queue with ordinary single-package parallel execution.
 Start with one-input probes, then use proportional leases bounded by a two-

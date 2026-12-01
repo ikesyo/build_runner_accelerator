@@ -89,6 +89,12 @@ impl ReadyInputs {
         );
     }
 
+    pub(super) fn choose_matching(&self, worker: usize, package: Option<&str>) -> Option<usize> {
+        let package = package?;
+        let index = self.choose(worker, Some(package))?;
+        (self.entries[&index].package == package).then_some(index)
+    }
+
     pub(super) fn choose(&self, worker: usize, package: Option<&str>) -> Option<usize> {
         [
             self.shared.choose(package),
@@ -164,5 +170,106 @@ mod tests {
         assert_eq!(ready.choose(0, Some("b")), Some(0));
         ready.remove(0);
         assert_eq!(ready.choose(0, None), None);
+    }
+
+    // Each ready entry has one input left, so sending it removes the entry.
+    fn dispatch_round(
+        ready: &mut ReadyInputs,
+        packages: &[Option<&str>],
+        passes: &[bool],
+    ) -> Vec<(usize, usize)> {
+        let mut running = vec![false; packages.len()];
+        let mut sends = Vec::new();
+        for &matching_only in passes {
+            for (worker, &package) in packages.iter().enumerate() {
+                if running[worker] {
+                    continue;
+                }
+                let selected = if matching_only {
+                    ready.choose_matching(worker, package)
+                } else {
+                    ready.choose(worker, package)
+                };
+                if let Some(index) = selected {
+                    ready.remove(index);
+                    running[worker] = true;
+                    sends.push((worker, index));
+                }
+            }
+        }
+        sends
+    }
+
+    fn two_applications() -> ReadyInputs {
+        let mut ready = ReadyInputs::default();
+        ready.insert(0, "a", 1, 0, None);
+        ready.insert(1, "b", 1, 0, None);
+        ready
+    }
+
+    #[test]
+    fn warm_worker_chooses_before_cold_worker() {
+        let packages = [None, Some("a")];
+        assert_eq!(
+            dispatch_round(&mut two_applications(), &packages, &[false]),
+            [(0, 0), (1, 1)]
+        );
+        assert_eq!(
+            dispatch_round(&mut two_applications(), &packages, &[true, false]),
+            [(1, 0), (0, 1)]
+        );
+    }
+
+    #[test]
+    fn warm_workers_compete_for_one_input() {
+        assert_eq!(
+            dispatch_round(&mut two_applications(), &[Some("a"); 2], &[true, false]),
+            [(0, 0), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn lone_worker_defers_staffed_match() {
+        let mut ready = two_applications();
+        ready.insert(0, "a", 1, 1, None);
+        assert_eq!(ready.choose_matching(0, Some("a")), None);
+        assert_eq!(
+            dispatch_round(&mut ready, &[Some("a")], &[true, false]),
+            [(0, 1)]
+        );
+    }
+
+    #[test]
+    fn pinned_match_is_visible_only_to_owner() {
+        let mut ready = ReadyInputs::default();
+        ready.insert(0, "a", 1, 0, Some(1));
+        assert_eq!(ready.choose(0, Some("a")), None);
+        assert_eq!(
+            dispatch_round(&mut ready, &[Some("a"); 2], &[true, false]),
+            [(1, 0)]
+        );
+    }
+
+    #[test]
+    fn reinserted_match_defers_to_unstaffed_application() {
+        // A has several inputs: the first warm worker's lease reinserts it
+        // as staffed, so the second warm worker's matching pass yields to
+        // unstaffed B and only the general pass assigns B to it.
+        let mut ready = ReadyInputs::default();
+        ready.insert(0, "a", 3, 0, None);
+        ready.insert(1, "b", 1, 0, None);
+        assert_eq!(ready.choose_matching(0, Some("a")), Some(0));
+        ready.remove(0);
+        ready.insert(0, "a", 2, 1, None);
+        assert_eq!(ready.choose_matching(1, Some("a")), None);
+        assert_eq!(ready.choose(1, Some("a")), Some(1));
+    }
+
+    #[test]
+    fn unmatched_workers_fill_available_slots() {
+        assert_eq!(
+            dispatch_round(&mut two_applications(), &[Some("c"), None], &[true, false]),
+            [(0, 0), (1, 1)]
+        );
     }
 }

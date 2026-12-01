@@ -21,7 +21,8 @@ use crate::frontend::{NativeFrontend, prepare_native_frontend};
 use crate::graph::GraphState;
 use crate::metrics::{
     FilesystemMetrics, graph_file_size, print_filesystem_metrics, print_graph_metrics,
-    print_pool_metrics, print_workspace_read_metrics, runtime_metrics_enabled,
+    print_pool_metrics, print_scheduler_metrics, print_workspace_read_metrics,
+    runtime_metrics_enabled,
 };
 use crate::worker::WorkerPool;
 use crate::workspace::Workspace;
@@ -406,6 +407,7 @@ pub(crate) fn run_with_config_session(
         mut transaction,
         expected_outputs,
         pool_metrics,
+        scheduler_metrics,
         part_filtered_actions,
     } = execution;
     if state.was_filtered {
@@ -452,6 +454,9 @@ pub(crate) fn run_with_config_session(
     filesystem_metrics.post_assets_us = graph_metrics.post_assets_us;
 
     if runtime_metrics_enabled() {
+        if let Some(metrics) = scheduler_metrics {
+            print_scheduler_metrics(metrics);
+        }
         if let Some(pool_metrics) = pool_metrics {
             print_pool_metrics(pool_metrics);
         }

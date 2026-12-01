@@ -138,6 +138,7 @@ const MAX_DIRECTIVE_REPLAYS: usize = 8;
 pub(super) struct ExecutionResult {
     pub(super) transaction: PendingTransaction,
     pub(super) expected_outputs: BTreeSet<String>,
+    pub(super) scheduler_metrics: Option<crate::metrics::SchedulerMetrics>,
     pub(super) pool_metrics: Option<PoolMetrics>,
     pub(super) part_filtered_actions: usize,
 }
@@ -518,6 +519,7 @@ pub(super) fn run(
         transaction,
         expected_outputs,
         pool_metrics,
+        scheduler_metrics: None,
         part_filtered_actions,
     })
 }
