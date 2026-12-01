@@ -55,12 +55,14 @@ def summarize(lines):
             priced = False
         prices = iter(costs[pid])
         cursor = latest = last_cost = pending_count = pending_cost = 0
+        credit_row = None
         epoch = None
         for event in worker:
             if event['event'] == 'reset':
                 if epoch != event['epoch']:
                     epoch = event['epoch']
                     cursor = latest = pending_count = pending_cost = 0
+                    credit_row = None
                 if event['base'] != latest:
                     raise ValueError(f'pid {pid}: missing reset before {event}')
                 latest = event['target']
@@ -75,6 +77,7 @@ def summarize(lines):
             target = event['received_target']
             if target == 0:
                 cursor = latest = pending_count = pending_cost = 0
+                credit_row = None
             if target != latest:
                 raise ValueError(f'pid {pid}: batch target {target} differs from latest {latest}')
             actions = event['actions']
@@ -85,12 +88,21 @@ def summarize(lines):
                 row['avoidable_batches'] += 1
                 row['avoided_receipts'] += pending_count
                 row['avoided_us'] += pending_cost
+                if pending_count:
+                    credit_row = instances
             elif cursor < target:
-                row['avoided_receipts'] += max(pending_count - 1, 0)
-                row['avoided_us'] += pending_cost
+                if pending_count:
+                    row['avoided_receipts'] += pending_count - 1
+                    row['avoided_us'] += pending_cost
+                elif credit_row is not None:
+                    # The pull replaces the latest receipt that an earlier
+                    # operation-free batch at this target already credited
+                    # as avoided, so that credit must be given back.
+                    groups[credit_row]['avoided_receipts'] -= 1
                 row['catch_ups'] += 1
                 row['catch_up_us'] += last_cost
                 cursor = target
+                credit_row = None
             pending_count = pending_cost = 0
 
     total = metrics()
@@ -115,7 +127,9 @@ def self_test():
         ([(1, None), (2, 'resolver')], (1, 1, 30, 1, 10)),
         # Two consecutive resets before one sync batch avoid 1 of 2 receipts.
         ([(2, 'resolver')], (0, 1, 30, 1, 10)),
-        ([(1, None), (2, None), (2, 'dep_drain')], (2, 2, 30, 1, 10)),
+        # A later catch-up at the same target takes back one earlier credit.
+        ([(1, None), (1, 'resolver')], (1, 0, 10, 1, 0)),
+        ([(1, None), (2, None), (2, 'dep_drain')], (2, 1, 30, 1, 10)),
     ]
     checked = 0
     for self_priced in (False, True):
