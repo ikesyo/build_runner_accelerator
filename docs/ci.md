@@ -142,7 +142,11 @@ Validate changes on GitHub Actions. Record the source SHA, toolchains, runner
 architecture, cache state, queue delay and longest lane alongside whole-workflow
 time. Compare equivalent workloads and distinguish cold-cache results from
 warm-cache results. CI timing changes alone do not establish accelerator
-throughput improvements.
+throughput improvements. Parallel lanes wrap script invocations with
+`run_timed` from `scripts/ci_timing.sh` so per-invocation durations appear in
+job logs. Pass `gh run view <id> --log` output to
+`scripts/summarize_ci_timings.py --logs <file>` to report per-script and
+per-group timings alongside the job summary.
 
 Keep run links, measurements, experiments and migration history in the PR
 description. Keep this document focused on policies that future changes should

@@ -9,7 +9,34 @@ import argparse
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 import sys
+
+
+CI_TIMING_RE = re.compile(r"ci-timing label=(\S+) elapsed=([0-9]+)s status=([0-9]+)")
+GROUP_TIMING_RE = re.compile(
+    r"([\w-]+): (?:PASS|FAIL) group=([\w,-]+) elapsed=([0-9.]+)s"
+)
+
+
+def parse_log_timings(log_text):
+    """Extract max elapsed seconds per label from CI job logs."""
+    timings = {}
+    for line in log_text.splitlines():
+        match = CI_TIMING_RE.search(line)
+        if match:
+            label = match.group(1)
+            elapsed = float(match.group(2))
+            if label not in timings or elapsed > timings[label]:
+                timings[label] = elapsed
+            continue
+        match = GROUP_TIMING_RE.search(line)
+        if match:
+            label = f"{match.group(1)}@{match.group(2)}"
+            elapsed = float(match.group(3))
+            if label not in timings or elapsed > timings[label]:
+                timings[label] = elapsed
+    return timings
 
 
 def parse_time(value):
@@ -72,7 +99,7 @@ def interval_union_seconds(spans):
     return total + (right - left).total_seconds()
 
 
-def summarize(payload, run=None):
+def summarize(payload, run=None, log_text=None):
     """Summarize GitHub job data, keeping setup, job, and parallel time distinct."""
     if isinstance(payload, list):
         jobs = payload
@@ -100,6 +127,8 @@ def summarize(payload, run=None):
             lines.append(f"{reference_label}: {reference or created}")
     if not jobs:
         lines.append("No jobs found.")
+        if log_text is not None:
+            _append_log_timings(lines, log_text)
         return "\n".join(lines)
 
     lines.append("GitHub Actions job timings (observed wall time; parallel lanes overlap):")
@@ -166,7 +195,19 @@ def summarize(payload, run=None):
             if reference:
                 delay = seconds(reference, job["started_at"])
                 lines.append(f"  Start delay from {('attempt start' if run.get('run_attempt', 1) > 1 else 'run creation')}: {duration(delay)}")
+    if log_text is not None:
+        _append_log_timings(lines, log_text)
     return "\n".join(lines)
+
+
+def _append_log_timings(lines, log_text):
+    timings = parse_log_timings(log_text)
+    lines.append("\nScript and group timings (from logs):")
+    if not timings:
+        lines.append("No timing lines found.")
+        return
+    for label, elapsed in sorted(timings.items(), key=lambda item: (-item[1], item[0])):
+        lines.append(f"- {label} — {duration(elapsed)}")
 
 
 def main(argv=None):
@@ -174,11 +215,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jobs_json", type=Path, help="gh api jobs response JSON")
     parser.add_argument("--run-json", type=Path, help="optional workflow run JSON")
+    parser.add_argument("--logs", type=Path, help="optional gh run view --log output file")
     args = parser.parse_args(argv)
     try:
         payload = json.loads(args.jobs_json.read_text())
         run = json.loads(args.run_json.read_text()) if args.run_json else None
-        print(summarize(payload, run))
+        log_text = args.logs.read_text(errors="replace") if args.logs else None
+        print(summarize(payload, run, log_text=log_text))
     except (OSError, json.JSONDecodeError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
