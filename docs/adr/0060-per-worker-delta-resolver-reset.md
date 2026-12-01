@@ -176,6 +176,8 @@ At apply, a deferred reset compares the final or superseded update against the
 worker's committed directives, reading the on-disk baseline on a cache miss.
 Within one build and package epoch, receipt and apply assume the same on-disk
 state because `output_commit` publishes generated outputs after execution
-finishes. A concurrent external source edit during the pending window can make
+finishes. A pending reset that nothing applies is discarded when the next
+build starts, so apply never observes post-publication state. A concurrent
+external source edit during the pending window can make
 apply observe the newer version. Receipt-time capture could retain the older
 version across the same edit.
