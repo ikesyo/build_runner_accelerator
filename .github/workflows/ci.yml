@@ -111,11 +111,11 @@ jobs:
               for helper in asset_deps_cache_process reset_directives_worker; do
                 dart compile kernel "test/$helper.dart" -o "$test_kernel_dir/$helper.dill"
               done
-              run_timed dart-test env BUILD_RUNNER_ACCELERATOR_TEST_KERNEL_DIR="$test_kernel_dir" \
+              run_timed dart-test@${{ matrix.resolution }} env BUILD_RUNNER_ACCELERATOR_TEST_KERNEL_DIR="$test_kernel_dir" \
                 dart test --compiler='${{ matrix.compiler }}'
               if [[ '${{ matrix.resolution }}' == upgrade ]]; then
                 dart pub publish --dry-run
-                run_timed correctness_dependency_window python3 scripts/correctness_dependency_window.py --runner 2.15.3 --analyzer 13.3.0
+                run_timed correctness_dependency_window@2.15.3-13.3.0 python3 scripts/correctness_dependency_window.py --runner 2.15.3 --analyzer 13.3.0
               fi
           - name: Rust/Python checks, SDK lifecycle, and builder transitions
             shell: bash
@@ -132,16 +132,16 @@ jobs:
                 cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets --all-features -- -D warnings
                 cargo test --locked --manifest-path rust/Cargo.toml
               fi
-              run_timed correctness_sdk bash scripts/correctness_sdk.sh --resolution "${{ matrix.resolution }}" --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/baseline"
+              run_timed correctness_sdk@baseline-${{ matrix.resolution }} bash scripts/correctness_sdk.sh --resolution "${{ matrix.resolution }}" --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/baseline"
               if [[ '${{ matrix.resolution }}' == upgrade ]]; then
-                run_timed correctness_nested_packages@recovery-actions env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=builder-transition bash scripts/correctness_nested_packages.sh
+                run_timed correctness_nested_packages@recovery-actions:builder-transition env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=builder-transition bash scripts/correctness_nested_packages.sh
               fi
           - name: Pinned runner lifecycle or publication recovery
             shell: bash
             run: |
               source scripts/ci_timing.sh
               if [[ '${{ matrix.resolution }}' == downgrade ]]; then
-                run_timed correctness_sdk bash scripts/correctness_sdk.sh --resolution downgrade --runner 2.17.1 --worker-mode jit --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/runner-2.17.1"
+                run_timed correctness_sdk@runner-2.17.1 bash scripts/correctness_sdk.sh --resolution downgrade --runner 2.17.1 --worker-mode jit --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/runner-2.17.1"
                 run_timed correctness_nested_packages@default-off env NESTED_PACKAGE_CASE_GROUP=default-off bash scripts/correctness_nested_packages.sh
               else
                 (cd fixtures/post_process_builder_app && dart --suppress-analytics pub get)
@@ -154,7 +154,7 @@ jobs:
               if [[ '${{ matrix.resolution }}' == downgrade ]]; then
                 run_timed correctness_shared_parts bash scripts/correctness_shared_parts.sh --resolution downgrade --worker-mode jit --jobs 2 --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/shared-parts"
               else
-                run_timed correctness_dependency_window python3 scripts/correctness_dependency_window.py --runner 2.16.0 --analyzer 13.3.0
+                run_timed correctness_dependency_window@2.16.0-13.3.0 python3 scripts/correctness_dependency_window.py --runner 2.16.0 --analyzer 13.3.0
                 run_timed watch_smoke bash scripts/watch_smoke.sh
               fi
       - uses: actions/upload-artifact@v7.0.2
@@ -298,7 +298,7 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@watch-cache env BUILD_FILTER_CASE_GROUP=watch-cache bash scripts/correctness_build_filter.sh
               run_timed correctness_nested_packages@watch-native env NESTED_PACKAGE_CASE_GROUP=watch-native bash scripts/correctness_nested_packages.sh
-              run_timed correctness_nested_packages@recovery-actions env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=failure-cancel bash scripts/correctness_nested_packages.sh
+              run_timed correctness_nested_packages@recovery-actions:failure-cancel env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=failure-cancel bash scripts/correctness_nested_packages.sh
               run_timed correctness_api_cutoff_watch env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_watch.sh
           - name: Classification, watch boundary, and runner 2.16.0 / Analyzer 14.5
             shell: bash
@@ -307,7 +307,7 @@ jobs:
               run_timed correctness_build_filter@watch-classification env BUILD_FILTER_CASE_GROUP=watch-classification bash scripts/correctness_build_filter.sh
               run_timed correctness_nested_packages@watch-boundary env NESTED_PACKAGE_CASE_GROUP=watch-boundary bash scripts/correctness_nested_packages.sh
               if [[ '${{ github.event_name }}' != pull_request ]]; then
-                run_timed correctness_dependency_window python3 scripts/correctness_dependency_window.py --runner 2.16.0 --analyzer 14.5.0
+                run_timed correctness_dependency_window@2.16.0-14.5.0 python3 scripts/correctness_dependency_window.py --runner 2.16.0 --analyzer 14.5.0
               fi
           - name: Routing
             shell: bash
@@ -463,7 +463,7 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_dependency_window python3 scripts/correctness_dependency_window.py --runner 2.16.1 --analyzer 14.5.0
+              run_timed correctness_dependency_window@2.16.1-14.5.0 python3 scripts/correctness_dependency_window.py --runner 2.16.1 --analyzer 14.5.0
               run_timed correctness_settings@watch-backslash,watch-named env SETTINGS_CASE_GROUP=watch-backslash,watch-named bash scripts/correctness_settings.sh
 
   integration-core:
@@ -700,14 +700,14 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_drift_analyzer env CASE_FILTER=core bash scripts/correctness_drift_analyzer.sh
+              run_timed correctness_drift_analyzer@core env CASE_FILTER=core bash scripts/correctness_drift_analyzer.sh
               run_timed correctness_drift_not_shared bash scripts/correctness_drift_not_shared.sh
           - name: Drift rename and failure
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_drift_analyzer env CASE_FILTER=rename-delete bash scripts/correctness_drift_analyzer.sh
-              run_timed correctness_drift_analyzer#2 env CASE_FILTER=failure bash scripts/correctness_drift_analyzer.sh
+              run_timed correctness_drift_analyzer@rename-delete env CASE_FILTER=rename-delete bash scripts/correctness_drift_analyzer.sh
+              run_timed correctness_drift_analyzer@failure env CASE_FILTER=failure bash scripts/correctness_drift_analyzer.sh
           - name: Drift watches and conventional generator
             shell: bash
             run: |
