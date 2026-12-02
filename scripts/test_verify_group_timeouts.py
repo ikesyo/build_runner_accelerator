@@ -63,7 +63,7 @@ def run(name, workspace):
     else:
         time.sleep(0.65)
 run_groups('probe', 'OUTPUT_POLICY_CASE_GROUP',
-           ('routing', 'modes', 'source', 'cache', 'failure', 'api'), run, setup=setup)
+           ('routing', 'modes', 'source', 'source-filtered', 'cache', 'cache-filtered', 'failure', 'api'), run, setup=setup)
 print('output-policies stock/native comparisons passed', flush=True)
 ''')
         env = dict(os.environ, VERIFY_LEVEL='full', VERIFY_FULL_SUITES='output-policies',
@@ -105,7 +105,7 @@ print('output-policies stock/native comparisons passed', flush=True)
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertEqual((root / 'setup').read_text(), 'once\n')
             self.assertEqual((root / 'groups').read_text().splitlines(),
-                             ['routing', 'modes', 'source', 'cache', 'failure', 'api'])
+                             ['routing', 'modes', 'source', 'source-filtered', 'cache', 'cache-filtered', 'failure', 'api'])
 
     def test_relative_results_work_when_the_probe_changes_directory(self):
         """The watchdog and group runner must share one absolute progress path."""
@@ -114,7 +114,7 @@ print('output-policies stock/native comparisons passed', flush=True)
             result = self.run_probe(root, 5, 120, 'anchored', relative_results=True)
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertEqual((root / 'groups').read_text().splitlines(),
-                             ['routing', 'modes', 'source', 'cache', 'failure', 'api'])
+                             ['routing', 'modes', 'source', 'source-filtered', 'cache', 'cache-filtered', 'failure', 'api'])
 
     def test_group_timeout_preserves_evidence_and_stops_detached_descendants(self):
         """An expired group stops the batch, retaining state and killing other sessions."""

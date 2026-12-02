@@ -2273,6 +2273,19 @@ def routing_comparison(tmp):
     undeclared_artifact_comparison(tmp)
 
 
+_WATCH_SOURCE_MAIN = (
+    watch_comparison,
+    watch_resolver_failure_graph_comparison,
+    watch_midbuild_source_edit_comparison,
+    watch_unfiltered_midbuild_source_edit_comparison,
+)
+_WATCH_SOURCE_EDITS = (
+    watch_initial_build_source_edit_comparison,
+    watch_unknown_external_source_comparison,
+    writer_lock_watch_comparison,
+)
+
+
 GROUPS = {
     'selection-source': source_selection_comparison,
     'selection-cache': cache_selection_comparison,
@@ -2283,15 +2296,8 @@ GROUPS = {
     'unsupported-optional-post': lambda tmp: unsupported_builder_comparison(tmp, ('optional', 'post')),
     'unsupported-zero-trigger': lambda tmp: (unsupported_builder_comparison(tmp, ('zero', 'trigger')), unsupported_fixture_comparison(tmp)),
     'routing': routing_comparison,
-    'watch-source': lambda tmp: (
-        watch_comparison(tmp),
-        watch_resolver_failure_graph_comparison(tmp),
-        watch_midbuild_source_edit_comparison(tmp),
-        watch_unfiltered_midbuild_source_edit_comparison(tmp),
-        watch_initial_build_source_edit_comparison(tmp),
-        watch_unknown_external_source_comparison(tmp),
-        writer_lock_watch_comparison(tmp),
-    ),
+    'watch-source': lambda tmp: tuple(run(tmp) for run in _WATCH_SOURCE_MAIN),
+    'watch-source-edits': lambda tmp: tuple(run(tmp) for run in _WATCH_SOURCE_EDITS),
     'watch-cache': lambda tmp: watch_comparison(tmp, cache=True),
     'watch-classification': watch_source_classification_comparison,
 }
