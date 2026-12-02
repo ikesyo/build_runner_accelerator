@@ -3,7 +3,7 @@ import tempfile
 import unittest
 
 from check_ci import (check, check_composite_anchors, check_group_coverage,
-                      matrix_size, registry_names)
+                      check_timing_labels, matrix_size, registry_names)
 
 
 class CheckCiTest(unittest.TestCase):
@@ -11,6 +11,15 @@ class CheckCiTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'do not support YAML anchors'):
             check_composite_anchors('value: &cached item\ncopy: *cached\n', 'action.yml')
         check_composite_anchors('run: |\n  echo "a && b"\n', 'action.yml')
+
+    def test_timing_labels_must_be_unique_per_invocation(self):
+        workflow = {'jobs': {'integration': {'steps': [{'parallel': [
+            {'run': 'run_timed a bash scripts/a.sh\nrun_timed b bash scripts/b.sh'}]}]}}}
+        check_timing_labels(workflow)
+        workflow['jobs']['integration']['steps'][0]['parallel'][0]['run'] += \
+            '\nrun_timed a bash scripts/a.sh'
+        with self.assertRaisesRegex(ValueError, 'unique per invocation: a'):
+            check_timing_labels(workflow)
 
     def test_expands_each_event_instead_of_assuming_pr_has_fewer_jobs(self):
         matrix = {'include': "${{ fromJSON(github.event_name == 'pull_request' && "

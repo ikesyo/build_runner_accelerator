@@ -199,6 +199,56 @@ class CiTimingSummaryTest(unittest.TestCase):
         self.assertIn("Longest completed step/lane: Verify package — 1m 05s", result)
         self.assertNotIn("106549", result)
 
+    def test_log_timings_extract_ci_timing_and_grouped_lines_keeping_max(self):
+        jobs = [{"name": "Integration: settings", "status": "completed",
+                 "started_at": "2026-01-01T00:00:00Z",
+                 "completed_at": "2026-01-01T00:02:00Z",
+                 "steps": []}]
+        log_text = "\n".join([
+            "Integration: settings\tLane 1\t2026-01-01T00:00:10.1234567Z unrelated line",
+            "Integration: settings\tLane 1\t2026-01-01T00:00:45.0000000Z settings: PASS group=errors,boundaries elapsed=34.8s",
+            "Integration: settings\tLane 1\t2026-01-01T00:01:20.0000000Z ci-timing label=correctness_settings@errors,boundaries elapsed=72s status=0",
+            "Integration: settings\tLane 2\t2026-01-01T00:01:30.0000000Z ci-timing label=correctness_drift_analyzer#2 elapsed=15s status=1",
+            "Integration: settings\tLane 3\t2026-01-01T00:01:40.0000000Z ci-timing label=correctness_drift_analyzer#2 elapsed=42s status=0",
+            "Integration: settings\tLane 3\t2026-01-01T00:01:50.0000000Z build-filter: FAIL group=watch-source elapsed=95.2s",
+            "Integration: settings\tLane 4\t2026-01-01T00:01:55.0000000Z settings: PASS group=errors,boundaries elapsed=12.0s",
+        ])
+        without_logs = summarize(jobs)
+        self.assertNotIn("Script and group timings (from logs):", without_logs)
+
+        with_logs = summarize(jobs, log_text=log_text)
+        section = with_logs.split("Script and group timings (from logs):\n", 1)[1]
+        self.assertEqual(section.splitlines(), [
+            "- build-filter@watch-source — 1m 35s",
+            "- correctness_settings@errors,boundaries — 1m 12s",
+            "- correctness_drift_analyzer#2 — 42s",
+            "- settings@errors,boundaries — 34s",
+        ])
+
+    def test_cli_logs_option_appends_section_and_absent_is_unchanged(self):
+        jobs = [{"name": "unit", "status": "completed",
+                 "started_at": "2026-01-01T00:00:00Z",
+                 "completed_at": "2026-01-01T00:00:30Z", "steps": []}]
+        with tempfile.TemporaryDirectory() as directory:
+            jobs_path = Path(directory) / "jobs.json"
+            logs_path = Path(directory) / "run.log"
+            jobs_path.write_text(json.dumps({"jobs": jobs}))
+            logs_path.write_text(
+                "Dart 3.13.3\tDart analysis\t2026-01-01T00:00:20Z ci-timing label=dart-test elapsed=18s status=0\n"
+            )
+            script = str(Path(__file__).with_name("summarize_ci_timings.py"))
+            plain = subprocess.run([sys.executable, "-B", script, str(jobs_path)],
+                                   text=True, capture_output=True)
+            with_logs = subprocess.run(
+                [sys.executable, "-B", script, str(jobs_path), "--logs", str(logs_path)],
+                text=True, capture_output=True,
+            )
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertNotIn("Script and group timings (from logs):", plain.stdout)
+        self.assertEqual(with_logs.returncode, 0, with_logs.stderr)
+        self.assertTrue(with_logs.stdout.startswith(plain.stdout.rstrip("\n")))
+        self.assertIn("Script and group timings (from logs):\n- dart-test — 18s", with_logs.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

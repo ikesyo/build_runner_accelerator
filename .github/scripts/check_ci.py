@@ -244,6 +244,23 @@ def check_group_coverage(workflow, repo):
     print('CI group coverage: every registered group is assigned exactly once')
 
 
+def check_timing_labels(workflow):
+    """Every run_timed label must name one distinct invocation.
+
+    summarize_ci_timings.py keeps one value per label, so a label shared by
+    distinct invocations (different case filters, version windows, or lanes)
+    would silently drop all but the slowest timing.
+    """
+    labels = []
+    for text in lane_run_texts(workflow):
+        labels.extend(re.findall(r'run_timed\s+(\S+)', text))
+    duplicates = sorted({label for label in labels if labels.count(label) > 1})
+    if duplicates:
+        raise ValueError('run_timed labels must be unique per invocation: '
+                         + ', '.join(duplicates))
+    print(f'CI timing labels: {len(labels)} unique run_timed labels')
+
+
 def check_scope_accounting(repo):
     """Every script and fixture must be accounted for by the classifier."""
     from classify_changes import ScopeIndex
@@ -317,6 +334,7 @@ def check(workflow):
 if __name__ == '__main__':
     workflow = yaml.safe_load((REPO / '.github/workflows/ci.yml').read_text())
     check(workflow)
+    check_timing_labels(workflow)
     check_group_coverage(workflow, REPO)
     check_scope_accounting(REPO)
     for path in (REPO / '.github/actions').glob('*/action.y*ml'):
