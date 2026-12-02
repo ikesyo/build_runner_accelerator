@@ -388,7 +388,6 @@ pub(super) fn assess(
                 .reverse_deps()
                 .expect("changed snapshot has a reverse graph"),
         );
-        let mut root_obligations = BTreeMap::new();
         for candidate in &mut candidates {
             let conditional = candidate.reaches(&conditional_roots);
             candidate.blocked_generated = candidate.reaches(&generated_roots) || conditional;
@@ -423,21 +422,18 @@ pub(super) fn assess(
                 }
                 continue;
             }
-            let mut assets = BTreeSet::new();
-            for root in candidate
+            let conditional_roots_of_candidate: Vec<&str> = candidate
                 .roots
                 .iter()
+                .map(String::as_str)
                 .filter(|root| conditional_roots.contains(*root))
-            {
-                let reachable = root_obligations.entry(root.clone()).or_insert_with(|| {
-                    forward_closure(&recorded, &[root])
-                        .into_iter()
-                        .filter_map(|asset| stability.may_run.get_key_value(&asset))
-                        .map(|(key, _)| key.as_str())
-                        .collect::<Vec<_>>()
-                });
-                assets.extend(reachable.iter().copied());
-            }
+                .collect();
+            let reachable = forward_closure(&recorded, &conditional_roots_of_candidate);
+            let assets: BTreeSet<&str> = reachable
+                .iter()
+                .map(String::as_str)
+                .filter(|asset| stability.may_run.contains_key(*asset))
+                .collect();
             let mut obligations = Vec::with_capacity(assets.len());
             for asset in assets {
                 let (phase, obligation) = &stability.may_run[asset];

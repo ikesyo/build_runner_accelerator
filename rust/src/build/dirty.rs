@@ -730,6 +730,22 @@ fn expand_with_source_changes(
         &actions,
         cutoff.is_some_and(|e| !e.deferred.is_empty()),
     );
+    // Producers named by a deferred obligation: only their impacts need
+    // per-output ancestor walks (see the clear in the impact loop).
+    let obligated_producers: BTreeSet<&str> = cutoff
+        .map(|evidence| {
+            evidence
+                .deferred
+                .values()
+                .flat_map(|proof| {
+                    proof
+                        .obligations
+                        .iter()
+                        .map(|obligation| obligation.producer.as_str())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let owned_parents;
     let parents_by_asset = match reverse_deps {
         Some(parents) => parents,
@@ -891,8 +907,12 @@ fn expand_with_source_changes(
                 dependent_keys.extend(dependents.matching_globs(output, source_phase));
             }
             // Ordinary expansion can reuse the walk across outputs. Exact
-            // obligations require attribution to the current output.
-            if producer.is_some() && cutoff.is_some_and(|e| !e.deferred.is_empty()) {
+            // obligations require attribution to the current output, and
+            // only for producers a deferred proof actually names.
+            if producer
+                .as_deref()
+                .is_some_and(|key| obligated_producers.contains(key))
+            {
                 ancestors_seen.clear();
             }
             resolver_keys.extend(dependents.entrypoint_consumers(

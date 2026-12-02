@@ -348,6 +348,7 @@ pub(super) fn run(
                     .filter(|spec| {
                         spec.instance.target == configured_builder.target
                             && spec.instance.builder.id == builder.id
+                            && spec.instance.phase == build_config.global_phase(configured_builder)
                             && (dirty_keys.contains(&spec.action_key())
                                 || (builder.kind == BuilderKind::PostProcess
                                     && lazy_specs_by_output
