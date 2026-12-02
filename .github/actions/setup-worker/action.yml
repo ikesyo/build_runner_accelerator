@@ -282,6 +282,7 @@ runs:
       with:
         toolchain: ${{ steps.versions.outputs.rust }}
         targets: ${{ inputs.rust-target }}
+        components: rustfmt, clippy
 
     - if: inputs.build-frontend == 'true' && steps.frontend-bin.outputs.cache-hit != 'true'
       name: Build native frontend
