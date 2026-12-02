@@ -95,11 +95,13 @@ wait_for_background() {
   local waited=0
   # The ready line precedes the lock guard's drop. Wait for both so that
   # clearing caches or removing the temporary workspace cannot race the child.
+  # The bound is generous because this script starts its first background
+  # compile alongside every other lane in its CI job.
   until [[ -f "$generated_dir/prewarm.log" ]] &&
       grep -Fq 'AOT prewarm ready:' "$generated_dir/prewarm.log" &&
       [[ ! -f "$generated_dir/.aot-background.lock" ]]; do
     waited=$((waited + 1))
-    (( waited < 240 )) || fail 'background prewarm did not finish in time'
+    (( waited < 480 )) || fail 'background prewarm did not finish in time'
     sleep 0.5
   done
 }
