@@ -113,7 +113,7 @@ runs:
       uses: actions/cache/restore@v6.1.0
       with:
         path: ${{ steps.versions.outputs.frontend-path }}
-        key: frontend-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.rust }}-${{ inputs.frontend-profile }}-${{ inputs.rust-target || 'host' }}-${{ hashFiles('rust/**', '!rust/target/**', 'rust-toolchain.toml') }}
+        key: frontend-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.rust }}-${{ inputs.frontend-profile }}-${{ inputs.rust-target || 'host' }}-${{ hashFiles('rust/**', '!rust/target/**', 'rust-toolchain.toml', 'scripts/worker.sh', 'scripts/toolchain.sh') }}
 
     - name: Cache Pub downloads
       if: inputs.integration-cache != 'true' && github.ref == 'refs/heads/main'
@@ -275,6 +275,7 @@ runs:
       with:
         path: ${{ steps.versions.outputs.frontend-path }}
         key: ${{ steps.frontend-bin.outputs.cache-primary-key }}
+        fail-on-cache-miss: true
 
     - if: inputs.setup-rust == 'true' && !(inputs.frontend-only == 'true' && steps.frontend-bin.outputs.cache-hit == 'true')
       uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # 1.98.1

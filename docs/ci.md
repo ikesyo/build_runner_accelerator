@@ -202,8 +202,8 @@ an immutable older snapshot. Cargo still checks freshness after restoration.
 Cache misses remain supported. No additional runner jobs are needed.
 
 Built frontend binaries use a separate exact content-addressed cache keyed by
-platform, Rust toolchain, profile, target, and `rust/**` inputs (without
-`restore-keys`), saved only on `main`. On an exact hit, the setup action
+platform, Rust toolchain, profile, target, and the `rust/**` and build-script
+inputs (without `restore-keys`), saved only on `main`. On an exact hit, the setup action
 exports the restored binary and skips the frontend build; integration jobs set
 `frontend-only: 'true'` to also skip Cargo downloads, `rust/target`
 restoration, and Rust toolchain installation on an exact hit.
