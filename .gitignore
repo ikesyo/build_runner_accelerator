@@ -21,3 +21,4 @@ upload/
 bench_*/
 
 __pycache__/
+test/agg/
