@@ -43,6 +43,10 @@ inputs:
     description: Optional Rust target triple for the frontend build.
     required: false
     default: ''
+  frontend-only:
+    description: Skip Cargo downloads, Rust target restore, and toolchain install when the built frontend binary restores exactly.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -55,6 +59,8 @@ runs:
         CACHE_INPUTS: ${{ inputs.cache-inputs }}
         INTEGRATION_CACHE: ${{ inputs.integration-cache }}
         DEPENDENCY_RESOLUTION: ${{ inputs.dependency-resolution }}
+        FRONTEND_PROFILE: ${{ inputs.frontend-profile }}
+        RUST_TARGET: ${{ inputs.rust-target }}
       run: |
         set -euo pipefail
         source .github/worker-toolchain.env
@@ -64,6 +70,15 @@ runs:
         [[ -n "$rust_version" ]] || { echo 'Rust version is missing from rust-toolchain.toml' >&2; exit 1; }
         printf 'dart=%s\n' "$dart_version" >>"$GITHUB_OUTPUT"
         printf 'rust=%s\n' "$rust_version" >>"$GITHUB_OUTPUT"
+        frontend_path="rust/target"
+        if [[ -n "$RUST_TARGET" ]]; then
+          frontend_path+="/$RUST_TARGET"
+        fi
+        frontend_path+="/$FRONTEND_PROFILE/build_runner_accelerator"
+        if [[ "${RUNNER_OS:-}" == Windows ]]; then
+          frontend_path+=".exe"
+        fi
+        printf 'frontend-path=%s\n' "$frontend_path" >>"$GITHUB_OUTPUT"
         printf 'PUB_CACHE=%s/.pub-cache\n' "$GITHUB_WORKSPACE" >>"$GITHUB_ENV"
 
         # Resolution-specific jobs keep their own namespace. Integration jobs
@@ -91,6 +106,14 @@ runs:
             awk '{print $1}'
         )
         printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+
+    - id: frontend-bin
+      name: Restore built frontend binary
+      if: inputs.build-frontend == 'true'
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: ${{ steps.versions.outputs.frontend-path }}
+        key: frontend-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.rust }}-${{ inputs.frontend-profile }}-${{ inputs.rust-target || 'host' }}-${{ hashFiles('rust/**', '!rust/target/**', 'rust-toolchain.toml', 'scripts/worker.sh', 'scripts/toolchain.sh') }}
 
     - name: Cache Pub downloads
       if: inputs.integration-cache != 'true' && github.ref == 'refs/heads/main'
@@ -120,7 +143,7 @@ runs:
           pub-integration-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.dart }}-${{ steps.versions.outputs.digest }}-
 
     - name: Cache Cargo downloads
-      if: inputs.setup-rust == 'true' && github.ref == 'refs/heads/main'
+      if: inputs.setup-rust == 'true' && github.ref == 'refs/heads/main' && !(inputs.frontend-only == 'true' && steps.frontend-bin.outputs.cache-hit == 'true')
       uses: actions/cache@v6.1.0
       with:
         path: |
@@ -130,7 +153,7 @@ runs:
         restore-keys: |
           cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
     - name: Restore Cargo downloads
-      if: inputs.setup-rust == 'true' && github.ref != 'refs/heads/main'
+      if: inputs.setup-rust == 'true' && github.ref != 'refs/heads/main' && !(inputs.frontend-only == 'true' && steps.frontend-bin.outputs.cache-hit == 'true')
       uses: actions/cache/restore@v6.1.0
       with:
         path: |
@@ -141,7 +164,7 @@ runs:
           cargo-downloads-v1-${{ runner.os }}-${{ runner.arch }}-
 
     - name: Cache Rust build artifacts
-      if: inputs.setup-rust == 'true' && github.ref == 'refs/heads/main'
+      if: inputs.setup-rust == 'true' && github.ref == 'refs/heads/main' && !(inputs.frontend-only == 'true' && steps.frontend-bin.outputs.cache-hit == 'true')
       uses: actions/cache@v6.1.0
       with:
         path: rust/target
@@ -149,7 +172,7 @@ runs:
         restore-keys: |
           rust-target-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.versions.outputs.rust }}-${{ inputs.frontend-profile }}-${{ inputs.rust-target || 'host' }}-
     - name: Restore Rust build artifacts
-      if: inputs.setup-rust == 'true' && github.ref != 'refs/heads/main'
+      if: inputs.setup-rust == 'true' && github.ref != 'refs/heads/main' && !(inputs.frontend-only == 'true' && steps.frontend-bin.outputs.cache-hit == 'true')
       uses: actions/cache/restore@v6.1.0
       with:
         path: rust/target
@@ -242,13 +265,25 @@ runs:
           find "$cache" -type f -name 'lease-*' -delete
         fi
 
-    - if: inputs.setup-rust == 'true'
+    # The Rust target restore above may restore an older binary over the
+    # exact one when its restore-keys prefix matches (jobs that do not skip
+    # it via frontend-only). Restore the exact binary again so a skipped
+    # build can never run a stale frontend.
+    - name: Restore exact frontend binary after target restore
+      if: inputs.build-frontend == 'true' && steps.frontend-bin.outputs.cache-hit == 'true'
+      uses: actions/cache/restore@v6.1.0
+      with:
+        path: ${{ steps.versions.outputs.frontend-path }}
+        key: ${{ steps.frontend-bin.outputs.cache-primary-key }}
+        fail-on-cache-miss: true
+
+    - if: inputs.setup-rust == 'true' && !(inputs.frontend-only == 'true' && steps.frontend-bin.outputs.cache-hit == 'true')
       uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # 1.98.1
       with:
         toolchain: ${{ steps.versions.outputs.rust }}
         targets: ${{ inputs.rust-target }}
 
-    - if: inputs.build-frontend == 'true'
+    - if: inputs.build-frontend == 'true' && steps.frontend-bin.outputs.cache-hit != 'true'
       name: Build native frontend
       shell: bash
       env:
@@ -259,3 +294,19 @@ runs:
         args=(--profile "$FRONTEND_PROFILE")
         [[ -n "$RUST_TARGET" ]] && args+=(--target "$RUST_TARGET")
         bash scripts/worker.sh build-frontend "${args[@]}"
+
+    - name: Export restored frontend binary
+      if: inputs.build-frontend == 'true' && steps.frontend-bin.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        binary="$GITHUB_WORKSPACE/${{ steps.versions.outputs.frontend-path }}"
+        [[ -x "$binary" ]] || { echo "restored frontend binary is not executable: $binary" >&2; exit 1; }
+        printf 'BUILD_RUNNER_ACCELERATOR_BIN=%s\n' "$binary" >>"$GITHUB_ENV"
+
+    - name: Save built frontend binary
+      if: github.ref == 'refs/heads/main' && inputs.build-frontend == 'true' && steps.frontend-bin.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6.1.0
+      with:
+        path: ${{ steps.versions.outputs.frontend-path }}
+        key: ${{ steps.frontend-bin.outputs.cache-primary-key }}
