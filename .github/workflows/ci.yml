@@ -525,28 +525,22 @@ jobs:
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
-          - name: Baseline smoke and single-package scheduler
+          - name: Workspace scheduler
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed smoke env SMOKE_SKIP_RUST_TESTS=1 bash scripts/smoke.sh
-              run_timed correctness_single_package_scheduler bash scripts/correctness_single_package_scheduler.sh
+              run_timed correctness_workspace_scheduler env SCHEDULER_SUBPROBES=0 bash scripts/correctness_workspace_scheduler.sh
           - name: CLI compatibility
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_cli bash scripts/correctness_cli.sh
-          - name: Workspace scheduler and API cutoff generated part
+          - name: API cutoff generated part and baseline smoke
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_workspace_scheduler env SCHEDULER_SUBPROBES=0 bash scripts/correctness_workspace_scheduler.sh
               run_timed correctness_api_cutoff_generated_part env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_generated_part.sh
-          - name: Setup prewarm
-            shell: bash
-            run: |
-              source scripts/ci_timing.sh
-              run_timed correctness_prewarm bash scripts/correctness_prewarm.sh
+              run_timed smoke env SMOKE_SKIP_RUST_TESTS=1 bash scripts/smoke.sh
           - name: Filtered cache output policies
             shell: bash
             env:
@@ -554,6 +548,17 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_output_policies@cache-filtered env OUTPUT_POLICY_CASE_GROUP=cache-filtered bash scripts/correctness_output_policies.sh
+          - name: Single-package scheduler and setup prewarm
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_single_package_scheduler bash scripts/correctness_single_package_scheduler.sh
+              run_timed correctness_prewarm bash scripts/correctness_prewarm.sh
+          - name: Setup prewarm background
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_prewarm_background bash scripts/correctness_prewarm_background.sh
 
   integration-codegen:
     needs: changes
