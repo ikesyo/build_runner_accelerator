@@ -112,22 +112,11 @@ jobs:
                 dart compile kernel "test/$helper.dart" -o "$test_kernel_dir/$helper.dill"
               done
               run_timed dart-test@${{ matrix.resolution }} env BUILD_RUNNER_ACCELERATOR_TEST_KERNEL_DIR="$test_kernel_dir" \
-                dart test --compiler='${{ matrix.compiler }}' --total-shards=2 --shard-index=0
+                dart test --compiler='${{ matrix.compiler }}'
               if [[ '${{ matrix.resolution }}' == upgrade ]]; then
                 dart pub publish --dry-run
                 run_timed correctness_dependency_window@2.15.3-13.3.0 python3 scripts/correctness_dependency_window.py --runner 2.15.3 --analyzer 13.3.0
               fi
-          - name: Dart package tests (second shard)
-            shell: bash
-            run: |
-              source scripts/ci_timing.sh
-              test_kernel_dir="$RUNNER_TEMP/test-kernels-shard-1"
-              mkdir -p "$test_kernel_dir"
-              for helper in asset_deps_cache_process reset_directives_worker; do
-                dart compile kernel "test/$helper.dart" -o "$test_kernel_dir/$helper.dill"
-              done
-              run_timed dart-test-2@${{ matrix.resolution }} env BUILD_RUNNER_ACCELERATOR_TEST_KERNEL_DIR="$test_kernel_dir" \
-                dart test --compiler='${{ matrix.compiler }}' --total-shards=2 --shard-index=1
           - name: Rust/Python checks, SDK lifecycle, and builder transitions
             shell: bash
             run: |
