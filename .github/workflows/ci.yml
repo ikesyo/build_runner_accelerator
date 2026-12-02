@@ -916,19 +916,16 @@ jobs:
                   --frontend "$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
                   --runner 2.15.3 --analyzer 14.5.0
               fi
-          - name: Shared-part AOT or conditional dependency lifecycle
-            if: matrix.target_id == 'macos-arm64' || matrix.target_id == 'linux-x64'
+          - name: Shared-part AOT and conditional dependency lifecycle
+            if: matrix.target_id == 'linux-x64'
             shell: bash
             run: |
-              if [[ '${{ matrix.target_id }}' == macos-arm64 ]]; then
-                BUILD_RUNNER_ACCELERATOR_BIN="$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
-                  DART_BIN="$(command -v dart)" \
-                  python3 scripts/correctness_shared_parts.py --resolution upgrade --worker-mode aot --jobs 2 \
-                  --results "$RUNNER_TEMP/shared-parts-aot"
-              else
-                BUILD_RUNNER_ACCELERATOR_BIN="$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
-                  CASE_FILTER=conditional-dependency bash scripts/correctness_json_serializable.sh
-              fi
+              BUILD_RUNNER_ACCELERATOR_BIN="$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
+                DART_BIN="$(command -v dart)" \
+                python3 scripts/correctness_shared_parts.py --resolution upgrade --worker-mode aot --jobs 2 \
+                --results "$RUNNER_TEMP/shared-parts-aot"
+              BUILD_RUNNER_ACCELERATOR_BIN="$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
+                CASE_FILTER=conditional-dependency bash scripts/correctness_json_serializable.sh
       - uses: actions/upload-artifact@v7.0.2
         if: failure() && (matrix.target_id == 'linux-x64' || matrix.target_id == 'macos-arm64')
         with:
