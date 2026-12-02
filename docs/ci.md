@@ -10,7 +10,7 @@ form their own groups so a push cannot cancel the full-coverage runs that
 deferred checks rely on.
 
 Prefer parallel steps within existing jobs over new matrix entries. Share
-SDK, toolchain and dependency setup, and limit each parallel group to four
+SDK, toolchain and dependency setup, and limit each parallel group to six
 lanes. Balance the longest lanes using measured durations; adding processes
 can increase CPU and memory contention.
 
