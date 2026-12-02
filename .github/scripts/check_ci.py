@@ -290,8 +290,8 @@ def check(workflow):
             full_jobs += matrix_size(matrix, 'push')
         for step in job['steps']:
             lanes = step.get('parallel', [step])
-            if not 1 <= len(lanes) <= 4:
-                raise ValueError(f'{name}: keep parallel groups within four lanes')
+            if not 1 <= len(lanes) <= 6:
+                raise ValueError(f'{name}: keep parallel groups within six lanes')
             for lane in lanes:
                 if 'parallel' in lane:
                     raise ValueError(f'{name}: nested parallel groups are not supported')

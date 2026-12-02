@@ -37,8 +37,8 @@ class CheckCiTest(unittest.TestCase):
                         'pull_request')
 
     def test_rejects_excessive_in_runner_parallelism(self):
-        with self.assertRaisesRegex(ValueError, 'four lanes'):
-            check({'jobs': {'integration': {'steps': [{'parallel': [{}] * 5}]}}})
+        with self.assertRaisesRegex(ValueError, 'six lanes'):
+            check({'jobs': {'integration': {'steps': [{'parallel': [{}] * 7}]}}})
 
     def test_classifier_is_excluded_from_the_budget_but_must_stay_a_leaf(self):
         workflow = {'jobs': {

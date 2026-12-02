@@ -295,24 +295,32 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@watch-source env BUILD_FILTER_CASE_GROUP=watch-source bash scripts/correctness_build_filter.sh
-          - name: Cache watch, nested native watch, failure/cancel recovery, and API cutoff watch
+          - name: Cache watch and API cutoff watch
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@watch-cache env BUILD_FILTER_CASE_GROUP=watch-cache bash scripts/correctness_build_filter.sh
+              run_timed correctness_api_cutoff_watch env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_watch.sh
+          - name: Nested native watch and failure/cancel recovery
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
               run_timed correctness_nested_packages@watch-native env NESTED_PACKAGE_CASE_GROUP=watch-native bash scripts/correctness_nested_packages.sh
               run_timed correctness_nested_packages@recovery-actions:failure-cancel env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=failure-cancel bash scripts/correctness_nested_packages.sh
-              run_timed correctness_api_cutoff_watch env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_watch.sh
-          - name: Classification, watch boundary, source edits, and runner 2.16.0 / Analyzer 14.5
+          - name: Classification and watch boundary
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@watch-classification env BUILD_FILTER_CASE_GROUP=watch-classification bash scripts/correctness_build_filter.sh
               run_timed correctness_nested_packages@watch-boundary env NESTED_PACKAGE_CASE_GROUP=watch-boundary bash scripts/correctness_nested_packages.sh
+          - name: Source edits and runner 2.16.0 / Analyzer 14.5
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_build_filter@watch-source-edits env BUILD_FILTER_CASE_GROUP=watch-source-edits bash scripts/correctness_build_filter.sh
               if [[ '${{ github.event_name }}' != pull_request ]]; then
                 run_timed correctness_dependency_window@2.16.0-14.5.0 python3 scripts/correctness_dependency_window.py --runner 2.16.0 --analyzer 14.5.0
               fi
-              run_timed correctness_build_filter@watch-source-edits env BUILD_FILTER_CASE_GROUP=watch-source-edits bash scripts/correctness_build_filter.sh
           - name: Routing
             shell: bash
             run: |
@@ -345,31 +353,41 @@ jobs:
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
+          - name: Config paths and early catalog
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_settings@paths env SETTINGS_CASE_GROUP=paths bash scripts/correctness_settings.sh
+              run_timed correctness_early_catalog env PUB_GET_OFFLINE=1 bash scripts/correctness_early_catalog.sh
+          - name: Compact flags and manifest snapshot
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_settings@compact env SETTINGS_CASE_GROUP=compact bash scripts/correctness_settings.sh
+              run_timed correctness_manifest_snapshot bash scripts/correctness_manifest_snapshot.sh
           - name: Values, default watch, and arbitrary builders
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@values,watch-default env SETTINGS_CASE_GROUP=values,watch-default bash scripts/correctness_settings.sh
               run_timed correctness_arbitrary_builder env PUB_GET_OFFLINE=1 bash scripts/correctness_arbitrary_builder.sh
-              run_timed correctness_arbitrary_package_target_builder env PUB_GET_OFFLINE=1 bash scripts/correctness_arbitrary_package_target_builder.sh
-          - name: Compact flags, reserved/topology watch, and manifest snapshot
-            shell: bash
-            run: |
-              source scripts/ci_timing.sh
-              run_timed correctness_settings@compact,watch-reserved,watch-topology env SETTINGS_CASE_GROUP=compact,watch-reserved,watch-topology bash scripts/correctness_settings.sh
-              run_timed correctness_manifest_snapshot bash scripts/correctness_manifest_snapshot.sh
-          - name: Config paths, normalized dot/ancestor watch, and early catalog
-            shell: bash
-            run: |
-              source scripts/ci_timing.sh
-              run_timed correctness_settings@paths,watch-dot,watch-package env SETTINGS_CASE_GROUP=paths,watch-dot,watch-package bash scripts/correctness_settings.sh
-              run_timed correctness_early_catalog env PUB_GET_OFFLINE=1 bash scripts/correctness_early_catalog.sh
           - name: Config files, nested watch, and obsolete state
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@files,watch-nested env SETTINGS_CASE_GROUP=files,watch-nested bash scripts/correctness_settings.sh
               run_timed correctness_upgrade bash scripts/correctness_upgrade.sh
+          - name: Normalized dot/package watch and arbitrary package targets
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_settings@watch-dot,watch-package env SETTINGS_CASE_GROUP=watch-dot,watch-package bash scripts/correctness_settings.sh
+              run_timed correctness_arbitrary_package_target_builder env PUB_GET_OFFLINE=1 bash scripts/correctness_arbitrary_package_target_builder.sh
+          - name: Reserved/topology watch
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_settings@watch-reserved,watch-topology env SETTINGS_CASE_GROUP=watch-reserved,watch-topology bash scripts/correctness_settings.sh
 
   integration-settings-watch:
     needs: changes
@@ -417,14 +435,18 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@compile env SETTINGS_CASE_GROUP=compile bash scripts/correctness_settings.sh
-          - name: Trigger lifecycle, JSON workspace, and filtered source policies
+          - name: Trigger lifecycle and JSON workspace
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_trigger_builder bash scripts/correctness_trigger_builder.sh
+              run_timed correctness_workspace_json bash scripts/correctness_workspace_json.sh
+          - name: Filtered source output policies
             shell: bash
             env:
               OUTPUT_POLICY_COVERAGE: ${{ github.event_name == 'pull_request' && 'pairwise' || 'full' }}
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_trigger_builder bash scripts/correctness_trigger_builder.sh
-              run_timed correctness_workspace_json bash scripts/correctness_workspace_json.sh
               run_timed correctness_output_policies@source-filtered env OUTPUT_POLICY_CASE_GROUP=source-filtered bash scripts/correctness_output_policies.sh
 
   integration-output-policies:
@@ -507,14 +529,11 @@ jobs:
               source scripts/ci_timing.sh
               run_timed smoke env SMOKE_SKIP_RUST_TESTS=1 bash scripts/smoke.sh
               run_timed correctness_single_package_scheduler bash scripts/correctness_single_package_scheduler.sh
-          - name: CLI compatibility and filtered cache policies
+          - name: CLI compatibility
             shell: bash
-            env:
-              OUTPUT_POLICY_COVERAGE: ${{ github.event_name == 'pull_request' && 'pairwise' || 'full' }}
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_cli bash scripts/correctness_cli.sh
-              run_timed correctness_output_policies@cache-filtered env OUTPUT_POLICY_CASE_GROUP=cache-filtered bash scripts/correctness_output_policies.sh
           - name: Workspace scheduler and API cutoff generated part
             shell: bash
             run: |
@@ -526,6 +545,13 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_prewarm bash scripts/correctness_prewarm.sh
+          - name: Filtered cache output policies
+            shell: bash
+            env:
+              OUTPUT_POLICY_COVERAGE: ${{ github.event_name == 'pull_request' && 'pairwise' || 'full' }}
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_output_policies@cache-filtered env OUTPUT_POLICY_CASE_GROUP=cache-filtered bash scripts/correctness_output_policies.sh
 
   integration-codegen:
     needs: changes
