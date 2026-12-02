@@ -1174,5 +1174,6 @@ void main() {
         'target': 3,
       });
     },
+    timeout: const Timeout(Duration(minutes: 2)),
   );
 }

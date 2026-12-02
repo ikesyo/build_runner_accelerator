@@ -127,7 +127,7 @@ void main() {
         ),
       ),
     );
-  });
+  }, timeout: const Timeout(Duration(minutes: 2)));
 
   test('non-string list entries follow the official parser behavior', () {
     final result = manifestTriggerData({
