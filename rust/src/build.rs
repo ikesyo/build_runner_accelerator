@@ -291,6 +291,15 @@ pub(crate) fn run_with_config_session(
     // dirty analysis can waive actions whose effective signature is
     // unchanged. A pool started here is handed to execution below, so
     // the preflight worker stays on as a build worker.
+    let cache_source_conflicts = find_cache_source_conflicts(&workspace, &plan.specs)?;
+    let cutoff_scope = cutoff::DeferralScope {
+        shared_libraries: Some(&plan.shared_libraries),
+        conflicts: cache_source_conflicts
+            .union(&retained_outputs)
+            .cloned()
+            .collect(),
+        disabled: state.retained_output_state,
+    };
     let mut cached_asset_digests = None;
     let (cutoff_evidence, cutoff_pool) = prepare_cutoff(
         options,
@@ -301,6 +310,7 @@ pub(crate) fn run_with_config_session(
         &plan,
         &current_snapshot,
         &dirty_context,
+        &cutoff_scope,
         has_shared_parts,
         retained_output_guard,
         pool.as_deref_mut(),
@@ -346,7 +356,6 @@ pub(crate) fn run_with_config_session(
         });
     }
     let no_work = !dirty_plan.has_work();
-    let cache_source_conflicts = find_cache_source_conflicts(&workspace, &plan.specs)?;
     if no_work
         && !state.config_digest.is_empty()
         && !state.was_filtered
@@ -592,6 +601,7 @@ fn prepare_cutoff(
     plan: &planning::PlannedActions,
     current_snapshot: &crate::snapshot::Snapshot,
     context: &crate::graph::DirtyContext<'_>,
+    scope: &cutoff::DeferralScope<'_>,
     has_shared_parts: bool,
     retained_output_guard: bool,
     pool: Option<&mut WorkerPool>,
@@ -619,6 +629,7 @@ fn prepare_cutoff(
         context,
         current_snapshot,
         &generated,
+        scope,
         &mut diagnostics,
     );
     let Some(assessment) = assessment else {

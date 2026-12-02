@@ -152,6 +152,7 @@ fn evaluate_marks_only_proven_clean_actions() {
         key: "app|target:app:consumer".into(),
         builder: "app:consumer".into(),
         roots: vec!["app|lib/main.dart".into()],
+        ..Default::default()
     }];
     let assessment = Assessment {
         query: vec![("app|lib/dep.dart".into(), "d2".into())],
@@ -161,6 +162,7 @@ fn evaluate_marks_only_proven_clean_actions() {
         deleted: BTreeSet::new(),
         appeared: BTreeSet::new(),
         unstable_generated: BTreeSet::new(),
+        ..Default::default()
     };
     let unchanged = BTreeMap::from([(
         "app|lib/dep.dart".to_string(),
@@ -215,6 +217,7 @@ fn evaluate_marks_only_proven_clean_actions() {
         key: "app|target:app:consumer".into(),
         builder: "app:consumer".into(),
         roots: vec!["app|lib/main.dart".into()],
+        ..Default::default()
     }];
     let appeared_assessment = Assessment {
         query: assessment.query.clone(),
@@ -224,6 +227,7 @@ fn evaluate_marks_only_proven_clean_actions() {
         deleted: BTreeSet::new(),
         appeared: BTreeSet::from(["app|lib/dep.dart".to_string()]),
         unstable_generated: BTreeSet::new(),
+        ..Default::default()
     };
     let evidence = evaluate(
         &state,
@@ -275,6 +279,7 @@ fn evaluate_diagnostics_attribute_outcomes() {
         key: "app|target:app:consumer".into(),
         builder: "app:consumer".into(),
         roots: vec!["app|lib/main.dart".into()],
+        ..Default::default()
     }];
     let assessment = Assessment {
         query: vec![("app|lib/dep.dart".into(), "d2".into())],
@@ -284,6 +289,7 @@ fn evaluate_diagnostics_attribute_outcomes() {
         deleted: BTreeSet::new(),
         appeared: BTreeSet::new(),
         unstable_generated: BTreeSet::new(),
+        ..Default::default()
     };
     let unchanged = BTreeMap::from([(
         "app|lib/dep.dart".to_string(),
@@ -310,6 +316,7 @@ fn evaluate_diagnostics_attribute_outcomes() {
         key: "app|target:app:consumer".into(),
         builder: "app:consumer".into(),
         roots: vec!["app|lib/main.dart".into()],
+        ..Default::default()
     }];
     let blocked_assessment = Assessment {
         query: assessment.query.clone(),
@@ -319,6 +326,7 @@ fn evaluate_diagnostics_attribute_outcomes() {
         deleted: BTreeSet::new(),
         appeared: BTreeSet::new(),
         unstable_generated: BTreeSet::from(["app|lib/dep.dart".to_string()]),
+        ..Default::default()
     };
     let evidence = evaluate(
         &state,
@@ -362,6 +370,7 @@ fn evaluate_rejects_fingerprints_not_bound_to_the_snapshot() {
         key: "app|target:app:consumer".into(),
         builder: "app:consumer".into(),
         roots: vec!["app|lib/main.dart".into()],
+        ..Default::default()
     }];
     let assessment = Assessment {
         query: vec![("app|lib/dep.dart".into(), "d2".into())],
@@ -371,6 +380,7 @@ fn evaluate_rejects_fingerprints_not_bound_to_the_snapshot() {
         deleted: BTreeSet::new(),
         appeared: BTreeSet::new(),
         unstable_generated: BTreeSet::new(),
+        ..Default::default()
     };
     let answers = BTreeMap::from([(
         "app|lib/dep.dart".to_string(),

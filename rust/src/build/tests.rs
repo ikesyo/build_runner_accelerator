@@ -1709,10 +1709,12 @@ fn api_cutoff_evidence_waives_resolver_only_dirtiness() -> io::Result<()> {
     );
     // With a clean verdict the same change leaves the action clean.
     let evidence = CutoffEvidence {
+        deferred: BTreeMap::new(),
         clean_actions: BTreeSet::from([key.clone()]),
         learned: BTreeMap::new(),
     };
     let with = analyze(&plan, Some(&evidence))?;
+    assert!(with.pending.is_empty());
     assert!(
         with.dirty.iter().all(|dirty| dirty.action_key() != key),
         "signature evidence must waive the resolver-only dirtiness"
@@ -1792,6 +1794,7 @@ fn api_cutoff_assess_excludes_actions_with_recorded_ast_access() -> io::Result<(
             &context,
             &current_snapshot,
             &generated,
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         );
         assert!(assessment.is_some(), "control action must be a candidate");
@@ -1840,6 +1843,7 @@ fn api_cutoff_assess_excludes_actions_with_recorded_ast_access() -> io::Result<(
             &context,
             &current_snapshot,
             &generated,
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         )
         .expect("a direct non-Dart read must not block candidacy");
@@ -1887,6 +1891,7 @@ fn api_cutoff_assess_excludes_actions_with_recorded_ast_access() -> io::Result<(
             &context,
             &current_snapshot,
             &generated,
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         );
         assert!(
@@ -1922,6 +1927,7 @@ fn api_cutoff_assess_excludes_actions_with_recorded_ast_access() -> io::Result<(
         &context,
         &current_snapshot,
         &generated,
+        &cutoff::DeferralScope::default(),
         &mut diagnostics,
     );
     assert!(
@@ -2011,6 +2017,7 @@ fn api_cutoff_assess_skips_preflight_when_every_candidate_is_blocked() -> io::Re
             &context,
             &changed_snapshot,
             &BTreeSet::new(),
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         );
         assert!(assessment.is_some(), "control change must be a candidate");
@@ -2030,6 +2037,7 @@ fn api_cutoff_assess_skips_preflight_when_every_candidate_is_blocked() -> io::Re
             &context,
             &changed_snapshot,
             &gen_uniterated,
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         );
         assert!(
@@ -2058,6 +2066,7 @@ fn api_cutoff_assess_skips_preflight_when_every_candidate_is_blocked() -> io::Re
             &context,
             &changed_snapshot,
             &gen_uniterated,
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         );
         assert!(
@@ -2085,6 +2094,7 @@ fn api_cutoff_assess_skips_preflight_when_every_candidate_is_blocked() -> io::Re
             &context,
             &deleted_snapshot,
             &BTreeSet::new(),
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         );
         assert!(
@@ -2262,6 +2272,7 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
             &context,
             snapshot,
             &generated,
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         );
         (assessment, diagnostics)
@@ -2274,6 +2285,7 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
         let (assessment, diagnostics) = assess(&state, &snapshot);
         let assessment = assessment.expect("stable generated assets keep the candidate");
         assert!(!diagnostics.preflight_skipped);
+        assert_eq!(diagnostics.baseline_units, 0);
         let results = BTreeMap::from([(
             lib2.to_string(),
             ApiUnitEvidence {
@@ -2290,6 +2302,7 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
             evidence.clean_actions.contains(&spec.action_key()),
             "a stable generated part must not block the waiver"
         );
+        assert!(evidence.deferred.is_empty());
         assert_eq!(
             diagnostics
                 .evaluate
@@ -2509,6 +2522,7 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
             &context,
             &snapshot,
             &generated,
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         );
         assert!(
@@ -2574,6 +2588,7 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
             &context,
             &snapshot,
             &generated,
+            &cutoff::DeferralScope::default(),
             &mut diagnostics,
         );
         assert!(
@@ -2582,6 +2597,1903 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
         );
         assert!(diagnostics.preflight_skipped);
     }
+    Ok(())
+}
+
+const CUTOFF_SOURCE: &str = "app|lib/source.dart";
+const CUTOFF_PART: &str = "app|lib/source.g.dart";
+
+struct DeferredCutoffFixture {
+    temporary: TemporaryWorkspace,
+    workspace: Workspace,
+    builders: Vec<ConfiguredBuilder>,
+    specs: Vec<BuildSpec>,
+    state: GraphState,
+    snapshot: crate::snapshot::Snapshot,
+}
+
+impl DeferredCutoffFixture {
+    fn new(consumers: usize) -> io::Result<Self> {
+        let temporary = TemporaryWorkspace::new()?;
+        let workspace = Workspace::load(temporary.0.clone())?;
+        let producer = configured_builder("app:partgen", "app:default", 0, 0);
+        let consumer = configured_builder("app:summary", "app:default", 0, 2);
+        let mut specs = vec![build_spec(&producer, CUTOFF_SOURCE, &[CUTOFF_PART])];
+        for index in 0..consumers {
+            let input = format!("app|lib/consumer{index}.dart");
+            let output = format!("app|lib/consumer{index}.txt");
+            let mut spec = build_spec(&consumer, &input, &[&output]);
+            Arc::get_mut(&mut Arc::get_mut(&mut spec).unwrap().instance)
+                .unwrap()
+                .api_cutoff = true;
+            specs.push(spec);
+        }
+        let mut state = GraphState {
+            schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
+            config_digest: "config".into(),
+            resolver_dep_graph: BTreeMap::from([(CUTOFF_SOURCE.into(), vec![CUTOFF_PART.into()])]),
+            ..GraphState::default()
+        };
+        for spec in &specs {
+            for asset in std::iter::once(&spec.input).chain(&spec.outputs) {
+                let path = workspace.path_for_asset(asset)?;
+                fs::write(path, asset)?;
+                state.assets.insert(
+                    asset.clone(),
+                    crate::snapshot::AssetSnapshot {
+                        exists: true,
+                        digest: crate::digest::digest_bytes(asset.as_bytes()),
+                        size: asset.len() as u64,
+                    },
+                );
+            }
+            state.actions.insert(
+                spec.action_key(),
+                ActionState {
+                    builder: spec.instance.builder.id.clone(),
+                    input: spec.input.clone(),
+                    status: "success".into(),
+                    outputs: spec.outputs.clone(),
+                    output_digests: spec
+                        .outputs
+                        .iter()
+                        .map(|asset| (asset.clone(), state.assets[asset].digest.clone()))
+                        .collect(),
+                    resolver_entrypoints: spec
+                        .instance
+                        .api_cutoff
+                        .then(|| CUTOFF_SOURCE.to_owned())
+                        .into_iter()
+                        .collect(),
+                    ..ActionState::default()
+                },
+            );
+        }
+        state.asset_fingerprints.insert(
+            CUTOFF_SOURCE.into(),
+            crate::protocol::ApiFingerprintRecord {
+                digest: crate::digest::bare_digest(&state.assets[CUTOFF_SOURCE].digest).into(),
+                fingerprint: "source-api".into(),
+            },
+        );
+        let mut snapshot = state.assets.clone();
+        fs::write(workspace.path_for_asset(CUTOFF_SOURCE)?, "changed body")?;
+        snapshot.get_mut(CUTOFF_SOURCE).unwrap().digest =
+            crate::digest::digest_bytes(b"changed body");
+        Ok(Self {
+            temporary,
+            workspace,
+            builders: vec![producer, consumer],
+            specs,
+            state,
+            snapshot,
+        })
+    }
+
+    fn assess(
+        &self,
+        scope: &super::cutoff::DeferralScope<'_>,
+        metrics: bool,
+    ) -> (
+        Option<super::cutoff::Assessment>,
+        super::cutoff::CutoffDiagnostics,
+    ) {
+        let mut diagnostics = super::cutoff::CutoffDiagnostics {
+            enabled: metrics,
+            ..Default::default()
+        };
+        let assessment = super::cutoff::assess(
+            &self.state,
+            &self.specs,
+            &self.state.dirty_context(&self.snapshot),
+            &self.snapshot,
+            &self.state.recorded_generated_assets(),
+            scope,
+            &mut diagnostics,
+        );
+        (assessment, diagnostics)
+    }
+
+    fn answers(&self) -> BTreeMap<String, crate::worker::ApiUnitEvidence> {
+        BTreeMap::from([
+            (
+                CUTOFF_SOURCE.into(),
+                crate::worker::ApiUnitEvidence {
+                    fingerprint: Some("source-api".into()),
+                    deps: Some(self.state.resolver_dep_graph[CUTOFF_SOURCE].clone()),
+                },
+            ),
+            (
+                CUTOFF_PART.into(),
+                crate::worker::ApiUnitEvidence {
+                    fingerprint: Some("part-api".into()),
+                    deps: Some(Vec::new()),
+                },
+            ),
+        ])
+    }
+
+    fn analyze(
+        &self,
+        evidence: &super::cutoff::CutoffEvidence,
+    ) -> io::Result<super::dirty::DirtyPlan> {
+        let config = dirty_test_config(&self.builders);
+        let plan = super::planning::PlannedActions {
+            specs: self.specs.clone(),
+            shared_libraries: super::shared_parts::SharedLibraryPlan::new(
+                &self.specs,
+                &self.builders,
+            ),
+            generated_output_locations: BTreeMap::new(),
+            visibility: crate::visibility::AssetVisibility::from_specs(
+                &self.specs,
+                &self.state,
+                &config,
+            ),
+        };
+        super::dirty::analyze_with_metrics(
+            &self.workspace,
+            &self.state,
+            &config,
+            "config",
+            &self.snapshot,
+            &plan,
+            &BTreeSet::new(),
+            &mut crate::metrics::FilesystemMetrics::default(),
+            Some(evidence),
+            &self.state.dirty_context(&self.snapshot),
+            true,
+        )
+    }
+}
+
+#[test]
+fn api_cutoff_deferrable_candidates_share_a_verified_baseline_query() -> io::Result<()> {
+    use super::cutoff::evaluate;
+    let mut fixture = DeferredCutoffFixture::new(2)?;
+    for metrics in [false, true] {
+        let (assessment, mut diagnostics) = fixture.assess(&Default::default(), metrics);
+        let assessment = assessment.expect("a conditional proof requires preflight");
+        assert_eq!(diagnostics.baseline_units, 1);
+        assert_eq!(
+            assessment.query,
+            [
+                (
+                    CUTOFF_SOURCE.into(),
+                    fixture.snapshot[CUTOFF_SOURCE].digest.clone()
+                ),
+                (
+                    CUTOFF_PART.into(),
+                    fixture.state.assets[CUTOFF_PART].digest.clone()
+                ),
+            ]
+        );
+        let valid = fixture.answers();
+        let evidence = evaluate(
+            &fixture.state,
+            &assessment,
+            &valid,
+            "config",
+            &mut diagnostics,
+        );
+        assert_eq!(evidence.deferred.len(), 2);
+        assert!(evidence.clean_actions.is_empty());
+        if metrics {
+            assert_eq!(diagnostics.assess["app:summary"].potentially_deferrable, 2);
+            assert_eq!(diagnostics.evaluate["app:summary"].deferred, 2);
+        }
+        for case in [
+            "missing",
+            "unverified",
+            "no edges",
+            "mismatched edges",
+            "handwritten API",
+            "refreshed closure",
+        ] {
+            let mut answers = valid.clone();
+            match case {
+                "missing" => {
+                    answers.remove(CUTOFF_PART);
+                }
+                "unverified" => answers.get_mut(CUTOFF_PART).unwrap().fingerprint = None,
+                "no edges" => answers.get_mut(CUTOFF_PART).unwrap().deps = None,
+                "mismatched edges" => {
+                    answers.get_mut(CUTOFF_PART).unwrap().deps = Some(vec![CUTOFF_SOURCE.into()])
+                }
+                "handwritten API" => {
+                    answers.get_mut(CUTOFF_SOURCE).unwrap().fingerprint = Some("changed-api".into())
+                }
+                "refreshed closure" => answers
+                    .get_mut(CUTOFF_SOURCE)
+                    .unwrap()
+                    .deps
+                    .as_mut()
+                    .unwrap()
+                    .push("app|lib/unclassified.dart".into()),
+                _ => unreachable!(),
+            }
+            let evidence = evaluate(
+                &fixture.state,
+                &assessment,
+                &answers,
+                "config",
+                &mut diagnostics,
+            );
+            assert!(evidence.deferred.is_empty(), "{case}");
+            assert!(evidence.clean_actions.is_empty(), "{case}");
+        }
+    }
+    let original = fixture.specs[0].clone();
+    for build_to in [BuildTo::Source, BuildTo::Cache] {
+        for phase in [2, 3] {
+            let mut configured = fixture.builders[0].clone();
+            configured.phase = phase;
+            Arc::make_mut(&mut configured.definition).build_to = build_to;
+            fixture.specs[0] = build_spec(&configured, CUTOFF_SOURCE, &[CUTOFF_PART]);
+            let record = fixture
+                .state
+                .actions
+                .remove(&original.action_key())
+                .unwrap();
+            fixture
+                .state
+                .actions
+                .insert(fixture.specs[0].action_key(), record);
+            let (assessment, diagnostics) = fixture.assess(&Default::default(), true);
+            assert!(assessment.is_none(), "{build_to:?}, phase {phase}");
+            assert_eq!(diagnostics.evaluate["app:summary"].generated_asset, 2);
+            let record = fixture
+                .state
+                .actions
+                .remove(&fixture.specs[0].action_key())
+                .unwrap();
+            fixture.state.actions.insert(original.action_key(), record);
+        }
+    }
+    fixture.specs[0] = original;
+    for metrics in [false, true] {
+        let record = fixture
+            .state
+            .actions
+            .get_mut(&fixture.specs[0].action_key())
+            .unwrap();
+        record
+            .output_digests
+            .insert(CUTOFF_PART.into(), "disagrees".into());
+        assert!(fixture.assess(&Default::default(), metrics).0.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_assess_and_evaluate_edge_cases() -> io::Result<()> {
+    use super::cutoff::evaluate;
+    use crate::protocol::ApiFingerprintRecord;
+    use crate::snapshot::AssetSnapshot;
+    use crate::worker::ApiUnitEvidence;
+
+    // Immediate candidate whose refreshed closure newly reaches a conditional
+    // (may_run) generated asset is blocked under generated_asset.
+    {
+        let mut fixture = DeferredCutoffFixture::new(2)?;
+        let other_source = "app|lib/other_source.dart";
+        let old_digest = crate::digest::digest_bytes(b"other-old");
+        let new_digest = crate::digest::digest_bytes(b"other-new");
+        fixture.state.assets.insert(
+            other_source.into(),
+            AssetSnapshot {
+                exists: true,
+                digest: old_digest.clone(),
+                size: 9,
+            },
+        );
+        fixture.snapshot.insert(
+            other_source.into(),
+            AssetSnapshot {
+                exists: true,
+                digest: new_digest,
+                size: 9,
+            },
+        );
+        fixture.state.asset_fingerprints.insert(
+            other_source.into(),
+            ApiFingerprintRecord {
+                digest: crate::digest::bare_digest(&old_digest).into(),
+                fingerprint: "other-api".into(),
+            },
+        );
+        fixture
+            .state
+            .resolver_dep_graph
+            .insert(other_source.into(), Vec::new());
+        let consumer0_key = fixture.specs[1].action_key();
+        let consumer1_key = fixture.specs[2].action_key();
+        fixture
+            .state
+            .actions
+            .get_mut(&consumer1_key)
+            .unwrap()
+            .resolver_entrypoints = vec![other_source.into()];
+
+        let (assessment, mut diagnostics) = fixture.assess(&Default::default(), true);
+        let assessment = assessment.expect("both candidates require preflight");
+        assert_eq!(diagnostics.assess["app:summary"].candidates, 2);
+        assert_eq!(diagnostics.assess["app:summary"].potentially_deferrable, 1);
+        let mut answers = fixture.answers();
+        answers.insert(
+            other_source.into(),
+            ApiUnitEvidence {
+                fingerprint: Some("other-api".into()),
+                deps: Some(vec![CUTOFF_PART.into()]),
+            },
+        );
+        let evidence = evaluate(
+            &fixture.state,
+            &assessment,
+            &answers,
+            "config",
+            &mut diagnostics,
+        );
+        assert_eq!(evidence.deferred.len(), 1);
+        assert!(evidence.deferred.contains_key(&consumer0_key));
+        assert!(evidence.clean_actions.is_empty());
+        assert_eq!(diagnostics.evaluate["app:summary"].deferred, 1);
+        assert_eq!(diagnostics.evaluate["app:summary"].generated_asset, 1);
+        assert_eq!(diagnostics.evaluate["app:summary"].signature_changed, 0);
+    }
+
+    // A refreshed closure adding a generated asset that already has a bound
+    // fingerprint still blocks under generated_asset rather than missing_evidence.
+    {
+        let mut fixture = DeferredCutoffFixture::new(1)?;
+        let idle_input = "app|lib/idle.dart";
+        let extra_gen = "app|lib/idle.g.dart";
+        let idle_builder = configured_builder("app:idle", "app:default", 0, 0);
+        let idle_spec = build_spec(&idle_builder, idle_input, &[extra_gen]);
+        for asset in [idle_input, extra_gen] {
+            let digest = crate::digest::digest_bytes(asset.as_bytes());
+            let entry = AssetSnapshot {
+                exists: true,
+                digest: digest.clone(),
+                size: asset.len() as u64,
+            };
+            fixture.state.assets.insert(asset.into(), entry.clone());
+            fixture.snapshot.insert(asset.into(), entry);
+            fixture.state.asset_fingerprints.insert(
+                asset.into(),
+                ApiFingerprintRecord {
+                    digest: crate::digest::bare_digest(&digest).into(),
+                    fingerprint: format!("fp-{asset}"),
+                },
+            );
+        }
+        fixture.state.actions.insert(
+            idle_spec.action_key(),
+            ActionState {
+                builder: idle_builder.definition.id.clone(),
+                input: idle_input.into(),
+                status: "success".into(),
+                outputs: vec![extra_gen.into()],
+                output_digests: BTreeMap::from([(
+                    extra_gen.into(),
+                    fixture.state.assets[extra_gen].digest.clone(),
+                )]),
+                ..Default::default()
+            },
+        );
+        fixture.builders.push(idle_builder);
+        fixture.specs.push(idle_spec);
+
+        let (assessment, mut diagnostics) = fixture.assess(&Default::default(), true);
+        let assessment = assessment.expect("preflight runs");
+        let mut answers = fixture.answers();
+        answers
+            .get_mut(CUTOFF_SOURCE)
+            .unwrap()
+            .deps
+            .as_mut()
+            .unwrap()
+            .push(extra_gen.into());
+        let evidence = evaluate(
+            &fixture.state,
+            &assessment,
+            &answers,
+            "config",
+            &mut diagnostics,
+        );
+        assert!(evidence.deferred.is_empty());
+        assert!(evidence.clean_actions.is_empty());
+        assert_eq!(diagnostics.evaluate["app:summary"].generated_asset, 1);
+        assert_eq!(diagnostics.evaluate["app:summary"].missing_evidence, 0);
+        assert_eq!(diagnostics.evaluate["app:summary"].signature_changed, 0);
+    }
+
+    // Baseline edge comparison is set-based: reordered multiple edges verify,
+    // while a missing edge rejects the baseline.
+    {
+        let mut fixture = DeferredCutoffFixture::new(1)?;
+        let consumer_key = fixture.specs[1].action_key();
+        let dep_a = "app|lib/dep_a.dart";
+        let dep_b = "app|lib/dep_b.dart";
+        for asset in [dep_a, dep_b] {
+            let digest = crate::digest::digest_bytes(asset.as_bytes());
+            let entry = AssetSnapshot {
+                exists: true,
+                digest: digest.clone(),
+                size: asset.len() as u64,
+            };
+            fixture.state.assets.insert(asset.into(), entry.clone());
+            fixture.snapshot.insert(asset.into(), entry);
+            fixture.state.asset_fingerprints.insert(
+                asset.into(),
+                ApiFingerprintRecord {
+                    digest: crate::digest::bare_digest(&digest).into(),
+                    fingerprint: format!("fp-{asset}"),
+                },
+            );
+        }
+        fixture
+            .state
+            .resolver_dep_graph
+            .insert(CUTOFF_PART.into(), vec![dep_a.into(), dep_b.into()]);
+
+        let (assessment, mut diagnostics) = fixture.assess(&Default::default(), true);
+        let assessment = assessment.expect("baseline query required");
+        assert_eq!(diagnostics.baseline_units, 1);
+        let mut answers = fixture.answers();
+        answers.get_mut(CUTOFF_PART).unwrap().deps = Some(vec![dep_b.into(), dep_a.into()]);
+        let evidence = evaluate(
+            &fixture.state,
+            &assessment,
+            &answers,
+            "config",
+            &mut diagnostics,
+        );
+        assert!(evidence.deferred.contains_key(&consumer_key));
+        assert_eq!(diagnostics.evaluate["app:summary"].deferred, 1);
+        assert_eq!(diagnostics.evaluate["app:summary"].unanswered_unit, 0);
+
+        answers.get_mut(CUTOFF_PART).unwrap().deps = Some(vec![dep_b.into()]);
+        let mut missing_edge_diag = super::cutoff::CutoffDiagnostics {
+            enabled: true,
+            ..Default::default()
+        };
+        let rejected = evaluate(
+            &fixture.state,
+            &assessment,
+            &answers,
+            "config",
+            &mut missing_edge_diag,
+        );
+        assert!(rejected.deferred.is_empty());
+        assert_eq!(missing_edge_diag.evaluate["app:summary"].unanswered_unit, 1);
+    }
+
+    // Two producers: both earlier defers with two obligations; moving one to
+    // the consumer's phase rejects the candidate all-or-nothing.
+    {
+        let mut fixture = DeferredCutoffFixture::new(1)?;
+        let consumer_key = fixture.specs[1].action_key();
+        let second_part = "app|lib/second.g.dart";
+        let mut second_builder = configured_builder("app:secondgen", "app:default", 0, 1);
+        let second_spec = build_spec(&second_builder, CUTOFF_SOURCE, &[second_part]);
+        let digest = crate::digest::digest_bytes(second_part.as_bytes());
+        let entry = AssetSnapshot {
+            exists: true,
+            digest: digest.clone(),
+            size: second_part.len() as u64,
+        };
+        fixture
+            .state
+            .assets
+            .insert(second_part.into(), entry.clone());
+        fixture.snapshot.insert(second_part.into(), entry);
+        fixture
+            .state
+            .resolver_dep_graph
+            .get_mut(CUTOFF_SOURCE)
+            .unwrap()
+            .push(second_part.into());
+        let second_record = ActionState {
+            builder: second_builder.definition.id.clone(),
+            input: CUTOFF_SOURCE.into(),
+            status: "success".into(),
+            outputs: vec![second_part.into()],
+            output_digests: BTreeMap::from([(second_part.into(), digest)]),
+            ..Default::default()
+        };
+        fixture
+            .state
+            .actions
+            .insert(second_spec.action_key(), second_record.clone());
+        fixture.specs.push(second_spec.clone());
+
+        let (assessment, mut diagnostics) = fixture.assess(&Default::default(), true);
+        let assessment = assessment.expect("both earlier producers allow deferral");
+        assert_eq!(diagnostics.baseline_units, 2);
+        let mut answers = fixture.answers();
+        answers.insert(
+            second_part.into(),
+            ApiUnitEvidence {
+                fingerprint: Some("second-part-api".into()),
+                deps: Some(Vec::new()),
+            },
+        );
+        let evidence = evaluate(
+            &fixture.state,
+            &assessment,
+            &answers,
+            "config",
+            &mut diagnostics,
+        );
+        let obligations = &evidence.deferred[&consumer_key].obligations;
+        assert_eq!(obligations.len(), 2);
+        assert!(
+            obligations
+                .iter()
+                .any(|o| o.producer == fixture.specs[0].action_key() && o.asset == CUTOFF_PART)
+        );
+        assert!(
+            obligations
+                .iter()
+                .any(|o| o.producer == second_spec.action_key() && o.asset == second_part)
+        );
+
+        // Move the second producer into the consumer's phase: all-or-nothing rejection.
+        fixture.state.actions.remove(&second_spec.action_key());
+        fixture.specs.pop();
+        second_builder.phase = 2;
+        let same_phase_spec = build_spec(&second_builder, CUTOFF_SOURCE, &[second_part]);
+        fixture
+            .state
+            .actions
+            .insert(same_phase_spec.action_key(), second_record);
+        fixture.specs.push(same_phase_spec);
+        let (assessment, diagnostics) = fixture.assess(&Default::default(), true);
+        assert!(assessment.is_none());
+        assert!(diagnostics.preflight_skipped);
+        assert_eq!(diagnostics.evaluate["app:summary"].generated_asset, 1);
+    }
+
+    // A may_run asset with an already-bound fingerprint record defers without
+    // issuing a baseline query (baseline_units == 0).
+    {
+        let mut fixture = DeferredCutoffFixture::new(1)?;
+        let consumer_key = fixture.specs[1].action_key();
+        fixture.state.asset_fingerprints.insert(
+            CUTOFF_PART.into(),
+            ApiFingerprintRecord {
+                digest: crate::digest::bare_digest(&fixture.state.assets[CUTOFF_PART].digest)
+                    .into(),
+                fingerprint: "part-api".into(),
+            },
+        );
+        let (assessment, mut diagnostics) = fixture.assess(&Default::default(), true);
+        let assessment = assessment.expect("handwritten change still requires preflight");
+        assert_eq!(diagnostics.baseline_units, 0);
+        assert_eq!(
+            assessment.query,
+            [(
+                CUTOFF_SOURCE.into(),
+                fixture.snapshot[CUTOFF_SOURCE].digest.clone(),
+            )]
+        );
+        let mut answers = fixture.answers();
+        answers.remove(CUTOFF_PART);
+        let evidence = evaluate(
+            &fixture.state,
+            &assessment,
+            &answers,
+            "config",
+            &mut diagnostics,
+        );
+        assert!(evidence.clean_actions.is_empty());
+        assert_eq!(evidence.deferred.len(), 1);
+        assert_eq!(evidence.deferred[&consumer_key].obligations.len(), 1);
+        assert_eq!(diagnostics.evaluate["app:summary"].deferred, 1);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_defers_only_verified_leaves() -> io::Result<()> {
+    let mut fixture = DeferredCutoffFixture::new(1)?;
+    let leaf = fixture.specs[1].clone();
+    let output = &leaf.outputs[0];
+    let root = "app|lib/later_root.dart";
+    let mut later = configured_builder("app:later", "app:default", 0, 3);
+    fixture
+        .state
+        .resolver_dep_graph
+        .insert(root.into(), vec![output.clone()]);
+    for channel in [
+        "primary",
+        "optional primary",
+        "post-process primary",
+        "skipped primary",
+        "direct",
+        "resolver",
+        "transitive resolver",
+        "resolver content",
+        "entrypoint",
+        "glob",
+        "hidden glob",
+    ] {
+        later.phase = if channel == "hidden glob" { 2 } else { 3 };
+        let def = Arc::make_mut(&mut later.definition);
+        def.is_optional = channel == "optional primary";
+        def.kind = if channel == "post-process primary" {
+            BuilderKind::PostProcess
+        } else {
+            BuilderKind::Normal
+        };
+        let primary = if channel.ends_with("primary") {
+            output
+        } else {
+            root
+        };
+        let downstream = build_spec(&later, primary, &[]);
+        let key = downstream.action_key();
+        let mut action = ActionState {
+            input: primary.into(),
+            ..Default::default()
+        };
+        match channel {
+            "skipped primary" => action.status = "skipped_missing_input".into(),
+            "direct" => action.reads.push(output.clone()),
+            "resolver" => action.resolver_reads.push(output.clone()),
+            "transitive resolver" => action.resolver_reads.push(root.into()),
+            "resolver content" => action.resolver_content_reads.push(output.clone()),
+            "entrypoint" => action.resolver_entrypoints.push(root.into()),
+            "glob" | "hidden glob" => action.glob_reads.push(crate::protocol::GlobRead {
+                package: "app".into(),
+                pattern: "lib/consumer*.txt".into(),
+            }),
+            _ => {}
+        }
+        if !channel.ends_with("primary") || channel == "skipped primary" {
+            fixture.state.actions.insert(key.clone(), action);
+        }
+        fixture.specs.push(downstream);
+        let (assessment, diagnostics) = fixture.assess(&Default::default(), true);
+        assert_eq!(assessment.is_some(), channel == "hidden glob", "{channel}");
+        assert_eq!(
+            diagnostics.assess["app:summary"].non_leaf,
+            usize::from(channel != "hidden glob"),
+            "{channel}"
+        );
+        fixture.state.actions.remove(&key);
+        fixture.specs.pop();
+    }
+
+    let committed_leaf = fixture.state.actions[&leaf.action_key()].clone();
+    for case in ["candidate shared part", "candidate extra recorded output"] {
+        let mut action = committed_leaf.clone();
+        match case {
+            "candidate shared part" => {
+                action.shared_part = Some(crate::shared_library::SharedContribution {
+                    header: "part of '../consumer0.dart';\n".into(),
+                    imports: String::new(),
+                    source: "const shared = 1;\n".into(),
+                });
+            }
+            "candidate extra recorded output" => {
+                action.outputs.push("app|lib/consumer0.extra.txt".into());
+            }
+            _ => unreachable!(),
+        }
+        fixture.state.actions.insert(leaf.action_key(), action);
+        let (assessment, diagnostics) = fixture.assess(&Default::default(), true);
+        assert!(assessment.is_none(), "{case}");
+        assert_eq!(diagnostics.assess["app:summary"].non_leaf, 1, "{case}");
+    }
+    fixture
+        .state
+        .actions
+        .insert(leaf.action_key(), committed_leaf);
+
+    later.phase = 3;
+    let mut terminal = build_spec(&later, root, &[]);
+    Arc::get_mut(&mut Arc::get_mut(&mut terminal).unwrap().instance)
+        .unwrap()
+        .api_cutoff = true;
+    let terminal_key = terminal.action_key();
+    fixture.state.actions.insert(
+        terminal_key.clone(),
+        ActionState {
+            input: terminal.input.clone(),
+            status: "success".into(),
+            resolver_entrypoints: vec![root.into(), CUTOFF_SOURCE.into()],
+            ..Default::default()
+        },
+    );
+    fixture.specs.push(terminal);
+    let mut answers = fixture.answers();
+    for (asset, deps, fp) in [
+        (root, vec![output.clone()], "root-api"),
+        (output.as_str(), vec![], "middle-api"),
+    ] {
+        let digest = fixture
+            .state
+            .assets
+            .get(asset)
+            .map(|asset| asset.digest.clone())
+            .unwrap_or_else(|| "root-digest".into());
+        fixture
+            .state
+            .assets
+            .entry(asset.into())
+            .or_insert(crate::snapshot::AssetSnapshot {
+                digest: digest.clone(),
+                exists: true,
+                size: 1,
+            });
+        fixture
+            .snapshot
+            .insert(asset.into(), fixture.state.assets[asset].clone());
+        fixture.state.asset_fingerprints.insert(
+            asset.into(),
+            crate::protocol::ApiFingerprintRecord {
+                digest: crate::digest::bare_digest(&digest).into(),
+                fingerprint: fp.into(),
+            },
+        );
+        answers.insert(
+            asset.into(),
+            crate::worker::ApiUnitEvidence {
+                fingerprint: Some(fp.into()),
+                deps: Some(deps),
+            },
+        );
+    }
+    let (assessment, mut diagnostics) = fixture.assess(&Default::default(), true);
+    let assessment = assessment.expect("the terminal action can defer");
+    let evidence = super::cutoff::evaluate(
+        &fixture.state,
+        &assessment,
+        &answers,
+        "config",
+        &mut diagnostics,
+    );
+    assert!(!evidence.deferred.contains_key(&leaf.action_key()));
+    assert!(
+        evidence.deferred[&terminal_key]
+            .obligations
+            .iter()
+            .any(|obligation| obligation.producer == leaf.action_key())
+    );
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_deferral_holds_only_the_obligated_resolver_impact() -> io::Result<()> {
+    let mut fixture = DeferredCutoffFixture::new(1)?;
+    let key = fixture.specs[1].action_key();
+    let producer = fixture.specs[0].clone();
+    let (assessment, mut diagnostics) = fixture.assess(&Default::default(), false);
+    let mut evidence = super::cutoff::evaluate(
+        &fixture.state,
+        &assessment.unwrap(),
+        &fixture.answers(),
+        "config",
+        &mut diagnostics,
+    );
+    let pending = fixture.analyze(&evidence)?;
+    assert_eq!(pending.dirty.len(), 1);
+    assert!(pending.pending.contains_key(&key));
+    let committed = fixture.state.actions[&key].clone();
+    for channel in [
+        "direct",
+        "primary",
+        "glob",
+        "removed",
+        "unlisted producer",
+        "same producer extra output",
+        "same producer trailing output",
+    ] {
+        fixture.state.actions.insert(key.clone(), committed.clone());
+        let action = fixture.state.actions.get_mut(&key).unwrap();
+        let mut analysis_key = key.clone();
+        match channel {
+            "direct" => action.reads.push(CUTOFF_PART.into()),
+            "primary" => {
+                let previous = &fixture.specs[1];
+                let spec = Arc::new(BuildAction {
+                    instance: previous.instance.clone(),
+                    input: CUTOFF_PART.into(),
+                    outputs: previous.outputs.clone(),
+                });
+                analysis_key = spec.action_key();
+                fixture.specs[1] = spec;
+                let mut record = fixture.state.actions.remove(&key).unwrap();
+                record.input = CUTOFF_PART.into();
+                fixture.state.actions.insert(analysis_key.clone(), record);
+                let mut proof = evidence.deferred.remove(&key).unwrap();
+                proof.spec = fixture.specs[1].clone();
+                evidence.deferred.insert(analysis_key.clone(), proof);
+            }
+            "glob" => action.glob_reads.push(crate::protocol::GlobRead {
+                package: "app".into(),
+                pattern: "lib/*.g.dart".into(),
+            }),
+            "removed" => {
+                let mut dirty = vec![producer.clone()];
+                expand_dirty_dependents_with_removed(
+                    &mut dirty,
+                    &fixture.specs,
+                    &fixture.state,
+                    &[(CUTOFF_PART.into(), 0, BuilderKind::Normal)],
+                    Some(&evidence),
+                );
+                assert!(dirty.iter().any(|spec| spec.action_key() == key));
+                continue;
+            }
+            "unlisted producer" => {
+                let other = configured_builder("app:other", "app:default", 0, 0);
+                let output = "app|lib/other.g.dart";
+                fixture
+                    .specs
+                    .push(build_spec(&other, CUTOFF_SOURCE, &[output]));
+                fixture
+                    .state
+                    .resolver_dep_graph
+                    .get_mut(CUTOFF_SOURCE)
+                    .unwrap()
+                    .push(output.into());
+            }
+            "same producer extra output" | "same producer trailing output" => {
+                // Include a second output that sorts after CUTOFF_PART so the
+                // obligated output walks CUTOFF_SOURCE first and tests per-output
+                // ancestor clearing within one producer's impact loop.
+                let extra = if channel == "same producer extra output" {
+                    "app|lib/source.extra.g.dart"
+                } else {
+                    "app|lib/source.z.g.dart"
+                };
+                fixture.specs[0] =
+                    build_spec(&fixture.builders[0], CUTOFF_SOURCE, &[CUTOFF_PART, extra]);
+                fixture
+                    .state
+                    .resolver_dep_graph
+                    .get_mut(CUTOFF_SOURCE)
+                    .unwrap()
+                    .push(extra.into());
+            }
+            _ => unreachable!(),
+        }
+        let plan = fixture.analyze(&evidence)?;
+        assert!(plan.pending.is_empty(), "{channel}");
+        assert!(
+            plan.dirty
+                .iter()
+                .any(|spec| spec.action_key() == analysis_key),
+            "{channel}"
+        );
+        assert_eq!(plan.other_dirty, ["app:summary"], "{channel}");
+        match channel {
+            "primary" => {
+                let mut proof = evidence.deferred.remove(&analysis_key).unwrap();
+                let instance = fixture.specs[1].instance.clone();
+                fixture.specs[1] = Arc::new(BuildAction {
+                    instance,
+                    input: committed.input.clone(),
+                    outputs: committed.outputs.clone(),
+                });
+                proof.spec = fixture.specs[1].clone();
+                evidence.deferred.insert(key.clone(), proof);
+                fixture.state.actions.remove(&analysis_key);
+            }
+            "unlisted producer" => {
+                fixture.specs.pop();
+                fixture
+                    .state
+                    .resolver_dep_graph
+                    .get_mut(CUTOFF_SOURCE)
+                    .unwrap()
+                    .pop();
+            }
+            "same producer extra output" | "same producer trailing output" => {
+                fixture.specs[0] = producer.clone();
+                fixture
+                    .state
+                    .resolver_dep_graph
+                    .get_mut(CUTOFF_SOURCE)
+                    .unwrap()
+                    .pop();
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_deferral_respects_shared_parts_per_action() -> io::Result<()> {
+    use super::cutoff::{DeferralScope, evaluate};
+    use super::shared_parts::{SharedLibraryPlan, part_id};
+    use crate::protocol::ApiFingerprintRecord;
+    use crate::snapshot::AssetSnapshot;
+
+    let owner = "app|lib/owner.dart";
+    let part = part_id(owner).unwrap();
+    for case in [
+        "unrelated same builder",
+        "old part",
+        "new part",
+        "old owner",
+        "new owner",
+        "owner root",
+        "generated owner root",
+        "primary owner",
+        "primary part",
+        "declared owner",
+        "recorded part",
+        "contributor candidate",
+        "contributor producer",
+    ] {
+        let mut fixture = DeferredCutoffFixture::new(1)?;
+        let mut shared = fixture.builders[0].clone();
+        Arc::make_mut(&mut shared.definition).adds_to_library = true;
+        let planned_owner = if case == "contributor producer" {
+            CUTOFF_SOURCE
+        } else {
+            owner
+        };
+        let shared_part = part_id(planned_owner).unwrap();
+        let owner_spec = if case == "contributor producer" {
+            let spec = build_spec(&shared, CUTOFF_SOURCE, &[CUTOFF_PART, &shared_part]);
+            fixture.specs[0] = spec.clone();
+            spec
+        } else {
+            let spec = build_spec(&shared, owner, &[&part]);
+            fixture.specs.push(spec.clone());
+            spec
+        };
+        if case == "generated owner root" {
+            let upstream = configured_builder("app:upstream", "app:default", 0, 0);
+            fixture
+                .specs
+                .push(build_spec(&upstream, "app|lib/owner.seed", &[owner]));
+        }
+        for asset in [owner, &part] {
+            fixture.state.assets.insert(
+                asset.into(),
+                AssetSnapshot {
+                    exists: true,
+                    digest: "shared-digest".into(),
+                    size: 1,
+                },
+            );
+            fixture
+                .snapshot
+                .insert(asset.into(), fixture.state.assets[asset].clone());
+            fixture.state.asset_fingerprints.insert(
+                asset.into(),
+                ApiFingerprintRecord {
+                    digest: "shared-digest".into(),
+                    fingerprint: "shared-api".into(),
+                },
+            );
+        }
+
+        let original = &fixture.specs[1];
+        let mut record = fixture
+            .state
+            .actions
+            .remove(&original.action_key())
+            .unwrap();
+        let mut configured = fixture.builders[1].clone();
+        let mut input = original.input.as_str();
+        let mut outputs: Vec<_> = original.outputs.iter().map(String::as_str).collect();
+        match case {
+            "old part" => fixture
+                .state
+                .resolver_dep_graph
+                .get_mut(CUTOFF_SOURCE)
+                .unwrap()
+                .push(part.clone()),
+            "old owner" => fixture
+                .state
+                .resolver_dep_graph
+                .get_mut(CUTOFF_SOURCE)
+                .unwrap()
+                .push(owner.into()),
+            "owner root" | "generated owner root" => record.resolver_entrypoints.push(owner.into()),
+            "primary owner" | "primary part" => {
+                input = if case == "primary owner" {
+                    owner
+                } else {
+                    &part
+                };
+                record.input = input.into();
+            }
+            "declared owner" => outputs.push(owner),
+            "recorded part" => record.outputs.push(part.clone()),
+            "contributor candidate" => {
+                Arc::make_mut(&mut configured.definition).adds_to_library = true
+            }
+            _ => {}
+        }
+        let mut candidate = build_spec(&configured, input, &outputs);
+        Arc::get_mut(&mut Arc::get_mut(&mut candidate).unwrap().instance)
+            .unwrap()
+            .api_cutoff = true;
+        let key = candidate.action_key();
+        fixture.state.actions.insert(key.clone(), record);
+        fixture.specs[1] = candidate;
+        let shared_plan = SharedLibraryPlan::new(&fixture.specs, &fixture.builders);
+        let (assets, contributors) = shared_plan.cutoff_scope();
+        assert!(assets.contains(planned_owner), "{case}");
+        assert!(assets.contains(shared_part.as_str()), "{case}");
+        assert!(
+            contributors.contains(owner_spec.action_key().as_str()),
+            "{case}"
+        );
+        let (assessment, mut diagnostics) = fixture.assess(
+            &DeferralScope {
+                shared_libraries: Some(&shared_plan),
+                ..Default::default()
+            },
+            true,
+        );
+        let mut answers = fixture.answers();
+        if case == "old part" || case == "old owner" {
+            answers
+                .get_mut(CUTOFF_SOURCE)
+                .unwrap()
+                .deps
+                .as_mut()
+                .unwrap()
+                .pop();
+        }
+        if case == "new part" || case == "new owner" {
+            answers
+                .get_mut(CUTOFF_SOURCE)
+                .unwrap()
+                .deps
+                .as_mut()
+                .unwrap()
+                .push(if case == "new part" {
+                    part.clone()
+                } else {
+                    owner.into()
+                });
+        }
+        let deferred = assessment.is_some_and(|assessment| {
+            let evidence = evaluate(
+                &fixture.state,
+                &assessment,
+                &answers,
+                "config",
+                &mut diagnostics,
+            );
+            assert!(evidence.clean_actions.is_empty(), "{case}");
+            if case == "new owner" {
+                assert_eq!(diagnostics.evaluate["app:summary"].generated_asset, 1);
+            }
+            evidence.deferred.contains_key(&key)
+        });
+        assert_eq!(deferred, case == "unrelated same builder", "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_replay_seeds_survive_replacement_of_dirty_actions() -> io::Result<()> {
+    use super::dirty::replay_after_source_edits;
+
+    let mut fixture = DeferredCutoffFixture::new(1)?;
+    let first_owner = "app|lib/first_owner.dart";
+    let second_owner = "app|lib/second_owner.dart";
+    let read_root = "app|lib/read_root.dart";
+    let summary = fixture.specs[1].clone();
+    let watched_output = &summary.outputs[0];
+    let action = fixture
+        .state
+        .actions
+        .get_mut(&summary.action_key())
+        .unwrap();
+    action.resolver_entrypoints.clear();
+    action.resolver_reads.push(read_root.into());
+    fixture
+        .state
+        .resolver_dep_graph
+        .insert(read_root.into(), vec![first_owner.into()]);
+    let owner = build_spec(&fixture.builders[0], first_owner, &[]);
+    let unrelated = build_spec(&fixture.builders[0], second_owner, &[]);
+    let downstream = build_spec(&fixture.builders[0], "app|lib/downstream.dart", &[]);
+    fixture.state.actions.insert(
+        downstream.action_key(),
+        ActionState {
+            reads: vec![watched_output.clone()],
+            ..Default::default()
+        },
+    );
+    fixture
+        .specs
+        .extend([owner.clone(), unrelated.clone(), downstream.clone()]);
+
+    let replay = |edited: &str, seeds: &BTreeSet<String>| {
+        replay_after_source_edits(
+            &fixture.specs,
+            &fixture.state,
+            &BTreeMap::new(),
+            &BTreeSet::from([edited.into()]),
+            seeds,
+        )
+        .dirty
+        .iter()
+        .map(|spec| spec.action_key())
+        .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        replay(first_owner, &BTreeSet::new()),
+        BTreeSet::from([owner.action_key()])
+    );
+    let seeds = BTreeSet::from([summary.action_key(), owner.action_key()]);
+    assert_eq!(
+        replay(first_owner, &seeds),
+        BTreeSet::from([
+            owner.action_key(),
+            summary.action_key(),
+            downstream.action_key(),
+        ])
+    );
+    assert_eq!(
+        replay(second_owner, &seeds),
+        BTreeSet::from([
+            unrelated.action_key(),
+            owner.action_key(),
+            summary.action_key(),
+            downstream.action_key(),
+        ])
+    );
+    assert_eq!(
+        replay(&downstream.input, &BTreeSet::new()),
+        BTreeSet::from([downstream.action_key()])
+    );
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_boundary_requires_all_exact_producer_outputs() -> io::Result<()> {
+    use super::cutoff::{BoundaryOutcome, DeferredAction, Obligation};
+    use super::execution::boundary_outcome;
+    use super::transaction::{PendingOutput, PendingTransaction};
+
+    let fixture = DeferredCutoffFixture::new(1)?;
+    let first = &fixture.specs[0];
+    let second_asset = "app|lib/second.g.dart";
+    let second = build_spec(&fixture.builders[0], "app|lib/second.dart", &[second_asset]);
+    let mut transaction =
+        PendingTransaction::new(&[first.clone(), second.clone()], &fixture.state, Vec::new());
+    let mut proof = DeferredAction {
+        spec: fixture.specs[1].clone(),
+        obligations: Vec::new(),
+    };
+    for (spec, asset, bytes) in [
+        (first, CUTOFF_PART, CUTOFF_PART.as_bytes()),
+        (&second, second_asset, b"changed generated bytes"),
+    ] {
+        let staged = PendingOutput::new(spec.instance.builder.clone(), Arc::from(bytes));
+        transaction.pending_actions.insert(
+            spec.action_key(),
+            ActionState {
+                status: "success".into(),
+                outputs: vec![asset.into()],
+                output_digests: BTreeMap::from([(asset.into(), staged.digest.clone())]),
+                ..Default::default()
+            },
+        );
+        transaction.pending_outputs.insert(asset.into(), staged);
+        transaction.deleted_overlay.remove(asset);
+        proof.obligations.push(Obligation {
+            asset: asset.into(),
+            producer: spec.action_key(),
+            digest: crate::digest::digest_bytes(asset.as_bytes()),
+        });
+    }
+    assert_eq!(
+        boundary_outcome(&proof, &transaction),
+        BoundaryOutcome::RanChangedBytes
+    );
+    proof.obligations[1]
+        .digest
+        .clone_from(&transaction.pending_outputs[second_asset].digest);
+    assert_eq!(
+        boundary_outcome(&proof, &transaction),
+        BoundaryOutcome::WaivedIdentical
+    );
+    transaction.deleted_overlay.insert(second_asset.into());
+    assert_eq!(
+        boundary_outcome(&proof, &transaction),
+        BoundaryOutcome::RanMissingOutcome
+    );
+    transaction.deleted_overlay.remove(second_asset);
+    proof.obligations[1].producer = first.action_key();
+    assert_eq!(
+        boundary_outcome(&proof, &transaction),
+        BoundaryOutcome::RanMissingOutcome
+    );
+    // When one obligation has changed bytes and another is missing from
+    // pending_actions, RanMissingOutcome takes precedence over RanChangedBytes.
+    proof.obligations[0].digest = "different-digest".into();
+    proof.obligations[1].producer = second.action_key();
+    transaction.pending_actions.remove(&second.action_key());
+    assert_eq!(
+        boundary_outcome(&proof, &transaction),
+        BoundaryOutcome::RanMissingOutcome
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn api_cutoff_execution_settles_pending_actions_with_a_resident_pool() -> io::Result<()> {
+    use super::execution::{ExecutionInputs, run};
+    use super::shared_parts::{SharedLibraryPlan, part_id};
+    use crate::protocol::{BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic, write_frame};
+    use crate::visibility::AssetVisibility;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = DeferredCutoffFixture::new(1)?;
+    let owner = "app|lib/owner.dart";
+    let part = part_id(owner).unwrap();
+    let mut shared = configured_builder("app:shared", "app:default", 0, 1);
+    Arc::make_mut(&mut shared.definition).adds_to_library = true;
+    let contributor = build_spec(&shared, owner, &[&part]);
+    let later = configured_builder("app:later", "app:default", 0, 3);
+    let observer = build_spec(&later, "app|lib/later.dart", &[]);
+    fixture.state.actions.insert(
+        contributor.action_key(),
+        ActionState {
+            input: owner.into(),
+            status: "success".into(),
+            shared_part: Some(crate::shared_library::SharedContribution {
+                header: "part of '../owner.dart';\n".into(),
+                imports: String::new(),
+                source: "class Generated {}\n".into(),
+            }),
+            ..Default::default()
+        },
+    );
+    fixture.builders.extend([shared, later]);
+    fixture.specs.extend([contributor, observer.clone()]);
+
+    let root = &fixture.temporary.0;
+    let worker = root.join("cutoff-worker.sh");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+step=1
+while :; do
+    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    [ -n "$header" ] || exit 0
+    set -- $header
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="request-$step.json" 2>/dev/null
+    cat "response-$step.bin"
+    step=$((step + 1))
+done
+"#,
+    )?;
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+
+    // One resident worker serves all attempts. Replies are framed like the
+    // real worker and the captured requests pin selection and reset ordering.
+    let mut step = 0;
+    let mut reply = |kind: &str, status: &str, output: Option<(&str, &[u8])>| -> io::Result<()> {
+        step += 1;
+        let mut file = fs::File::create(root.join(format!("response-{step}.bin")))?;
+        if kind == "build_batch_result" {
+            let outputs: Vec<_> = output
+                .iter()
+                .map(|(asset, bytes)| {
+                    json!({
+                        "asset": asset, "length": bytes.len(),
+                    })
+                })
+                .collect();
+            write_binary_frame_with_magic(
+                &mut file,
+                BINARY_BUILD_RESULT_MAGIC,
+                &json!({
+                    "v": 1, "type": kind, "id": step, "encoding": "raw",
+                    "results": [{
+                        "v": 1, "type": "build_result", "id": 0, "status": status,
+                        "encoding": "raw", "outputs": outputs, "deleted": [], "reads": [],
+                        "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+                        "glob_reads": [], "diagnostics": [], "error": "requested producer failure",
+                    }],
+                    "dep_graph": {},
+                }),
+                output.map_or(&[], |(_, bytes)| bytes),
+            )?;
+        } else {
+            write_frame(
+                &mut file,
+                &json!({
+                    "v": 1, "type": kind, "id": step, "accelerator_version": env!("CARGO_PKG_VERSION"),
+                    "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
+                        "api-fingerprints-v1", "shared-library-parts-v1", "shared-blocked-assets-v1",
+                    "reset-overlay-blob-v1"],
+                }),
+            )?;
+        }
+        Ok(())
+    };
+    reply("initialized", "", None)?;
+    // Pending-only build. Shared refresh has resolver updates before selection.
+    reply("reset_resolver", "", None)?;
+    reply("build_batch_result", "success", None)?;
+    // A successful producer omitting the part, then a trigger-skipped producer.
+    for status in ["success", "not_triggered"] {
+        reply("reset", "", None)?;
+        reply("reset_resolver", "", None)?;
+        reply("build_batch_result", status, None)?;
+        reply("reset_resolver", "", None)?;
+        reply("build_batch_result", "success", None)?;
+    }
+    reply("reset", "", None)?;
+    reply("reset_resolver", "", None)?;
+    reply("build_batch_result", "failure", None)?;
+    // Retry with an identical part. The empty consumer slot must pass its
+    // notifications on to the next runnable builder.
+    reply("reset", "", None)?;
+    reply("reset_resolver", "", None)?;
+    reply(
+        "build_batch_result",
+        "success",
+        Some((CUTOFF_PART, CUTOFF_PART.as_bytes())),
+    )?;
+    reply("reset_resolver", "", None)?;
+    reply("build_batch_result", "success", None)?;
+    reply("reset", "", None)?;
+
+    let config = dirty_test_config(&fixture.builders);
+    let plan = super::planning::PlannedActions {
+        specs: fixture.specs.clone(),
+        shared_libraries: SharedLibraryPlan::new(&fixture.specs, &fixture.builders),
+        generated_output_locations: BTreeMap::new(),
+        visibility: AssetVisibility::from_specs(&fixture.specs, &fixture.state, &config),
+    };
+    let executable = worker.to_str().unwrap();
+    let options = crate::cli::Options::parse(
+        [
+            "watch",
+            "--dart",
+            executable,
+            "--worker",
+            executable,
+            "--jobs",
+            "1",
+            "--api-cutoff",
+            "app:summary",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )?;
+    let mut pool =
+        crate::worker::WorkerPool::start(&fixture.workspace, executable, executable, 1, false)?;
+    let (assessment, mut diagnostics) = fixture.assess(&Default::default(), false);
+    let evidence = super::cutoff::evaluate(
+        &fixture.state,
+        &assessment.unwrap(),
+        &fixture.answers(),
+        "config",
+        &mut diagnostics,
+    );
+    let producer = fixture.specs[0].clone();
+    let consumer = fixture.specs[1].clone();
+    let consumer_key = consumer.action_key();
+    let committed = fixture.state.clone();
+    let mut execute = |dirty, pending| {
+        let dirty_plan = super::dirty::DirtyPlan {
+            dirty,
+            pending,
+            other_dirty: Vec::new(),
+            lazy_force_keys: BTreeSet::new(),
+            deleted_actions: Vec::new(),
+        };
+        assert!(dirty_plan.has_work());
+        run(
+            Some(&mut pool),
+            ExecutionInputs {
+                options: &options,
+                workspace: &fixture.workspace,
+                state: &mut fixture.state,
+                build_config: &config,
+                config_digest: "config",
+                plan: &plan,
+                dirty_plan,
+                retained_output_guard: false,
+                asset_digests: BTreeMap::new(),
+            },
+        )
+    };
+    for (dirty, status) in [
+        (vec![], None),
+        (vec![producer.clone()], Some("success")),
+        (vec![producer.clone()], Some("not_triggered")),
+    ] {
+        let result = execute(dirty, evidence.deferred.clone())?;
+        assert_eq!(
+            result.transaction.pending_actions[&consumer_key].status,
+            "success"
+        );
+        assert_eq!(
+            result
+                .transaction
+                .pending_actions
+                .get(&producer.action_key())
+                .map(|record| record.status.as_str()),
+            status
+        );
+        assert_eq!(
+            result.transaction.deleted_overlay.contains(CUTOFF_PART),
+            status.is_some()
+        );
+        assert_eq!(
+            fs::read(fixture.workspace.path_for_asset(CUTOFF_PART)?)?,
+            CUTOFF_PART.as_bytes()
+        );
+    }
+
+    let failed = execute(vec![producer.clone()], evidence.deferred.clone())
+        .err()
+        .unwrap();
+    assert_eq!(failed.to_string(), "requested producer failure");
+    let retried = execute(vec![producer, observer.clone()], evidence.deferred.clone())?;
+    // The observer is the only runnable action after the waived consumer.
+    assert!(
+        !retried
+            .transaction
+            .pending_actions
+            .contains_key(&consumer_key)
+    );
+    let mut proof = evidence.deferred[&consumer_key].clone();
+    proof.spec = build_spec(
+        &configured_builder("app:absent", "app:other", 1, 2),
+        &consumer.input,
+        &[],
+    );
+    let error = execute(
+        Vec::new(),
+        BTreeMap::from([(proof.spec.action_key(), proof)]),
+    )
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("unsettled API cutoff decisions"));
+    assert_eq!(fixture.state.actions, committed.actions);
+    assert_eq!(
+        fs::read(fixture.workspace.path_for_asset(&consumer.outputs[0])?)?,
+        consumer.outputs[0].as_bytes()
+    );
+    assert_eq!(pool.metrics().worker_starts, 1);
+    assert!(pool.metrics().worker_resets >= 4);
+
+    let requests: Vec<serde_json::Value> = (1..=step)
+        .map(|step| {
+            serde_json::from_reader(
+                fs::File::open(root.join(format!("request-{step}.json"))).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let consumer_batches: Vec<_> = requests
+        .iter()
+        .filter(|request| {
+            request["type"] == "build_batch"
+                && request["requests"][0]["builder"] == consumer.instance.builder.id
+        })
+        .collect();
+    assert_eq!(consumer_batches.len(), 3);
+    for batch in consumer_batches {
+        assert!(
+            batch["blocked_assets"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(consumer.outputs[0])),
+            "fallback batch must mask the activated consumer's previous output: {batch}"
+        );
+    }
+    let reset = &requests[step - 3];
+    assert_eq!(reset["type"], "reset_resolver");
+    assert!(
+        reset["updated_sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(part))
+    );
+    assert!(
+        reset["updated_sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(CUTOFF_PART))
+    );
+    assert_eq!(
+        requests[step - 2]["requests"][0]["builder"],
+        observer.instance.builder.id
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn api_cutoff_execution_two_directive_replays_after_pass1_waiver() -> io::Result<()> {
+    use super::execution::{ExecutionInputs, run};
+    use super::shared_parts::{SharedLibraryPlan, part_id};
+    use crate::protocol::{BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic, write_frame};
+    use crate::visibility::AssetVisibility;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = DeferredCutoffFixture::new(1)?;
+    let owner1 = "app|lib/owner1.dart";
+    let owner2 = "app|lib/owner2.dart";
+    let part1 = part_id(owner1).unwrap();
+    let part2 = part_id(owner2).unwrap();
+    let owner1_initial = "class Owner1 {}\n";
+    let owner1_with_part = "part '_br_/owner1.part.dart';\nclass Owner1 {}\n";
+    let owner2_initial = "class Owner2 {}\n";
+    let owner2_with_part = "part '_br_/owner2.part.dart';\nclass Owner2 {}\n";
+    fs::write(fixture.workspace.path_for_asset(owner1)?, owner1_initial)?;
+    fs::write(fixture.workspace.path_for_asset(owner2)?, owner2_initial)?;
+
+    let mut shared = configured_builder("app:shared", "app:default", 0, 1);
+    Arc::make_mut(&mut shared.definition).adds_to_library = true;
+    let contributor1 = build_spec(&shared, owner1, &[&part1]);
+    let contributor2 = build_spec(&shared, owner2, &[&part2]);
+    fixture.state.actions.insert(
+        contributor1.action_key(),
+        ActionState {
+            builder: shared.definition.id.clone(),
+            input: owner1.into(),
+            status: "success".into(),
+            ..Default::default()
+        },
+    );
+    fixture.state.actions.insert(
+        contributor2.action_key(),
+        ActionState {
+            builder: shared.definition.id.clone(),
+            input: owner2.into(),
+            status: "success".into(),
+            reads: vec![owner1.into()],
+            ..Default::default()
+        },
+    );
+    fixture.builders.push(shared);
+    fixture
+        .specs
+        .extend([contributor1.clone(), contributor2.clone()]);
+
+    let root = &fixture.temporary.0;
+    let worker = root.join("cutoff-replay-worker.sh");
+    fs::write(
+        &worker,
+        r#"#!/bin/sh
+set -eu
+step=1
+while :; do
+    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    [ -n "$header" ] || exit 0
+    set -- $header
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="request-$step.json" 2>/dev/null
+    cat "response-$step.bin"
+    step=$((step + 1))
+done
+"#,
+    )?;
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
+
+    let step = std::cell::Cell::new(0usize);
+    let reply_control = |kind: &str| -> io::Result<()> {
+        let current = step.get() + 1;
+        step.set(current);
+        let mut file = fs::File::create(root.join(format!("response-{current}.bin")))?;
+        write_frame(
+            &mut file,
+            &json!({
+                "v": 1, "type": kind, "id": current,
+                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                "capabilities": [
+                    "asset-rpc-binary-read-v1",
+                    "build-result-binary-v1",
+                    "api-fingerprints-v1",
+                    "shared-library-parts-v1",
+                    "shared-blocked-assets-v1",
+                    "reset-overlay-blob-v1",
+                ],
+            }),
+        )?;
+        Ok(())
+    };
+    let reply_batch = |results: Vec<serde_json::Value>, payload: &[u8]| -> io::Result<()> {
+        let current = step.get() + 1;
+        step.set(current);
+        let mut file = fs::File::create(root.join(format!("response-{current}.bin")))?;
+        write_binary_frame_with_magic(
+            &mut file,
+            BINARY_BUILD_RESULT_MAGIC,
+            &json!({
+                "v": 1, "type": "build_batch_result", "id": current, "encoding": "raw",
+                "results": results,
+                "dep_graph": {},
+            }),
+            payload,
+        )?;
+        Ok(())
+    };
+    let output_result = |asset: &str, bytes: &[u8]| {
+        json!({
+            "v": 1, "type": "build_result", "id": 0, "status": "success",
+            "encoding": "raw",
+            "outputs": [{"asset": asset, "length": bytes.len()}],
+            "deleted": [], "reads": [], "resolver_reads": [],
+            "resolver_entrypoints": [], "resolver_used": false,
+            "glob_reads": [], "diagnostics": [],
+        })
+    };
+    let shared_result = |id: usize,
+                         header: &str,
+                         source: &str,
+                         original: &str,
+                         with_part: &str,
+                         without_part: &str| {
+        json!({
+            "v": 1, "type": "build_result", "id": id, "status": "success",
+            "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
+            "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+            "glob_reads": [], "diagnostics": [],
+            "shared_part": {
+                "header": header,
+                "imports": "",
+                "source": source,
+                "original": original,
+                "with_part": with_part,
+                "without_part": without_part,
+            },
+        })
+    };
+
+    let producer = fixture.specs[0].clone();
+    let consumer = fixture.specs[1].clone();
+    let consumer_output = consumer.outputs[0].clone();
+
+    // Pass 1: producer emits identical bytes, contributor1 triggers an edit to
+    // owner1, and the deferred consumer is waived at its builder boundary.
+    reply_control("initialized")?;
+    reply_control("reset_resolver")?;
+    reply_batch(
+        vec![output_result(CUTOFF_PART, CUTOFF_PART.as_bytes())],
+        CUTOFF_PART.as_bytes(),
+    )?;
+    reply_control("reset_resolver")?;
+    reply_batch(
+        vec![shared_result(
+            0,
+            "part of '../owner1.dart';\n",
+            "const first = 1;\n",
+            owner1_initial,
+            owner1_with_part,
+            owner1_initial,
+        )],
+        &[],
+    )?;
+    // Replay 1: owner1 edit activates the pass-1 waived consumer and also runs
+    // contributor2, which triggers a second directive edit on owner2.
+    reply_control("reset_resolver")?;
+    reply_batch(
+        vec![
+            shared_result(
+                0,
+                "part of '../owner1.dart';\n",
+                "const first = 1;\n",
+                owner1_with_part,
+                owner1_with_part,
+                owner1_initial,
+            ),
+            shared_result(
+                1,
+                "part of '../owner2.dart';\n",
+                "const second = 2;\n",
+                owner2_initial,
+                owner2_with_part,
+                owner2_initial,
+            ),
+        ],
+        &[],
+    )?;
+    reply_control("reset_resolver")?;
+    reply_batch(
+        vec![output_result(&consumer_output, b"consumer-replay-1")],
+        b"consumer-replay-1",
+    )?;
+    // Replay 2: owner2 stabilizes, and the pass-1 waived consumer remains
+    // seeded without being re-activated from committed state.
+    reply_control("reset_resolver")?;
+    reply_batch(
+        vec![shared_result(
+            0,
+            "part of '../owner2.dart';\n",
+            "const second = 2;\n",
+            owner2_with_part,
+            owner2_with_part,
+            owner2_initial,
+        )],
+        &[],
+    )?;
+    reply_control("reset_resolver")?;
+    reply_batch(
+        vec![output_result(&consumer_output, b"consumer-replay-2")],
+        b"consumer-replay-2",
+    )?;
+
+    let config = dirty_test_config(&fixture.builders);
+    let plan = super::planning::PlannedActions {
+        specs: fixture.specs.clone(),
+        shared_libraries: SharedLibraryPlan::new(&fixture.specs, &fixture.builders),
+        generated_output_locations: BTreeMap::new(),
+        visibility: AssetVisibility::from_specs(&fixture.specs, &fixture.state, &config),
+    };
+    let executable = worker.to_str().unwrap();
+    let options = crate::cli::Options::parse(
+        [
+            "build",
+            "--dart",
+            executable,
+            "--worker",
+            executable,
+            "--jobs",
+            "1",
+            "--api-cutoff",
+            "app:summary",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )?;
+    let (assessment, mut diagnostics) = fixture.assess(&Default::default(), false);
+    let evidence = super::cutoff::evaluate(
+        &fixture.state,
+        &assessment.unwrap(),
+        &fixture.answers(),
+        "config",
+        &mut diagnostics,
+    );
+    let result = run(
+        None,
+        ExecutionInputs {
+            options: &options,
+            workspace: &fixture.workspace,
+            state: &mut fixture.state,
+            build_config: &config,
+            config_digest: "config",
+            plan: &plan,
+            dirty_plan: super::dirty::DirtyPlan {
+                dirty: vec![producer, contributor1],
+                pending: evidence.deferred,
+                other_dirty: Vec::new(),
+                lazy_force_keys: BTreeSet::new(),
+                deleted_actions: Vec::new(),
+            },
+            retained_output_guard: false,
+            asset_digests: BTreeMap::new(),
+        },
+    )?;
+
+    assert_eq!(
+        result.transaction.pending_outputs[&consumer_output]
+            .bytes
+            .as_ref(),
+        b"consumer-replay-2"
+    );
+    assert_eq!(
+        result.transaction.pending_outputs[CUTOFF_PART]
+            .bytes
+            .as_ref(),
+        CUTOFF_PART.as_bytes()
+    );
+    assert_eq!(
+        result.transaction.pending_outputs[&part1].bytes.as_ref(),
+        b"part of '../owner1.dart';\nconst first = 1;\n"
+    );
+    assert_eq!(
+        result.transaction.pending_outputs[&part2].bytes.as_ref(),
+        b"part of '../owner2.dart';\nconst second = 2;\n"
+    );
+    assert_eq!(
+        result.transaction.source_edits[owner1].updated.as_ref(),
+        owner1_with_part.as_bytes()
+    );
+    assert_eq!(
+        result.transaction.source_edits[owner2].updated.as_ref(),
+        owner2_with_part.as_bytes()
+    );
+
+    let requests: Vec<serde_json::Value> = (1..=step.get())
+        .map(|index| {
+            serde_json::from_reader(
+                fs::File::open(root.join(format!("request-{index}.json"))).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let consumer_batches: Vec<_> = requests
+        .iter()
+        .filter(|request| {
+            request["type"] == "build_batch"
+                && request["requests"][0]["builder"] == consumer.instance.builder.id
+        })
+        .collect();
+    // Waived on pass 1; ran once on replay 1 and once on replay 2.
+    assert_eq!(consumer_batches.len(), 2);
+    assert!(
+        consumer_batches[0]["blocked_assets"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(consumer_output))
+    );
+    // Replay 1's opening reset_resolver carries the activation deletion of the
+    // consumer's committed output; replay 2's opening reset_resolver carries
+    // replay 1's updated output and must not re-delete it.
+    let replay1_reset = &requests[5];
+    assert_eq!(replay1_reset["type"], "reset_resolver");
+    assert!(
+        replay1_reset["deleted_sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(consumer_output))
+    );
+    assert!(
+        replay1_reset["updated_sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(owner1))
+    );
+    let replay2_reset = &requests[9];
+    assert_eq!(replay2_reset["type"], "reset_resolver");
+    assert!(
+        replay2_reset["updated_sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(consumer_output))
+    );
+    assert!(
+        replay2_reset["updated_sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(owner2))
+    );
+    assert!(
+        !replay2_reset["deleted_sources"]
+            .as_array()
+            .is_some_and(|deleted| deleted.contains(&json!(consumer_output)))
+    );
     Ok(())
 }
 
@@ -3490,6 +5402,7 @@ fn shared_contributions_invalidate_later_resolvers_but_not_unrelated_or_plain_re
         &state,
         &staged,
         &BTreeSet::from(["app|lib/model.dart".into()]),
+        &BTreeSet::new(),
     );
     let keys: BTreeSet<_> = replay.dirty.iter().map(|spec| spec.action_key()).collect();
     assert!(keys.contains(&plain.action_key()));

@@ -1,25 +1,13 @@
-//! ADR 0056 stage 4: preflight assessment and effective-signature
-//! comparison for API-signature early cutoff.
-//!
-//! When source files changed, [`assess`] finds the opted-in actions
-//! whose recorded resolver observations reach the changes. Only those
-//! actions can be waived, and only when a worker preflight supplies
-//! the changed units' current fingerprints and directive edges:
-//! [`evaluate`] then folds effective signatures over the resolver dep
-//! graph (SCC-collapsed, seeded with the build's config digest) for
-//! the recorded graph and for the refreshed graph, and an action is
-//! clean exactly when every root fold matches and none of its
-//! resolver content reads changed. Any missing evidence (no recorded
-//! fingerprint, a recorded fingerprint not bound to the previous
-//! snapshot's bytes, an unavailable unit, a deleted or newly appeared
-//! asset in the closure, or a generated asset whose producer cannot
-//! be proven stable) leaves the action content-keyed.
+//! API-signature cutoff for opted-in resolver observations (ADRs 0056 and 0061).
+//! Preflight folds the recorded and refreshed resolver graphs. Unstable
+//! generated units can support a conditional proof settled during execution.
 
 mod diagnostics;
 mod fold;
 mod stability;
 
-pub(super) use diagnostics::{AssessCounts, CutoffDiagnostics, EvaluateCounts};
+use diagnostics::{AssessCounts, EvaluateCounts};
+pub(super) use diagnostics::{BoundaryCounts, BoundaryOutcome, CutoffDiagnostics};
 #[cfg(test)]
 use fold::fold_all;
 use fold::{
@@ -28,6 +16,7 @@ use fold::{
 };
 use stability::{StabilityInputs, unstable_generated_assets};
 
+use crate::builder::BuilderKind;
 use crate::digest::bare_digest;
 use crate::graph::{DirtyContext, GraphState};
 use crate::plan::BuildSpec;
@@ -41,13 +30,43 @@ use std::collections::{BTreeMap, BTreeSet};
 /// preflight learned, to merge into the graph with the build's save.
 pub(super) struct CutoffEvidence {
     pub(super) clean_actions: BTreeSet<String>,
+    pub(super) deferred: DeferredActions,
     pub(super) learned: BTreeMap<String, Option<ApiFingerprintRecord>>,
+}
+
+impl CutoffEvidence {
+    pub(super) fn waives_source(&self, key: &str) -> bool {
+        self.clean_actions.contains(key) || self.deferred.contains_key(key)
+    }
+}
+
+pub(super) type DeferredActions = BTreeMap<String, DeferredAction>;
+
+#[derive(Clone)]
+pub(super) struct DeferredAction {
+    pub(super) spec: BuildSpec,
+    pub(super) obligations: Vec<Obligation>,
+}
+
+#[derive(Clone)]
+pub(super) struct Obligation {
+    pub(super) producer: String,
+    pub(super) asset: String,
+    pub(super) digest: String,
+}
+
+#[derive(Default)]
+pub(super) struct DeferralScope<'a> {
+    pub(super) shared_libraries: Option<&'a super::shared_parts::SharedLibraryPlan>,
+    pub(super) conflicts: BTreeSet<String>,
+    pub(super) disabled: bool,
 }
 
 /// A preflight plan: the units to ask a worker about, and the
 /// candidate actions to evaluate with the answers.
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Assessment {
-    /// (asset, current content digest) pairs for the fingerprint query.
+    /// Snapshot-bound queries for changed sources and committed baselines.
     pub(super) query: Vec<(String, String)>,
     /// Package of the first candidate spec, for pool initialization.
     pub(super) first_package: String,
@@ -65,12 +84,18 @@ pub(super) struct Assessment {
     /// [`unstable_generated_assets`]). Stable generated assets fold
     /// with their recorded fingerprint like source units.
     unstable_generated: BTreeSet<String>,
+    conditional_assets: BTreeSet<String>,
+    generated: BTreeSet<String>,
+    changed: BTreeSet<String>,
+    baseline: BTreeSet<String>,
+    shared_assets: BTreeSet<String>,
     /// Forward closure of the candidates' roots over the recorded
     /// graph, computed once by [`assess`] and reused by [`evaluate`]
     /// for the old view.
     recorded_closure: BTreeSet<String>,
 }
 
+#[cfg_attr(test, derive(Default))]
 struct Candidate {
     key: String,
     /// Builder definition id, for diagnostics attribution.
@@ -78,6 +103,14 @@ struct Candidate {
     /// Resolver observation roots: entrypoints plus direct resolver
     /// reads. The action's effective signature is the fold of these.
     roots: Vec<String>,
+    blocked_generated: bool,
+    deferred: Option<DeferredAction>,
+}
+
+impl Candidate {
+    fn reaches(&self, roots: &BTreeSet<String>) -> bool {
+        self.roots.iter().any(|root| roots.contains(root))
+    }
 }
 
 /// Finds the opted-in actions a preflight could waive. Returns `None`
@@ -92,6 +125,7 @@ pub(super) fn assess(
     context: &DirtyContext<'_>,
     current_snapshot: &Snapshot,
     generated: &BTreeSet<String>,
+    scope: &DeferralScope<'_>,
     diagnostics: &mut CutoffDiagnostics,
 ) -> Option<Assessment> {
     let changed = context.changed();
@@ -205,6 +239,8 @@ pub(super) fn assess(
             key,
             builder: spec.instance.builder.id.clone(),
             roots,
+            blocked_generated: false,
+            deferred: None,
         });
     }
     if candidates.is_empty() {
@@ -219,6 +255,11 @@ pub(super) fn assess(
         .flat_map(|candidate| candidate.roots.iter().map(String::as_str))
         .collect();
     let closure = forward_closure(&recorded, &all_roots);
+    let generated: BTreeSet<_> = generated
+        .iter()
+        .cloned()
+        .chain(specs.iter().flat_map(|spec| spec.outputs.iter().cloned()))
+        .collect();
     for &asset in &changed_set {
         if !closure.contains(asset) || generated.contains(asset) {
             continue;
@@ -286,95 +327,169 @@ pub(super) fn assess(
         })
         .map(|asset| (*asset).to_owned())
         .collect();
-    // Generated assets a candidate can still be waived through:
-    // only the unstable ones (no bound fingerprint record, or a
-    // producer that cannot be proven idle in this build) keep
-    // blocking. The rest fold with their recorded fingerprint.
-    let unstable_generated = unstable_generated_assets(
+    let stability = unstable_generated_assets(
         state,
         specs,
         &StabilityInputs {
             changed: &changed_set,
             tainted,
-            generated,
+            generated: &generated,
             current_snapshot,
+            conflicts: &scope.conflicts,
         },
         &closure,
         &recorded,
     );
-    // Preflight skip: when every candidate's recorded closure
-    // already reaches an unstable generated or deleted/appeared
-    // unit, the recorded graph alone proves evaluation would
-    // block them all, so starting a worker pool to learn that is
-    // a pure tax (the production shape behind this is an app
-    // whose libraries all have generated parts, where the tax
-    // was about 10% of wall time). The old-side block is decisive
-    // on its own: a candidate whose new closure no longer reached
-    // the disqualifying unit got there through an edit inside the
-    // closure, which changes its fold, so it could not be waived
-    // either. With diagnostics on, attribute each candidate to
-    // the rule that blocks it, generated first, as evaluate does.
     let lifecycle: BTreeSet<&str> = deleted
         .iter()
-        .chain(appeared.iter())
+        .chain(&appeared)
         .map(String::as_str)
         .collect();
-    // The forward closure is already computed for the query; when
-    // it holds no disqualifying unit at all, no candidate can be
-    // proven blocked and the reverse walks below would be pure
-    // overhead on the common source-only path.
-    let any_blocker_in_closure = closure
-        .iter()
-        .any(|asset| unstable_generated.contains(asset) || lifecycle.contains(asset.as_str()));
-    if any_blocker_in_closure && diagnostics.enabled {
-        let generated_targets: BTreeSet<&str> =
-            unstable_generated.iter().map(String::as_str).collect();
-        let [generated_reached, lifecycle_reached] = reverse_reachable_sets(
+    let blocked_targets: BTreeSet<_> = stability.blocked.iter().map(String::as_str).collect();
+    let conditional_targets: BTreeSet<_> = stability.may_run.keys().map(String::as_str).collect();
+    let (shared_assets, shared_producers) = scope
+        .shared_libraries
+        .map(|plan| plan.cutoff_scope())
+        .unwrap_or_default();
+    let mut baseline = BTreeSet::new();
+    if !blocked_targets.is_empty() || !conditional_targets.is_empty() || !lifecycle.is_empty() {
+        let [
+            generated_roots,
+            lifecycle_roots,
+            conditional_roots,
+            shared_roots,
+        ] = reverse_reachable_sets(
             &recorded,
             &all_roots,
             &closure,
-            [&generated_targets, &lifecycle],
+            [
+                &blocked_targets,
+                &lifecycle,
+                &conditional_targets,
+                &shared_assets,
+            ],
         );
-        let reaches = |candidate: &Candidate, set: &BTreeSet<String>| {
-            candidate
+        let specs_by_key: BTreeMap<_, _> =
+            specs.iter().map(|spec| (spec.action_key(), spec)).collect();
+        let possible: BTreeSet<_> = candidates
+            .iter()
+            .filter(|candidate| {
+                candidate.reaches(&conditional_roots)
+                    && !candidate.reaches(&generated_roots)
+                    && !candidate.reaches(&lifecycle_roots)
+            })
+            .map(|candidate| candidate.key.as_str())
+            .collect();
+        let non_leaves = super::dirty::non_leaf_candidates(
+            &possible,
+            &specs_by_key,
+            state,
+            context
+                .reverse_deps()
+                .expect("changed snapshot has a reverse graph"),
+        );
+        for candidate in &mut candidates {
+            let conditional = candidate.reaches(&conditional_roots);
+            candidate.blocked_generated = candidate.reaches(&generated_roots) || conditional;
+            if !conditional
+                || candidate.reaches(&generated_roots)
+                || candidate.reaches(&lifecycle_roots)
+            {
+                continue;
+            }
+            let spec = specs_by_key[&candidate.key];
+            let action = &state.actions[&candidate.key];
+            if scope.disabled
+                || spec.instance.builder.kind != BuilderKind::Normal
+                || spec.instance.builder.is_optional
+                || spec.instance.builder.adds_to_library
+                || action.status != "success"
+                || shared_assets.contains(spec.input.as_str())
+                || spec.outputs.iter().chain(&action.outputs).any(|asset| {
+                    shared_assets.contains(asset.as_str()) || scope.conflicts.contains(asset)
+                })
+                || candidate.reaches(&shared_roots)
+            {
+                continue;
+            }
+            if non_leaves.contains(&candidate.key) {
+                if diagnostics.enabled {
+                    diagnostics
+                        .assess
+                        .entry(candidate.builder.clone())
+                        .or_default()
+                        .non_leaf += 1;
+                }
+                continue;
+            }
+            let conditional_roots_of_candidate: Vec<&str> = candidate
                 .roots
                 .iter()
-                .any(|root| set.contains(root.as_str()))
-        };
-        if candidates.iter().all(|candidate| {
-            reaches(candidate, &generated_reached) || reaches(candidate, &lifecycle_reached)
-        }) {
-            for candidate in &candidates {
-                let counts = diagnostics
-                    .evaluate
-                    .entry(candidate.builder.clone())
-                    .or_default();
-                if reaches(candidate, &generated_reached) {
-                    counts.generated_asset += 1;
-                } else {
-                    counts.deleted_or_appeared += 1;
+                .map(String::as_str)
+                .filter(|root| conditional_roots.contains(*root))
+                .collect();
+            let reachable = forward_closure(&recorded, &conditional_roots_of_candidate);
+            let assets: BTreeSet<&str> = reachable
+                .iter()
+                .map(String::as_str)
+                .filter(|asset| stability.may_run.contains_key(*asset))
+                .collect();
+            let mut obligations = Vec::with_capacity(assets.len());
+            for asset in assets {
+                let (phase, obligation) = &stability.may_run[asset];
+                if *phase >= spec.instance.phase
+                    || shared_assets.contains(asset)
+                    || shared_producers.contains(obligation.producer.as_str())
+                {
+                    obligations.clear();
+                    break;
+                }
+                obligations.push(obligation.clone());
+            }
+            if obligations.is_empty() {
+                continue;
+            }
+            for obligation in &obligations {
+                if !stability::fingerprint_bound(state, &obligation.asset) {
+                    baseline.insert(obligation.asset.clone());
+                    query.insert(obligation.asset.clone(), obligation.digest.clone());
                 }
             }
-            diagnostics.preflight_skipped = true;
-            return None;
+            candidate.blocked_generated = false;
+            candidate.deferred = Some(DeferredAction {
+                spec: spec.clone(),
+                obligations,
+            });
+            if diagnostics.enabled {
+                diagnostics
+                    .assess
+                    .entry(candidate.builder.clone())
+                    .or_default()
+                    .potentially_deferrable += 1;
+            }
         }
-    } else if any_blocker_in_closure {
-        let blocked_targets: BTreeSet<&str> = unstable_generated
+        if candidates
             .iter()
-            .map(String::as_str)
-            .chain(lifecycle.iter().copied())
-            .collect();
-        let [blocked_reached] =
-            reverse_reachable_sets(&recorded, &all_roots, &closure, [&blocked_targets]);
-        if candidates.iter().all(|candidate| {
-            candidate
-                .roots
-                .iter()
-                .any(|root| blocked_reached.contains(root.as_str()))
-        }) {
+            .all(|candidate| candidate.blocked_generated || candidate.reaches(&lifecycle_roots))
+        {
+            if diagnostics.enabled {
+                diagnostics.preflight_skipped = true;
+                for candidate in &candidates {
+                    let counts = diagnostics
+                        .evaluate
+                        .entry(candidate.builder.clone())
+                        .or_default();
+                    if candidate.blocked_generated {
+                        counts.generated_asset += 1;
+                    } else {
+                        counts.deleted_or_appeared += 1;
+                    }
+                }
+            }
             return None;
         }
     }
+    diagnostics.baseline_units = baseline.len();
     diagnostics.query_units = query.len();
     Some(Assessment {
         query: query.into_iter().collect(),
@@ -382,7 +497,12 @@ pub(super) fn assess(
         candidates,
         deleted,
         appeared,
-        unstable_generated,
+        unstable_generated: stability.blocked,
+        conditional_assets: stability.may_run.into_keys().collect(),
+        generated,
+        changed: changed_set.into_iter().map(str::to_owned).collect(),
+        baseline,
+        shared_assets: shared_assets.into_iter().map(str::to_owned).collect(),
         recorded_closure: closure,
     })
 }
@@ -399,54 +519,63 @@ pub(super) fn evaluate(
     seed: &str,
     diagnostics: &mut CutoffDiagnostics,
 ) -> CutoffEvidence {
-    let mut learned: BTreeMap<String, Option<ApiFingerprintRecord>> = BTreeMap::new();
-    for (asset, digest) in &assessment.query {
-        if let Some(evidence) = results.get(asset) {
-            // The worker verified the content it fingerprinted
-            // against this snapshot digest, so the answer binds to it.
-            learned.insert(
-                asset.clone(),
-                evidence
-                    .fingerprint
-                    .clone()
-                    .map(|fingerprint| ApiFingerprintRecord {
-                        digest: bare_digest(digest).to_owned(),
-                        fingerprint,
-                    }),
-            );
-        }
-    }
     let old_graph = GraphView {
         base: &state.resolver_dep_graph,
         overrides: None,
     };
-    let mut edge_overrides: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut fingerprint_overrides: BTreeMap<String, String> = BTreeMap::new();
-    // Only queried units may contribute evidence: the worker was
-    // given a snapshot digest to verify for those, and an
-    // unsolicited entry binds to nothing, so it could otherwise
-    // override a unit whose recorded evidence should stand.
-    let queried: BTreeSet<&str> = assessment
-        .query
-        .iter()
-        .map(|(asset, _)| asset.as_str())
-        .collect();
-    for (asset, evidence) in results {
-        if !queried.contains(asset.as_str()) {
-            continue;
+    let mut learned = BTreeMap::new();
+    let mut edge_overrides = BTreeMap::new();
+    let mut fingerprint_overrides = BTreeMap::new();
+    let mut bound_fingerprints = bound_fingerprints(state);
+    let mut unanswered_targets = BTreeSet::new();
+    for (asset, digest) in &assessment.query {
+        let evidence = results.get(asset);
+        let fingerprint = evidence.and_then(|unit| unit.fingerprint.as_ref());
+        let deps = evidence.and_then(|unit| unit.deps.as_ref());
+        let baseline = assessment.baseline.contains(asset);
+        if baseline {
+            let recorded: BTreeSet<_> = state
+                .resolver_dep_graph
+                .get(asset)
+                .into_iter()
+                .flatten()
+                .collect();
+            match (fingerprint, deps) {
+                (Some(fingerprint), Some(deps))
+                    if deps.iter().collect::<BTreeSet<_>>() == recorded =>
+                {
+                    bound_fingerprints.insert(asset.clone(), fingerprint.clone());
+                }
+                _ => {
+                    unanswered_targets.insert(asset.as_str());
+                    continue;
+                }
+            }
+        } else {
+            if let Some(deps) = deps {
+                edge_overrides.insert(asset.clone(), deps.clone());
+            }
+            if let Some(fingerprint) = fingerprint {
+                fingerprint_overrides.insert(asset.clone(), fingerprint.clone());
+            }
+            if fingerprint.is_none() || deps.is_none() {
+                unanswered_targets.insert(asset.as_str());
+            }
         }
-        if let Some(deps) = &evidence.deps {
-            edge_overrides.insert(asset.clone(), deps.clone());
-        }
-        if let Some(fingerprint) = &evidence.fingerprint {
-            fingerprint_overrides.insert(asset.clone(), fingerprint.clone());
+        if evidence.is_some() {
+            learned.insert(
+                asset.clone(),
+                fingerprint.map(|fingerprint| ApiFingerprintRecord {
+                    digest: bare_digest(digest).to_owned(),
+                    fingerprint: fingerprint.clone(),
+                }),
+            );
         }
     }
     let new_graph = GraphView {
         base: &state.resolver_dep_graph,
         overrides: Some(&edge_overrides),
     };
-    let bound_fingerprints = bound_fingerprints(state);
     let old_fingerprints = FingerprintView {
         base: &bound_fingerprints,
         overrides: None,
@@ -471,103 +600,83 @@ pub(super) fn evaluate(
         seed,
     );
     let new_folds = fold_map(&new_closure, &new_graph, &new_fingerprints, seed);
-    // The remaining checks ask whether a candidate's closure reaches
-    // a disqualifying asset: a generated, deleted or restored unit
-    // (blocked), or a queried unit the worker could not answer with
-    // both a fingerprint and refreshed edges (unanswered; the new
-    // fold would silently reuse stale evidence). Compute the roots
-    // each set taints once per view by walking the reverse graph,
-    // instead of walking every candidate's closure.
-    let generated_targets: BTreeSet<&str> = assessment
+    let generated_targets = assessment
         .unstable_generated
         .iter()
         .map(String::as_str)
+        .chain(
+            new_closure
+                .difference(&assessment.recorded_closure)
+                .filter(|asset| assessment.generated.contains(*asset))
+                .map(String::as_str),
+        )
         .collect();
-    let lifecycle_targets: BTreeSet<&str> = assessment
+    unanswered_targets.extend(
+        new_closure
+            .difference(&assessment.recorded_closure)
+            .filter(|asset| assessment.changed.contains(*asset))
+            .map(String::as_str),
+    );
+    let lifecycle_targets = assessment
         .deleted
         .iter()
-        .chain(assessment.appeared.iter())
+        .chain(&assessment.appeared)
         .map(String::as_str)
         .collect();
-    let unanswered_targets: BTreeSet<&str> = queried
+    let conditional_targets: BTreeSet<_> = assessment
+        .conditional_assets
         .iter()
-        .copied()
-        .filter(|asset| {
-            results
-                .get(*asset)
-                .is_none_or(|evidence| evidence.fingerprint.is_none() || evidence.deps.is_none())
-        })
+        .map(String::as_str)
         .collect();
-    // With diagnostics on, the generated and lifecycle splits stay
-    // separate so a disqualification can be attributed to the rule
-    // that caused it. With diagnostics off, only their union (the
-    // blocked set the decision uses) is walked, as before, and it
-    // is reported through the generated slots with the lifecycle
-    // slots empty; the counts land in scratch and are discarded.
-    let (
-        generated_old,
-        lifecycle_old,
-        unanswered_old,
+    let shared_targets = assessment
+        .shared_assets
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let [generated_old, lifecycle_old, unanswered_old] = reverse_reachable_sets(
+        &old_graph,
+        &all_roots,
+        &assessment.recorded_closure,
+        [&generated_targets, &lifecycle_targets, &unanswered_targets],
+    );
+    let refreshed_dependency_targets = edge_overrides
+        .iter()
+        .filter(|(asset, deps)| {
+            let previous = state
+                .resolver_dep_graph
+                .get(*asset)
+                .into_iter()
+                .flatten()
+                .collect::<BTreeSet<_>>();
+            deps.iter().collect::<BTreeSet<_>>() != previous
+        })
+        .map(|(asset, _)| asset.as_str())
+        .collect();
+    let [
         generated_new,
         lifecycle_new,
         unanswered_new,
-    ) = if diagnostics.enabled {
-        let [generated_old, lifecycle_old, unanswered_old] = reverse_reachable_sets(
-            &old_graph,
-            &all_roots,
-            &assessment.recorded_closure,
-            [&generated_targets, &lifecycle_targets, &unanswered_targets],
-        );
-        let [generated_new, lifecycle_new, unanswered_new] = reverse_reachable_sets(
-            &new_graph,
-            &all_roots,
-            &new_closure,
-            [&generated_targets, &lifecycle_targets, &unanswered_targets],
-        );
-        (
-            generated_old,
-            lifecycle_old,
-            unanswered_old,
-            generated_new,
-            lifecycle_new,
-            unanswered_new,
-        )
-    } else {
-        let blocked_targets: BTreeSet<&str> = generated_targets
-            .iter()
-            .chain(lifecycle_targets.iter())
-            .copied()
-            .collect();
-        let [blocked_old, unanswered_old] = reverse_reachable_sets(
-            &old_graph,
-            &all_roots,
-            &assessment.recorded_closure,
-            [&blocked_targets, &unanswered_targets],
-        );
-        let [blocked_new, unanswered_new] = reverse_reachable_sets(
-            &new_graph,
-            &all_roots,
-            &new_closure,
-            [&blocked_targets, &unanswered_targets],
-        );
-        (
-            blocked_old,
-            BTreeSet::new(),
-            unanswered_old,
-            blocked_new,
-            BTreeSet::new(),
-            unanswered_new,
-        )
-    };
+        conditional_new,
+        shared_new,
+        refreshed_roots,
+    ] = reverse_reachable_sets(
+        &new_graph,
+        &all_roots,
+        &new_closure,
+        [
+            &generated_targets,
+            &lifecycle_targets,
+            &unanswered_targets,
+            &conditional_targets,
+            &shared_targets,
+            &refreshed_dependency_targets,
+        ],
+    );
     let mut clean_actions = BTreeSet::new();
+    let mut deferred = BTreeMap::new();
     let mut scratch_counts: EvaluateCounts;
     for candidate in &assessment.candidates {
-        let reaches = |set: &BTreeSet<String>| {
-            candidate
-                .roots
-                .iter()
-                .any(|root| set.contains(root.as_str()))
-        };
+        let reaches = |roots: &BTreeSet<String>| candidate.reaches(roots);
         let counts = if diagnostics.enabled {
             diagnostics
                 .evaluate
@@ -577,7 +686,14 @@ pub(super) fn evaluate(
             scratch_counts = EvaluateCounts::default();
             &mut scratch_counts
         };
-        if reaches(&generated_old) || reaches(&generated_new) {
+        if candidate.blocked_generated
+            || reaches(&generated_old)
+            || reaches(&generated_new)
+            || match &candidate.deferred {
+                None => reaches(&conditional_new),
+                Some(_) => reaches(&shared_new),
+            }
+        {
             counts.generated_asset += 1;
             continue;
         }
@@ -589,52 +705,42 @@ pub(super) fn evaluate(
             counts.unanswered_unit += 1;
             continue;
         }
-        // A root absent from a fold map has no determined fold in
-        // that view (missing fingerprint evidence at or below it),
-        // which leaves the action content-keyed exactly as a failed
-        // fold did; a present root fold also implies the root's
-        // whole closure is folded in that view. With diagnostics
-        // off, the single short-circuiting comparison decides; with
-        // diagnostics on, one pass over the roots classifies
-        // presence and equality together for the counters.
-        if !diagnostics.enabled {
-            if candidate.roots.iter().all(|root| {
-                old_folds
-                    .get(root)
-                    .is_some_and(|fold| new_folds.get(root) == Some(fold))
-            }) {
-                clean_actions.insert(candidate.key.clone());
-            }
-            continue;
-        }
-        let mut all_present = true;
-        let mut all_equal = true;
-        for root in &candidate.roots {
-            match (old_folds.get(root), new_folds.get(root)) {
-                (Some(old_fold), Some(new_fold)) => {
-                    if old_fold != new_fold {
-                        all_equal = false;
-                    }
-                }
-                _ => {
-                    all_present = false;
-                    all_equal = false;
-                }
-            }
-        }
-        if !all_present {
+        let folds = candidate
+            .roots
+            .iter()
+            .map(|root| old_folds.get(root).zip(new_folds.get(root)));
+        if folds.clone().any(|fold| fold.is_none()) {
             counts.missing_evidence += 1;
             continue;
         }
-        if all_equal {
+        if folds.flatten().any(|(old, new)| old != new) {
+            counts.signature_changed += 1;
+            continue;
+        }
+        if let Some(proof) = &candidate.deferred {
+            if reaches(&refreshed_roots) {
+                let roots: Vec<_> = candidate.roots.iter().map(String::as_str).collect();
+                let old = forward_closure(&old_graph, &roots);
+                let new = forward_closure(&new_graph, &roots);
+                if new.difference(&old).any(|asset| {
+                    assessment.changed.contains(asset)
+                        || assessment.generated.contains(asset)
+                        || !bound_fingerprints.contains_key(asset)
+                }) {
+                    counts.missing_evidence += 1;
+                    continue;
+                }
+            }
+            counts.deferred += 1;
+            deferred.insert(candidate.key.clone(), proof.clone());
+        } else {
             counts.signature_unchanged += 1;
             clean_actions.insert(candidate.key.clone());
-        } else {
-            counts.signature_changed += 1;
         }
     }
     CutoffEvidence {
         clean_actions,
+        deferred,
         learned,
     }
 }

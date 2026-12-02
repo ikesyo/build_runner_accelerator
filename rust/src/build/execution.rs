@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::{Deref, DerefMut};
 
+use super::cutoff::{BoundaryCounts, BoundaryOutcome, DeferredAction};
 use super::dirty::DirtyPlan;
 use super::part_directive::{
     empty_build_result, part_directive_filter_disabled, part_directive_skips,
@@ -143,11 +144,44 @@ pub(super) struct ExecutionResult {
     pub(super) part_filtered_actions: usize,
 }
 
+type BuilderSlot = (String, String, u32);
+
+pub(super) fn boundary_outcome(
+    proof: &DeferredAction,
+    transaction: &PendingTransaction,
+) -> BoundaryOutcome {
+    let mut changed = false;
+    for obligation in &proof.obligations {
+        let Some(digest) =
+            transaction.staged_output_digest(&obligation.producer, &obligation.asset)
+        else {
+            return BoundaryOutcome::RanMissingOutcome;
+        };
+        changed |= digest != obligation.digest;
+    }
+    if changed {
+        BoundaryOutcome::RanChangedBytes
+    } else {
+        BoundaryOutcome::WaivedIdentical
+    }
+}
+
+fn require_settled<K, V>(pending: &BTreeMap<K, V>) -> io::Result<()> {
+    if pending.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "unsettled API cutoff decisions; no outputs were published",
+        ))
+    }
+}
+
 pub(super) fn run(
     pool: Option<&mut WorkerPool>,
     inputs: ExecutionInputs<'_>,
 ) -> io::Result<ExecutionResult> {
     if !inputs.options.workspace_output_packages.is_empty() {
+        require_settled(&inputs.dirty_plan.pending)?;
         return super::workspace_execution::run(inputs);
     }
     let ExecutionInputs {
@@ -163,6 +197,8 @@ pub(super) fn run(
     } = inputs;
     let DirtyPlan {
         dirty,
+        pending,
+        other_dirty,
         lazy_force_keys,
         deleted_actions,
     } = dirty_plan;
@@ -189,7 +225,35 @@ pub(super) fn run(
     let mut lazy_state = LazyBuildState::new(lazy_force_keys);
     let mut pruned_optional = false;
     drop(setup);
-    if !dirty.is_empty() {
+    let first_package = dirty
+        .first()
+        .or_else(|| pending.values().next().map(|proof| &proof.spec))
+        .map(|spec| spec.instance.package.clone());
+    let metrics_enabled = crate::metrics::full_enabled();
+    let mut boundary_metrics = BTreeMap::<String, BoundaryCounts>::new();
+    let mut dispatch_metrics = BTreeMap::<String, (usize, usize)>::new();
+    if metrics_enabled {
+        for builder in other_dirty {
+            boundary_metrics
+                .entry(builder)
+                .or_default()
+                .record(BoundaryOutcome::RanOtherDirty);
+        }
+    }
+    if let Some(first_package) = first_package {
+        let mut pending_by_slot: BTreeMap<BuilderSlot, Vec<DeferredAction>> = BTreeMap::new();
+        for proof in pending.into_values() {
+            let instance = &proof.spec.instance;
+            pending_by_slot
+                .entry((
+                    instance.target.clone(),
+                    instance.builder.id.clone(),
+                    instance.phase,
+                ))
+                .or_default()
+                .push(proof);
+        }
+        let mut boundary_waived = BTreeSet::new();
         let prepare = crate::wall::Span::new("worker_prepare");
         let phase_count = build_config.phase_count();
         let mut active_pool = PoolHandle::start_or_reuse(pool, options, workspace, build_config)?;
@@ -197,10 +261,6 @@ pub(super) fn run(
         // pool; they belong to a transaction that never committed. The
         // filtered path does the same before its first pool operation.
         drop(active_pool.take_api_fingerprints());
-        let first_package = dirty
-            .first()
-            .map(|spec| spec.instance.package.clone())
-            .expect("dirty actions have a package");
         // A preflight that already initialized the pool with this
         // exact signature (ADR 0056 stage 4) leaves the workers in
         // the just-initialized state execution needs; initializing
@@ -259,11 +319,36 @@ pub(super) fn run(
                     crate::wall::Span::new("phase").phase(configured_builder.phase, &builder.id);
                 let select = crate::wall::Span::new("phase_select")
                     .phase(configured_builder.phase, &builder.id);
+                if !pending_by_slot.is_empty()
+                    && let Some(proofs) = pending_by_slot.remove(&(
+                        configured_builder.target.clone(),
+                        builder.id.clone(),
+                        build_config.global_phase(configured_builder),
+                    ))
+                {
+                    for proof in proofs {
+                        let outcome = boundary_outcome(&proof, &transaction);
+                        let key = proof.spec.action_key();
+                        if outcome == BoundaryOutcome::WaivedIdentical {
+                            boundary_waived.insert(key);
+                        } else {
+                            transaction.activate(state, &proof.spec);
+                            dirty_keys.insert(key);
+                        }
+                        if metrics_enabled {
+                            boundary_metrics
+                                .entry(builder.id.clone())
+                                .or_default()
+                                .record(outcome);
+                        }
+                    }
+                }
                 let phase_specs = specs
                     .iter()
                     .filter(|spec| {
                         spec.instance.target == configured_builder.target
                             && spec.instance.builder.id == builder.id
+                            && spec.instance.phase == build_config.global_phase(configured_builder)
                             && (dirty_keys.contains(&spec.action_key())
                                 || (builder.kind == BuilderKind::PostProcess
                                     && lazy_specs_by_output
@@ -412,6 +497,13 @@ pub(super) fn run(
                     false,
                 )?;
                 drop(reset);
+                if metrics_enabled {
+                    let counts = dispatch_metrics.entry(builder.id.clone()).or_default();
+                    counts.0 += requests.len();
+                    if replay > 0 {
+                        counts.1 += requests.len();
+                    }
+                }
                 let dispatch = crate::wall::Span::new("phase_dispatch")
                     .phase(configured_builder.phase, &builder.id);
                 let results = if !lazy_demand_possible {
@@ -479,6 +571,7 @@ pub(super) fn run(
                 }
             }
 
+            require_settled(&pending_by_slot)?;
             if !has_shared_parts {
                 break;
             }
@@ -497,7 +590,17 @@ pub(super) fn run(
                 state,
                 &transaction.pending_actions,
                 &edited_libraries,
+                &boundary_waived,
             );
+            if replay == 1 {
+                for spec in replay_plan
+                    .dirty
+                    .iter()
+                    .filter(|spec| boundary_waived.contains(&spec.action_key()))
+                {
+                    transaction.activate(state, spec);
+                }
+            }
             dirty_keys = replay_plan
                 .dirty
                 .iter()
@@ -514,6 +617,14 @@ pub(super) fn run(
     }
     if !pruned_optional {
         prune_undemanded_optional(workspace, state, specs, &lazy_state, &mut transaction)?;
+    }
+    for (builder, counts) in &boundary_metrics {
+        counts.print(builder);
+    }
+    for (builder, (dispatched, replay_dispatched)) in &dispatch_metrics {
+        eprintln!(
+            "Rust execution metrics: builder={builder} dispatched={dispatched} replay_dispatched={replay_dispatched}",
+        );
     }
     Ok(ExecutionResult {
         transaction,

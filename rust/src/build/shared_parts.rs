@@ -147,6 +147,20 @@ impl SharedLibraryPlan {
     pub(super) fn is_empty(&self) -> bool {
         self.libraries.is_empty()
     }
+
+    pub(super) fn cutoff_scope(&self) -> (BTreeSet<&str>, BTreeSet<&str>) {
+        let assets = self
+            .libraries
+            .iter()
+            .flat_map(|(part, library)| [part.as_str(), library.owner.input.as_str()])
+            .collect();
+        let producers = self
+            .libraries
+            .values()
+            .flat_map(|library| library.contributors.iter().map(|entry| entry.key.as_str()))
+            .collect();
+        (assets, producers)
+    }
 }
 
 pub(super) struct SharedLibraryCoordinator<'a> {

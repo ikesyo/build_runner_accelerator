@@ -136,6 +136,33 @@ pub(super) struct SourceEdit {
 }
 
 impl PendingTransaction {
+    pub(super) fn staged_output_digest(&self, producer: &str, asset: &str) -> Option<&str> {
+        let record = self.pending_actions.get(producer)?;
+        if record.status != "success"
+            || !record.outputs.iter().any(|output| output == asset)
+            || self.deleted_overlay.contains(asset)
+        {
+            return None;
+        }
+        let output = self.pending_outputs.get(asset)?;
+        (record.output_digests.get(asset) == Some(&output.digest)).then_some(&output.digest)
+    }
+
+    fn mask_previous_outputs(&mut self, action: &ActionState) {
+        self.deleted_overlay.extend(action.outputs.iter().cloned());
+        self.deleted_notify.extend(action.outputs.iter().cloned());
+    }
+
+    pub(super) fn activate(&mut self, state: &GraphState, spec: &BuildSpec) {
+        if let Some(action) = state.actions.get(&spec.action_key()) {
+            self.mask_previous_outputs(action);
+            for asset in &action.outputs {
+                self.resolver
+                    .mark_deleted(spec.instance.builder.build_to, asset);
+            }
+        }
+    }
+
     pub(super) fn action<'a>(
         &'a self,
         key: &str,
@@ -229,19 +256,11 @@ impl PendingTransaction {
         state: &GraphState,
         deleted_actions: Vec<(String, ActionState)>,
     ) -> Self {
-        let mut deleted_overlay = dirty
-            .iter()
-            .filter_map(|spec| state.actions.get(&spec.action_key()))
-            .flat_map(|action| action.outputs.iter().cloned())
-            .collect::<BTreeSet<_>>();
-        for (_, action) in &deleted_actions {
-            deleted_overlay.extend(action.outputs.iter().cloned());
-        }
-        Self {
+        let mut transaction = Self {
             source_edits: BTreeMap::new(),
             overlay: BTreeMap::new(),
-            deleted_notify: deleted_overlay.clone(),
-            deleted_overlay,
+            deleted_notify: BTreeSet::new(),
+            deleted_overlay: BTreeSet::new(),
             pending_outputs: BTreeMap::new(),
             pending_deletions: Vec::new(),
             pending_location_deletions: Vec::new(),
@@ -250,8 +269,19 @@ impl PendingTransaction {
             source_edit_evidence: BTreeMap::new(),
             pending_stock_inputs: BTreeMap::new(),
             pending_stock_globs: BTreeMap::new(),
-            deleted_actions,
+            deleted_actions: Vec::new(),
             resolver: ResolverChanges::default(),
+        };
+        for action in dirty
+            .iter()
+            .filter_map(|spec| state.actions.get(&spec.action_key()))
+        {
+            transaction.mask_previous_outputs(action);
         }
+        for (_, action) in &deleted_actions {
+            transaction.mask_previous_outputs(action);
+        }
+        transaction.deleted_actions = deleted_actions;
+        transaction
     }
 }

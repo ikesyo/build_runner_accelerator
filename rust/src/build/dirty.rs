@@ -10,18 +10,20 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
-use super::cutoff::CutoffEvidence;
+use super::cutoff::{CutoffEvidence, DeferredActions};
 use super::planning::PlannedActions;
 
 pub(super) struct DirtyPlan {
     pub(super) dirty: Vec<BuildSpec>,
+    pub(super) pending: DeferredActions,
+    pub(super) other_dirty: Vec<String>,
     pub(super) lazy_force_keys: BTreeSet<String>,
     pub(super) deleted_actions: Vec<(String, ActionState)>,
 }
 
 impl DirtyPlan {
     pub(super) fn has_work(&self) -> bool {
-        !self.dirty.is_empty() || !self.deleted_actions.is_empty()
+        !self.dirty.is_empty() || !self.pending.is_empty() || !self.deleted_actions.is_empty()
     }
 }
 
@@ -37,6 +39,35 @@ pub(super) fn analyze(
     filesystem_metrics: &mut FilesystemMetrics,
     cutoff: Option<&CutoffEvidence>,
     dirty_context: &crate::graph::DirtyContext<'_>,
+) -> io::Result<DirtyPlan> {
+    analyze_with_metrics(
+        workspace,
+        state,
+        build_config,
+        config_digest,
+        current_snapshot,
+        plan,
+        retained_outputs,
+        filesystem_metrics,
+        cutoff,
+        dirty_context,
+        crate::metrics::full_enabled(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn analyze_with_metrics(
+    workspace: &Workspace,
+    state: &GraphState,
+    build_config: &RustBuildConfig,
+    config_digest: &str,
+    current_snapshot: &BTreeMap<String, crate::snapshot::AssetSnapshot>,
+    plan: &PlannedActions,
+    retained_outputs: &BTreeSet<String>,
+    filesystem_metrics: &mut FilesystemMetrics,
+    cutoff: Option<&CutoffEvidence>,
+    dirty_context: &crate::graph::DirtyContext<'_>,
+    record_other_dirty: bool,
 ) -> io::Result<DirtyPlan> {
     let dirty_check_started = Instant::now();
     let specs = &plan.specs;
@@ -57,6 +88,8 @@ pub(super) fn analyze(
         filesystem_metrics.dirty_check_us = dirty_check_started.elapsed().as_micros();
         return Ok(DirtyPlan {
             dirty,
+            pending: BTreeMap::new(),
+            other_dirty: Vec::new(),
             lazy_force_keys,
             deleted_actions: Vec::new(),
         });
@@ -112,7 +145,7 @@ pub(super) fn analyze(
                 current_snapshot,
                 &current_output_digests,
                 cutoff.is_some_and(|evidence| {
-                    spec.instance.api_cutoff && evidence.clean_actions.contains(&key)
+                    spec.instance.api_cutoff && evidence.waives_source(&key)
                 }),
             ),
             _ => true,
@@ -189,8 +222,23 @@ pub(super) fn analyze(
     }
     filesystem_metrics.dirty_check_us = dirty_check_started.elapsed().as_micros();
 
+    let mut pending = BTreeMap::new();
+    let mut other_dirty = Vec::new();
+    if let Some(evidence) = cutoff {
+        for (key, proof) in &evidence.deferred {
+            if dirty_keys.contains(key) {
+                if record_other_dirty {
+                    other_dirty.push(proof.spec.instance.builder.id.clone());
+                }
+            } else {
+                pending.insert(key.clone(), proof.clone());
+            }
+        }
+    }
     Ok(DirtyPlan {
         dirty,
+        pending,
+        other_dirty,
         lazy_force_keys,
         deleted_actions,
     })
@@ -451,10 +499,13 @@ pub(super) fn replay_after_source_edits(
     state: &GraphState,
     staged: &BTreeMap<String, ActionState>,
     changed: &BTreeSet<String>,
+    boundary_waived: &BTreeSet<String>,
 ) -> DirtyPlan {
     let mut affected: Vec<_> = specs
         .iter()
-        .filter(|spec| changed.contains(&spec.input))
+        .filter(|spec| {
+            changed.contains(&spec.input) || boundary_waived.contains(&spec.action_key())
+        })
         .cloned()
         .collect();
     // Mid-build directive replays stay content-keyed: the edited
@@ -480,6 +531,8 @@ pub(super) fn replay_after_source_edits(
             .into_iter()
             .filter(|spec| !spec.instance.builder.is_optional)
             .collect(),
+        pending: BTreeMap::new(),
+        other_dirty: Vec::new(),
         lazy_force_keys,
         deleted_actions: Vec::new(),
     }
@@ -515,6 +568,141 @@ impl AssetImpact {
     }
 }
 
+struct Dependents<'a> {
+    primary: BTreeMap<&'a str, Vec<&'a str>>,
+    reads: BTreeMap<&'a str, Vec<&'a str>>,
+    resolver_reads: BTreeMap<&'a str, Vec<&'a str>>,
+    entrypoints: BTreeMap<&'a str, Vec<&'a str>>,
+    globs: Vec<(&'a str, u32, &'a crate::protocol::GlobRead)>,
+}
+
+impl<'a> Dependents<'a> {
+    fn new(
+        specs: &'a BTreeMap<String, &'a BuildSpec>,
+        actions: &ActionStates<'a>,
+        index_primary: bool,
+    ) -> Self {
+        let mut result = Self {
+            primary: BTreeMap::new(),
+            reads: BTreeMap::new(),
+            resolver_reads: BTreeMap::new(),
+            entrypoints: BTreeMap::new(),
+            globs: Vec::new(),
+        };
+        if index_primary {
+            for (key, spec) in specs {
+                result.primary.entry(&spec.input).or_default().push(key);
+            }
+        }
+        for (key, action) in actions.iter() {
+            let Some(spec) = specs.get(key) else {
+                continue;
+            };
+            for glob in &action.glob_reads {
+                result.globs.push((key, spec.instance.phase, glob));
+            }
+            for asset in &action.reads {
+                result.reads.entry(asset).or_default().push(key);
+            }
+            for asset in &action.resolver_reads {
+                result.resolver_reads.entry(asset).or_default().push(key);
+            }
+            for asset in &action.resolver_entrypoints {
+                result.entrypoints.entry(asset).or_default().push(key);
+            }
+            // A skipped primary has no actual read to record.
+            if action.status == "skipped_missing_input" {
+                result.reads.entry(&action.input).or_default().push(key);
+            }
+        }
+        result
+    }
+
+    fn matching_globs(&self, asset: &str, producer_phase: u32) -> impl Iterator<Item = &'a str> {
+        self.globs.iter().filter_map(move |(key, phase, glob)| {
+            (producer_phase < *phase
+                && crate::workspace::asset_matches_glob(asset, &glob.package, &glob.pattern))
+            .then_some(*key)
+        })
+    }
+
+    fn entrypoint_consumers<'b>(
+        &self,
+        asset: &'b str,
+        parents: &BTreeMap<&'b str, Vec<&'b str>>,
+        seen: &mut BTreeSet<&'b str>,
+    ) -> Vec<&'a str> {
+        let mut keys = Vec::new();
+        let mut stack = vec![asset];
+        while let Some(asset) = stack.pop() {
+            if seen.insert(asset) {
+                keys.extend(self.entrypoints.get(asset).into_iter().flatten().copied());
+                if let Some(parents) = parents.get(asset) {
+                    stack.extend(parents.iter().copied());
+                }
+            }
+        }
+        keys
+    }
+}
+
+pub(super) fn non_leaf_candidates(
+    candidates: &BTreeSet<&str>,
+    specs: &BTreeMap<String, &BuildSpec>,
+    state: &GraphState,
+    parents: &BTreeMap<&str, Vec<&str>>,
+) -> BTreeSet<String> {
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+    let actions = ActionStates {
+        committed: &state.actions,
+        staged: None,
+    };
+    let mut dependents = Dependents::new(specs, &actions, true);
+    // Resolver-only read roots can also observe transitive outputs.
+    for (asset, keys) in &dependents.resolver_reads {
+        dependents
+            .entrypoints
+            .entry(asset)
+            .or_default()
+            .extend(keys);
+    }
+    for (key, action) in actions.iter().filter(|(key, _)| specs.contains_key(*key)) {
+        for asset in &action.resolver_content_reads {
+            dependents.reads.entry(asset).or_default().push(key);
+        }
+    }
+    candidates
+        .iter()
+        .filter_map(|&key| {
+            let spec = specs[key];
+            let action = &state.actions[key];
+            let mut ancestors_seen = BTreeSet::new();
+            let consumed = spec.outputs.iter().chain(&action.outputs).any(|output| {
+                [
+                    &dependents.primary,
+                    &dependents.reads,
+                    &dependents.resolver_reads,
+                ]
+                .iter()
+                .flat_map(|index| index.get(output.as_str()).into_iter().flatten())
+                .copied()
+                .chain(dependents.matching_globs(output, spec.instance.phase))
+                .chain(dependents.entrypoint_consumers(output, parents, &mut ancestors_seen))
+                .any(|consumer| consumer != key)
+            });
+            (consumed
+                || action.shared_part.is_some()
+                || action
+                    .outputs
+                    .iter()
+                    .any(|asset| !spec.outputs.contains(asset)))
+            .then(|| key.to_owned())
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_with_source_changes(
     dirty: &mut Vec<BuildSpec>,
@@ -537,53 +725,27 @@ fn expand_with_source_changes(
         committed: &state.actions,
         staged,
     };
-    // Content reads and resolver reads stay in separate maps: only the
-    // resolver channel can be waived by API-signature evidence
-    // (ADR 0056), and only for changed-source seeds.
-    let mut read_dependents = BTreeMap::<&str, Vec<&str>>::new();
-    let mut resolver_dependents = BTreeMap::<&str, Vec<&str>>::new();
-    let mut actions_by_entrypoint = BTreeMap::<&str, Vec<&str>>::new();
-    let mut glob_dependents = Vec::new();
-    for (action_key, action) in actions.iter() {
-        if let Some(spec) = specs_by_key.get(action_key) {
-            for glob in &action.glob_reads {
-                glob_dependents.push((action_key, spec.instance.phase, glob));
-            }
-        }
-        for dependency in &action.reads {
-            read_dependents
-                .entry(dependency.as_str())
-                .or_default()
-                .push(action_key);
-        }
-        for dependency in &action.resolver_reads {
-            resolver_dependents
-                .entry(dependency.as_str())
-                .or_default()
-                .push(action_key);
-        }
-        // Entrypoint edges stay lazy: expanding every entrypoint's closure
-        // here would duplicate the whole dep graph per action. When a dirty
-        // output is queried below, its ancestors in the dep graph are walked
-        // once and every action entrypointed on them is invalidated.
-        for entrypoint in &action.resolver_entrypoints {
-            actions_by_entrypoint
-                .entry(entrypoint.as_str())
-                .or_default()
-                .push(action_key);
-        }
-        // A consumer whose primary input was unavailable has no read or
-        // resolver dependency to record. Preserve that edge so a producer
-        // that becomes available can wake the skipped action without
-        // broadening ordinary primary-input invalidation (which is already
-        // handled by GraphState::changed_since_previous).
-        if action.status == "skipped_missing_input" {
-            read_dependents
-                .entry(action.input.as_str())
-                .or_default()
-                .push(action_key);
-        }
-    }
+    let dependents = Dependents::new(
+        &specs_by_key,
+        &actions,
+        cutoff.is_some_and(|e| !e.deferred.is_empty()),
+    );
+    // Producers named by a deferred obligation: only their impacts need
+    // per-output ancestor walks (see the clear in the impact loop).
+    let obligated_producers: BTreeSet<&str> = cutoff
+        .map(|evidence| {
+            evidence
+                .deferred
+                .values()
+                .flat_map(|proof| {
+                    proof
+                        .obligations
+                        .iter()
+                        .map(|obligation| obligation.producer.as_str())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let owned_parents;
     let parents_by_asset = match reverse_deps {
         Some(parents) => parents,
@@ -613,10 +775,7 @@ fn expand_with_source_changes(
         || removed_cursor < removed_outputs.len()
         || changed_sources.len() > 0
     {
-        // Only changed-source seeds are API-keyed: signature evidence
-        // speaks about source edits between snapshots, never about a
-        // dirty producer's outputs or a removed output.
-        let (impacts, api_keyed) = if cursor < dirty.len() {
+        let (impacts, api_keyed, producer) = if cursor < dirty.len() {
             let source_key = dirty[cursor].action_key();
             let source_outputs = match actions.get(source_key.as_str()) {
                 Some(action)
@@ -695,13 +854,14 @@ fn expand_with_source_changes(
                 });
             }
             cursor += 1;
-            (impacts, false)
+            (impacts, false, Some(source_key))
         } else if removed_cursor < removed_outputs.len() {
             let (asset, phase, kind) = &removed_outputs[removed_cursor];
             removed_cursor += 1;
             (
                 vec![AssetImpact::output(asset.clone(), *phase, *kind, true)],
                 false,
+                None,
             )
         } else {
             (
@@ -712,79 +872,71 @@ fn expand_with_source_changes(
                     resolver_only: false,
                 }],
                 true,
+                None,
             )
         };
-        let mut ancestors_seen = BTreeSet::<&str>::new();
+        // Impacts from one producer can have different resolver waivers.
+        let mut ancestors_seen = BTreeSet::new();
         for impact in &impacts {
-            let output = &impact.asset;
-            let mut dependent_keys: Vec<&str> = if impact.resolver_only {
-                Vec::new()
-            } else {
-                read_dependents
-                    .get(output.as_str())
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect()
-            };
-            let mut resolver_keys: Vec<&str> = if impact.resolver_only {
-                Vec::new()
-            } else {
-                resolver_dependents
-                    .get(output.as_str())
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect()
-            };
-            // Globs observe earlier-phase generated candidates, including new
-            // optional outputs and removed producers whose cache bytes remain.
-            // A recorded content read cannot represent a new glob member.
-            if let Some(source_phase) = impact.glob_phase {
-                dependent_keys.extend(glob_dependents.iter().filter_map(|(key, phase, glob)| {
-                    (source_phase < *phase
-                        && crate::workspace::asset_matches_glob(
-                            output,
-                            &glob.package,
-                            &glob.pattern,
-                        ))
-                    .then_some(*key)
-                }));
-            }
-            // Assets whose resolver dependency closure contains this output
-            // are exactly its ancestors in the dep graph plus the output
-            // itself. A BFS per queried output replaces per-action closure
-            // expansion over the whole graph, and the seen set is shared
-            // across outputs because every visited asset contributes the
-            // same actions (dirty_keys deduplicates them anyway).
-            let mut stack = vec![output.as_str()];
-            while let Some(asset) = stack.pop() {
-                if !ancestors_seen.insert(asset) {
-                    continue;
-                }
+            let output = impact.asset.as_str();
+            let mut dependent_keys = Vec::new();
+            let mut resolver_keys = Vec::new();
+            if !impact.resolver_only {
+                dependent_keys.extend(dependents.reads.get(output).into_iter().flatten().copied());
                 resolver_keys.extend(
-                    actions_by_entrypoint
-                        .get(asset)
+                    dependents
+                        .resolver_reads
+                        .get(output)
                         .into_iter()
                         .flatten()
                         .copied(),
                 );
-                if let Some(parents) = parents_by_asset.get(asset) {
-                    stack.extend(parents.iter().copied());
+                if let Some(evidence) = cutoff {
+                    dependent_keys.extend(
+                        dependents
+                            .primary
+                            .get(output)
+                            .into_iter()
+                            .flatten()
+                            .copied()
+                            .filter(|key| evidence.deferred.contains_key(*key)),
+                    );
                 }
             }
-            // Resolver-channel dependents of a changed source are
-            // waived for opted-in actions whose effective signature
-            // the preflight proved unchanged (ADR 0056). Content
-            // reads above are never waived.
-            if api_keyed {
+            if let Some(source_phase) = impact.glob_phase {
+                dependent_keys.extend(dependents.matching_globs(output, source_phase));
+            }
+            // Ordinary expansion can reuse the walk across outputs. Exact
+            // obligations require attribution to the current output, and
+            // only for producers a deferred proof actually names.
+            if producer
+                .as_deref()
+                .is_some_and(|key| obligated_producers.contains(key))
+            {
+                ancestors_seen.clear();
+            }
+            resolver_keys.extend(dependents.entrypoint_consumers(
+                output,
+                parents_by_asset,
+                &mut ancestors_seen,
+            ));
+            if let Some(evidence) = cutoff {
                 resolver_keys.retain(|key| {
-                    !cutoff.is_some_and(|evidence| {
-                        evidence.clean_actions.contains(*key)
-                            && specs_by_key
-                                .get(*key)
-                                .is_some_and(|spec| spec.instance.api_cutoff)
-                    })
+                    !(api_keyed
+                        && evidence.waives_source(key)
+                        && specs_by_key
+                            .get(*key)
+                            .is_some_and(|spec| spec.instance.api_cutoff)
+                        || producer.as_ref().is_some_and(|producer_key| {
+                            !impact.resolver_only
+                                && matches!(impact.visibility, ChangeVisibility::All)
+                                && evidence.deferred.get(*key).is_some_and(|proof| {
+                                    proof.obligations.iter().any(|obligation| {
+                                        obligation.producer == *producer_key
+                                            && obligation.asset == output
+                                    })
+                                })
+                        }))
                 });
             }
             dependent_keys.extend(resolver_keys);
