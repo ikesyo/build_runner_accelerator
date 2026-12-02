@@ -359,8 +359,10 @@ def main():
         'routing': routing,
         'modes': modes,
         'api': retained_api_cases,
-        'source': lambda tmp: run_lifecycle_matrix(tmp, matrix, False),
-        'cache': lambda tmp: run_lifecycle_matrix(tmp, matrix, True),
+        'source': lambda tmp: run_lifecycle_matrix(tmp, matrix, False, False),
+        'source-filtered': lambda tmp: run_lifecycle_matrix(tmp, matrix, False, True),
+        'cache': lambda tmp: run_lifecycle_matrix(tmp, matrix, True, False),
+        'cache-filtered': lambda tmp: run_lifecycle_matrix(tmp, matrix, True, True),
         'failure': lambda tmp: [failure_and_interrupt(tmp, policy) for policy in (VERIFY, KEEP)],
     }
 
@@ -374,12 +376,12 @@ def main():
     print('output-policies stock/native comparisons passed', flush=True)
 
 
-def run_lifecycle_matrix(tmp, matrix, cache):
-    for selected_cache, filtered, policy in matrix:
-        if selected_cache == cache:
-            print(f'output-policies: lifecycle cache={cache} filtered={filtered} policy={policy}', flush=True)
+def run_lifecycle_matrix(tmp, matrix, cache, filtered=None):
+    for selected_cache, selected_filtered, policy in matrix:
+        if selected_cache == cache and (filtered is None or selected_filtered == filtered):
+            print(f'output-policies: lifecycle cache={cache} filtered={selected_filtered} policy={policy}', flush=True)
             run = verify_cases if policy == 'verify' else keep_cases
-            run(tmp, cache, ('--build-filter=lib/*.final',) if filtered else ())
+            run(tmp, cache, ('--build-filter=lib/*.final',) if selected_filtered else ())
 
 
 if __name__ == '__main__':

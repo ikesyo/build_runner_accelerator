@@ -286,7 +286,7 @@ run_output_policies_suite() {
   local progress_file="$progress_dir/output-policies-group-start"
   rm -f -- "$progress_file"
   VERIFY_GROUP_PROGRESS_FILE="$progress_file" \
-    OUTPUT_POLICY_CASE_GROUP=routing,modes,source,cache,failure,api run_script_probe output-policies \
+    OUTPUT_POLICY_CASE_GROUP=routing,modes,source,source-filtered,cache,cache-filtered,failure,api run_script_probe output-policies \
     correctness_output_policies.sh 'output-policies stock/native comparisons passed' "$suite_timeout"
 }
 
