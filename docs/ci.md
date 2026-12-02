@@ -131,7 +131,7 @@ moved branch or partial tag requires reviewing upstream changes before running
 ### Checks and timing
 
 Run `python3 .github/scripts/check_ci.py` with PyYAML 6.0.3 after workflow changes.
-It checks matrix expansion, the PR runner budget, the four-lane limit and
+It checks matrix expansion, the PR runner budget, the six-lane limit and
 embedded Bash syntax. It also checks that case-group partitions still cover
 every registered group exactly once: the group registries live in the suite
 sources, and a group no lane assigns would otherwise run only in the local
