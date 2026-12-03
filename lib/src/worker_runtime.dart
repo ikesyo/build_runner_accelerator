@@ -181,22 +181,46 @@ class WorkerRuntime {
 
   /// Switches the active root package while keeping the initialized phase count,
   /// input restrictions, and connection-scoped transport state intact.
-  Future<void> setPackage(
+  ///
+  /// When [preserveState] is true and the current build context is healthy,
+  /// retains same-build resolver, cache, overlay, and reset-ledger state and
+  /// returns `true`. Otherwise performs the full per-build clear, advances the
+  /// reset epoch, and returns `false`.
+  Future<bool> setPackage(
     String package, {
     Map<String, String?> assetDigestUpdates = const <String, String?>{},
+    bool preserveState = false,
   }) async {
-    if (!_buildStarted) {
+    final initialized =
+        _buildStarted ||
+        (resetState.resolverPoisoned && currentPackage != null);
+    if (!initialized) {
       throw StateError('set_package requires a completed initialize');
+    }
+    if (preserveState && _buildStarted && !resetState.resolverPoisoned) {
+      final nextBuildPackages = buildPackagesFor(packageConfig, package);
+      transport.applyAssetDigestUpdates(assetDigestUpdates);
+      await resourceManager.disposeAll();
+      builders.clear();
+      postProcessBuilders.clear();
+      syncShadow?.evictedGlobKeys.addAll(visibleAssetsCache.keys);
+      visibleAssetsCache.clear();
+      batchResolverEntrypoints.clear();
+      currentPackage = package;
+      buildPackages = nextBuildPackages;
+      buildFilesystem.updateBuildPackages(nextBuildPackages);
+      return true;
     }
     transport.applyAssetDigestUpdates(assetDigestUpdates);
     await _switchToPackage(package, reuseResolverIfHealthy: true);
+    return false;
   }
 
   Future<void> _switchToPackage(
     String package, {
     required bool reuseResolverIfHealthy,
   }) async {
-    if (_buildStarted) {
+    if (_buildStarted || resetState.resolverPoisoned) {
       await resourceManager.disposeAll();
       // A poisoned resolver may hold inconsistent analyzer state from a failed
       // reset apply, so replace it; check before _clearPerBuildState clears

@@ -139,21 +139,24 @@ Future<void> runWorker({
                 'build-runner-current-v1',
                 'retained-output-guard-v1',
                 'set-package-v1',
+                'package-switch-preserve-state-v1',
                 if (runtime.supportsSharedParts) 'shared-library-parts-v1',
               ],
             });
           case WorkerSetPackageMessage setPackage:
             // Preserve connection-scoped transport state (dictionary, digests,
             // cached blocked_assets) and retainedOutputGuard across switches.
-            await runtime.setPackage(
+            final preserved = await runtime.setPackage(
               setPackage.package,
               assetDigestUpdates: setPackage.assetDigestUpdates,
+              preserveState: setPackage.preserveState,
             );
             await writer.send(<String, dynamic>{
               'v': 1,
               'type': 'package_set',
               'id': setPackage.id,
               'package': setPackage.package,
+              if (setPackage.preserveState) 'preserve_state': preserved,
             });
           case WorkerResetMessage reset:
             await runtime.reset();

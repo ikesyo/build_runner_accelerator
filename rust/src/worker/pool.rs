@@ -394,7 +394,7 @@ impl WorkerPool {
                     return Err(io::Error::other("worker lacks shared-library-parts-v1"));
                 }
                 for worker in self.workers.iter_mut().take(switch_count) {
-                    if let Err(error) = worker.set_package(package) {
+                    if let Err(error) = worker.set_package(package, false) {
                         self.initialized = None;
                         self.retire_workers(0);
                         self.initialized_workers = 0;
@@ -1588,6 +1588,7 @@ done
                 "reset-overlay-blob-v1",
                 "asset-digests-v1",
                 "set-package-v1",
+                "package-switch-preserve-state-v1",
             ]
         });
         write_frame(
@@ -1627,6 +1628,7 @@ done
             serde_json::from_reader(std::fs::File::open(root.0.join("request-1-2.json"))?)?;
         assert_eq!(switch_request["type"], "set_package");
         assert_eq!(switch_request["package"], "app_b");
+        assert!(switch_request.get("preserve_state").is_none());
         assert_eq!(
             switch_request["asset_digests"],
             json!({"app|lib/a.dart": "digest-a"})
@@ -1641,6 +1643,7 @@ done
             .unwrap_err();
         let second_switch_request: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(root.0.join("request-1-3.json"))?)?;
+        assert!(second_switch_request.get("preserve_state").is_none());
         assert!(second_switch_request.get("asset_digests").is_none());
         assert!(error.to_string().contains("package switch rejected"));
         assert!(pool.initialized.is_none());

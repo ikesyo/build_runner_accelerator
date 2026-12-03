@@ -957,115 +957,138 @@ fi
         Ok(())
     }
 
-    #[test]
-    fn workspace_delta_package_switch_and_reinitialize_restart_from_empty() -> io::Result<()> {
-        use super::super::workspace::{
-            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
-        };
-        use std::fs;
-        use std::sync::{OnceLock, mpsc};
+    const PRESERVE_SWITCH_CAPS: &[&str] = &["set-package-v1", "package-switch-preserve-state-v1"];
 
-        for set_package_capable in [true, false] {
+    fn source_baseline(
+        entries: &[(&str, &[u8])],
+    ) -> Arc<super::super::workspace::WorkspaceBaseline> {
+        let overlay = entries
+            .iter()
+            .map(|(asset, bytes)| ((*asset).to_owned(), Arc::from(*bytes)))
+            .collect();
+        let empty = BTreeSet::new();
+        super::super::workspace::WorkspaceBaseline::new(
+            &overlay,
+            &empty,
+            &empty,
+            &AssetVisibility::default(),
+            &empty,
+        )
+    }
+
+    enum SwitchReply {
+        Init(&'static [&'static str]),
+        Reset {
+            epoch: u64,
+            target: u64,
+        },
+        PackageSet {
+            package: &'static str,
+            preserve_state: Option<bool>,
+        },
+        Raw(Value),
+        Batch,
+    }
+
+    struct SwitchHarness {
+        outcome: super::super::workspace::WorkspaceWorkerOutcome,
+        completions: Vec<super::super::workspace::WorkspaceCompletion>,
+        root: TemporaryRoot,
+    }
+
+    impl SwitchHarness {
+        fn run(
+            replies: &[SwitchReply],
+            leases: &[(&str, Arc<super::super::workspace::WorkspaceBaseline>)],
+        ) -> io::Result<Self> {
+            use super::super::workspace::{
+                ResetBlobCache, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            };
+            use std::sync::{OnceLock, mpsc};
+
             let (root, workspace) = TemporaryRoot::workspace()?;
             let executable = root.0.join("worker.sh");
-            // 1: init(example) epoch 1
-            // 2: reset(epoch 1, 0 -> A), 3: batch
-            // 4: set_package/init(other) epoch 2
-            // 5: reset(epoch 2, 0 -> B), 6: batch
-            // 7: set_package/init(example) epoch 3
-            // 8: reset(epoch 3, 0 -> A), 9: batch  (must NOT reuse epoch 1's A!)
-            write_capturing_worker_script(&executable, 9, None)?;
-            let mut capabilities = vec![
-                "asset-rpc-binary-read-v1",
-                "build-result-binary-v1",
-                "shared-blocked-assets-v1",
-                "reset-overlay-blob-v1",
-                "workspace-reset-delta-v1",
-            ];
-            if set_package_capable {
-                capabilities.push("set-package-v1");
-            }
-            write_frame(
-                &mut fs::File::create(root.0.join("response-1.bin"))?,
-                &json!({
-                    "v": 1, "type": "initialized", "id": 1,
-                    "accelerator_version": env!("CARGO_PKG_VERSION"),
-                    "capabilities": capabilities
-                }),
-            )?;
-            let visibility = AssetVisibility::default();
-            let empty = BTreeSet::new();
-            let baseline_a = WorkspaceBaseline::new(
-                &BTreeMap::from([("example|lib/a.dart".into(), Arc::<[u8]>::from(&b"aaa"[..]))]),
-                &empty,
-                &empty,
-                &visibility,
-                &empty,
-            );
-            let baseline_b = WorkspaceBaseline::new(
-                &BTreeMap::from([("other|lib/b.dart".into(), Arc::<[u8]>::from(&b"bbb"[..]))]),
-                &empty,
-                &empty,
-                &visibility,
-                &empty,
-            );
-            for (id, epoch, target) in [
-                (2, 1, baseline_a.id()),
-                (5, 2, baseline_b.id()),
-                (8, 3, baseline_a.id()),
-            ] {
-                write_frame(
-                    &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
-                    &json!({"v": 1, "type": "reset_resolver", "id": id, "epoch": epoch, "target": target}),
-                )?;
-            }
-            for (id, pkg) in [(4, "other"), (7, "example")] {
-                let switch_reply = if set_package_capable {
-                    json!({"v": 1, "type": "package_set", "id": id, "package": pkg})
-                } else {
-                    json!({
-                        "v": 1, "type": "initialized", "id": id,
-                        "accelerator_version": env!("CARGO_PKG_VERSION"),
-                        "capabilities": capabilities
-                    })
-                };
-                write_frame(
-                    &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
-                    &switch_reply,
-                )?;
-            }
-            for id in [3, 6, 9] {
-                write_empty_batch_response(&root.0.join(format!("response-{id}.bin")), id)?;
+            write_capturing_worker_script(&executable, replies.len(), None)?;
+            for (index, reply) in replies.iter().enumerate() {
+                let id = (index + 1) as u64;
+                let path = root.0.join(format!("response-{id}.bin"));
+                match reply {
+                    SwitchReply::Init(extra) => {
+                        let mut capabilities = vec![
+                            "asset-rpc-binary-read-v1",
+                            "build-result-binary-v1",
+                            "shared-blocked-assets-v1",
+                            "reset-overlay-blob-v1",
+                            "workspace-reset-delta-v1",
+                        ];
+                        capabilities.extend_from_slice(extra);
+                        write_frame(
+                            &mut std::fs::File::create(&path)?,
+                            &json!({
+                                "v": 1,
+                                "type": "initialized",
+                                "id": id,
+                                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                                "capabilities": capabilities,
+                            }),
+                        )?;
+                    }
+                    SwitchReply::Reset { epoch, target } => {
+                        write_frame(
+                            &mut std::fs::File::create(&path)?,
+                            &json!({
+                                "v": 1,
+                                "type": "reset_resolver",
+                                "id": id,
+                                "epoch": epoch,
+                                "target": target,
+                            }),
+                        )?;
+                    }
+                    SwitchReply::PackageSet {
+                        package,
+                        preserve_state,
+                    } => {
+                        let mut reply = json!({
+                            "v": 1,
+                            "type": "package_set",
+                            "id": id,
+                            "package": package,
+                        });
+                        if let Some(preserved) = preserve_state {
+                            reply["preserve_state"] = json!(preserved);
+                        }
+                        write_frame(&mut std::fs::File::create(&path)?, &reply)?;
+                    }
+                    SwitchReply::Raw(reply) => {
+                        write_frame(&mut std::fs::File::create(&path)?, reply)?;
+                    }
+                    SwitchReply::Batch => write_empty_batch_response(&path, id)?,
+                }
             }
 
-            let requests = Arc::new(vec![
-                build_request(0, false),
-                build_request(0, false),
-                build_request(0, false),
-            ]);
-            let (leases, work) = mpsc::sync_channel(3);
+            let visibility = AssetVisibility::default();
+            let requests = Arc::new(
+                (0..leases.len())
+                    .map(|_| build_request(0, false))
+                    .collect::<Vec<_>>(),
+            );
+            let (sender, work) = mpsc::sync_channel(leases.len());
             let (completed, results) = mpsc::channel();
-            for (index, (pkg, baseline)) in [
-                ("example", baseline_a.clone()),
-                ("other", baseline_b.clone()),
-                ("example", baseline_a.clone()),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                leases
+            for (index, (package, baseline)) in leases.iter().enumerate() {
+                sender
                     .send(WorkspaceLease {
                         trace_context: None,
                         queued: None,
                         application: index,
-                        package: pkg.into(),
+                        package: (*package).into(),
                         requests: requests.clone(),
                         range: index..index + 1,
-                        baseline,
+                        baseline: Arc::clone(baseline),
                     })
                     .unwrap();
             }
-            drop(leases);
+            drop(sender);
 
             let outcome = run_worker(
                 0,
@@ -1085,17 +1108,323 @@ fi
                 work,
                 completed,
             );
-            for _ in 0..3 {
-                assert_eq!(results.recv().unwrap().results?.len(), 1);
+            let completions = results.into_iter().collect();
+            Ok(Self {
+                outcome,
+                completions,
+                root,
+            })
+        }
+
+        fn request(&self, id: usize) -> io::Result<Value> {
+            Ok(serde_json::from_reader(std::fs::File::open(
+                self.root.0.join(format!("request-{id}.json")),
+            )?)?)
+        }
+
+        fn blob(&self, id: usize) -> io::Result<Vec<u8>> {
+            std::fs::read(self.root.0.join(format!("blob-{id}.bin")))
+        }
+
+        fn has_request(&self, id: usize) -> bool {
+            self.root.0.join(format!("request-{id}.json")).exists()
+        }
+
+        fn has_blob(&self, id: usize) -> bool {
+            self.root.0.join(format!("blob-{id}.bin")).exists()
+        }
+
+        fn assert_all_succeeded(&self, expected: usize) {
+            assert_eq!(self.completions.len(), expected);
+            for (index, completion) in self.completions.iter().enumerate() {
+                assert_eq!(completion.application, index);
+                assert_eq!(completion.results.as_ref().unwrap().len(), 1);
             }
-            assert_eq!(outcome.resets, 3);
-            let r3: Value =
-                serde_json::from_reader(fs::File::open(root.0.join("request-8.json"))?)?;
+        }
+    }
+
+    #[test]
+    fn workspace_delta_package_switch_and_reinitialize_restart_from_empty() -> io::Result<()> {
+        let baseline_a = source_baseline(&[("example|lib/a.dart", b"aaa")]);
+        let baseline_b = source_baseline(&[("other|lib/b.dart", b"bbb")]);
+
+        for set_package_capable in [true, false] {
+            let caps: &[&str] = if set_package_capable {
+                &["set-package-v1"]
+            } else {
+                &[]
+            };
+            let switch_reply = |package| {
+                if set_package_capable {
+                    SwitchReply::PackageSet {
+                        package,
+                        preserve_state: None,
+                    }
+                } else {
+                    SwitchReply::Init(caps)
+                }
+            };
+            let run = SwitchHarness::run(
+                &[
+                    SwitchReply::Init(caps),
+                    SwitchReply::Reset {
+                        epoch: 1,
+                        target: baseline_a.id(),
+                    },
+                    SwitchReply::Batch,
+                    switch_reply("other"),
+                    SwitchReply::Reset {
+                        epoch: 2,
+                        target: baseline_b.id(),
+                    },
+                    SwitchReply::Batch,
+                    switch_reply("example"),
+                    SwitchReply::Reset {
+                        epoch: 3,
+                        target: baseline_a.id(),
+                    },
+                    SwitchReply::Batch,
+                ],
+                &[
+                    ("example", baseline_a.clone()),
+                    ("other", baseline_b.clone()),
+                    ("example", baseline_a.clone()),
+                ],
+            )?;
+
+            run.assert_all_succeeded(3);
+            assert_eq!(run.outcome.resets, 3);
+            for id in [4, 7] {
+                let switch_req = run.request(id)?;
+                assert!(switch_req.get("preserve_state").is_none());
+                assert_eq!(
+                    switch_req["type"],
+                    if set_package_capable {
+                        "set_package"
+                    } else {
+                        "initialize"
+                    }
+                );
+            }
+            if set_package_capable {
+                assert_eq!(run.outcome.initializes, 1);
+                assert_eq!(run.outcome.package_switches, 2);
+            } else {
+                assert_eq!(run.outcome.initializes, 3);
+                assert_eq!(run.outcome.package_switches, 0);
+            }
+            let r3 = run.request(8)?;
             assert_eq!(r3["epoch"], 3);
             assert_eq!(r3["base"], 0);
             assert_eq!(r3["target"], baseline_a.id());
             assert_eq!(r3["updated_sources"], json!(["example|lib/a.dart"]));
             assert_eq!(r3["released_sources"], json!([]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_delta_preserved_package_switch_reuses_diffs_and_releases_to_empty()
+    -> io::Result<()> {
+        let shared_asset = "example|lib/shared.dart";
+        let only_a = "example|lib/only_a.dart";
+        let added_b = "other|lib/added.dart";
+        let baseline_a = source_baseline(&[(shared_asset, b"shared"), (only_a, b"old-a")]);
+        let baseline_b = source_baseline(&[(shared_asset, b"shared"), (added_b, b"new-b")]);
+        let baseline_empty = source_baseline(&[]);
+
+        // 1: init(example) epoch 1 -> 2: reset(0 -> A) -> 3: batch(example, A)
+        // 4: set_package(other, preserve) -> 5: batch(other, same-Arc A, no reset)
+        // 6: set_package(example, preserve) -> 7: reset(epoch 1, A -> B) -> 8: batch(example, B)
+        // 9: set_package(other, preserve) -> 10: reset(epoch 1, B -> empty) -> 11: batch(other, empty)
+        let run = SwitchHarness::run(
+            &[
+                SwitchReply::Init(PRESERVE_SWITCH_CAPS),
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: baseline_a.id(),
+                },
+                SwitchReply::Batch,
+                SwitchReply::PackageSet {
+                    package: "other",
+                    preserve_state: Some(true),
+                },
+                SwitchReply::Batch,
+                SwitchReply::PackageSet {
+                    package: "example",
+                    preserve_state: Some(true),
+                },
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: baseline_b.id(),
+                },
+                SwitchReply::Batch,
+                SwitchReply::PackageSet {
+                    package: "other",
+                    preserve_state: Some(true),
+                },
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: baseline_empty.id(),
+                },
+                SwitchReply::Batch,
+            ],
+            &[
+                ("example", baseline_a.clone()),
+                ("other", baseline_a.clone()),
+                ("example", baseline_b.clone()),
+                ("other", baseline_empty.clone()),
+            ],
+        )?;
+
+        run.assert_all_succeeded(4);
+        assert_eq!(run.outcome.initializes, 1);
+        assert_eq!(run.outcome.package_switches, 3);
+        assert_eq!(run.outcome.resets, 3);
+        assert!(run.outcome.worker.is_some());
+
+        for (id, package) in [(4, "other"), (6, "example"), (9, "other")] {
+            let switch_req = run.request(id)?;
+            assert_eq!(switch_req["type"], "set_package");
+            assert_eq!(switch_req["package"], package);
+            assert_eq!(switch_req["preserve_state"], true);
+        }
+        // Same-Arc reuse across a preserved switch sends no reset.
+        assert_eq!(run.request(5)?["type"], "build_batch");
+
+        // Changed nonempty target after a preserved cross-package switch diffs in epoch 1.
+        let diff_reset = run.request(7)?;
+        assert_eq!(diff_reset["type"], "reset_resolver");
+        assert_eq!(diff_reset["epoch"], 1);
+        assert_eq!(diff_reset["base"], baseline_a.id());
+        assert_eq!(diff_reset["target"], baseline_b.id());
+        assert_eq!(diff_reset["updated_sources"], json!([added_b]));
+        assert_eq!(diff_reset["deleted_sources"], json!([]));
+        assert_eq!(diff_reset["released_sources"], json!([only_a]));
+        assert_eq!(diff_reset["released_cache"], json!([]));
+        assert_eq!(run.blob(7)?, b"new-b");
+
+        // Empty target after a preserved cross-package switch sends a release diff.
+        let release_reset = run.request(10)?;
+        assert_eq!(release_reset["type"], "reset_resolver");
+        assert_eq!(release_reset["epoch"], 1);
+        assert_eq!(release_reset["base"], baseline_b.id());
+        assert_eq!(release_reset["target"], baseline_empty.id());
+        assert_eq!(release_reset["updated_sources"], json!([]));
+        assert_eq!(release_reset["deleted_sources"], json!([]));
+        assert_eq!(
+            release_reset["released_sources"],
+            json!([shared_asset, added_b])
+        );
+        assert_eq!(release_reset["released_cache"], json!([]));
+        assert_eq!(
+            release_reset["overlay_blob"],
+            json!({"path": null, "length": 0, "index": {}})
+        );
+        assert!(!run.has_blob(10));
+        assert_eq!(run.request(11)?["type"], "build_batch");
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_delta_false_preserve_reply_forces_full_hydration_with_new_epoch() -> io::Result<()>
+    {
+        let asset_a = "example|lib/a.dart";
+        let asset_b = "example|lib/b.dart";
+        let baseline_a = source_baseline(&[(asset_a, b"aaa"), (asset_b, b"bbb")]);
+
+        let run = SwitchHarness::run(
+            &[
+                SwitchReply::Init(PRESERVE_SWITCH_CAPS),
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: baseline_a.id(),
+                },
+                SwitchReply::Batch,
+                SwitchReply::PackageSet {
+                    package: "other",
+                    preserve_state: Some(false),
+                },
+                SwitchReply::Reset {
+                    epoch: 2,
+                    target: baseline_a.id(),
+                },
+                SwitchReply::Batch,
+            ],
+            &[
+                ("example", baseline_a.clone()),
+                ("other", baseline_a.clone()),
+            ],
+        )?;
+
+        run.assert_all_succeeded(2);
+        assert_eq!(run.outcome.initializes, 1);
+        assert_eq!(run.outcome.package_switches, 1);
+        assert_eq!(run.outcome.resets, 2);
+        assert!(run.outcome.worker.is_some());
+
+        let switch_req = run.request(4)?;
+        assert_eq!(switch_req["type"], "set_package");
+        assert_eq!(switch_req["package"], "other");
+        assert_eq!(switch_req["preserve_state"], true);
+
+        let rehydrate = run.request(5)?;
+        assert_eq!(rehydrate["type"], "reset_resolver");
+        assert_eq!(rehydrate["epoch"], 2);
+        assert_eq!(rehydrate["base"], 0);
+        assert_eq!(rehydrate["target"], baseline_a.id());
+        assert_eq!(rehydrate["updated_sources"], json!([asset_a, asset_b]));
+        assert_eq!(rehydrate["deleted_sources"], json!([]));
+        assert_eq!(rehydrate["released_sources"], json!([]));
+        assert_eq!(rehydrate["released_cache"], json!([]));
+        assert_eq!(run.blob(5)?, b"aaabbb");
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_delta_invalid_preserve_ack_fails_and_retires_worker() -> io::Result<()> {
+        let baseline_a = source_baseline(&[("example|lib/a.dart", b"aaa")]);
+
+        for bad_reply in [
+            json!({"v": 1, "type": "package_set", "id": 4, "package": "other"}),
+            json!({"v": 1, "type": "package_set", "id": 4, "package": "other", "preserve_state": null}),
+            json!({"v": 1, "type": "package_set", "id": 4, "package": "other", "preserve_state": "true"}),
+            json!({"v": 1, "type": "package_set", "id": 4, "package": "other", "preserve_state": 1}),
+        ] {
+            let run = SwitchHarness::run(
+                &[
+                    SwitchReply::Init(PRESERVE_SWITCH_CAPS),
+                    SwitchReply::Reset {
+                        epoch: 1,
+                        target: baseline_a.id(),
+                    },
+                    SwitchReply::Batch,
+                    SwitchReply::Raw(bad_reply),
+                ],
+                &[
+                    ("example", baseline_a.clone()),
+                    ("other", baseline_a.clone()),
+                    ("other", baseline_a.clone()),
+                ],
+            )?;
+
+            assert_eq!(run.completions.len(), 2);
+            assert_eq!(run.completions[0].results.as_ref().unwrap().len(), 1);
+            let err = run.completions[1].results.as_ref().unwrap_err().to_string();
+            assert!(
+                err.contains("worker package switch missing or invalid preserve_state"),
+                "{err}"
+            );
+            assert_eq!(run.outcome.initializes, 1);
+            assert_eq!(run.outcome.package_switches, 0);
+            assert_eq!(run.outcome.resets, 1);
+            assert!(run.outcome.worker.is_none());
+
+            let switch_req = run.request(4)?;
+            assert_eq!(switch_req["type"], "set_package");
+            assert_eq!(switch_req["package"], "other");
+            assert_eq!(switch_req["preserve_state"], true);
+            assert!(!run.has_request(5));
         }
         Ok(())
     }

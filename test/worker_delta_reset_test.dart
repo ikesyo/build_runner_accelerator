@@ -1004,32 +1004,49 @@ void main() {
   );
 
   test(
-    'startBuild and setPackage clear the received baseline ledger and increment epoch',
+    'setPackage preserveState keeps delta ledger while clearing switches bump epoch',
     () async {
       final runtime = await startRuntime(package: 'build_runner_accelerator');
       expect(runtime.resetState.receivedBaseline.epoch, 1);
       expect(runtime.resetState.receivedBaseline.baselineId, 0);
 
-      final asset = AssetId('build_runner_accelerator', 'lib/x.dart');
+      final src = AssetId('build_runner_accelerator', 'lib/x.dart');
+      final cache = AssetId('build_runner_accelerator', 'lib/x.json');
+      final deleted = AssetId('build_runner_accelerator', 'lib/del.dart');
       await runtime.resetResolverDelta(
         delta: WorkspaceResetDelta(
           epoch: 1,
           base: 0,
           target: 4,
-          updatedSources: ['$asset'],
-          deletedSources: const <String>[],
-          updatedCache: const <String>[],
+          updatedSources: ['$src'],
+          deletedSources: ['$deleted'],
+          updatedCache: ['$cache'],
           deletedCache: const <String>[],
           releasedSources: const <String>[],
           releasedCache: const <String>[],
         ),
         incremental: true,
-        overlayBlob: _writeBlob(tempDir, 'pkg1', {'$asset': utf8.encode('x')}),
+        overlayBlob: _writeBlob(tempDir, 'pkg1', {
+          '$src': utf8.encode('x'),
+          '$cache': utf8.encode('{}'),
+        }),
       );
       expect(runtime.resetState.receivedBaseline.baselineId, 4);
 
+      // preserveState retains the nonempty ledger and allows delta continuity.
+      expect(await runtime.setPackage('build', preserveState: true), isTrue);
+      final ledger = runtime.resetState.receivedBaseline;
+      expect(ledger.epoch, 1);
+      expect(ledger.baselineId, 4);
+      expect(ledger.overlaySources.keys, [src]);
+      expect(ledger.overlayCache.keys, [cache]);
+      expect(ledger.deletedSources, {deleted});
+      await receive(runtime);
+      expect(runtime.resetState.receivedBaseline.epoch, 1);
+      expect(runtime.resetState.receivedBaseline.baselineId, 5);
+
       // setPackage clears ledger and bumps epoch to 2.
-      await runtime.setPackage('build');
+      expect(await runtime.setPackage('build'), isFalse);
       expect(runtime.resetState.receivedBaseline.epoch, 2);
       expect(runtime.resetState.receivedBaseline.baselineId, 0);
       expect(runtime.resetState.receivedBaseline.overlaySources, isEmpty);
@@ -1089,7 +1106,11 @@ void main() {
       expect(init['type'], 'initialized');
       expect(
         (init['capabilities'] as List).cast<String>(),
-        contains('workspace-reset-delta-v1'),
+        containsAll([
+          'workspace-reset-delta-v1',
+          'set-package-v1',
+          'package-switch-preserve-state-v1',
+        ]),
       );
 
       final asset = 'build_runner_accelerator|lib/delta_ipc_probe.dart';
@@ -1123,12 +1144,11 @@ void main() {
         'target': 11,
       });
 
-      // Stale base is rejected with an error without advancing the ledger.
-      final badAck = await send({
+      Future<JsonMap> sendEmptyDelta(int epoch, int base, int target) => send({
         'type': 'reset_resolver',
-        'epoch': 1,
-        'base': 0,
-        'target': 12,
+        'epoch': epoch,
+        'base': base,
+        'target': target,
         'updated_sources': <String>[],
         'deleted_sources': <String>[],
         'updated_cache': <String>[],
@@ -1142,36 +1162,78 @@ void main() {
           'index': <String, Object?>{},
         },
       });
+
+      // Stale base is rejected with an error without advancing the ledger.
+      final badAck = await sendEmptyDelta(1, 0, 12);
       expect(badAck['type'], 'error');
 
-      // set_package bumps epoch to 2 and resets base to 0.
-      final switched = await send({'type': 'set_package', 'package': 'build'});
-      expect(switched['type'], 'package_set');
-
-      final ack2 = await send({
-        'type': 'reset_resolver',
-        'epoch': 2,
-        'base': 0,
-        'target': 3,
-        'updated_sources': <String>[],
-        'deleted_sources': <String>[],
-        'updated_cache': <String>[],
-        'deleted_cache': <String>[],
-        'released_sources': <String>[],
-        'released_cache': <String>[],
-        'incremental': true,
-        'overlay_blob': {
-          'path': null,
-          'length': 0,
-          'index': <String, Object?>{},
+      // set_package preserve_state: true echoes the flag and keeps epoch/base.
+      expect(
+        await send({
+          'type': 'set_package',
+          'package': 'build',
+          'preserve_state': true,
+        }),
+        {
+          'v': 1,
+          'type': 'package_set',
+          'id': 4,
+          'package': 'build',
+          'preserve_state': true,
         },
-      });
-      expect(ack2, {
+      );
+      expect(await sendEmptyDelta(1, 11, 12), {
         'v': 1,
         'type': 'reset_resolver',
         'id': 5,
+        'epoch': 1,
+        'target': 12,
+      });
+
+      // Malformed preserve_state fails without mutating epoch/baseline.
+      expect(
+        (await send({
+          'type': 'set_package',
+          'package': 'build',
+          'preserve_state': 'true',
+        }))['type'],
+        'error',
+      );
+
+      // preserve_state: false and omitted omit the flag and bump epoch.
+      expect(
+        await send({
+          'type': 'set_package',
+          'package': 'build_runner_accelerator',
+          'preserve_state': false,
+        }),
+        {
+          'v': 1,
+          'type': 'package_set',
+          'id': 7,
+          'package': 'build_runner_accelerator',
+        },
+      );
+      expect(await sendEmptyDelta(2, 0, 3), {
+        'v': 1,
+        'type': 'reset_resolver',
+        'id': 8,
         'epoch': 2,
         'target': 3,
+      });
+
+      expect(await send({'type': 'set_package', 'package': 'build'}), {
+        'v': 1,
+        'type': 'package_set',
+        'id': 9,
+        'package': 'build',
+      });
+      expect(await sendEmptyDelta(3, 0, 4), {
+        'v': 1,
+        'type': 'reset_resolver',
+        'id': 10,
+        'epoch': 3,
+        'target': 4,
       });
     },
     timeout: const Timeout(Duration(minutes: 2)),

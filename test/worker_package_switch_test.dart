@@ -1,5 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 
+import 'package:build/build.dart';
+import 'package:build_runner/src/build/asset_content.dart' show AssetContent;
+import 'package:build_runner_accelerator/src/remote_build_step.dart'
+    show VisiblePackageAssetsEntry;
 import 'package:build_runner_accelerator/src/resolver_host.dart'
     show ResolverInitializationProfile;
 import 'package:build_runner_accelerator/src/worker_reset.dart'
@@ -7,6 +12,16 @@ import 'package:build_runner_accelerator/src/worker_reset.dart'
 import 'package:build_runner_accelerator/src/worker_runtime.dart';
 import 'package:package_config/package_config.dart';
 import 'package:test/test.dart';
+
+class _NoopBuilder implements Builder {
+  @override
+  final buildExtensions = const {
+    '.dart': ['.noop'],
+  };
+
+  @override
+  Future<void> build(BuildStep buildStep) async {}
+}
 
 void main() {
   late PackageConfig packageConfig;
@@ -18,14 +33,18 @@ void main() {
   });
 
   Future<({WorkerRuntime runtime, ResolverInitializationProfile profile})>
-  createStartedRuntime({String package = 'build_runner_accelerator'}) async {
+  createStartedRuntime({
+    String package = 'build_runner_accelerator',
+    Map<String, List<String>> inputRestrictions =
+        const <String, List<String>>{},
+  }) async {
     final profile = ResolverInitializationProfile(enabled: true);
     final runtime = WorkerRuntime(packageConfig, profile);
     addTearDown(runtime.close);
     await runtime.startBuild(
       package,
       phaseCount: 4,
-      inputRestrictions: const <String, List<String>>{},
+      inputRestrictions: inputRestrictions,
     );
     return (runtime: runtime, profile: profile);
   }
@@ -113,5 +132,180 @@ void main() {
     expect(identical(runtime.resolver, initialResolver), isFalse);
     expect(profile.resolverReplacements, 1);
     expect(runtime.buildStarted, isTrue);
+  });
+
+  AssetId pkgAsset(String name) =>
+      AssetId('build_runner_accelerator', 'lib/$name');
+
+  test('setPackage preserveState keeps resolver, live FS, caches', () async {
+    final (:runtime, :profile) = await createStartedRuntime();
+    final initialResolver = runtime.resolver;
+
+    final committed = pkgAsset('committed.dart');
+    final localOnly = pkgAsset('local_only.dart');
+    final cached = pkgAsset('cached.dart');
+    final committedContent = AssetContent.bytes(utf8.encode('class C {}'));
+    final localContent = AssetContent.bytes(utf8.encode('class L {}'));
+
+    runtime.producedOutputs[committed] = committedContent;
+    runtime.refreshActionFilesystem();
+    runtime.producedOutputs[localOnly] = localContent;
+
+    final liveFs = runtime.buildFilesystem;
+    final liveState = runtime.buildState;
+    final pending = PendingResolverReset();
+    runtime.resetState.pendingReset = pending;
+    runtime.readCache[cached] = utf8.encode('cached');
+    runtime.pathCache[cached] = '/tmp/cached.dart';
+    runtime.readableCache.add(cached);
+    runtime.transport.applyAssetDigestUpdates(const {
+      'build_runner_accelerator|lib/existing.dart': 'd1',
+      'build_runner_accelerator|lib/removed.dart': 'd2',
+    });
+
+    var disposed = 0;
+    final res = Resource<String>(() => 'live', dispose: (_) => disposed++);
+    expect(await runtime.resourceManager.fetch(res), 'live');
+    runtime.builders['test:builder'] = _NoopBuilder();
+    const globKey = (
+      package: 'build_runner_accelerator',
+      phase: 0,
+      postProcess: false,
+    );
+    const declinedKey = (package: 'build', phase: 1, postProcess: false);
+    runtime.visibleAssetsCache.put(
+      globKey,
+      VisiblePackageAssetsEntry(
+        blockedAssets: <AssetId>{},
+        sources: const ['lib/a.dart'],
+        generated: const [],
+      ),
+    );
+    runtime.visibleAssetsCache.markDeclined(declinedKey);
+
+    final preserved = await runtime.setPackage(
+      'build',
+      assetDigestUpdates: const {
+        'build|lib/new.dart': 'd3',
+        'build_runner_accelerator|lib/removed.dart': null,
+      },
+      preserveState: true,
+    );
+
+    expect(preserved, isTrue);
+    expect(runtime.currentPackage, 'build');
+    expect(identical(runtime.resolver, initialResolver), isTrue);
+    expect(profile.resolverReplacements, 0);
+    expect(identical(runtime.buildFilesystem, liveFs), isTrue);
+    expect(identical(runtime.buildState, liveState), isTrue);
+    expect(
+      runtime.buildState.committedContentOf(committed),
+      same(committedContent),
+    );
+    expect(runtime.producedOutputs[committed], same(committedContent));
+    expect(runtime.producedOutputs[localOnly], same(localContent));
+    expect(runtime.buildState.committedContentOf(localOnly), isNull);
+    expect(utf8.decode(runtime.readCache[cached]!), 'cached');
+    expect(runtime.pathCache[cached], '/tmp/cached.dart');
+    expect(runtime.readableCache, contains(cached));
+    expect(runtime.transport.assetDigests, {
+      'build_runner_accelerator|lib/existing.dart': 'd1',
+      'build|lib/new.dart': 'd3',
+    });
+    expect(identical(runtime.resetState.pendingReset, pending), isTrue);
+    expect(runtime.resetState.resetsDiscarded, 0);
+    expect(disposed, 1);
+    expect(runtime.builders, isEmpty);
+    expect(runtime.visibleAssetsCache.keys, isEmpty);
+    expect(runtime.visibleAssetsCache.isDeclined(declinedKey), isFalse);
+  });
+
+  test('setPackage preserveState updates package view/restrictions', () async {
+    final (:runtime, profile: _) = await createStartedRuntime(
+      package: 'build_runner_accelerator',
+      inputRestrictions: const {
+        'build': ['lib/public/**'],
+        'glob': ['lib/allowed/**'],
+      },
+    );
+    final fs = runtime.buildFilesystem;
+    expect(runtime.buildPackages['build_runner_accelerator']!.isOutput, isTrue);
+    expect(runtime.buildPackages['build']!.isOutput, isFalse);
+
+    expect(await runtime.setPackage('build', preserveState: true), isTrue);
+    expect(identical(runtime.buildFilesystem, fs), isTrue);
+    expect(identical(fs.buildPackages, runtime.buildPackages), isTrue);
+    expect(runtime.buildPackages['build']!.isOutput, isTrue);
+    expect(
+      runtime.buildPackages['build_runner_accelerator']!.isOutput,
+      isFalse,
+    );
+    expect(
+      runtime.buildPackages['build']!.dependencies,
+      contains('build_runner_accelerator'),
+    );
+    expect(
+      runtime.buildPackages['build_runner_accelerator']!.dependencies,
+      isEmpty,
+    );
+
+    void expectInvalid(AssetId id) => expect(
+      () => fs.checkInvalidInput(id),
+      throwsA(isA<InvalidInputException>()),
+    );
+    fs.checkInvalidInput(AssetId('build', 'lib/public/a.dart'));
+    expectInvalid(AssetId('build', 'lib/src/private.dart'));
+    fs.checkInvalidInput(AssetId('glob', 'lib/allowed/x.dart'));
+    expectInvalid(AssetId('glob', 'lib/other.dart'));
+    fs.checkInvalidInput(pkgAsset('private.dart'));
+    expect(
+      () => fs.checkInvalidInput(AssetId('unknown_package', 'lib/a.dart')),
+      throwsA(isA<PackageNotFoundException>()),
+    );
+  });
+
+  test('preserveState poisoned fallback and startBuild full reset', () async {
+    final (:runtime, :profile) = await createStartedRuntime();
+    final asset = pkgAsset('poison.dart');
+    var disposed = 0;
+    final res = Resource<String>(() => 'r', dispose: (_) => disposed++);
+    await runtime.resourceManager.fetch(res);
+    runtime.builders['test:builder'] = _NoopBuilder();
+    runtime.readCache[asset] = utf8.encode('cached');
+    runtime.producedOutputs[asset] = AssetContent.bytes(utf8.encode('out'));
+    runtime.resetState.pendingReset = PendingResolverReset();
+    final initialResolver = runtime.resolver;
+    final initialFs = runtime.buildFilesystem;
+
+    runtime.resetState.resolverPoisoned = true;
+    expect(await runtime.setPackage('build', preserveState: true), isFalse);
+    expect(identical(runtime.resolver, initialResolver), isFalse);
+    expect(identical(runtime.buildFilesystem, initialFs), isFalse);
+    expect(profile.resolverReplacements, 1);
+    expect(runtime.resetState.resolverPoisoned, isFalse);
+    expect(disposed, 1);
+    expect(runtime.builders, isEmpty);
+    expect(runtime.readCache, isEmpty);
+    expect(runtime.producedOutputs, isEmpty);
+    expect(runtime.resetState.pendingReset, isNull);
+    expect(runtime.resetState.receivedBaseline.epoch, 2);
+    expect(runtime.resetState.receivedBaseline.baselineId, 0);
+
+    final resolverBefore = runtime.resolver;
+    final fsBefore = runtime.buildFilesystem;
+    runtime.readCache[asset] = utf8.encode('next');
+    runtime.producedOutputs[asset] = AssetContent.bytes(utf8.encode('next'));
+    await runtime.startBuild(
+      'build_runner_accelerator',
+      phaseCount: 4,
+      inputRestrictions: const <String, List<String>>{},
+    );
+    expect(identical(runtime.resolver, resolverBefore), isFalse);
+    expect(identical(runtime.buildFilesystem, fsBefore), isFalse);
+    expect(profile.resolverReplacements, 2);
+    expect(runtime.readCache, isEmpty);
+    expect(runtime.producedOutputs, isEmpty);
+    expect(runtime.resetState.receivedBaseline.epoch, 3);
+    expect(runtime.resetState.receivedBaseline.baselineId, 0);
   });
 }

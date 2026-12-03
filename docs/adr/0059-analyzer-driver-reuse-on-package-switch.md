@@ -36,7 +36,11 @@ and any already-initialized `AnalysisDriver` when the resolver is healthy:
   libraries and re-reading updated or deleted assets from the new package's
   filesystem view.
 
-The `set-package-v1` wire protocol and frontend switch logic are unchanged.
+The `set-package-v1` wire protocol and frontend switch logic are unchanged for
+non-preserving switches (same-build workspace switches opting into
+`package-switch-preserve-state-v1` further retain build-scoped state and the
+live filesystem in place; see
+[ADR 0062](0062-workspace-package-switch-state.md)).
 Reuse is observed with the existing per-action diagnostics (`driver_creations`
 and `resolver_replacements`): after resolving in both the source and target
 packages, a healthy `set_package` leaves both counters unchanged while a

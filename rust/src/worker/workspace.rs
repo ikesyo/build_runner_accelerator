@@ -576,16 +576,22 @@ pub(super) fn run_worker(
                 outcome.starts += 1;
             }
             let worker = outcome.worker.as_mut().expect("started worker");
-            let initializing = package.as_ref() != Some(&lease.package);
-            if initializing {
-                if package.is_some() && worker.set_package_capable {
-                    if let Err(error) = worker.set_package(&lease.package) {
-                        // A failed switch leaves the worker's package state
-                        // unknown; retire it instead of returning it for reuse.
-                        retire_worker = true;
-                        return Err(error);
-                    }
+            let package_changed = package.as_ref() != Some(&lease.package);
+            let mut reset_to_empty_context = false;
+            if package_changed {
+                let preserved = if package.is_some() && worker.set_package_capable {
+                    let preserve_state = worker.package_switch_preserve_state_capable;
+                    let preserved = match worker.set_package(&lease.package, preserve_state) {
+                        Ok(preserved) => preserved,
+                        Err(error) => {
+                            // A failed switch leaves the worker's package state
+                            // unknown; retire it instead of returning it for reuse.
+                            retire_worker = true;
+                            return Err(error);
+                        }
+                    };
                     outcome.package_switches += 1;
+                    preserved
                 } else {
                     if let Err(error) = worker.initialize(
                         &factory.workspace.root,
@@ -605,10 +611,14 @@ pub(super) fn run_worker(
                         )));
                     }
                     outcome.initializes += 1;
-                }
+                    false
+                };
                 package = Some(lease.package.clone());
-                acked_baseline = Arc::clone(&empty_baseline);
-                synchronized_empty = None;
+                if !preserved {
+                    acked_baseline = Arc::clone(&empty_baseline);
+                    synchronized_empty = None;
+                    reset_to_empty_context = true;
+                }
             }
             let unchanged = Arc::ptr_eq(&acked_baseline, &lease.baseline)
                 || synchronized_empty
@@ -618,10 +628,10 @@ pub(super) fn run_worker(
             let prepared_batch = match resolver_baseline_action(
                 requests,
                 unchanged,
-                initializing && lease.baseline.is_empty(),
+                reset_to_empty_context && lease.baseline.is_empty(),
             ) {
                 ResolverBaselineAction::Reuse => {
-                    if initializing && lease.baseline.is_empty() {
+                    if reset_to_empty_context && lease.baseline.is_empty() {
                         synchronized_empty = Some(Arc::clone(&lease.baseline));
                     }
                     None

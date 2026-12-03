@@ -49,7 +49,10 @@ Analyzer state is not retained across a switch in this decision: the
 resolver and its library-cycle graph are rebuilt as under `initialize`, and
 the first resolver use after a switch pays the usual lazy driver creation.
 Retaining the driver while discarding the graph is a separate decision that
-requires its own evidence.
+requires its own evidence (subsequently adopted in
+[ADR 0059](0059-analyzer-driver-reuse-on-package-switch.md), and extended to
+same-build workspace state preservation in
+[ADR 0062](0062-workspace-package-switch-state.md)).
 
 Switches are counted separately from initializations in the pool metrics
 (`worker_package_switches_total`, `worker_package_switch_us`) so the avoided
