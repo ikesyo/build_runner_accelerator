@@ -194,6 +194,7 @@ done
             },
             work,
             completed,
+            None,
         );
         for index in 0..3 {
             let completion = results.recv().unwrap();
@@ -352,6 +353,7 @@ done
             },
             work,
             completed,
+            None,
         );
         for index in 0..2 {
             let completion = results.recv().unwrap();
@@ -564,6 +566,7 @@ fi
             },
             work,
             completed,
+            None,
         );
         let completion = results.recv().unwrap();
         let error = completion.results.unwrap_err().to_string();
@@ -734,6 +737,7 @@ fi
             },
             work,
             completed,
+            None,
         );
         for index in 0..6 {
             let completion = results.recv().unwrap();
@@ -933,6 +937,7 @@ fi
                 },
                 work,
                 completed,
+                None,
             );
             assert_eq!(outcome.resets, 2);
             for _ in 0..2 {
@@ -1107,6 +1112,7 @@ fi
                 },
                 work,
                 completed,
+                None,
             );
             let completions = results.into_iter().collect();
             Ok(Self {
@@ -1523,6 +1529,7 @@ fi
                 },
                 work,
                 completed,
+                None,
             );
             assert_eq!(outcome.resets, 2);
             for _ in 0..2 {
@@ -1685,6 +1692,7 @@ fi
                 },
                 work,
                 completed,
+                None,
             );
 
             // Lease 0 succeeded; lease 1 failed; lease 2 was never attempted on the retired worker.
@@ -2170,6 +2178,7 @@ exit 0
                 },
                 work,
                 completed,
+                None,
             );
 
             let completion = results.recv().unwrap();

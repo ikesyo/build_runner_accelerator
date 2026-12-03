@@ -609,13 +609,15 @@ fn prepare_cutoff(
 ) -> io::Result<(Option<cutoff::CutoffEvidence>, Option<WorkerPool>)> {
     if options.api_cutoff.is_empty()
         || options.settings.only_check
-        || !options.workspace_output_packages.is_empty()
         || !state.is_compatible(config_digest)
         || context.changed().is_empty()
     {
-        // Workspace builds stay content-keyed in this stage: their
-        // execution manages its own dispatch pool, so a preflight
-        // pool could not be reused and would only add workers.
+        return Ok((None, None));
+    }
+    // A build_runner 2.15.3 workspace can enter preflight with the legacy
+    // guard enabled and clear it after dirty analysis when retained files will
+    // be replaced, so the preflight handshake would disagree with execution.
+    if retained_output_guard && !options.workspace_output_packages.is_empty() {
         return Ok((None, None));
     }
     let generated = state.recorded_generated_assets();

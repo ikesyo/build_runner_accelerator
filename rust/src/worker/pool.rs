@@ -727,6 +727,45 @@ impl WorkerPool {
         Ok(results)
     }
 
+    fn take_workspace_preflight_worker(
+        &mut self,
+        workspace: &Workspace,
+        phase_count: usize,
+    ) -> io::Result<Option<(WorkerClient, String)>> {
+        if self.initialized.is_none() && self.workers.is_empty() {
+            self.preflight_initialization = None;
+            return Ok(None);
+        }
+        let matches = self.workers.len() == 1
+            && self.initialized_workers == 1
+            && self.initialized.as_ref().is_some_and(|signature| {
+                self.preflight_initialization.as_ref() == Some(signature)
+                    && signature.root == workspace.root
+                    && signature.phase_count == phase_count
+                    && !signature.requires_optional_builder
+                    && signature.retained_output_guard == self.retained_output_guard
+            });
+        if !matches {
+            return Err(io::Error::other(
+                "workspace dispatch requires a deferred pool",
+            ));
+        }
+        if !self.workers[0].workspace_reset_delta_capable {
+            return Err(io::Error::other(format!(
+                "worker does not support required capability: {}",
+                super::client::WORKSPACE_RESET_DELTA_CAPABILITY,
+            )));
+        }
+        self.preflight_initialization = None;
+        let signature = self
+            .initialized
+            .take()
+            .expect("matching preflight signature");
+        self.initialized_workers = 0;
+        let worker = self.workers.pop().expect("single preflight worker");
+        Ok(Some((worker, signature.package)))
+    }
+
     /// Runs a bounded set of lease consumers. Dropping the controller closes
     /// all input queues, then every running worker is joined before returning,
     /// including on a failed build or a controller panic.
@@ -742,18 +781,19 @@ impl WorkerPool {
             ResetBlobCache, WorkspaceDispatch, WorkspaceWorkerFactory, run_worker,
         };
         use std::sync::{OnceLock, mpsc};
-        if self.initialized.is_some() || !self.workers.is_empty() {
-            return Err(io::Error::other(
-                "workspace dispatch requires a deferred pool",
-            ));
-        }
+        let mut seeded_worker = self.take_workspace_preflight_worker(workspace, phase_count)?;
+        let seeded_package = seeded_worker.as_ref().map(|(_, package)| package.clone());
+        let artifact = match self.worker_artifact.clone() {
+            Some(artifact) => OnceLock::from(Ok(artifact)),
+            None => OnceLock::new(),
+        };
         let factory = WorkspaceWorkerFactory {
             reset_blobs: ResetBlobCache::default(),
             workspace,
             dart_binary: &self.dart_binary,
             worker_executable: &self.worker_executable,
             auto_worker_artifact: self.auto_worker_artifact,
-            artifact: OnceLock::new(),
+            artifact,
             phase_count,
             restrictions: workspace.input_restrictions(),
             retained_output_guard: self.retained_output_guard,
@@ -769,16 +809,22 @@ impl WorkerPool {
                 senders.push(sender);
                 let completed = completed.clone();
                 let factory = &factory;
+                let seed = if index == 0 {
+                    seeded_worker.take()
+                } else {
+                    None
+                };
                 let context = crate::telemetry::capture();
                 handles.push(scope.spawn(move || {
                     let _context = crate::telemetry::attach(context);
-                    run_worker(index, factory, receiver, completed)
+                    run_worker(index, factory, receiver, completed, seed)
                 }));
             }
             drop(completed);
             let dispatch = WorkspaceDispatch {
                 leases: senders,
                 completions,
+                seeded_package,
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&dispatch)))
                 .unwrap_or_else(|_| Err(io::Error::other("workspace controller panicked")));

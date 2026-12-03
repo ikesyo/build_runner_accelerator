@@ -1,5 +1,9 @@
 //! Phase barriers with a dependency-ready workspace action queue.
-use super::execution::{ExecutionInputs, ExecutionResult, execution_order};
+use super::cutoff::{
+    BoundaryCounts, BoundaryOutcome, DeferredAction, DeferredActions, boundary_outcome,
+};
+use super::dirty::DirtyPlan;
+use super::execution::{ExecutionInputs, ExecutionResult, execution_order, require_settled};
 use super::part_directive::{
     empty_build_result, part_directive_filter_disabled, part_directive_skips,
 };
@@ -78,6 +82,24 @@ fn execution_phases(builders: &[ConfiguredBuilder]) -> Vec<Vec<usize>> {
     phases
 }
 
+type BuilderSlot<'a> = (&'a str, &'a str, u32);
+
+fn builder_slot(builder: &ConfiguredBuilder) -> BuilderSlot<'_> {
+    (
+        builder.target.as_str(),
+        builder.definition.id.as_str(),
+        builder.phase,
+    )
+}
+
+fn spec_slot(spec: &BuildSpec) -> BuilderSlot<'_> {
+    (
+        spec.instance.target.as_str(),
+        spec.instance.builder.id.as_str(),
+        spec.instance.phase,
+    )
+}
+
 struct PreparedApplication {
     specs: Vec<BuildSpec>,
     requests: Arc<Vec<BuildRequest>>,
@@ -98,15 +120,38 @@ struct Schedule<'a> {
     state: &'a mut GraphState,
     plan: &'a PlannedActions,
     dirty: &'a [BuildSpec],
+    pending: &'a DeferredActions,
     builders: &'a [ConfiguredBuilder],
     transaction: &'a mut PendingTransaction,
     part_filtered_actions: &'a mut usize,
+    metrics_enabled: bool,
+    boundary_metrics: &'a mut BTreeMap<String, BoundaryCounts>,
+    dispatch_metrics: &'a mut BTreeMap<String, usize>,
 }
 
 impl Schedule<'_> {
-    fn prepare(&mut self, dirty: &[&BuildSpec]) -> io::Result<PreparedApplication> {
+    fn prepare<'b>(
+        &mut self,
+        builder: &ConfiguredBuilder,
+        dirty: &[&'b BuildSpec],
+        pending: &[&'b DeferredAction],
+    ) -> io::Result<PreparedApplication> {
+        let mut activated = Vec::new();
+        for &proof in pending {
+            let outcome = boundary_outcome(proof, self.transaction);
+            if outcome != BoundaryOutcome::WaivedIdentical {
+                self.transaction.activate(self.state, &proof.spec);
+                activated.push(&proof.spec);
+            }
+            if self.metrics_enabled {
+                self.boundary_metrics
+                    .entry(builder.definition.id.clone())
+                    .or_default()
+                    .record(outcome);
+            }
+        }
         let mut specs = Vec::new();
-        for &spec in dirty {
+        for spec in dirty.iter().copied().chain(activated) {
             if let Some((build_to, _)) = self.plan.generated_output_locations.get(&spec.input)
                 && (self.transaction.deleted_overlay.contains(&spec.input)
                     || (!self.transaction.overlay.contains_key(&spec.input)
@@ -129,6 +174,12 @@ impl Schedule<'_> {
             } else {
                 specs.push(spec.clone());
             }
+        }
+        if self.metrics_enabled && !specs.is_empty() {
+            *self
+                .dispatch_metrics
+                .entry(builder.definition.id.clone())
+                .or_default() += specs.len();
         }
         let requests = Arc::new(
             specs
@@ -157,36 +208,39 @@ impl Schedule<'_> {
     }
 
     fn run(&mut self, dispatch: &WorkspaceDispatch) -> io::Result<SchedulerMetrics> {
-        let dependencies = execution_dependencies(self.builders);
-        let mut applications = (0..self.builders.len())
+        let builders = self.builders;
+        let dependencies = execution_dependencies(builders);
+        let mut applications = (0..builders.len())
             .map(|_| Application::default())
             .collect::<Vec<_>>();
         let mut running = vec![None; dispatch.worker_count()];
-        let mut packages: Vec<Option<String>> = vec![None; dispatch.worker_count()];
+        let mut packages = dispatch.initial_packages();
         let shared_analysis = shared_analysis_cache_enabled();
-        let mut dirty_by_application: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        let mut dirty_by_application: BTreeMap<BuilderSlot<'_>, Vec<&BuildSpec>> = BTreeMap::new();
         for spec in self.dirty {
             dirty_by_application
-                .entry((
-                    spec.instance.target.as_str(),
-                    spec.instance.builder.id.as_str(),
-                    spec.instance.phase,
-                ))
+                .entry(spec_slot(spec))
                 .or_default()
                 .push(spec);
         }
+        let mut pending_by_application: BTreeMap<BuilderSlot<'_>, Vec<&DeferredAction>> =
+            BTreeMap::new();
+        for proof in self.pending.values() {
+            pending_by_application
+                .entry(spec_slot(&proof.spec))
+                .or_default()
+                .push(proof);
+        }
         let mut metrics = SchedulerMetrics::default();
-        let phases = execution_phases(self.builders);
+        let phases = execution_phases(builders);
         let last_dirty_normal = if summary_enabled() {
             phases.iter().rposition(|phase| {
                 phase.iter().any(|&index| {
-                    let builder = &self.builders[index];
+                    let builder = &builders[index];
+                    let slot = builder_slot(builder);
                     builder.definition.kind != BuilderKind::PostProcess
-                        && dirty_by_application.contains_key(&(
-                            builder.target.as_str(),
-                            builder.definition.id.as_str(),
-                            builder.phase,
-                        ))
+                        && (dirty_by_application.contains_key(&slot)
+                            || pending_by_application.contains_key(&slot))
                 })
             })
         } else {
@@ -195,7 +249,7 @@ impl Schedule<'_> {
         for (phase_index, phase) in phases.into_iter().enumerate() {
             let measure_idle = last_dirty_normal.is_some_and(|last| phase_index < last);
             let mut ready = ReadyApplications::new(&dependencies, &phase);
-            let first = &self.builders[phase[0]];
+            let first = &builders[phase[0]];
             let hidden = self
                 .plan
                 .visibility
@@ -206,16 +260,15 @@ impl Schedule<'_> {
             let mut remaining = phase.len();
             while remaining > 0 {
                 while let Some(index) = ready.newly_ready.pop_front() {
-                    let builder = &self.builders[index];
+                    let builder = &builders[index];
+                    let slot = builder_slot(builder);
                     let dirty = dirty_by_application
-                        .get(&(
-                            builder.target.as_str(),
-                            builder.definition.id.as_str(),
-                            builder.phase,
-                        ))
+                        .get(&slot)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    let prepared = self.prepare(dirty)?;
+                    let pending = pending_by_application.remove(&slot);
+                    let prepared =
+                        self.prepare(builder, dirty, pending.as_deref().unwrap_or(&[]))?;
                     if prepared.requests.is_empty() {
                         remaining -= 1;
                         ready.finish(index);
@@ -356,21 +409,25 @@ impl Schedule<'_> {
                 }
             }
         }
+        require_settled(&pending_by_application)?;
         Ok(metrics)
     }
 }
 
-pub(super) fn run(inputs: ExecutionInputs<'_>) -> io::Result<ExecutionResult> {
+pub(super) fn run(
+    pool: Option<&mut WorkerPool>,
+    inputs: ExecutionInputs<'_>,
+) -> io::Result<ExecutionResult> {
     let ExecutionInputs {
         options,
         workspace,
         state,
         build_config,
+        config_digest: _,
         plan,
         dirty_plan,
         retained_output_guard,
         asset_digests,
-        ..
     } = inputs;
     if build_config.builders.iter().any(|builder| {
         builder.definition.is_optional
@@ -381,37 +438,62 @@ pub(super) fn run(inputs: ExecutionInputs<'_>) -> io::Result<ExecutionResult> {
             "workspace scheduler requires non-optional builders without shared parts or triggers",
         ));
     }
-    let dirty = dirty_plan.dirty;
+    let DirtyPlan {
+        dirty,
+        pending,
+        other_dirty,
+        deleted_actions,
+        ..
+    } = dirty_plan;
     eprintln!("Rust frontend: {} build action(s)", dirty.len());
-    let mut transaction = PendingTransaction::new(&dirty, state, dirty_plan.deleted_actions);
+    let mut transaction = PendingTransaction::new(&dirty, state, deleted_actions);
     let mut part_filtered_actions = 0;
     let mut pool_metrics = None;
     let mut scheduler_metrics = None;
-    if !dirty.is_empty() {
-        let command = worker_executable(options, build_config)?;
-        let mut pool = WorkerPool::start_deferred(
-            workspace,
-            options.dart_binary.as_deref().unwrap_or("dart"),
-            &command,
-            options.jobs,
-            options.worker.is_none(),
-        )?;
-        pool.set_retained_output_guard(retained_output_guard);
-        pool.set_asset_digests(asset_digests);
-        let builders = build_config
-            .builders
-            .iter()
-            .filter(|builder| {
-                dirty.iter().any(|spec| {
-                    spec.instance.target == builder.target
-                        && spec.instance.builder.id == builder.definition.id
-                        && spec.instance.phase == builder.phase
-                })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+    let metrics_enabled = crate::metrics::full_enabled();
+    let mut boundary_metrics = BTreeMap::<String, BoundaryCounts>::new();
+    let mut dispatch_metrics = BTreeMap::<String, usize>::new();
+    if metrics_enabled {
+        for builder in other_dirty {
+            boundary_metrics
+                .entry(builder)
+                .or_default()
+                .record(BoundaryOutcome::RanOtherDirty);
+        }
+    }
+    if !dirty.is_empty() || !pending.is_empty() {
+        let mut owned_pool = None;
+        let active_pool = match pool {
+            Some(existing) => existing,
+            None => {
+                let command = worker_executable(options, build_config)?;
+                let mut deferred = WorkerPool::start_deferred(
+                    workspace,
+                    options.dart_binary.as_deref().unwrap_or("dart"),
+                    &command,
+                    options.jobs,
+                    options.worker.is_none(),
+                )?;
+                deferred.set_retained_output_guard(retained_output_guard);
+                deferred.set_asset_digests(asset_digests);
+                owned_pool.insert(deferred)
+            }
+        };
+        let builders = {
+            let active_slots: BTreeSet<BuilderSlot<'_>> = dirty
+                .iter()
+                .chain(pending.values().map(|proof| &proof.spec))
+                .map(spec_slot)
+                .collect();
+            build_config
+                .builders
+                .iter()
+                .filter(|builder| active_slots.contains(&builder_slot(builder)))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let width = if shared_analysis_cache_enabled() {
-            dirty.len()
+            dirty.len() + pending.len()
         } else {
             builders
                 .iter()
@@ -419,7 +501,7 @@ pub(super) fn run(inputs: ExecutionInputs<'_>) -> io::Result<ExecutionResult> {
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
         };
-        scheduler_metrics = Some(pool.with_workspace_dispatch(
+        scheduler_metrics = Some(active_pool.with_workspace_dispatch(
             workspace,
             build_config.phase_count(),
             width,
@@ -430,14 +512,26 @@ pub(super) fn run(inputs: ExecutionInputs<'_>) -> io::Result<ExecutionResult> {
                     state,
                     plan,
                     dirty: &dirty,
+                    pending: &pending,
                     builders: &builders,
                     transaction: &mut transaction,
                     part_filtered_actions: &mut part_filtered_actions,
+                    metrics_enabled,
+                    boundary_metrics: &mut boundary_metrics,
+                    dispatch_metrics: &mut dispatch_metrics,
                 }
                 .run(dispatch)
             },
         )?);
-        pool_metrics = Some(pool.metrics());
+        pool_metrics = Some(active_pool.metrics());
+    }
+    for (builder, counts) in &boundary_metrics {
+        counts.print(builder);
+    }
+    for (builder, dispatched) in &dispatch_metrics {
+        eprintln!(
+            "Rust execution metrics: builder={builder} dispatched={dispatched} replay_dispatched=0",
+        );
     }
     Ok(ExecutionResult {
         transaction,

@@ -74,6 +74,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0060](0060-per-worker-delta-resolver-reset.md) | Per-worker delta resolver resets on the workspace path |
 | [0061](0061-two-stage-api-cutoff-for-generated-parts.md) | Builder-boundary API cutoff for generated parts |
 | [0062](0062-workspace-package-switch-state.md) | Same-build workspace worker state preservation on package switches |
+| [0063](0063-workspace-two-stage-api-cutoff.md) | Two-stage API cutoff in unfiltered native Pub workspace builds |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in
