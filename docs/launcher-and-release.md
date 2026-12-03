@@ -302,7 +302,13 @@ The promise is narrow by design:
   proven idle in this build (it observes no change, and neither
   does anything it consumes). An asset meeting all three folds
   with its recorded fingerprint like a handwritten unit, so an
-  edit to a different dependency can still be waived. An
+  edit to a different dependency can still be waived. On
+  unfiltered single-package and Pub workspace builds, a leaf
+  consumer can defer on an earlier eager normal producer's exact
+  recorded output-digest promise and run normally when the
+  produced bytes differ or are missing. See
+  [ADR 0061](adr/0061-two-stage-api-cutoff-for-generated-parts.md)
+  and [ADR 0063](adr/0063-workspace-two-stage-api-cutoff.md). An
   assembled shared part, and any generated asset in the first
   build after a filtered build, keep disqualifying.
   Augmentations are likewise never fingerprinted.
@@ -342,12 +348,17 @@ counted as signature unchanged can still run when dirty
 planning finds another reason, such as a changed glob or a
 missing output.
 
-Known limits: filtered builds (`--build-filter`), `--only-check`,
-and workspace builds stay content-keyed even when a builder is
-opted in. The preflight resolver pool starts in the package of
-the first candidate action, so a multi-package graph may restart
-it; files with a UTF-8 byte order mark stay content-keyed;
-fingerprints are not yet bound to the Dart SDK identity, so after
+Known limits: filtered builds (`--build-filter`) and `--only-check`
+stay content-keyed even when a builder is opted in. Unfiltered
+native Pub workspace builds use the two-stage cutoff in
+[ADR 0063](adr/0063-workspace-two-stage-api-cutoff.md), handing
+their preflight worker into one workspace dispatch slot within
+`--jobs`. Workspaces with pending legacy modified-output retention
+use content-keyed invalidation. On other multi-package preflight
+paths, the preflight resolver pool starts in the package of the
+first candidate action and may restart during execution. Files with
+a UTF-8 byte order mark stay content-keyed.
+Fingerprints are not yet bound to the Dart SDK identity, so after
 switching the Dart SDK (`--dart`), rerun `dart pub get` with the
 selected SDK (the `dart` from that SDK, not one found on `PATH`)
 before relying on the cutoff: regenerating the package

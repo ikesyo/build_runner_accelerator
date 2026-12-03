@@ -418,11 +418,20 @@ pub(crate) struct WorkspaceCompletion {
 pub(crate) struct WorkspaceDispatch {
     pub(super) leases: Vec<mpsc::SyncSender<WorkspaceLease>>,
     pub(super) completions: mpsc::Receiver<WorkspaceCompletion>,
+    pub(super) seeded_package: Option<String>,
 }
 
 impl WorkspaceDispatch {
     pub(crate) fn worker_count(&self) -> usize {
         self.leases.len()
+    }
+
+    pub(crate) fn initial_packages(&self) -> Vec<Option<String>> {
+        let mut packages = vec![None; self.leases.len()];
+        if let (Some(slot), Some(package)) = (packages.first_mut(), &self.seeded_package) {
+            *slot = Some(package.clone());
+        }
+        packages
     }
 
     pub(crate) fn send(&self, worker: usize, mut lease: WorkspaceLease) -> io::Result<()> {
@@ -533,9 +542,16 @@ pub(super) fn run_worker(
     factory: &WorkspaceWorkerFactory<'_>,
     leases: mpsc::Receiver<WorkspaceLease>,
     completions: mpsc::Sender<WorkspaceCompletion>,
+    seed: Option<(WorkerClient, String)>,
 ) -> WorkspaceWorkerOutcome {
     let mut outcome = WorkspaceWorkerOutcome::default();
     let mut package = None;
+    let mut fresh_empty_context = false;
+    if let Some((worker, seeded_package)) = seed {
+        outcome.worker = Some(worker);
+        package = Some(seeded_package);
+        fresh_empty_context = true;
+    }
     let empty_baseline = WorkspaceBaseline::empty();
     let mut acked_baseline = Arc::clone(&empty_baseline);
     let mut synchronized_empty: Option<Arc<WorkspaceBaseline>> = None;
@@ -618,21 +634,24 @@ pub(super) fn run_worker(
                     acked_baseline = Arc::clone(&empty_baseline);
                     synchronized_empty = None;
                     reset_to_empty_context = true;
+                    fresh_empty_context = false;
                 }
             }
             let unchanged = Arc::ptr_eq(&acked_baseline, &lease.baseline)
                 || synchronized_empty
                     .as_ref()
                     .is_some_and(|empty| Arc::ptr_eq(empty, &lease.baseline));
+            let empty_context = reset_to_empty_context || fresh_empty_context;
             let requests = &lease.requests[lease.range.clone()];
             let prepared_batch = match resolver_baseline_action(
                 requests,
                 unchanged,
-                reset_to_empty_context && lease.baseline.is_empty(),
+                empty_context && lease.baseline.is_empty(),
             ) {
                 ResolverBaselineAction::Reuse => {
-                    if reset_to_empty_context && lease.baseline.is_empty() {
+                    if empty_context && lease.baseline.is_empty() {
                         synchronized_empty = Some(Arc::clone(&lease.baseline));
+                        fresh_empty_context = false;
                     }
                     None
                 }
@@ -712,6 +731,7 @@ pub(super) fn run_worker(
                         .record(target, &diff, created_blob_file);
                     acked_baseline = Arc::clone(target);
                     synchronized_empty = None;
+                    fresh_empty_context = false;
                     Some(prepared)
                 }
                 // Keep the last ACKed baseline unchanged so the next normal

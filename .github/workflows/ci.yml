@@ -540,6 +540,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_api_cutoff_generated_part env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_generated_part.sh
+              run_timed correctness_workspace_api_cutoff env PUB_GET_OFFLINE=1 bash scripts/correctness_workspace_api_cutoff.sh
           - name: Filtered cache output policies and baseline smoke
             shell: bash
             env:

@@ -55,6 +55,26 @@ pub(super) struct Obligation {
     pub(super) digest: String,
 }
 
+pub(super) fn boundary_outcome(
+    proof: &DeferredAction,
+    transaction: &super::transaction::PendingTransaction,
+) -> BoundaryOutcome {
+    let mut changed = false;
+    for obligation in &proof.obligations {
+        let Some(digest) =
+            transaction.staged_output_digest(&obligation.producer, &obligation.asset)
+        else {
+            return BoundaryOutcome::RanMissingOutcome;
+        };
+        changed |= digest != obligation.digest;
+    }
+    if changed {
+        BoundaryOutcome::RanChangedBytes
+    } else {
+        BoundaryOutcome::WaivedIdentical
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DeferralScope<'a> {
     pub(super) shared_libraries: Option<&'a super::shared_parts::SharedLibraryPlan>,

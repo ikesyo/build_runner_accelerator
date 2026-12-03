@@ -3884,8 +3884,7 @@ fn api_cutoff_replay_seeds_survive_replacement_of_dirty_actions() -> io::Result<
 
 #[test]
 fn api_cutoff_boundary_requires_all_exact_producer_outputs() -> io::Result<()> {
-    use super::cutoff::{BoundaryOutcome, DeferredAction, Obligation};
-    use super::execution::boundary_outcome;
+    use super::cutoff::{BoundaryOutcome, DeferredAction, Obligation, boundary_outcome};
     use super::transaction::{PendingOutput, PendingTransaction};
 
     let fixture = DeferredCutoffFixture::new(1)?;

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::{Deref, DerefMut};
 
-use super::cutoff::{BoundaryCounts, BoundaryOutcome, DeferredAction};
+use super::cutoff::{BoundaryCounts, BoundaryOutcome, DeferredAction, boundary_outcome};
 use super::dirty::DirtyPlan;
 use super::part_directive::{
     empty_build_result, part_directive_filter_disabled, part_directive_skips,
@@ -146,27 +146,7 @@ pub(super) struct ExecutionResult {
 
 type BuilderSlot = (String, String, u32);
 
-pub(super) fn boundary_outcome(
-    proof: &DeferredAction,
-    transaction: &PendingTransaction,
-) -> BoundaryOutcome {
-    let mut changed = false;
-    for obligation in &proof.obligations {
-        let Some(digest) =
-            transaction.staged_output_digest(&obligation.producer, &obligation.asset)
-        else {
-            return BoundaryOutcome::RanMissingOutcome;
-        };
-        changed |= digest != obligation.digest;
-    }
-    if changed {
-        BoundaryOutcome::RanChangedBytes
-    } else {
-        BoundaryOutcome::WaivedIdentical
-    }
-}
-
-fn require_settled<K, V>(pending: &BTreeMap<K, V>) -> io::Result<()> {
+pub(super) fn require_settled<K, V>(pending: &BTreeMap<K, V>) -> io::Result<()> {
     if pending.is_empty() {
         Ok(())
     } else {
@@ -181,8 +161,7 @@ pub(super) fn run(
     inputs: ExecutionInputs<'_>,
 ) -> io::Result<ExecutionResult> {
     if !inputs.options.workspace_output_packages.is_empty() {
-        require_settled(&inputs.dirty_plan.pending)?;
-        return super::workspace_execution::run(inputs);
+        return super::workspace_execution::run(pool, inputs);
     }
     let ExecutionInputs {
         options,
