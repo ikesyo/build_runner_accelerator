@@ -61,7 +61,11 @@ Each process owns one package context at a time. Reassignment initializes it to
 dispose the old builder, resource and resolver state. Options, isRoot, phase and
 instance identity remain request-local. Rust never changes a running worker's
 context. No single-package initialization signature or resolver-use hints are
-shared across workspace contexts.
+shared across workspace contexts. (Later ADRs
+[0058](0058-lightweight-package-switch.md),
+[0059](0059-analyzer-driver-reuse-on-package-switch.md), and
+[0062](0062-workspace-package-switch-state.md) relax package reassignment to
+lightweight and same-build state-preserving switches.)
 
 Take a complete phase-visible source/cache overlay and logical-deletion
 baseline when an application first receives work. Omit assets already hidden by

@@ -69,10 +69,14 @@ epoch. Identifiers identify logical states only; consecutive resets need not
 have adjacent or monotonic identifiers.
 
 Each worker connection maintains a reset `epoch` that increments on every
-successful `initialize` and `set_package` handshake (starting at `1` on the
-first `initialize`). Immediately after either handshake, the worker's
-acknowledged baseline is the empty state (`base = 0`). Switching packages
-(`A -> B -> A`) therefore never resurrects an earlier epoch's baseline.
+successful `initialize` and non-preserving `set_package` handshake (starting at
+`1` on the first `initialize`). Immediately after either handshake, the
+worker's acknowledged baseline is the empty state (`base = 0`). Switching
+packages (`A -> B -> A`) therefore never resurrects an earlier epoch's
+baseline. ([ADR 0062](0062-workspace-package-switch-state.md) extends
+`set_package` with optional `package-switch-preserve-state-v1` so healthy
+same-build workspace switches may retain the active epoch and acknowledged
+baseline.)
 
 Per-worker tracking in `rust/src/worker/workspace.rs` replaces the previous
 `Weak<WorkspaceBaseline>` with a strong `Arc<WorkspaceBaseline>` of the last

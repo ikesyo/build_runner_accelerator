@@ -165,19 +165,28 @@ class RemoteBuildState {
 /// set for the Dart-facing APIs.
 class RemoteBuilderFilesystem implements BuilderFilesystem {
   RemoteBuilderFilesystem({
-    required this.buildPackages,
+    required BuildPackages buildPackages,
     required RemoteBuildState buildState,
     required RemoteAssetReaderWriter readerWriter,
     required Map<String, List<Glob>> inputRestrictions,
     Map<String, String>? assetDigests,
-  }) : _remoteState = buildState,
+  }) : _buildPackages = buildPackages,
+       _remoteState = buildState,
        buildState = buildState.analyzerState,
        _remoteReaderWriter = readerWriter,
        _inputRestrictions = inputRestrictions,
        _assetDigests = assetDigests;
 
+  BuildPackages _buildPackages;
   @override
-  final BuildPackages buildPackages;
+  BuildPackages get buildPackages => _buildPackages;
+
+  /// Updates the active package view in place while keeping the same
+  /// filesystem instance, committed snapshot, and Analyzer content listener.
+  void updateBuildPackages(BuildPackages buildPackages) {
+    _buildPackages = buildPackages;
+  }
+
   @override
   final BuildState buildState;
   final RemoteBuildState _remoteState;

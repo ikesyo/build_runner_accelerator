@@ -191,6 +191,7 @@ void main() {
       expect(setPackage.id, 9);
       expect(setPackage.package, 'other_app');
       expect(setPackage.assetDigestUpdates, isEmpty);
+      expect(setPackage.preserveState, isFalse);
 
       final withDigests =
           WorkerMessage.decode(<String, dynamic>{
@@ -224,6 +225,33 @@ void main() {
         },
       ]) {
         expect(() => WorkerMessage.decode(invalid), throwsFormatException);
+      }
+    });
+
+    test('set_package preserve_state is optional and strictly boolean', () {
+      final valid = <String, dynamic>{
+        'v': 1,
+        'type': 'set_package',
+        'id': 11,
+        'package': 'other_app',
+      };
+      for (final enabled in [false, true]) {
+        final decoded =
+            WorkerMessage.decode({...valid, 'preserve_state': enabled})
+                as WorkerSetPackageMessage;
+        expect(decoded.preserveState, enabled);
+      }
+      for (final invalid in [
+        null,
+        1,
+        'true',
+        <dynamic>[],
+        <String, dynamic>{},
+      ]) {
+        expect(
+          () => WorkerMessage.decode({...valid, 'preserve_state': invalid}),
+          throwsFormatException,
+        );
       }
     });
 

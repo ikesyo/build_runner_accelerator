@@ -37,6 +37,7 @@ const ASSET_ID_INTERNING_CAPABILITY: &str = "asset-id-interning-v1";
 const ASSET_DIGESTS_CAPABILITY: &str = "asset-digests-v1";
 const API_FINGERPRINTS_CAPABILITY: &str = "api-fingerprints-v1";
 const SET_PACKAGE_CAPABILITY: &str = "set-package-v1";
+const PACKAGE_SWITCH_PRESERVE_STATE_CAPABILITY: &str = "package-switch-preserve-state-v1";
 pub(super) const WORKSPACE_RESET_DELTA_CAPABILITY: &str = "workspace-reset-delta-v1";
 const ASSET_REQUEST_PREFIX: &[u8] = br#"{"v":1,"type":"asset_request","#;
 
@@ -130,9 +131,11 @@ pub struct WorkerClient {
     // Acknowledged package shared by ordinary, prepared, and demand batch spans.
     trace_package: Option<String>,
     pub(super) set_package_capable: bool,
+    pub(super) package_switch_preserve_state_capable: bool,
     pub(super) workspace_reset_delta_capable: bool,
     /// Per-connection workspace reset epoch; incremented on initialize and
-    /// set_package so every new package context starts from base id 0.
+    /// non-preserved set_package so every fresh package context starts from
+    /// base id 0.
     pub(super) reset_epoch: u64,
     /// Unit API fingerprints reported with this client's results
     /// (ADR 0056); a `None` value marks a unit whose fingerprint is
@@ -275,6 +278,7 @@ impl WorkerClient {
             api_fingerprints_capable: false,
             trace_package: None,
             set_package_capable: false,
+            package_switch_preserve_state_capable: false,
             workspace_reset_delta_capable: false,
             reset_epoch: 0,
             api_fingerprints: BTreeMap::new(),
@@ -335,6 +339,7 @@ impl WorkerClient {
         self.asset_digests_capable = has_capability(&response, ASSET_DIGESTS_CAPABILITY);
         self.api_fingerprints_capable = has_capability(&response, API_FINGERPRINTS_CAPABILITY);
         self.set_package_capable = false;
+        self.package_switch_preserve_state_capable = false;
         self.workspace_reset_delta_capable = false;
         self.sent_asset_digests.clear();
         if retained_output_guard && !has_capability(&response, "retained-output-guard-v1") {
@@ -362,6 +367,8 @@ impl WorkerClient {
         }
         require_overlay_blob_capability(&response)?;
         self.set_package_capable = has_capability(&response, SET_PACKAGE_CAPABILITY);
+        self.package_switch_preserve_state_capable =
+            has_capability(&response, PACKAGE_SWITCH_PRESERVE_STATE_CAPABILITY);
         self.workspace_reset_delta_capable =
             has_capability(&response, WORKSPACE_RESET_DELTA_CAPABILITY);
         self.reset_epoch += 1;
@@ -372,7 +379,11 @@ impl WorkerClient {
 
     /// Switches the active root package without discarding connection-scoped
     /// transport state (asset dictionary, digests, and cached blocked assets).
-    pub fn set_package(&mut self, package: &str) -> io::Result<()> {
+    /// When `preserve_state` is true, requests that the worker retain its
+    /// per-build reset/resolver baseline and returns whether the worker
+    /// acknowledged preservation; otherwise omits the field and performs a
+    /// legacy full per-build reset.
+    pub fn set_package(&mut self, package: &str, preserve_state: bool) -> io::Result<bool> {
         let _wall = self.wall_span("worker_package_switch", None);
         let started = Instant::now();
         let id = self.next_id();
@@ -383,6 +394,9 @@ impl WorkerClient {
             "id": id,
             "package": package,
         });
+        if preserve_state {
+            message["preserve_state"] = json!(true);
+        }
         if !delta.is_empty() {
             let asset_digests = delta
                 .iter()
@@ -398,13 +412,29 @@ impl WorkerClient {
         {
             return Err(protocol_error("worker package switch failed", &response));
         }
+        let preserved = if preserve_state {
+            match response.get("preserve_state").and_then(Value::as_bool) {
+                Some(preserved) => preserved,
+                None => {
+                    return Err(protocol_error(
+                        "worker package switch missing or invalid preserve_state",
+                        &response,
+                    ));
+                }
+            }
+        } else {
+            false
+        };
         self.trace_package = crate::wall::tracing_enabled().then(|| package.to_owned());
         self.apply_asset_digest_delta(&delta);
-        self.reset_epoch += 1;
+        if !preserved {
+            self.reset_epoch += 1;
+        }
         // Keep asset_dictionary, sent_asset_digests, blocked_assets_cache, and
-        // capability flags intact; only the Dart-side build context resets.
+        // capability flags intact; when Dart did not preserve build state, the
+        // reset epoch advances so the next delta starts from base 0.
         self.metrics.worker_package_switch_us += started.elapsed().as_micros() as u64;
-        Ok(())
+        Ok(preserved)
     }
 
     /// Resets worker-local build state and requires an acknowledgement carrying

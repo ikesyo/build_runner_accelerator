@@ -109,6 +109,7 @@ class WorkerSetPackageMessage extends WorkerMessage {
     required int id,
     required this.package,
     this.assetDigestUpdates = const <String, String?>{},
+    this.preserveState = false,
   }) : super(id: id);
 
   factory WorkerSetPackageMessage.fromJson(JsonMap message) {
@@ -124,11 +125,15 @@ class WorkerSetPackageMessage extends WorkerMessage {
         null,
         request: 'set_package',
       ),
+      preserveState: message.containsKey('preserve_state')
+          ? _requiredBool(message, 'preserve_state', 'set_package')
+          : false,
     );
   }
 
   final String package;
   final Map<String, String?> assetDigestUpdates;
+  final bool preserveState;
 }
 
 class WorkerResetMessage extends WorkerMessage {
