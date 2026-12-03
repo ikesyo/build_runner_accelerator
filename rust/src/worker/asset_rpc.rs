@@ -150,35 +150,62 @@ fn resolve_assets_response(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AssetRpcContext<'a> {
+    pub(super) workspace: &'a Workspace,
+    pub(super) overlay: &'a BTreeMap<String, Arc<[u8]>>,
+    pub(super) deleted_overlay: &'a BTreeSet<String>,
+    pub(super) visibility: &'a AssetVisibility,
+    pub(super) phase: u32,
+    pub(super) kind: BuilderKind,
+}
+
+impl<'a> AssetRpcContext<'a> {
+    pub(super) fn for_request(
+        workspace: &'a Workspace,
+        overlay: &'a BTreeMap<String, Arc<[u8]>>,
+        deleted_overlay: &'a BTreeSet<String>,
+        visibility: &'a AssetVisibility,
+        active_request: &BuildRequest,
+    ) -> Self {
+        Self {
+            workspace,
+            overlay,
+            deleted_overlay,
+            visibility,
+            phase: active_request.phase,
+            kind: build_request_kind(active_request),
+        }
+    }
+
+    fn is_blocked(&self, asset: &str) -> bool {
+        self.visibility
+            .is_blocked(asset, self.phase, self.kind, self.deleted_overlay)
+    }
+}
+
 pub(super) struct FilteredAssetEvidence<'a> {
     pub(super) lazy: &'a mut LazyBuildState,
     pub(super) lazy_specs: &'a BTreeMap<String, BuildSpec>,
 }
 
 impl WorkerClient {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "IPC operations pass workspace, visibility, and transaction state explicitly"
-    )]
     pub(super) fn handle_asset_request(
         &mut self,
-        workspace: &Workspace,
+        context: &AssetRpcContext<'_>,
         request: &AssetRequest,
-        overlay: &BTreeMap<String, Arc<[u8]>>,
-        deleted_overlay: &BTreeSet<String>,
-        visibility: &AssetVisibility,
         active_request: &BuildRequest,
         expected_build_id: u64,
         mut filtered_evidence: Option<FilteredAssetEvidence<'_>>,
     ) -> io::Result<()> {
         validate_asset_request_context(request, active_request, expected_build_id)?;
+        debug_assert_eq!(context.phase, active_request.phase);
+        debug_assert_eq!(context.kind, build_request_kind(active_request));
         let _wall = self.wall_span("asset_rpc", None);
         let started = Instant::now();
         let id = request
             .id
             .ok_or_else(|| io::Error::other("asset request has no id"))?;
-        let phase = active_request.phase;
-        let kind = build_request_kind(active_request);
         self.metrics.asset_requests += 1;
         let result = match request.operation() {
             AssetOp::Read(asset) => {
@@ -188,21 +215,25 @@ impl WorkerClient {
                 // absolute path so the worker reads the bytes itself; the
                 // visibility and overlay decisions stay on the frontend. Only
                 // in-memory overlay values travel as binary payloads.
-                let read_result = if visibility.is_blocked(asset, phase, kind, deleted_overlay) {
+                let read_result = if context.is_blocked(asset) {
                     Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("asset not found: {asset}"),
                     ))
-                } else if let Some(bytes) = overlay.get(asset) {
+                } else if let Some(bytes) = context.overlay.get(asset) {
                     Ok(ReadResult::Bytes(Arc::clone(bytes)))
                 } else if let Some(evidence) = filtered_evidence.as_mut()
                     && evidence
                         .lazy
                         .is_untracked_filtered_source(asset, evidence.lazy_specs)
                 {
-                    match observe_filtered_source(workspace, asset, visibility, evidence.lazy)?
-                        .content
-                    {
+                    let observed = observe_filtered_source(
+                        context.workspace,
+                        asset,
+                        context.visibility,
+                        evidence.lazy,
+                    )?;
+                    match observed.content {
                         FilteredSourceContent::Bytes(bytes) => Ok(ReadResult::Bytes(bytes)),
                         FilteredSourceContent::Spool(spool) => {
                             Ok(ReadResult::Path(spool.path().to_path_buf()))
@@ -213,7 +244,8 @@ impl WorkerClient {
                         )),
                     }
                 } else {
-                    asset_disk_path(workspace, asset, visibility).map(ReadResult::Path)
+                    asset_disk_path(context.workspace, asset, context.visibility)
+                        .map(ReadResult::Path)
                 };
                 match read_result {
                     Ok(ReadResult::Bytes(bytes)) => {
@@ -253,13 +285,11 @@ impl WorkerClient {
                 let mut payload = Vec::new();
                 let mut oversized = false;
                 for asset in assets {
-                    if asset.is_empty()
-                        || visibility.is_blocked(asset, phase, kind, deleted_overlay)
-                    {
+                    if asset.is_empty() || context.is_blocked(asset) {
                         resolved.push(ResolvedAssetEntry::NotFound);
                         continue;
                     }
-                    if let Some(bytes) = overlay.get(asset) {
+                    if let Some(bytes) = context.overlay.get(asset) {
                         let offset = payload.len();
                         if !append_overlay_bytes(&mut payload, bytes, MAX_FRAME_LENGTH) {
                             oversized = true;
@@ -272,7 +302,7 @@ impl WorkerClient {
                         });
                         continue;
                     }
-                    match asset_disk_path(workspace, asset, visibility) {
+                    match asset_disk_path(context.workspace, asset, context.visibility) {
                         Ok(path) => resolved.push(ResolvedAssetEntry::Path {
                             path: path.to_string_lossy().into_owned(),
                         }),
@@ -304,36 +334,29 @@ impl WorkerClient {
                 self.metrics.can_read_requests += 1;
                 let asset =
                     asset.ok_or_else(|| io::Error::other("can_read request has no asset"))?;
-                let resolved = resolve_can_read(
-                    workspace,
-                    asset,
-                    overlay,
-                    deleted_overlay,
-                    visibility,
-                    phase,
-                    kind,
-                    filtered_evidence,
-                )?;
+                let resolved = resolve_can_read(context, asset, filtered_evidence)?;
                 let response = can_read_response(id, &resolved);
                 self.send_serialized(&response)
             }
             AssetOp::FindAssets { package, pattern } => {
                 self.metrics.find_assets_requests += 1;
-                let package = package.unwrap_or(&workspace.root_package);
+                let package = package.unwrap_or(&context.workspace.root_package);
                 let pattern = pattern.unwrap_or("**");
                 // Preserve stock glob membership order in ordinary results as
                 // well, so an unfiltered -> filtered build can reuse them.
                 let assets = collect_glob_members(
-                    workspace,
+                    context,
                     package,
                     pattern,
-                    overlay,
-                    deleted_overlay,
-                    visibility,
-                    phase,
-                    kind,
-                    |asset| visibility.location(asset).is_some(),
-                    |asset| asset_exists(workspace, asset, overlay, visibility),
+                    |asset| context.visibility.location(asset).is_some(),
+                    |asset| {
+                        asset_exists(
+                            context.workspace,
+                            asset,
+                            context.overlay,
+                            context.visibility,
+                        )
+                    },
                 )?;
                 self.metrics.find_assets_results += assets.len() as u64;
                 self.send_serialized(&FindAssetsResponse {
@@ -346,16 +369,8 @@ impl WorkerClient {
             }
             AssetOp::ListVisibleAssets(package) => {
                 self.metrics.list_visible_assets_requests += 1;
-                let package = package.unwrap_or(&workspace.root_package);
-                let (sources, generated) = collect_visible_package_paths(
-                    workspace,
-                    package,
-                    overlay,
-                    deleted_overlay,
-                    visibility,
-                    phase,
-                    kind,
-                )?;
+                let package = package.unwrap_or(&context.workspace.root_package);
+                let (sources, generated) = collect_visible_package_paths(context, package)?;
                 let response = ListVisibleAssetsResponse {
                     v: 1,
                     message_type: ASSET_RESPONSE_TYPE,
@@ -542,36 +557,33 @@ fn list_visible_assets_response_fits<T: Serialize>(
     Ok(serialized_json_len(response)? <= frame_limit)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Glob results use the same phase-aware transaction view as asset RPC"
-)]
 fn collect_glob_member_parts(
-    workspace: &Workspace,
+    context: &AssetRpcContext<'_>,
     package: &str,
     pattern: &str,
-    overlay: &BTreeMap<String, Arc<[u8]>>,
-    deleted: &BTreeSet<String>,
-    visibility: &AssetVisibility,
-    phase: u32,
-    kind: BuilderKind,
     is_generated: impl Fn(&str) -> bool,
     exists: impl Fn(&str) -> io::Result<bool>,
 ) -> io::Result<(Vec<String>, Vec<String>)> {
-    let mut candidates: BTreeSet<String> = workspace
+    let mut candidates: BTreeSet<String> = context
+        .workspace
         .find_assets(package, pattern)?
         .into_iter()
-        .chain(visibility.generated_assets(package, pattern).cloned())
+        .chain(
+            context
+                .visibility
+                .generated_assets(package, pattern)
+                .cloned(),
+        )
         .collect();
     candidates.extend(
-        glob_candidates(overlay, package, pattern)
+        glob_candidates(context.overlay, package, pattern)
             .filter(|asset| asset_matches_glob(asset, package, pattern))
             .cloned(),
     );
     let mut sources = Vec::new();
     let mut generated = Vec::new();
     for asset in candidates {
-        if visibility.is_blocked(&asset, phase, kind, deleted) || !exists(&asset)? {
+        if context.is_blocked(&asset) || !exists(&asset)? {
             continue;
         }
         if is_generated(&asset) {
@@ -586,58 +598,36 @@ fn collect_glob_member_parts(
     Ok((sources, generated))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Glob results use the same phase-aware transaction view as asset RPC"
-)]
 pub(super) fn collect_glob_members(
-    workspace: &Workspace,
+    context: &AssetRpcContext<'_>,
     package: &str,
     pattern: &str,
-    overlay: &BTreeMap<String, Arc<[u8]>>,
-    deleted: &BTreeSet<String>,
-    visibility: &AssetVisibility,
-    phase: u32,
-    kind: BuilderKind,
     is_generated: impl Fn(&str) -> bool,
     exists: impl Fn(&str) -> io::Result<bool>,
 ) -> io::Result<Vec<String>> {
-    let (mut sources, generated) = collect_glob_member_parts(
-        workspace,
-        package,
-        pattern,
-        overlay,
-        deleted,
-        visibility,
-        phase,
-        kind,
-        is_generated,
-        exists,
-    )?;
+    let (mut sources, generated) =
+        collect_glob_member_parts(context, package, pattern, is_generated, exists)?;
     sources.extend(generated);
     Ok(sources)
 }
 
 fn collect_visible_package_paths(
-    workspace: &Workspace,
+    context: &AssetRpcContext<'_>,
     package: &str,
-    overlay: &BTreeMap<String, Arc<[u8]>>,
-    deleted: &BTreeSet<String>,
-    visibility: &AssetVisibility,
-    phase: u32,
-    kind: BuilderKind,
 ) -> io::Result<(Vec<String>, Vec<String>)> {
     let (sources, generated) = collect_glob_member_parts(
-        workspace,
+        context,
         package,
         "**",
-        overlay,
-        deleted,
-        visibility,
-        phase,
-        kind,
-        |asset| visibility.location(asset).is_some(),
-        |asset| asset_exists(workspace, asset, overlay, visibility),
+        |asset| context.visibility.location(asset).is_some(),
+        |asset| {
+            asset_exists(
+                context.workspace,
+                asset,
+                context.overlay,
+                context.visibility,
+            )
+        },
     )?;
     let prefix = format!("{package}|");
     let strip = |assets: Vec<String>| -> Vec<String> {
@@ -785,24 +775,15 @@ enum CanReadResult {
     Path(PathBuf),
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "can_read checks the same phase-aware visibility and transaction state as read"
-)]
 fn resolve_can_read(
-    workspace: &Workspace,
+    context: &AssetRpcContext<'_>,
     asset: &str,
-    overlay: &BTreeMap<String, Arc<[u8]>>,
-    deleted_overlay: &BTreeSet<String>,
-    visibility: &AssetVisibility,
-    phase: u32,
-    kind: BuilderKind,
     mut filtered_evidence: Option<FilteredAssetEvidence<'_>>,
 ) -> io::Result<CanReadResult> {
-    if visibility.is_blocked(asset, phase, kind, deleted_overlay) {
+    if context.is_blocked(asset) {
         return Ok(CanReadResult::Missing);
     }
-    if overlay.contains_key(asset) {
+    if context.overlay.contains_key(asset) {
         return Ok(CanReadResult::MemoryOnly);
     }
     if let Some(evidence) = filtered_evidence.as_mut()
@@ -810,19 +791,17 @@ fn resolve_can_read(
             .lazy
             .is_untracked_filtered_source(asset, evidence.lazy_specs)
     {
-        return Ok(
-            match observe_filtered_source(workspace, asset, visibility, evidence.lazy)?.content {
-                FilteredSourceContent::Missing => CanReadResult::Missing,
-                // Keep in-memory filtered snapshots on the binary read path so
-                // the worker cannot bypass the frozen bytes via a live disk path.
-                FilteredSourceContent::Bytes(_) => CanReadResult::MemoryOnly,
-                FilteredSourceContent::Spool(spool) => {
-                    CanReadResult::Path(spool.path().to_path_buf())
-                }
-            },
-        );
+        let observed =
+            observe_filtered_source(context.workspace, asset, context.visibility, evidence.lazy)?;
+        return Ok(match observed.content {
+            FilteredSourceContent::Missing => CanReadResult::Missing,
+            // Keep in-memory filtered snapshots on the binary read path so
+            // the worker cannot bypass the frozen bytes via a live disk path.
+            FilteredSourceContent::Bytes(_) => CanReadResult::MemoryOnly,
+            FilteredSourceContent::Spool(spool) => CanReadResult::Path(spool.path().to_path_buf()),
+        });
     }
-    match asset_disk_path(workspace, asset, visibility) {
+    match asset_disk_path(context.workspace, asset, context.visibility) {
         Ok(path) => Ok(CanReadResult::Path(path)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(CanReadResult::Missing),
         Err(error) => Err(error),
@@ -1225,16 +1204,19 @@ mod batch_response_tests {
         let generated_set = BTreeSet::from([gen_ascii, gen_supp, gen_pua]);
         let deleted = BTreeSet::new();
         let visibility = AssetVisibility::default();
+        let context = AssetRpcContext {
+            workspace: &temp.workspace,
+            overlay: &overlay,
+            deleted_overlay: &deleted,
+            visibility: &visibility,
+            phase: 1,
+            kind: BuilderKind::Normal,
+        };
 
         let members = collect_glob_members(
-            &temp.workspace,
+            &context,
             "app",
             "lib/*.txt",
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
             |asset| generated_set.contains(asset),
             |asset| asset_exists(&temp.workspace, asset, &overlay, &visibility),
         )
@@ -1295,16 +1277,19 @@ mod batch_response_tests {
 
         let overlay = BTreeMap::from([(curr_output.to_owned(), Arc::from(&b"current"[..]))]);
         let deleted = BTreeSet::new();
+        let context = AssetRpcContext {
+            workspace: &temp.workspace,
+            overlay: &overlay,
+            deleted_overlay: &deleted,
+            visibility: &visibility,
+            phase: 1,
+            kind: BuilderKind::Normal,
+        };
 
         let by_location = collect_glob_members(
-            &temp.workspace,
+            &context,
             "app",
             "lib/*.txt",
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
             |asset| visibility.location(asset).is_some(),
             |asset| asset_exists(&temp.workspace, asset, &overlay, &visibility),
         )
@@ -1319,14 +1304,9 @@ mod batch_response_tests {
         );
 
         let by_specs = collect_glob_members(
-            &temp.workspace,
+            &context,
             "app",
             "lib/*.txt",
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
             |asset| specs.contains_key(asset),
             |asset| asset_exists(&temp.workspace, asset, &overlay, &visibility),
         )
@@ -1372,78 +1352,38 @@ mod batch_response_tests {
         let deleted = BTreeSet::from(["app|lib/deleted.dart".to_owned()]);
         fs::write(temp.root.join("lib/deleted.dart"), b"// deleted").unwrap();
 
-        let disk = resolve_can_read(
-            &temp.workspace,
-            "app|lib/model.dart",
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
-            None,
-        )
-        .unwrap();
+        let phase1 = AssetRpcContext {
+            workspace: &temp.workspace,
+            overlay: &overlay,
+            deleted_overlay: &deleted,
+            visibility: &visibility,
+            phase: 1,
+            kind: BuilderKind::Normal,
+        };
+        let phase0 = AssetRpcContext { phase: 0, ..phase1 };
+
+        let disk = resolve_can_read(&phase1, "app|lib/model.dart", None).unwrap();
         assert_eq!(disk, CanReadResult::Path(source_path.clone()));
         let disk_json = serde_json::to_value(can_read_response(1, &disk)).unwrap();
         assert_eq!(disk_json["value"], true);
         assert_eq!(disk_json["path"], source_path.to_string_lossy().as_ref());
 
-        let cached = resolve_can_read(
-            &temp.workspace,
-            cache_asset,
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
-            None,
-        )
-        .unwrap();
+        let cached = resolve_can_read(&phase1, cache_asset, None).unwrap();
         assert_eq!(cached, CanReadResult::Path(cache_path));
 
         // Same-phase generated output is blocked even though its cache file exists.
-        let blocked = resolve_can_read(
-            &temp.workspace,
-            cache_asset,
-            &overlay,
-            &deleted,
-            &visibility,
-            0,
-            BuilderKind::Normal,
-            None,
-        )
-        .unwrap();
+        let blocked = resolve_can_read(&phase0, cache_asset, None).unwrap();
         assert_eq!(blocked, CanReadResult::Missing);
         let blocked_json = serde_json::to_value(can_read_response(2, &blocked)).unwrap();
         assert_eq!(blocked_json["value"], false);
         assert!(blocked_json.get("path").is_none());
 
         // Deleted overlay hides an existing disk file.
-        let hidden = resolve_can_read(
-            &temp.workspace,
-            "app|lib/deleted.dart",
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
-            None,
-        )
-        .unwrap();
+        let hidden = resolve_can_read(&phase1, "app|lib/deleted.dart", None).unwrap();
         assert_eq!(hidden, CanReadResult::Missing);
 
         // In-memory overlay returns true without a filesystem path.
-        let mem = resolve_can_read(
-            &temp.workspace,
-            "app|lib/overlay.g.part",
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
-            None,
-        )
-        .unwrap();
+        let mem = resolve_can_read(&phase1, "app|lib/overlay.g.part", None).unwrap();
         assert_eq!(mem, CanReadResult::MemoryOnly);
         let mem_json = serde_json::to_value(can_read_response(3, &mem)).unwrap();
         assert_eq!(mem_json["value"], true);
@@ -1459,13 +1399,8 @@ mod batch_response_tests {
         );
         let specs = BTreeMap::new();
         let filtered = resolve_can_read(
-            &temp.workspace,
+            &phase1,
             "app|lib/model.dart",
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
             Some(FilteredAssetEvidence {
                 lazy: &mut lazy,
                 lazy_specs: &specs,
@@ -1537,17 +1472,19 @@ mod batch_response_tests {
         let overlay = BTreeMap::from([(phase0_overlay.to_owned(), Arc::from(&b"// freezed"[..]))]);
         let deleted = BTreeSet::from(["app|lib/deleted.dart".to_owned()]);
 
+        let phase0 = AssetRpcContext {
+            workspace: &temp.workspace,
+            overlay: &overlay,
+            deleted_overlay: &deleted,
+            visibility: &visibility,
+            phase: 0,
+            kind: BuilderKind::Normal,
+        };
+        let phase1 = AssetRpcContext { phase: 1, ..phase0 };
+        let phase2 = AssetRpcContext { phase: 2, ..phase0 };
+
         // Phase 0 hides phase 0 and phase 1 generated outputs and deleted files.
-        let (p0_sources, p0_generated) = collect_visible_package_paths(
-            &temp.workspace,
-            "app",
-            &overlay,
-            &deleted,
-            &visibility,
-            0,
-            BuilderKind::Normal,
-        )
-        .unwrap();
+        let (p0_sources, p0_generated) = collect_visible_package_paths(&phase0, "app").unwrap();
         let p0_lib_sources: Vec<&str> = p0_sources
             .iter()
             .map(String::as_str)
@@ -1561,16 +1498,7 @@ mod batch_response_tests {
 
         // Phase 1 exposes phase 0 outputs (cache + overlay) in UTF-16 order while
         // still hiding phase 1's own output (lib/a.g.dart).
-        let (p1_sources, p1_generated) = collect_visible_package_paths(
-            &temp.workspace,
-            "app",
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
-        )
-        .unwrap();
+        let (p1_sources, p1_generated) = collect_visible_package_paths(&phase1, "app").unwrap();
         let p1_lib_sources: Vec<&str> = p1_sources
             .iter()
             .map(String::as_str)
@@ -1584,14 +1512,9 @@ mod batch_response_tests {
 
         // Combined sources + generated match collect_glob_members("**") exactly.
         let p1_expected = collect_glob_members(
-            &temp.workspace,
+            &phase1,
             "app",
             "**",
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
             |asset| visibility.location(asset).is_some(),
             |asset| asset_exists(&temp.workspace, asset, &overlay, &visibility),
         )
@@ -1604,16 +1527,7 @@ mod batch_response_tests {
         assert_eq!(p1_combined, p1_expected);
 
         // Phase 2 exposes phase 1's output as well.
-        let (_, p2_generated) = collect_visible_package_paths(
-            &temp.workspace,
-            "app",
-            &overlay,
-            &deleted,
-            &visibility,
-            2,
-            BuilderKind::Normal,
-        )
-        .unwrap();
+        let (_, p2_generated) = collect_visible_package_paths(&phase2, "app").unwrap();
         assert_eq!(
             p2_generated,
             vec!["lib/a.g.dart", "lib/a.g.part", "lib/b.freezed.dart"]
