@@ -17,6 +17,7 @@ pub struct AssetSnapshot {
     pub size: u64,
 }
 pub type Snapshot = BTreeMap<String, AssetSnapshot>;
+pub(crate) type SnapshotLookup<'a> = &'a dyn Fn(&str) -> Option<&'a AssetSnapshot>;
 
 /// The per-build digest map staged for workers under `asset-digests-v1`
 /// (ADR 0054): bare BLAKE3 hex for every existing snapshot asset that is
@@ -182,10 +183,18 @@ fn scan_worker_count(file_count: usize, parallelism: usize) -> usize {
 }
 
 pub fn scan_packages(workspace: &Workspace, packages: &BTreeSet<String>) -> io::Result<Snapshot> {
+    scan_packages_reusing(workspace, packages, None)
+}
+
+pub(crate) fn scan_packages_reusing(
+    workspace: &Workspace,
+    packages: &BTreeSet<String>,
+    reuse: Option<SnapshotLookup<'_>>,
+) -> io::Result<Snapshot> {
     let parallelism = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    scan_packages_with_parallelism(workspace, packages, parallelism)
+    scan_packages_with_parallelism(workspace, packages, parallelism, reuse)
 }
 
 /// `parallelism` is the host parallelism the worker count derives from;
@@ -195,6 +204,7 @@ fn scan_packages_with_parallelism(
     workspace: &Workspace,
     packages: &BTreeSet<String>,
     parallelism: usize,
+    reuse: Option<SnapshotLookup<'_>>,
 ) -> io::Result<Snapshot> {
     let mut snapshot = Snapshot::new();
     let virtual_primary = std::cell::LazyCell::new(|| AssetSnapshot {
@@ -203,7 +213,18 @@ fn scan_packages_with_parallelism(
         size: 0,
     });
     for package in packages {
-        let files = workspace.list_package_assets(package)?;
+        let mut files = workspace.list_package_assets(package)?;
+        if let Some(reuse) = reuse {
+            files.retain_mut(|(asset, _)| {
+                if !crate::placeholders::is_placeholder_asset(asset)
+                    && let Some(entry) = reuse(asset)
+                {
+                    snapshot.insert(std::mem::take(asset), entry.clone());
+                    return false;
+                }
+                true
+            });
+        }
         let worker_count = scan_worker_count(files.len(), parallelism);
         if worker_count <= 1 {
             scan_package_into(&mut snapshot, files)?;
@@ -343,7 +364,7 @@ mod tests {
         let actual = scan_packages(&workspace, &packages).unwrap();
         assert_eq!(actual, expected);
         // Force the parallel path regardless of host CPU count.
-        let forced = scan_packages_with_parallelism(&workspace, &packages, 8).unwrap();
+        let forced = scan_packages_with_parallelism(&workspace, &packages, 8, None).unwrap();
         assert_eq!(forced, expected);
 
         // The sequential oracle uses `fs::read` + `digest_bytes`, so the
@@ -410,7 +431,8 @@ mod tests {
             // Force each worker-count shape regardless of host CPU count.
             for parallelism in [1_usize, 2, 4, 8] {
                 let forced =
-                    scan_packages_with_parallelism(&workspace, &packages, parallelism).unwrap();
+                    scan_packages_with_parallelism(&workspace, &packages, parallelism, None)
+                        .unwrap();
                 assert_eq!(
                     forced, expected,
                     "mismatch for lib_file_count={lib_file_count} parallelism={parallelism}"
@@ -455,7 +477,7 @@ mod tests {
 
         let packages = BTreeSet::from(["app".to_owned()]);
         let seq_err = scan_packages_sequential(&workspace, &packages).unwrap_err();
-        let par_err = scan_packages_with_parallelism(&workspace, &packages, 4).unwrap_err();
+        let par_err = scan_packages_with_parallelism(&workspace, &packages, 4, None).unwrap_err();
 
         assert!(
             par_err.to_string().contains("app|lib/$lib$"),

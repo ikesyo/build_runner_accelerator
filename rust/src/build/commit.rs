@@ -2,7 +2,7 @@ use crate::builder::RustBuildConfig;
 use crate::graph::{GRAPH_SCHEMA_VERSION, GraphState};
 use crate::metrics::graph_file_size;
 use crate::plan::output_path;
-use crate::snapshot::AssetSnapshot;
+use crate::snapshot::{AssetSnapshot, SnapshotLookup};
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -239,12 +239,33 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
     state.config_digest = config_digest;
     drop(metadata);
     let scan = crate::wall::Span::new("post_snapshot");
-    let (mut post_snapshot, post_scan_us, post_assets_us) =
-        snapshot::scan_committed(workspace, state, build_config, scanned_packages)?;
+    let source_edits = &transaction.source_edits;
+    let source_evidence = source_snapshot_evidence
+        .or_else(|| filtered_snapshot_evidence.map(|(initial, generated, _)| (initial, generated)));
+    // Reconciliation replaces ordinary sources with build-start evidence
+    // anyway. Only reuse listed files so the committed scan still discovers
+    // membership changes, and read source edits back from their final paths.
+    let reuse_source = source_evidence.map(|(initial, generated)| {
+        move |asset: &str| {
+            if generated.contains(asset) || source_edits.contains_key(asset) {
+                return None;
+            }
+            initial.get(asset).filter(|entry| entry.exists)
+        }
+    });
+    let (mut post_snapshot, post_scan_us, post_assets_us) = snapshot::scan_committed(
+        workspace,
+        state,
+        build_config,
+        scanned_packages,
+        reuse_source
+            .as_ref()
+            .map(|reuse| reuse as SnapshotLookup<'_>),
+    )?;
     reconcile_post_snapshot(
         &mut post_snapshot,
         state,
-        &transaction.source_edits,
+        source_edits,
         source_snapshot_evidence,
         filtered_snapshot_evidence,
         keep_modified_outputs,
