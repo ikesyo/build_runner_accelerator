@@ -1,7 +1,7 @@
 use super::super::WorkerClient;
 use super::super::asset_request::{AssetOp, AssetRequest};
 use super::super::asset_rpc::{
-    FilteredAssetEvidence, collect_glob_members, validate_asset_request_context,
+    AssetRpcContext, FilteredAssetEvidence, collect_glob_members, validate_asset_request_context,
 };
 use super::super::client::{AssetRpcFrame, protocol_error};
 use super::super::request::{BuildRequest, build_request_kind};
@@ -33,15 +33,18 @@ fn filtered_glob_members(
     kind: BuilderKind,
     specs: &BTreeMap<String, BuildSpec>,
 ) -> io::Result<Vec<String>> {
-    collect_glob_members(
+    let context = AssetRpcContext {
         workspace,
-        package,
-        pattern,
         overlay,
-        deleted,
+        deleted_overlay: deleted,
         visibility,
         phase,
         kind,
+    };
+    collect_glob_members(
+        &context,
+        package,
+        pattern,
         |asset| specs.contains_key(asset),
         // The filtered path keeps its original existence check: candidates
         // from find_assets already passed source-policy filtering, so only
@@ -375,12 +378,16 @@ impl WorkerClient {
             }
             AssetOp::Unknown(_) => {}
         }
-        self.handle_asset_request(
+        let context = AssetRpcContext::for_request(
             workspace,
-            request,
-            &*overlay,
-            &*deleted_overlay,
+            overlay,
+            deleted_overlay,
             visibility,
+            active_request,
+        );
+        self.handle_asset_request(
+            &context,
+            request,
             active_request,
             expected_build_id,
             Some(FilteredAssetEvidence { lazy, lazy_specs }),

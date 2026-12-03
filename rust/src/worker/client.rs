@@ -1,5 +1,5 @@
 use super::asset_request::AssetRequest;
-use super::asset_rpc::batch_asset_request_context;
+use super::asset_rpc::{AssetRpcContext, batch_asset_request_context};
 use super::overlay_blob::OverlayBlobMetadata;
 use super::request::{
     BuildRequest, json_build_batch_result_frame_size, json_build_result_frame_size,
@@ -573,19 +573,17 @@ impl WorkerClient {
         };
         let empty_overlay = BTreeMap::new();
         let empty_deleted = BTreeSet::new();
+        let context = AssetRpcContext::for_request(
+            workspace,
+            &empty_overlay,
+            &empty_deleted,
+            visibility,
+            &active_request,
+        );
         loop {
             match self.receive_asset_rpc_frame()? {
                 AssetRpcFrame::AssetRequest(request) => {
-                    self.handle_asset_request(
-                        workspace,
-                        &request,
-                        &empty_overlay,
-                        &empty_deleted,
-                        visibility,
-                        &active_request,
-                        id,
-                        None,
-                    )?;
+                    self.handle_asset_request(&context, &request, &active_request, id, None)?;
                 }
                 AssetRpcFrame::Json(response) => {
                     match response.get("type").and_then(Value::as_str) {
@@ -642,16 +640,14 @@ impl WorkerClient {
             visibility,
             deleted_overlay,
             |client, deleted_overlay, response, active_request, build_id| {
-                client.handle_asset_request(
+                let context = AssetRpcContext::for_request(
                     workspace,
-                    response,
                     overlay,
                     deleted_overlay,
                     visibility,
                     active_request,
-                    build_id,
-                    None,
-                )
+                );
+                client.handle_asset_request(&context, response, active_request, build_id, None)
             },
         )
     }
@@ -674,16 +670,14 @@ impl WorkerClient {
             deleted_overlay,
             Some(prepared),
             |client, deleted_overlay, response, active_request, build_id| {
-                client.handle_asset_request(
+                let context = AssetRpcContext::for_request(
                     workspace,
-                    response,
                     overlay,
                     deleted_overlay,
                     visibility,
                     active_request,
-                    build_id,
-                    None,
-                )
+                );
+                client.handle_asset_request(&context, response, active_request, build_id, None)
             },
         )
     }
