@@ -7,7 +7,12 @@ Builder seedBuilder(BuilderOptions options) => SeedBuilder(options);
 Builder summaryBuilder(BuilderOptions options) => SummaryBuilder(options);
 
 // Histories and synchronization markers live outside the build workspace.
-void event(BuildStep step, String stage, String event) {
+void event(
+  BuildStep step,
+  String stage,
+  String event, {
+  Map<String, Object?> extra = const {},
+}) {
   final directory = Platform.environment['SCHEDULER_HISTORY'];
   if (directory == null) return;
   final file = File(
@@ -21,6 +26,7 @@ void event(BuildStep step, String stage, String event) {
       'event': event,
       'pid': pid,
       'time': DateTime.now().microsecondsSinceEpoch,
+      ...extra,
     }),
   );
 }
@@ -63,6 +69,8 @@ Future<void> pause(BuildStep step, String stage) async {
   final delays =
       jsonDecode(Platform.environment['SCHEDULER_DELAYS'] ?? '{}') as Map;
   final delay =
+      delays['${step.inputId.package}|$stage|${step.inputId.path}'] ??
+      delays['${step.inputId.package}|$stage'] ??
       delays['${step.inputId.package}|${step.inputId.path}'] ??
       delays[step.inputId.package] ??
       150;
@@ -79,9 +87,21 @@ class SeedBuilder implements Builder {
   @override
   Future<void> build(BuildStep step) async {
     await pause(step, 'seed');
+    Map<String, Object?> extra = const {};
     try {
       if (Platform.environment['SCHEDULER_CRASH'] == step.inputId.package) {
         exit(73);
+      }
+      if (Platform.environment['SCHEDULER_PHASE_VISIBILITY_PROBE'] ==
+          '${step.inputId.package}|${step.inputId.path}') {
+        final laterPhaseOutput = AssetId('schedule_a', 'lib/input.summary');
+        final readable = await step.canRead(laterPhaseOutput);
+        extra = {'later_phase_summary_readable': readable};
+        if (readable) {
+          throw StateError(
+            'later-phase output $laterPhaseOutput was readable from seed phase',
+          );
+        }
       }
       final value = (await step.readAsString(step.inputId)).trim();
       if (value.contains('FAIL')) throw StateError('scheduler fixture failure');
@@ -111,7 +131,7 @@ class SeedBuilder implements Builder {
         "$imports const generated = '$value:$tag:${options.isRoot}'$expression;\n",
       );
     } finally {
-      event(step, 'seed', 'end');
+      event(step, 'seed', 'end', extra: extra);
     }
   }
 }
