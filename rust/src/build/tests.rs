@@ -533,6 +533,112 @@ fn commit_recreates_equal_dynamic_output_after_deleting_its_old_action() -> io::
     commit_reused_dynamic_output(b"replacement output")
 }
 
+#[test]
+fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::Result<()> {
+    use super::commit::{CommitInputs, commit};
+    use super::transaction::{PendingOutput, PendingTransaction, SourceEdit};
+    use crate::protocol::GlobRead;
+
+    let temporary = TemporaryWorkspace::new()?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+    let sources = serde_json::from_value(serde_json::json!({
+        "app": {"targets": [{"include": ["lib/**"], "exclude": []}]}
+    }))?;
+    workspace.configure_sources(Some(&Arc::new(sources)));
+    let source = "app|lib/source.txt";
+    let member = "app|lib/glob.txt";
+    let edit = "app|lib/edit.dart";
+    let write = "app|lib/output.dart";
+    let delete = "app|lib/obsolete.dart";
+    let cached = "app|lib/cache.out";
+    let new_source = "app|lib/new.txt";
+    let builder = configured_builder("producer", "app:default", 0, 0);
+    let mut cache_builder = configured_builder("cache_producer", "app:default", 1, 0);
+    Arc::make_mut(&mut cache_builder.definition).build_to = BuildTo::Cache;
+    let config = dirty_test_config(&[builder.clone(), cache_builder.clone()]);
+    let packages = BTreeSet::from(["app".to_owned()]);
+    let glob = GlobRead {
+        package: "app".into(),
+        pattern: "lib/glob*.txt".into(),
+    };
+
+    for asset in [source, member, edit, write, delete] {
+        fs::write(workspace.path_for_asset(asset)?, b"before")?;
+    }
+    let initial = crate::snapshot::scan_packages(&workspace, &packages)?;
+    // A source edit made during the build stays dirty next time. Its glob
+    // still uses post-commit bytes. New source files must still be discovered.
+    for asset in [source, member, new_source] {
+        fs::write(workspace.path_for_asset(asset)?, b"during build")?;
+    }
+    let mut state = GraphState::default();
+    let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+    for (definition, asset) in [
+        (&builder.definition, write),
+        (&cache_builder.definition, cached),
+    ] {
+        transaction.pending_actions.insert(
+            definition.id.clone(),
+            ActionState {
+                builder: definition.id.clone(),
+                input: source.into(),
+                outputs: vec![asset.into()],
+                glob_reads: vec![glob.clone()],
+                ..ActionState::default()
+            },
+        );
+        transaction.pending_outputs.insert(
+            asset.into(),
+            PendingOutput::new(definition.clone(), b"generated".as_slice().into()),
+        );
+    }
+    transaction
+        .pending_deletions
+        .push((builder.definition, delete.into()));
+    transaction.source_edits.insert(
+        edit.into(),
+        SourceEdit {
+            original: b"before".as_slice().into(),
+            updated: b"published source edit".as_slice().into(),
+        },
+    );
+    let generated = BTreeSet::from([write.into(), delete.into(), cached.into()]);
+    let state_path = super::graph_path(&workspace);
+    commit(
+        &mut state,
+        CommitInputs {
+            only_check: false,
+            keep_modified_outputs: false,
+            explicit_keep_modified_outputs: false,
+            workspace: &workspace,
+            state_path: &state_path,
+            build_config: &config,
+            config_digest: "test-config".into(),
+            scanned_packages: &packages,
+            expected_outputs: BTreeSet::from([write.into(), cached.into()]),
+            source_snapshot_evidence: Some((&initial, &generated)),
+            filtered_snapshot_evidence: None,
+            transaction,
+        },
+    )?;
+
+    workspace.clear_asset_caches()?;
+    let (mut recomputed, _, _) =
+        super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+    assert_ne!(recomputed[source], initial[source]);
+    assert_ne!(recomputed[member], initial[member]);
+    assert_ne!(recomputed[edit], initial[edit]);
+    assert!(recomputed[new_source].exists);
+    assert!(recomputed[cached].exists);
+    assert!(!recomputed.contains_key(delete));
+    for asset in [source, member] {
+        recomputed.insert(asset.into(), initial[asset].clone());
+    }
+    assert_eq!(state.assets, recomputed);
+    assert_eq!(super::recovery::recover_and_load(&state_path)?, state);
+    Ok(())
+}
+
 fn commit_reused_dynamic_output(previous_bytes: &[u8]) -> io::Result<()> {
     use super::commit::{CommitInputs, commit};
     use super::transaction::PendingTransaction;

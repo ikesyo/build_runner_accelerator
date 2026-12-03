@@ -3,7 +3,8 @@ use crate::digest::digest_bytes;
 use crate::graph::GraphState;
 use crate::metrics::{FilesystemMetrics, plan_metrics_enabled, print_plan_stage, snapshot_summary};
 use crate::plan::output_path;
-use crate::snapshot::{AssetSnapshot, Snapshot, glob_asset_key, glob_digest};
+use crate::protocol::GlobRead;
+use crate::snapshot::{AssetSnapshot, Snapshot, SnapshotLookup, glob_asset_key, glob_digest};
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -66,7 +67,7 @@ pub(super) fn scan_initial(
 
     let stage_started = Instant::now();
     let timer = crate::wall::Span::new("initial_globs");
-    add_tracked_glob_assets(workspace, state, &mut current_snapshot)?;
+    add_tracked_glob_assets(workspace, tracked_globs(state), &mut current_snapshot)?;
     drop(timer);
     filesystem_metrics.initial_globs_us = stage_started.elapsed().as_micros();
 
@@ -78,10 +79,31 @@ pub(super) fn scan_committed(
     state: &GraphState,
     build_config: &RustBuildConfig,
     scanned_packages: &BTreeSet<String>,
-) -> io::Result<(BTreeMap<String, crate::snapshot::AssetSnapshot>, u128, u128)> {
+    reuse_source: Option<SnapshotLookup<'_>>,
+) -> io::Result<(Snapshot, u128, u128)> {
     let scan = crate::wall::Span::new("post_scan");
     let post_scan_started = Instant::now();
-    let mut post_snapshot = crate::snapshot::scan_packages(workspace, scanned_packages)?;
+    let globs = tracked_globs(state);
+    let mut post_snapshot = if let Some(reuse_source) = reuse_source {
+        // The glob node is computed from post-publication bytes, even when
+        // reconciliation keeps build-start evidence for the asset itself.
+        let mut glob_members = BTreeSet::new();
+        for glob in &globs {
+            glob_members.extend(glob_matches(workspace, glob)?);
+        }
+        crate::snapshot::scan_packages_reusing(
+            workspace,
+            scanned_packages,
+            Some(&|asset| {
+                if glob_members.contains(asset) {
+                    return None;
+                }
+                reuse_source(asset)
+            }),
+        )?
+    } else {
+        crate::snapshot::scan_packages(workspace, scanned_packages)?
+    };
     let post_scan_us = post_scan_started.elapsed().as_micros();
 
     drop(scan);
@@ -89,7 +111,7 @@ pub(super) fn scan_committed(
     let post_assets_started = Instant::now();
     add_current_generated_assets(workspace, state, &mut post_snapshot, build_config)?;
     add_tracked_dependency_assets(workspace, state, &mut post_snapshot)?;
-    add_tracked_glob_assets(workspace, state, &mut post_snapshot)?;
+    add_tracked_glob_assets(workspace, globs, &mut post_snapshot)?;
     let post_assets_us = post_assets_started.elapsed().as_micros();
 
     Ok((post_snapshot, post_scan_us, post_assets_us))
@@ -163,24 +185,28 @@ fn add_tracked_dependency_assets(
     Ok(())
 }
 
-fn add_tracked_glob_assets(
-    workspace: &Workspace,
-    state: &GraphState,
-    snapshot: &mut Snapshot,
-) -> io::Result<()> {
-    let globs = state
+fn tracked_globs(state: &GraphState) -> BTreeSet<GlobRead> {
+    state
         .actions
         .values()
-        .flat_map(|action| action.glob_reads.iter())
-        .cloned()
-        .collect::<BTreeSet<_>>();
+        .flat_map(|action| action.glob_reads.iter().cloned())
+        .collect()
+}
 
+fn glob_matches(workspace: &Workspace, glob: &GlobRead) -> io::Result<Vec<String>> {
+    match workspace.find_assets(&glob.package, &glob.pattern) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        result => result,
+    }
+}
+
+fn add_tracked_glob_assets(
+    workspace: &Workspace,
+    globs: BTreeSet<GlobRead>,
+    snapshot: &mut Snapshot,
+) -> io::Result<()> {
     for glob in globs {
-        let assets = match workspace.find_assets(&glob.package, &glob.pattern) {
-            Ok(assets) => assets,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(error),
-        };
+        let assets = glob_matches(workspace, &glob)?;
         let mut matched = Vec::with_capacity(assets.len());
         for asset in assets {
             let digest = if let Some(entry) = snapshot.get(&asset) {
