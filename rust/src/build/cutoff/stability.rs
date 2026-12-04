@@ -29,7 +29,6 @@ pub(super) fn unstable_generated_assets(
     closure: &BTreeSet<String>,
     recorded: &GraphView<'_>,
 ) -> GeneratedStability {
-    let changed = inputs.changed;
     let generated = inputs.generated;
     // The universe contains recorded outputs and current declarations.
     let relevant: Vec<&String> = generated
@@ -49,25 +48,6 @@ pub(super) fn unstable_generated_assets(
             ..Default::default()
         };
     }
-    let mut producers: BTreeMap<&str, &BuildSpec> = BTreeMap::new();
-    let mut phases: BTreeMap<&str, u32> = BTreeMap::new();
-    let mut ambiguous = BTreeSet::new();
-    for spec in specs {
-        for output in &spec.outputs {
-            if producers.insert(output.as_str(), spec).is_some() {
-                ambiguous.insert(output.as_str());
-            }
-            phases.entry(output.as_str()).or_insert(spec.instance.phase);
-        }
-    }
-    let mut recorded_owners = BTreeMap::new();
-    for (key, action) in &state.actions {
-        for asset in &action.outputs {
-            if recorded_owners.insert(asset.as_str(), key).is_some() {
-                ambiguous.insert(asset.as_str());
-            }
-        }
-    }
     // Byte stability is a least fixpoint over the producer
     // subgraph the relevant assets reach: an asset is unstable
     // when it changed, has no producer in the plan, is assembled
@@ -80,20 +60,91 @@ pub(super) fn unstable_generated_assets(
     // fingerprint and needs none; only the relevant assets, the
     // ones entering a candidate's signature fold, require a bound
     // record, checked at the end.
-    //
-    // Discover the subgraph first, computing each producer's
-    // consumed generated assets (the propagation edges) once.
+    let index = ProducerIndex::build(state, specs);
+    let subgraph = discover_subgraph(state, &index, generated, recorded, &relevant);
+    let seeded = seed_unstable_assets(&subgraph, inputs, &index);
+    let (unstable_assets, dirty_producers) =
+        propagate_instability(state, inputs, &index, &subgraph, seeded);
+    classify_relevant(
+        state,
+        inputs,
+        &index,
+        &relevant,
+        &unstable_assets,
+        &dirty_producers,
+        &subgraph.cycles,
+    )
+}
+
+/// Producer, phase and recorded-owner indexes over the plan and the
+/// recorded graph, shared by every stage of the stability proof.
+/// An output claimed by more than one producer (or recorded action)
+/// is ambiguous and can never be proven stable.
+struct ProducerIndex<'a> {
+    producers: BTreeMap<&'a str, &'a BuildSpec>,
+    phases: BTreeMap<&'a str, u32>,
+    ambiguous: BTreeSet<&'a str>,
+    recorded_owners: BTreeMap<&'a str, &'a String>,
+}
+
+impl<'a> ProducerIndex<'a> {
+    fn build(state: &'a GraphState, specs: &'a [BuildSpec]) -> Self {
+        let mut producers: BTreeMap<&str, &BuildSpec> = BTreeMap::new();
+        let mut phases: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut ambiguous = BTreeSet::new();
+        for spec in specs {
+            for output in &spec.outputs {
+                if producers.insert(output.as_str(), spec).is_some() {
+                    ambiguous.insert(output.as_str());
+                }
+                phases.entry(output.as_str()).or_insert(spec.instance.phase);
+            }
+        }
+        let mut recorded_owners = BTreeMap::new();
+        for (key, action) in &state.actions {
+            for asset in &action.outputs {
+                if recorded_owners.insert(asset.as_str(), key).is_some() {
+                    ambiguous.insert(asset.as_str());
+                }
+            }
+        }
+        Self {
+            producers,
+            phases,
+            ambiguous,
+            recorded_owners,
+        }
+    }
+}
+
+/// The producer subgraph the relevant assets reach, with each
+/// producer's consumed generated assets (the propagation edges)
+/// computed once, plus the producers on a consumption cycle.
+struct ProducerSubgraph<'a> {
+    specs_by_key: BTreeMap<String, &'a BuildSpec>,
+    consumers_of: BTreeMap<String, Vec<String>>,
+    assets: BTreeSet<String>,
+    cycles: BTreeSet<String>,
+}
+
+fn discover_subgraph<'a>(
+    state: &GraphState,
+    index: &ProducerIndex<'a>,
+    generated: &BTreeSet<String>,
+    recorded: &GraphView<'_>,
+    relevant: &[&String],
+) -> ProducerSubgraph<'a> {
     let mut specs_by_key: BTreeMap<String, &BuildSpec> = BTreeMap::new();
     let mut closure_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut consumed_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut consumers_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut subgraph_assets: BTreeSet<String> = BTreeSet::new();
+    let mut assets: BTreeSet<String> = BTreeSet::new();
     let mut stack: Vec<String> = relevant.iter().map(|asset| (*asset).clone()).collect();
     while let Some(asset) = stack.pop() {
-        if !subgraph_assets.insert(asset.clone()) {
+        if !assets.insert(asset.clone()) {
             continue;
         }
-        let Some(spec) = producers.get(asset.as_str()) else {
+        let Some(spec) = index.producers.get(asset.as_str()) else {
             continue;
         };
         let key = spec.action_key();
@@ -105,7 +156,7 @@ pub(super) fn unstable_generated_assets(
             state,
             spec,
             generated,
-            &phases,
+            &index.phases,
             recorded,
             &mut closure_cache,
         );
@@ -118,17 +169,34 @@ pub(super) fn unstable_generated_assets(
         }
         consumed_by.insert(key, consumed);
     }
-    // Seeds.
+    let cycles = producer_cycle_members(&consumed_by, &index.producers);
+    ProducerSubgraph {
+        specs_by_key,
+        consumers_of,
+        assets,
+        cycles,
+    }
+}
+
+/// Assets unstable before any propagation: changed, ambiguous,
+/// conflicted, producer-less, assembled as a shared part, or owned
+/// by a recorded action other than the planned producer.
+fn seed_unstable_assets(
+    subgraph: &ProducerSubgraph<'_>,
+    inputs: &StabilityInputs<'_>,
+    index: &ProducerIndex<'_>,
+) -> BTreeSet<String> {
     let mut unstable_assets: BTreeSet<String> = BTreeSet::new();
-    for asset in &subgraph_assets {
-        let seeded = changed.contains(asset.as_str())
-            || ambiguous.contains(asset.as_str())
+    for asset in &subgraph.assets {
+        let seeded = inputs.changed.contains(asset.as_str())
+            || index.ambiguous.contains(asset.as_str())
             || inputs.conflicts.contains(asset)
-            || match producers.get(asset.as_str()) {
+            || match index.producers.get(asset.as_str()) {
                 None => true,
                 Some(spec) => {
                     crate::build::shared_parts::owns_part(spec, asset)
-                        || recorded_owners
+                        || index
+                            .recorded_owners
                             .get(asset.as_str())
                             .is_none_or(|key| **key != spec.action_key())
                 }
@@ -137,10 +205,24 @@ pub(super) fn unstable_generated_assets(
             unstable_assets.insert(asset.clone());
         }
     }
+    unstable_assets
+}
+
+/// Runs the fixpoint: seed-dirty and cycle producers join the seeded
+/// unstable assets, then an unstable asset dirties its consumers and
+/// a dirty producer's outputs are unstable, until neither grows.
+fn propagate_instability(
+    state: &GraphState,
+    inputs: &StabilityInputs<'_>,
+    index: &ProducerIndex<'_>,
+    subgraph: &ProducerSubgraph<'_>,
+    mut unstable_assets: BTreeSet<String>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut dirty_producers: BTreeSet<String> = BTreeSet::new();
     let mut asset_queue: Vec<String> = unstable_assets.iter().cloned().collect();
-    for (key, spec) in &specs_by_key {
-        if producer_seed_dirty(state, spec, inputs, &phases) && dirty_producers.insert(key.clone())
+    for (key, spec) in &subgraph.specs_by_key {
+        if producer_seed_dirty(state, spec, inputs, &index.phases)
+            && dirty_producers.insert(key.clone())
         {
             asset_queue.extend(spec.outputs.iter().cloned());
         }
@@ -150,81 +232,112 @@ pub(super) fn unstable_generated_assets(
     // are seeded dirty even when no channel fires. A producer
     // observing its own output cannot form such an edge: own
     // outputs are exempt from the consumed sets.
-    let cycles = producer_cycle_members(&consumed_by, &producers);
-    for key in &cycles {
+    for key in &subgraph.cycles {
         if dirty_producers.insert(key.clone()) {
-            asset_queue.extend(specs_by_key[key.as_str()].outputs.iter().cloned());
+            asset_queue.extend(subgraph.specs_by_key[key.as_str()].outputs.iter().cloned());
         }
     }
-    // Propagation: an unstable asset dirties its consumers; a
-    // dirty producer's outputs are unstable. Visited is tracked
-    // separately from the unstable set: seed assets are already
-    // in the set, and their consumers still need visiting.
+    // Visited is tracked separately from the unstable set: seed
+    // assets are already in the set, and their consumers still
+    // need visiting.
     let mut visited: BTreeSet<String> = BTreeSet::new();
     while let Some(asset) = asset_queue.pop() {
         if !visited.insert(asset.clone()) {
             continue;
         }
         unstable_assets.insert(asset.clone());
-        let Some(consumers) = consumers_of.get(&asset) else {
+        let Some(consumers) = subgraph.consumers_of.get(&asset) else {
             continue;
         };
         for key in consumers {
             if dirty_producers.insert(key.clone()) {
-                let spec = specs_by_key[key.as_str()];
+                let spec = subgraph.specs_by_key[key.as_str()];
                 asset_queue.extend(spec.outputs.iter().cloned());
             }
         }
     }
+    (unstable_assets, dirty_producers)
+}
+
+/// Splits the relevant assets into blocked and reusable: a stable
+/// asset with a bound fingerprint needs neither, an unstable asset
+/// may be reused only when it carries a reuse obligation, and every
+/// other asset blocks the cutoff.
+fn classify_relevant(
+    state: &GraphState,
+    inputs: &StabilityInputs<'_>,
+    index: &ProducerIndex<'_>,
+    relevant: &[&String],
+    unstable_assets: &BTreeSet<String>,
+    dirty_producers: &BTreeSet<String>,
+    cycles: &BTreeSet<String>,
+) -> GeneratedStability {
     let mut stability = GeneratedStability::default();
     for asset in relevant {
-        let may_run = unstable_assets.contains(asset);
+        let may_run = unstable_assets.contains(*asset);
         if !may_run && fingerprint_bound(state, asset) {
             continue;
         }
-        let obligation = may_run
-            .then(|| {
-                let spec = producers.get(asset.as_str())?;
-                let key = recorded_owners.get(asset.as_str())?;
-                let action = &state.actions[*key];
-                let previous = state.assets.get(asset)?;
-                let current = inputs.current_snapshot.get(asset)?;
-                if ambiguous.contains(asset.as_str())
-                    || inputs.conflicts.contains(asset)
-                    || !dirty_producers.contains(*key)
-                    || spec.action_key() != **key
-                    || cycles.contains(*key)
-                    || spec.instance.builder.kind != BuilderKind::Normal
-                    || spec.instance.builder.is_optional
-                    || state.output_locations.get(asset).is_some_and(|cached| {
-                        *cached != (spec.instance.builder.build_to == BuildTo::Cache)
-                    })
-                    || crate::build::shared_parts::owns_part(spec, asset)
-                    || action.status != "success"
-                    || !previous.exists
-                    || !current.exists
-                    || previous.digest != current.digest
-                    || action.output_digests.get(asset) != Some(&previous.digest)
-                {
-                    return None;
-                }
-                Some((
-                    spec.instance.phase,
-                    Obligation {
-                        producer: (*key).clone(),
-                        asset: asset.clone(),
-                        digest: previous.digest.clone(),
-                    },
-                ))
-            })
-            .flatten();
-        if let Some(obligation) = obligation {
-            stability.may_run.insert(asset.clone(), obligation);
+        let obligation = if may_run {
+            reuse_obligation(state, inputs, index, asset, dirty_producers, cycles)
         } else {
-            stability.blocked.insert(asset.clone());
+            None
+        };
+        if let Some(obligation) = obligation {
+            stability.may_run.insert((*asset).clone(), obligation);
+        } else {
+            stability.blocked.insert((*asset).clone());
         }
     }
     stability
+}
+
+/// The reuse obligation for one unstable asset, when its recorded
+/// producer, bytes and output location all still match the plan and
+/// no disqualifying condition (ambiguity, conflict, cycle, optional
+/// or post-process producer, shared part, failed or changed action)
+/// applies.
+fn reuse_obligation(
+    state: &GraphState,
+    inputs: &StabilityInputs<'_>,
+    index: &ProducerIndex<'_>,
+    asset: &str,
+    dirty_producers: &BTreeSet<String>,
+    cycles: &BTreeSet<String>,
+) -> Option<(u32, Obligation)> {
+    let spec = index.producers.get(asset)?;
+    let key = index.recorded_owners.get(asset)?;
+    let action = &state.actions[*key];
+    let previous = state.assets.get(asset)?;
+    let current = inputs.current_snapshot.get(asset)?;
+    if index.ambiguous.contains(asset)
+        || inputs.conflicts.contains(asset)
+        || !dirty_producers.contains(*key)
+        || spec.action_key() != **key
+        || cycles.contains(*key)
+        || spec.instance.builder.kind != BuilderKind::Normal
+        || spec.instance.builder.is_optional
+        || state
+            .output_locations
+            .get(asset)
+            .is_some_and(|cached| *cached != (spec.instance.builder.build_to == BuildTo::Cache))
+        || crate::build::shared_parts::owns_part(spec, asset)
+        || action.status != "success"
+        || !previous.exists
+        || !current.exists
+        || previous.digest != current.digest
+        || action.output_digests.get(asset) != Some(&previous.digest)
+    {
+        return None;
+    }
+    Some((
+        spec.instance.phase,
+        Obligation {
+            producer: (*key).clone(),
+            asset: asset.to_owned(),
+            digest: previous.digest.clone(),
+        },
+    ))
 }
 
 /// The non-recursive channels that can rerun a producer in this
