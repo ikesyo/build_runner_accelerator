@@ -49,43 +49,35 @@ FULL_SCRIPTS = {
 # Scripts PR CI never executes. Every other script must derive to at least
 # one gated job; check_ci.py enforces the partition.
 NO_CI_SCRIPTS = {
-    'aot_prewarm.sh', 'benchmark_api_cutoff.sh', 'benchmark_build_filter.py',
-    'benchmark_cold_aot.py',
-    'benchmark_cold_build.py', 'benchmark_cold_startup.sh',
-    'benchmark_cross_workspace_startup.sh', 'benchmark_current_baseline.sh',
+    'aot_prewarm.sh',
+    'benchmark_cold_build.py',
+    'benchmark_current_baseline.sh',
     'benchmark_environment.py', 'benchmark_freezed.sh',
-    'benchmark_frontend_regen.py', 'benchmark_json_serializable.sh',
-    'benchmark_manifest_generator.sh', 'benchmark_matrix.sh',
-    'benchmark_one_file.py', 'benchmark_optional_builder.sh',
-    'benchmark_part_scanner.py', 'benchmark_plan_retention.py',
-    'benchmark_resolver_cold_path.sh', 'benchmark_resolver_comparison.py',
+    'benchmark_json_serializable.sh',
+    'benchmark_matrix.sh',
+    'benchmark_optional_builder.sh',
     'benchmark_riverpod.sh', 'benchmark_shared_byte_store.py',
     'benchmark_workspace_scheduler.py', 'check_otel_trace.py',
-    'compile_worker_kernel.sh', 'correctness_aot_background.sh',
+    'correctness_aot_background.sh',
     'correctness_aot_prewarm.sh', 'correctness_arbitrary_dependency_builder.sh',
     'correctness_current_json.sh', 'create_release_manifest.py',
-    'diagnose_riverpod_resolver.py', 'evaluate_aot_matrix.sh',
     'generate_application_fixture.py', 'generate_json_serializable_fixture.sh',
-    'measure_process.py', 'prepare_cycle_read_fixture.py',
-    'prepare_resolver_digest_fixture.py', 'probe_fvm.py',
+    'measure_process.py',
     'probe_worker_dependencies.py',
     'summarize_ci_timings.py', 'summarize_frontend_wall.py',
-    'summarize_sync_shadow.py', 'verify.sh',
+    'verify.sh',
     'watch_smoke_current_json.sh',
 }
 
-# Scripts and fixtures exercised only by the always-on package jobs (or, for
-# the large JSON fixtures, only by benchmarks), never by gated jobs.
+# Scripts and fixtures exercised only by the always-on package jobs, never by
+# gated jobs.
 FLOOR_ONLY_SCRIPTS = {
     'correctness_commit_recovery.py', 'correctness_commit_recovery.sh',
     'correctness_sdk.sh', 'correctness_shared_parts.sh',
     'generate_test_aggregates.py', 'verification_pool.sh', 'watch_smoke.sh',
 }
 
-NO_CI_FIXTURES = {
-    'json_serializable_100_app',
-    'json_serializable_500_app',
-}
+NO_CI_FIXTURES = set()
 
 FULL_PREFIXES = (
     'rust/', 'lib/', 'bin/', 'tool/', '.github/workflows/', '.github/actions/',
