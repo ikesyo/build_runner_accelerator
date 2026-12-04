@@ -104,7 +104,20 @@ summarize_io() {
   printf '%s read_bytes=%s open_count=%s\n' "$label" "$read_bytes" "$open_count" >>"$metrics_path"
 }
 
-measure() { verification_bench_measure "$@"; }
+measure() {
+  local label=$1
+  local status=0
+  if [[ "$io_metrics" == 1 ]]; then
+    io_trace_path="$results_dir/$label.strace"
+  else
+    io_trace_path=
+  fi
+  verification_bench_measure "$@" || status=$?
+  printf '%s cache_kb=%s\n' "$label" "$(cache_size_kb "$label")" >>"$metrics_path"
+  summarize_io "$label"
+  io_trace_path=
+  return "$status"
+}
 
 cache_size_kb() {
   local label=$1
