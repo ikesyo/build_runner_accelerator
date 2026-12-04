@@ -171,6 +171,7 @@ fn state_with_glob(glob: &GlobRead, digest: &str) -> GraphState {
         config_digest: String::new(),
         was_filtered: false,
         fingerprint_tracker: Default::default(),
+        verified_disk_hash: Default::default(),
         assets,
         actions: BTreeMap::new(),
         resolver_dep_graph: BTreeMap::new(),
@@ -268,11 +269,12 @@ fn old_graph_schema_is_not_compatible() {
 
 #[test]
 fn binary_graph_round_trip_preserves_state() {
-    let state = GraphState {
+    let mut state = GraphState {
         schema_version: super::GRAPH_SCHEMA_VERSION,
         config_digest: "config".to_owned(),
         was_filtered: true,
         fingerprint_tracker: Default::default(),
+        verified_disk_hash: Default::default(),
         retained_output_state: true,
         watch_generated_sources: BTreeSet::from(["app|lib/omitted.mid".to_owned()]),
         stock_glob_members: BTreeMap::from([(

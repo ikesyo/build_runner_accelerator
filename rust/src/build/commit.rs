@@ -139,6 +139,7 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
     let mutations = prepare_journal(
         workspace,
         state_path,
+        state.verified_disk_hash(),
         build_config,
         &expected_outputs,
         &transaction,
@@ -320,6 +321,7 @@ fn collect_transaction_changed(transaction: &PendingTransaction) -> BTreeSet<Str
 fn prepare_journal(
     workspace: &Workspace,
     state_path: &Path,
+    verified_graph_hash: Option<&[u8; 32]>,
     build_config: &RustBuildConfig,
     expected_outputs: &BTreeSet<String>,
     transaction: &PendingTransaction,
@@ -379,7 +381,7 @@ fn prepare_journal(
     if changes.is_empty() {
         Ok(BTreeSet::new())
     } else {
-        super::recovery::prepare(state_path, changes)
+        super::recovery::prepare(state_path, changes, verified_graph_hash)
     }
 }
 

@@ -85,7 +85,7 @@ impl GraphState {
                 ..Self::default()
             });
         }
-        let (state, trailing): (Self, &[u8]) =
+        let (mut state, trailing): (Self, &[u8]) =
             postcard::take_from_bytes(&contents[GRAPH_HEADER_LENGTH..])
                 .map_err(|error| invalid_graph(format!("graph decode failed: {error}")))?;
         if !trailing.is_empty() {
@@ -94,6 +94,7 @@ impl GraphState {
         if state.schema_version != schema_version {
             return Err(invalid_graph("graph schema header mismatch"));
         }
+        state.verified_disk_hash = super::VerifiedGraphHash::from_bytes(contents);
         Ok(state)
     }
 
@@ -119,15 +120,19 @@ impl GraphState {
     /// Encodes to a sibling temporary file and renames it over the graph only
     /// after encoding and writing succeed. This protects the graph file from a
     /// partial write, but does not fsync it or make output-file commits atomic.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    /// Records the written bytes' BLAKE3 hash so subsequent publication avoids
+    /// re-decoding the same file.
+    pub fn save(&mut self, path: &Path) -> io::Result<()> {
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::other("graph path has no parent"))?;
         fs::create_dir_all(parent)?;
         let temporary = path.with_extension("bin.tmp");
         let contents = self.encode()?;
-        fs::write(&temporary, contents)?;
-        fs::rename(temporary, path)
+        fs::write(&temporary, &contents)?;
+        fs::rename(temporary, path)?;
+        self.verified_disk_hash = super::VerifiedGraphHash::from_bytes(&contents);
+        Ok(())
     }
 }
 

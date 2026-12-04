@@ -36,6 +36,31 @@ pub struct ActionState {
     pub status: String,
 }
 
+/// BLAKE3 hash of the on-disk graph bytes last proven to pass strict current
+/// binary-layout validation (`decode_checked` or `save`). Runtime-only:
+/// never serialized and ignored by `PartialEq` so logical graph comparisons
+/// stay independent of disk state.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VerifiedGraphHash(Option<[u8; 32]>);
+
+impl VerifiedGraphHash {
+    pub(super) fn from_bytes(bytes: &[u8]) -> Self {
+        Self(Some(*blake3::hash(bytes).as_bytes()))
+    }
+
+    pub(super) fn as_bytes(&self) -> Option<&[u8; 32]> {
+        self.0.as_ref()
+    }
+}
+
+impl PartialEq for VerifiedGraphHash {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VerifiedGraphHash {}
+
 /// Incremental evidence committed after a successful build. In particular,
 /// `output_locations` records where outputs were actually written, rather than
 /// guessing from whichever path currently exists.
@@ -60,6 +85,11 @@ pub struct GraphState {
     /// never saved.
     #[serde(skip)]
     pub(crate) fingerprint_tracker: FingerprintTracker,
+    /// Runtime-only BLAKE3 hash of the on-disk bytes last validated or saved
+    /// by this graph; lets undo-journal preparation skip re-decoding the same
+    /// file. Never saved.
+    #[serde(skip)]
+    pub(super) verified_disk_hash: VerifiedGraphHash,
     /// Actual output location at the successful commit (true means cache).
     pub output_locations: BTreeMap<String, bool>,
     /// Stock InputTracker input order, distinct from broader observed reads.
@@ -76,6 +106,10 @@ pub struct GraphState {
 }
 
 impl GraphState {
+    pub(crate) fn verified_disk_hash(&self) -> Option<&[u8; 32]> {
+        self.verified_disk_hash.as_bytes()
+    }
+
     /// Reports a cycle in the recorded resolver dependency edges.
     /// Missing leaf nodes are included as ordinary vertices; the check is
     /// based on recorded resolver evidence, not action-graph dependencies.
