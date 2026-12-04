@@ -5,8 +5,6 @@ use std::path::Path;
 
 pub(super) const GRAPH_MAGIC: &[u8; 4] = b"BRAG";
 pub(super) const GRAPH_FORMAT_VERSION: u8 = 4;
-const LEGACY_V3_FORMAT_VERSION: u8 = 3;
-const LEGACY_V3_HEADER_LENGTH: usize = GRAPH_MAGIC.len() + 1 + 4;
 const GRAPH_HEADER_LENGTH: usize = GRAPH_MAGIC.len() + 1 + 4 + 4;
 const GRAPH_MAX_BYTES: usize = 256 * 1024 * 1024;
 
@@ -49,35 +47,6 @@ impl GraphState {
             Err(error) => return Err(error),
         };
         Self::decode_checked(&contents, true)
-    }
-
-    /// Validates a graph backup recorded in an undo journal before rollback.
-    /// Current `BRAG\x04` backups undergo full structural decode; legacy
-    /// `BRAG\x03` backups (captured when this binary's first publication starts
-    /// over an older cache file) validate the binary envelope so the same
-    /// binary can roll back a journal it created, leaving the restored legacy
-    /// cache to be invalidated on subsequent load.
-    pub(crate) fn validate_recovery_backup(contents: &[u8]) -> io::Result<()> {
-        if contents.len() < LEGACY_V3_HEADER_LENGTH {
-            return Err(invalid_graph("graph file is truncated"));
-        }
-        if &contents[..GRAPH_MAGIC.len()] != GRAPH_MAGIC {
-            return Err(invalid_graph("graph file has an unknown magic"));
-        }
-        if contents[GRAPH_MAGIC.len()] == LEGACY_V3_FORMAT_VERSION {
-            if contents.len() > LEGACY_V3_HEADER_LENGTH + GRAPH_MAX_BYTES {
-                return Err(invalid_graph("graph file exceeds the 256 MiB safety limit"));
-            }
-            let payload_length =
-                u32::from_be_bytes(contents[5..9].try_into().expect("4-byte length")) as usize;
-            if payload_length < 4 || payload_length != contents.len() - LEGACY_V3_HEADER_LENGTH {
-                return Err(invalid_graph(
-                    "graph payload length does not match file length",
-                ));
-            }
-            return Ok(());
-        }
-        Self::decode_checked(contents, false).map(|_| ())
     }
 
     /// Recovery validates the recorded binary layout without changing its

@@ -86,11 +86,12 @@ compatibility for a workspace using 2.16.1 with locally relaxed constraints.
 Re-measure that workspace with the fixed launcher and retain first-run costs
 unless their cause is independently confirmed.
 
-The existing `scripts/benchmark_cold_aot.py` can independently reproduce the
-before/fixed cold comparison by supplying the pre-fix checkout as
-`--baseline-root`, the fixed checkout as `--candidate-root`, and their shared
-release binary as `--native`. Its warm edits append comments, unlike the
-output-changing edits above; those warm numbers should not be conflated.
+The retired `scripts/benchmark_cold_aot.py` (available in git history prior to
+PR #286) can independently reproduce the before/fixed cold comparison by
+supplying the pre-fix checkout as `--baseline-root`, the fixed checkout as
+`--candidate-root`, and their shared release binary as `--native`. Its warm
+edits append comments, unlike the output-changing edits above; those warm
+numbers should not be conflated.
 
 ## Worker-source binding follow-up
 

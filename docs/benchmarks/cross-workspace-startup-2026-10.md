@@ -69,6 +69,7 @@ SDK-summary prewarm is inactive on this three-CPU machine; these measurements
 must not be used to claim its four-or-more-CPU speedup.
 
 ```bash
+# Archived helper: check out scripts/benchmark_cross_workspace_startup.sh from git history (prior to PR #286) to re-run.
 CROSS_WORKSPACE_BASELINE_BIN=/path/to/main/rust/target/release/build_runner_accelerator \
 CROSS_WORKSPACE_BASELINE_ROOT=/path/to/main \
 CROSS_WORKSPACE_RESULTS="$PWD/bench_cross_workspace" \

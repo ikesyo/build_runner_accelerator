@@ -247,7 +247,9 @@ and a separate Cargo target directory. Do not apply this to distribution.
 The opt-in microbenchmarks use `black_box`, build inputs outside timing and
 include destruction of each dirty context. Scanner output is nanoseconds per
 call (nine batches); graph output is microseconds per call (seven batches).
-For exact standalone scanner reproduction after the release build:
+For exact standalone scanner reproduction after the release build (archived:
+check out the retired `scripts/benchmark_part_scanner.py` from git history prior
+to PR #286):
 
 ```sh
 python3 scripts/benchmark_part_scanner.py --baseline 617bb0b \

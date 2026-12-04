@@ -88,8 +88,11 @@ The cache is intentionally conservative about absolute source/config paths.
 A fresh relocated checkout generally misses even with a shared cache root.
 Repeated manifest regeneration at stable package roots is the primary target.
 
-### Reproduction
+### Reproduction (archived)
 
+`scripts/benchmark_manifest_generator.sh` and `scripts/benchmark_cold_startup.sh`
+have been retired from the live tree; check them out from git history (prior to
+PR #286) to re-run these historical measurements.
 Resolve the chosen fixture and select the same toolchain/cache for all runs.
 Run without concurrent builds or source edits in that workspace:
 
@@ -234,6 +237,7 @@ not execute either generator optimization, so no warm scheduling speedup is
 claimed from this change.
 
 ```bash
+# Archived helper: check out scripts/benchmark_cold_startup.sh from git history (prior to PR #286) to re-run.
 (cd fixtures/json_serializable_10_app && "$DART_BIN" --suppress-analytics pub get)
 JOBS=1 COLD_BENCHMARK_REPEATS=3 bash scripts/benchmark_cold_startup.sh
 ```

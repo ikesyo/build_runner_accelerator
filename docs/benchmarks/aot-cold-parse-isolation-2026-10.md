@@ -148,7 +148,9 @@ present in all three ON workspaces. This checks fresh AOT mode selection and
 incremental output behavior; it does not replace the dedicated mode-transition,
 failure-rollback, JIT or broader-builder correctness suites.
 
-Reproduce from the repository root after building the release frontend:
+Reproduce from the repository root after building the release frontend
+(archived: check out the retired `scripts/benchmark_cold_aot.py` from git
+history prior to PR #286):
 
 ```bash
 env -u HOME python3 scripts/benchmark_cold_aot.py \

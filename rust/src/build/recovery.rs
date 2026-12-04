@@ -28,6 +28,8 @@ struct Journal {
     graph_path: PathBuf,
     entries: Vec<Entry>,
     graph: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    discard_graph_on_recovery: bool,
 }
 
 fn directory(graph: &Path) -> PathBuf {
@@ -231,15 +233,24 @@ pub(super) fn prepare(
     }
     let destinations = entries.iter().map(|entry| entry.path.clone()).collect();
     let before_graph = read_optional(graph)?;
-    if let Some(bytes) = &before_graph {
-        check_no_symlinks(&dir.join("graph"))?;
-        fs::write(dir.join("graph"), bytes)?;
-    }
+    let (graph_digest, discard_graph_on_recovery) = match before_graph {
+        Some(bytes) => match GraphState::decode_checked(&bytes, false) {
+            Ok(_) => {
+                check_no_symlinks(&dir.join("graph"))?;
+                fs::write(dir.join("graph"), &bytes)?;
+                (Some(digest_bytes(&bytes)), false)
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => (None, true),
+            Err(error) => return Err(error),
+        },
+        None => (None, false),
+    };
     let journal = Journal {
         version: JOURNAL_VERSION,
         graph_path: graph.to_owned(),
         entries,
-        graph: before_graph.as_deref().map(digest_bytes),
+        graph: graph_digest,
+        discard_graph_on_recovery,
     };
     write_atomic(&dir.join("journal.json"), &serde_json::to_vec(&journal)?)?;
     Ok(destinations)
@@ -321,6 +332,9 @@ pub(crate) fn recover(graph: &Path) -> io::Result<bool> {
         if !matches!(journal.version, 1 | JOURNAL_VERSION) || journal.graph_path != graph {
             return Err(io::Error::other("unsupported or relocated undo journal"));
         }
+        if journal.discard_graph_on_recovery && (journal.version == 1 || journal.graph.is_some()) {
+            return Err(io::Error::other("inconsistent undo journal graph policy"));
+        }
         for (index, entry) in journal.entries.iter().enumerate() {
             if !entry.path.is_absolute()
                 || entry
@@ -346,15 +360,22 @@ pub(crate) fn recover(graph: &Path) -> io::Result<bool> {
         }
         let old_graph = backup(&dir, "graph", &journal.graph, journal.version)?;
         if let Some(bytes) = &old_graph {
-            crate::graph::GraphState::validate_recovery_backup(bytes)?;
+            crate::graph::GraphState::decode_checked(bytes, false)?;
         }
         // Also reject a graph/parent link before restoring any output.
         read_optional(graph)?;
         validate_temporary(graph)?;
-        eprintln!(
-            "build_runner_accelerator: recovering interrupted commit ({} outputs)",
-            journal.entries.len()
-        );
+        if journal.discard_graph_on_recovery {
+            eprintln!(
+                "build_runner_accelerator: recovering interrupted commit ({} outputs; discarding obsolete graph)",
+                journal.entries.len()
+            );
+        } else {
+            eprintln!(
+                "build_runner_accelerator: recovering interrupted commit ({} outputs)",
+                journal.entries.len()
+            );
+        }
         // These paths were absent and reserved before publication. Do not scan
         // for unrelated sibling files; an unknown file is never swept.
         for entry in &journal.entries {
@@ -737,10 +758,32 @@ mod tests {
                 .is_symlink()
         );
     }
+    fn write_existing_graph_journal(fixture: &Fixture, backed_up_graph: &[u8]) {
+        let dir = directory(&fixture.graph());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("0"), b"old").unwrap();
+        fs::write(dir.join("graph"), backed_up_graph).unwrap();
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            graph_path: fixture.graph(),
+            entries: vec![Entry {
+                path: fixture.output(),
+                before: Some(digest_bytes(b"old")),
+                after: Some(digest_bytes(b"new")),
+            }],
+            graph: Some(digest_bytes(backed_up_graph)),
+            discard_graph_on_recovery: false,
+        };
+        fs::write(
+            dir.join("journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn malformed_obsolete_undo_graph_is_not_reset_during_recovery() {
         let fixture = Fixture::new();
-        fs::write(fixture.output(), b"old").unwrap();
         crate::graph::GraphState {
             schema_version: crate::graph::GRAPH_SCHEMA_VERSION - 1,
             ..Default::default()
@@ -753,7 +796,7 @@ mod tests {
         let length = u32::try_from(bytes.len() - 13).unwrap();
         bytes[9..13].copy_from_slice(&length.to_be_bytes());
         fs::write(fixture.graph(), &bytes).unwrap();
-        fixture.prepare();
+        write_existing_graph_journal(&fixture, &bytes);
         fs::write(fixture.output(), b"new").unwrap();
 
         assert!(recover_and_load(&fixture.graph()).is_err());
@@ -763,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_brag_v3_graph_backup_recovers_and_invalidates_on_load() {
+    fn obsolete_brag_v3_graph_is_discarded_when_new_journal_recovers() {
         let fixture = Fixture::new();
         fs::write(fixture.output(), b"old").unwrap();
         let mut legacy = Vec::new();
@@ -774,21 +817,35 @@ mod tests {
         legacy.extend_from_slice(&payload);
         fs::write(fixture.graph(), &legacy).unwrap();
         fixture.prepare();
+
+        let dir = directory(&fixture.graph());
+        let journal: Journal =
+            serde_json::from_slice(&fs::read(dir.join("journal.json")).unwrap()).unwrap();
+        assert!(journal.discard_graph_on_recovery);
+        assert!(journal.graph.is_none());
+        assert!(!dir.join("graph").exists());
+
         fs::write(fixture.output(), b"new").unwrap();
         fs::write(fixture.graph(), b"partially published graph").unwrap();
 
         let state = recover_and_load(&fixture.graph()).unwrap();
         assert_eq!(fs::read(fixture.output()).unwrap(), b"old");
-        assert_eq!(fs::read(fixture.graph()).unwrap(), legacy);
+        assert!(!fixture.graph().exists());
         assert!(!pending(&fixture.graph()));
+        assert!(!dir.exists());
         assert_eq!(state.schema_version, crate::graph::GRAPH_SCHEMA_VERSION);
         assert!(state.actions.is_empty());
 
-        // A length-mismatched BRAG v3 backup is still treated as damaged and blocks rollback.
-        let mut truncated = legacy;
-        truncated.pop();
-        fs::write(fixture.graph(), &truncated).unwrap();
-        fixture.prepare();
+        // An inconsistent journal combining discard_graph_on_recovery with a graph backup is rejected.
+        write_existing_graph_journal(&fixture, &legacy);
+        let mut inconsistent: Journal =
+            serde_json::from_slice(&fs::read(dir.join("journal.json")).unwrap()).unwrap();
+        inconsistent.discard_graph_on_recovery = true;
+        fs::write(
+            dir.join("journal.json"),
+            serde_json::to_vec(&inconsistent).unwrap(),
+        )
+        .unwrap();
         fs::write(fixture.output(), b"new").unwrap();
         assert!(recover_and_load(&fixture.graph()).is_err());
         assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
@@ -796,11 +853,40 @@ mod tests {
     }
 
     #[test]
+    fn legacy_binary_unfinished_v3_graph_journal_refuses_recovery_and_preserves_backups() {
+        let fixture = Fixture::new();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"BRAG");
+        legacy.push(3);
+        let payload = [0_u8, 0, 0, 10, 0, 0, 0, 0];
+        legacy.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        legacy.extend_from_slice(&payload);
+        write_existing_graph_journal(&fixture, &legacy);
+        fs::write(fixture.output(), b"new").unwrap();
+        fs::write(fixture.graph(), b"partially published graph").unwrap();
+
+        assert!(recover_and_load(&fixture.graph()).is_err());
+        assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
+        assert_eq!(
+            fs::read(fixture.graph()).unwrap(),
+            b"partially published graph"
+        );
+        assert!(pending(&fixture.graph()));
+        assert_eq!(
+            fs::read(directory(&fixture.graph()).join("graph")).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            fs::read(directory(&fixture.graph()).join("0")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[test]
     fn corrupt_undo_graph_blocks_recovery_before_any_output_write() {
         let fixture = Fixture::new();
-        fs::write(fixture.output(), b"old").unwrap();
         fs::write(fixture.graph(), b"old corrupt graph").unwrap();
-        fixture.prepare();
+        write_existing_graph_journal(&fixture, b"old corrupt graph");
         fs::write(fixture.output(), b"new").unwrap();
         assert!(recover_and_load(&fixture.graph()).is_err());
         assert!(pending(&fixture.graph()));

@@ -72,8 +72,10 @@ packed-store step on Dart 3.13.5, so those percentages are not directly
 comparable. This run does not measure cold compilation, cold OS caches,
 multi-worker scaling or the public Dart launcher.
 
-## Reproduction
+## Reproduction (archived)
 
+The one-off harness `scripts/benchmark_resolver_comparison.py` has been retired
+from the live tree; check it out from git history (prior to PR #286) to re-run.
 Use a detached baseline worktree and **separate Cargo target directories** for
 the two revisions; sharing a target directory can reuse the other worktree's
 binary. Resolve the candidate's three fixture dependencies with the chosen

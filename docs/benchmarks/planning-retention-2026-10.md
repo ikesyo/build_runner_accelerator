@@ -56,8 +56,10 @@ costs; per-action metadata and deep spec copies are the removed retained data.
 Allocation counts and individual overheads were not measured. These clean-pass
 numbers do not establish no-op or incremental speedups.
 
-Reproduce using a disposable baseline checkout (the adapter only transplants
-fixture/benchmark code and a copy of the existing optional-index expression):
+Reproduce using a disposable baseline checkout (archived: check out the retired
+`scripts/benchmark_plan_retention.py` from git history prior to PR #286; the
+adapter only transplants fixture/benchmark code and a copy of the existing
+optional-index expression):
 
 ```bash
 git worktree add --detach /tmp/planning-main cda5219

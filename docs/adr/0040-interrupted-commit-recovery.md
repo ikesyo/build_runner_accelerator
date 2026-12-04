@@ -42,14 +42,24 @@ match either the before or intended after digest, or be absent. Reject non-file 
 links, damaged/missing backups, incompatible/relocated journals and unexpected
 external edits. Checksums follow the journal version rather than the disposable
 cache algorithm: new journals use BLAKE3, while an existing format-1 FNV journal
-can be rolled back by the same executable. The saved graph must pass strict
-binary-layout validation; its cache schema may be obsolete. Restore its original
-bytes with the output files before ordinary loading can invalidate obsolete
-cache evidence. Never discard recovery ownership before rollback completes. Preserve all recovery
-evidence and report the affected path and safe next steps. The journal is trusted private metadata, not protection
-against an adversary editing it or digest collisions.
+can be rolled back by the same executable. Any backed-up graph must pass strict
+current binary-layout validation (`BRAG\x04`); its cache schema may be obsolete,
+in which case recovery restores its original bytes with the output files before
+ordinary loading invalidates obsolete cache evidence. When a new publication
+starts over a pre-existing graph file whose binary format or layout is already
+obsolete/undecodable (invalidated on load rather than reused), preparation omits
+the graph backup and records `discard_graph_on_recovery: true` in the journal;
+interrupted recovery then restores every output to its pre-publication bytes and
+removes the obsolete or partial graph file so the next build regenerates it. No
+legacy graph-format decoder is retained for recovery: an unfinished journal left
+by an older binary whose backed-up graph fails current binary-layout validation
+is rejected while preserving all undo evidence. Never discard recovery ownership
+before rollback completes. Preserve all recovery evidence and report the
+affected path and safe next steps. The journal is trusted private metadata, not
+protection against an adversary editing it or digest collisions.
 
-Restore each output atomically, then the old graph, then unlink the journal.
+Restore each output atomically, then restore or discard the graph according to
+the journal, then unlink the journal.
 The journal remains authoritative throughout rollback. A failed or killed
 rollback can repeat the same validation and restoration. Discard tentative
 resident watch state on failure or pending recovery. Recovery precedes event

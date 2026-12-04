@@ -279,8 +279,10 @@ by removed work only. Separate `rustc -O` kernels give these scales:
 These are kernel-based scale estimates, not strict latency bounds. Filesystem
 costs vary; no additional Clean/native/E2E campaign or memory claim is justified.
 
-### Reproduction and validation
+### Reproduction (archived) and validation
 
+The one-off harness `scripts/benchmark_plan_retention.py` has been retired from
+the live tree; check it out from git history (prior to PR #286) to re-run.
 Build main and proposal Release/test executables with the same toolchain/cache,
 copying their emitted test binaries to the paths below before comparing:
 

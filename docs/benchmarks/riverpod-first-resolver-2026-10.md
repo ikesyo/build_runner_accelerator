@@ -238,7 +238,9 @@ failure case is not a validation failure. Validation was restricted to the
 change's scope; the full verification, watch, and multi-worker suites were
 not run.
 
-Example diagnostic command (the results directory must not exist):
+Example diagnostic command (archived: check out the retired
+`scripts/diagnose_riverpod_resolver.py` from git history prior to PR #286; the
+results directory must not exist):
 
 ```bash
 cd /workspace/build_runner_accelerator

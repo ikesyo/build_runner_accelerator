@@ -174,7 +174,8 @@ for each field name. Main is 119.1ms (116.0–135.7), candidate 120.1ms
 (113.9–134.2). The earlier 6.6ms increase does not reproduce; a ~1ms
 difference and these ranges do not establish a consistent one-file regression.
 This follow-up is separate from the seven-repeat matrix.
-Reproduce it with `scripts/benchmark_one_file.py --baseline <main-frontend>
+Archived reproduction (check out the retired `scripts/benchmark_one_file.py`
+from git history prior to PR #286): `scripts/benchmark_one_file.py --baseline <main-frontend>
 --candidate <candidate-frontend> --baseline-worker <main-worker>
 --candidate-worker <candidate-worker> --dart <sdk-dart> --root <fixture>
 --cache <same-cache> --results <results> --repeats 30`.
