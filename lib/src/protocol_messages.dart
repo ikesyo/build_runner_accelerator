@@ -64,23 +64,23 @@ class WorkerInitializeMessage extends WorkerMessage {
     if (message['accelerator_version'] != buildRunnerAcceleratorVersion) {
       throw const FormatException('initialize accelerator_version mismatch');
     }
-    final phaseCount = _requiredInt(message, 'phase_count', 'initialize');
+    final phaseCount = _req<int>(message, 'phase_count', 'initialize');
     if (phaseCount < 1) {
       throw const FormatException('initialize phase_count must be positive');
     }
-    final root = _requiredString(message, 'root', 'initialize');
+    final root = _req<String>(message, 'root', 'initialize');
     if (!Directory(root).isAbsolute ||
         message['resolver_mode'] != 'dart_local') {
       throw const FormatException(
         'initialize requires absolute root and dart_local resolver_mode',
       );
     }
-    final package = _requiredString(message, 'package', 'initialize');
+    final package = _req<String>(message, 'package', 'initialize');
     if (package.isEmpty) {
       throw const FormatException('initialize requires a non-empty package');
     }
     return WorkerInitializeMessage(
-      id: _requiredInt(message, 'id', 'initialize'),
+      id: _req<int>(message, 'id', 'initialize'),
       package: package,
       root: root,
       phaseCount: phaseCount,
@@ -92,7 +92,7 @@ class WorkerInitializeMessage extends WorkerMessage {
           entry.key: _stringList(entry.value, 'input restriction patterns'),
       },
       retainedOutputGuard: message.containsKey('retained_output_guard')
-          ? _requiredBool(message, 'retained_output_guard', 'initialize')
+          ? _req<bool>(message, 'retained_output_guard', 'initialize')
           : false,
     );
   }
@@ -113,19 +113,19 @@ class WorkerSetPackageMessage extends WorkerMessage {
   }) : super(id: id);
 
   factory WorkerSetPackageMessage.fromJson(JsonMap message) {
-    final package = _requiredString(message, 'package', 'set_package');
+    final package = _req<String>(message, 'package', 'set_package');
     if (package.isEmpty) {
       throw const FormatException('set_package requires a non-empty package');
     }
     return WorkerSetPackageMessage(
-      id: _requiredInt(message, 'id', 'set_package'),
+      id: _req<int>(message, 'id', 'set_package'),
       package: package,
       assetDigestUpdates: _assetDigestUpdates(
         message['asset_digests'],
         null,
         request: 'set_package',
       ),
-      preserveState: _requiredBool(message, 'preserve_state', 'set_package'),
+      preserveState: _req<bool>(message, 'preserve_state', 'set_package'),
     );
   }
 
@@ -138,7 +138,7 @@ class WorkerResetMessage extends WorkerMessage {
   WorkerResetMessage({required int id}) : super(id: id);
 
   factory WorkerResetMessage.fromJson(JsonMap message) =>
-      WorkerResetMessage(id: _requiredInt(message, 'id', 'reset'));
+      WorkerResetMessage(id: _req<int>(message, 'id', 'reset'));
 }
 
 /// One unit of an ADR 0056 preflight query: the asset and the content
@@ -154,37 +154,18 @@ class WorkerApiFingerprintQueryMessage extends WorkerMessage {
 
   final List<ApiFingerprintQueryEntry> entries;
 
-  factory WorkerApiFingerprintQueryMessage.fromJson(JsonMap message) {
-    final rawEntries = message['entries'];
-    if (rawEntries is! List) {
-      throw const FormatException(
-        'api_fingerprint_query entries must be a list',
+  factory WorkerApiFingerprintQueryMessage.fromJson(
+    JsonMap message,
+  ) => WorkerApiFingerprintQueryMessage(
+    id: _req<int>(message, 'id', 'api_fingerprint_query'),
+    entries: _list(message['entries'], 'api_fingerprint_query entries', (raw) {
+      final entry = _jsonMap(raw, 'api_fingerprint_query entry');
+      return (
+        asset: _req<String>(entry, 'asset', 'api_fingerprint_query entry'),
+        digest: _req<String>(entry, 'digest', 'api_fingerprint_query entry'),
       );
-    }
-    return WorkerApiFingerprintQueryMessage(
-      id: _requiredInt(message, 'id', 'api_fingerprint_query'),
-      entries: <ApiFingerprintQueryEntry>[
-        for (final raw in rawEntries)
-          if (raw is Map<String, dynamic>)
-            (
-              asset: _requiredString(
-                raw,
-                'asset',
-                'api_fingerprint_query entry',
-              ),
-              digest: _requiredString(
-                raw,
-                'digest',
-                'api_fingerprint_query entry',
-              ),
-            )
-          else
-            throw const FormatException(
-              'api_fingerprint_query entry must be an object',
-            ),
-      ],
-    );
-  }
+    }),
+  );
 }
 
 /// Workspace delta-reset fields carried by `reset_resolver` when the worker
@@ -226,27 +207,12 @@ class WorkerResetResolverMessage extends WorkerMessage {
     this.workspaceDelta,
   }) : super(id: id);
 
-  /// Assets whose overlay content changed since the last phase commit.
   final List<String> updatedSources;
-
-  /// Assets removed from the overlay since the last phase commit.
   final List<String> deletedSources;
-
-  /// Changed cache-tree assets. These are applied to the worker's asset view
-  /// and generated Dart/part files remain Analyzer-visible.
   final List<String> updatedCache;
-
-  /// Cache-tree assets removed from the overlay.
   final List<String> deletedCache;
-
-  /// Whether the worker may keep its resolver state and apply source changes
-  /// incrementally. False when a clean resolver rebuild is required.
   final bool incremental;
-
-  /// Required reset-scoped transport descriptor; null uses single-worker memory.
   final Map<String, Object?>? overlayBlob;
-
-  /// Non-null on workspace delta resets.
   final WorkspaceResetDelta? workspaceDelta;
 
   /// Validates required reset fields and normalizes the nullable descriptor.
@@ -257,27 +223,13 @@ class WorkerResetResolverMessage extends WorkerMessage {
     if (!message.containsKey('overlay_blob')) {
       throw const FormatException('reset_resolver requires overlay_blob');
     }
+    List<String> interned(String key) =>
+        _internedAssetList(message[key], dictionary, 'reset_resolver $key');
     final rawOverlayBlob = message['overlay_blob'];
-    final updatedSources = _internedAssetList(
-      message['updated_sources'],
-      dictionary,
-      'reset_resolver updated_sources',
-    );
-    final deletedSources = _internedAssetList(
-      message['deleted_sources'],
-      dictionary,
-      'reset_resolver deleted_sources',
-    );
-    final updatedCache = _internedAssetList(
-      message['updated_cache'],
-      dictionary,
-      'reset_resolver updated_cache',
-    );
-    final deletedCache = _internedAssetList(
-      message['deleted_cache'],
-      dictionary,
-      'reset_resolver deleted_cache',
-    );
+    final updatedSources = interned('updated_sources');
+    final deletedSources = interned('deleted_sources');
+    final updatedCache = interned('updated_cache');
+    final deletedCache = interned('deleted_cache');
     const deltaKeys = <String>[
       'epoch',
       'base',
@@ -292,9 +244,9 @@ class WorkerResetResolverMessage extends WorkerMessage {
           'workspace reset_resolver requires an explicit overlay_blob descriptor',
         );
       }
-      final epoch = _requiredInt(message, 'epoch', 'reset_resolver');
-      final base = _requiredInt(message, 'base', 'reset_resolver');
-      final target = _requiredInt(message, 'target', 'reset_resolver');
+      final epoch = _req<int>(message, 'epoch', 'reset_resolver');
+      final base = _req<int>(message, 'base', 'reset_resolver');
+      final target = _req<int>(message, 'target', 'reset_resolver');
       if (epoch < 1 || base < 0 || target < 0) {
         throw const FormatException(
           'reset_resolver requires positive epoch and nonnegative base/target',
@@ -308,25 +260,17 @@ class WorkerResetResolverMessage extends WorkerMessage {
         deletedSources: deletedSources,
         updatedCache: updatedCache,
         deletedCache: deletedCache,
-        releasedSources: _internedAssetList(
-          message['released_sources'],
-          dictionary,
-          'reset_resolver released_sources',
-        ),
-        releasedCache: _internedAssetList(
-          message['released_cache'],
-          dictionary,
-          'reset_resolver released_cache',
-        ),
+        releasedSources: interned('released_sources'),
+        releasedCache: interned('released_cache'),
       );
     }
     return WorkerResetResolverMessage(
-      id: _requiredInt(message, 'id', 'reset_resolver'),
+      id: _req<int>(message, 'id', 'reset_resolver'),
       updatedSources: updatedSources,
       deletedSources: deletedSources,
       updatedCache: updatedCache,
       deletedCache: deletedCache,
-      incremental: _requiredBool(message, 'incremental', 'reset_resolver'),
+      incremental: _req<bool>(message, 'incremental', 'reset_resolver'),
       overlayBlob: rawOverlayBlob == null
           ? null
           : _resolveOverlayBlob(
@@ -358,7 +302,7 @@ class WorkerBuildBatchMessage extends WorkerMessage {
     List<String>? previousBlockedAssets,
     required List<String> dictionary,
   }) {
-    final reuse = _requiredBool(message, 'blocked_assets_reuse', 'build_batch');
+    final reuse = _req<bool>(message, 'blocked_assets_reuse', 'build_batch');
     final suppliedAssets = _internedAssetList(
       message['blocked_assets'],
       dictionary,
@@ -372,27 +316,24 @@ class WorkerBuildBatchMessage extends WorkerMessage {
     final blockedAssets = reuse
         ? previousBlockedAssets!
         : List<String>.unmodifiable(suppliedAssets);
-    final rawRequests = message['requests'];
-    if (rawRequests is! List) {
-      throw const FormatException('build_batch requests must be a list');
-    }
     final rawShared = message['shared'];
     final sharedFields = rawShared == null
         ? null
         : _jsonMap(rawShared, 'build_batch shared');
-    final requests = [
-      for (final rawRequest in rawRequests)
-        WorkerBuildRequest.fromJson(
-          sharedFields == null
-              ? _jsonMap(rawRequest, 'build_batch request')
-              : <String, dynamic>{
-                  ...sharedFields,
-                  ..._jsonMap(rawRequest, 'build_batch request'),
-                },
-          blockedAssets: blockedAssets,
-          dictionary: dictionary,
-        ),
-    ];
+    final requests = _list(
+      message['requests'],
+      'build_batch requests',
+      (rawRequest) => WorkerBuildRequest.fromJson(
+        sharedFields == null
+            ? _jsonMap(rawRequest, 'build_batch request')
+            : <String, dynamic>{
+                ...sharedFields,
+                ..._jsonMap(rawRequest, 'build_batch request'),
+              },
+        blockedAssets: blockedAssets,
+        dictionary: dictionary,
+      ),
+    );
     if (requests.isNotEmpty &&
         requests.any(
           (request) =>
@@ -404,7 +345,7 @@ class WorkerBuildBatchMessage extends WorkerMessage {
       );
     }
     return WorkerBuildBatchMessage(
-      id: _requiredInt(message, 'id', 'build_batch'),
+      id: _req<int>(message, 'id', 'build_batch'),
       blockedAssets: blockedAssets,
       requests: requests,
       assetDigestUpdates: _assetDigestUpdates(
@@ -452,12 +393,12 @@ class WorkerBuildRequest {
     required List<String> blockedAssets,
     List<String>? dictionary,
   }) {
-    final kind = _requiredString(message, 'kind', 'build');
+    final kind = _req<String>(message, 'kind', 'build');
     if (kind != 'normal' && kind != 'post_process') {
       throw FormatException('unsupported build kind: $kind');
     }
-    final instanceKey = _requiredString(message, 'instance_key', 'build');
-    final phase = _requiredInt(message, 'phase', 'build');
+    final instanceKey = _req<String>(message, 'instance_key', 'build');
+    final phase = _req<int>(message, 'phase', 'build');
     final partPhaseIndex = message['part_phase_index'];
     if (partPhaseIndex != null &&
         (partPhaseIndex is! int || partPhaseIndex < 0 || kind != 'normal')) {
@@ -471,10 +412,10 @@ class WorkerBuildRequest {
       );
     }
     return WorkerBuildRequest(
-      id: _requiredInt(message, 'id', 'build'),
-      builder: _requiredString(message, 'builder', 'build'),
+      id: _req<int>(message, 'id', 'build'),
+      builder: _req<String>(message, 'builder', 'build'),
       input: dictionary == null
-          ? _requiredString(message, 'input', 'build')
+          ? _req<String>(message, 'input', 'build')
           : _resolveAssetRef(message['input'], dictionary, 'build input'),
       kind: kind,
       allowedOutputs: dictionary == null
@@ -488,9 +429,9 @@ class WorkerBuildRequest {
       phase: phase,
       partPhaseIndex: partPhaseIndex as int?,
       instanceKey: instanceKey,
-      isRoot: _requiredBool(message, 'is_root', 'build'),
+      isRoot: _req<bool>(message, 'is_root', 'build'),
       apiCutoff: message.containsKey('api_cutoff')
-          ? _requiredBool(message, 'api_cutoff', 'build')
+          ? _req<bool>(message, 'api_cutoff', 'build')
           : false,
       blockedAssets: blockedAssets,
       triggers: _triggerList(message['triggers'], 'build triggers'),
@@ -532,8 +473,8 @@ class WorkerBuildTrigger {
   factory WorkerBuildTrigger.fromJson(Object? raw) {
     final message = _jsonMap(raw, 'build trigger');
     return WorkerBuildTrigger(
-      kind: _requiredString(message, 'kind', 'build trigger'),
-      value: _requiredString(message, 'value', 'build trigger'),
+      kind: _req<String>(message, 'kind', 'build trigger'),
+      value: _req<String>(message, 'value', 'build trigger'),
     );
   }
 
@@ -557,37 +498,17 @@ WorkerBuildRequest decodeBuildRequest(JsonMap message) {
   );
 }
 
-int _requiredInt(JsonMap message, String key, String type) {
+T _req<T>(JsonMap message, String key, String type) {
   final value = message[key];
-  if (value is! int) {
-    throw FormatException('$type requires an integer $key');
-  }
-  return value;
-}
-
-bool _requiredBool(JsonMap message, String key, String type) {
-  final value = message[key];
-  if (value is! bool) {
-    throw FormatException('$type requires a boolean $key');
-  }
-  return value;
-}
-
-String _requiredString(JsonMap message, String key, String type) =>
-    _requiredStringValue(message[key], '$type $key');
-
-String _requiredStringValue(Object? value, String label) {
-  if (value is! String) {
-    throw FormatException('$label must be a string');
+  if (value is! T) {
+    throw FormatException('$type requires a $T $key');
   }
   return value;
 }
 
 JsonMap _jsonMap(Object? value, String label) {
   if (value is Map<String, dynamic>) return value;
-  if (value is! Map) {
-    throw FormatException('$label must be an object');
-  }
+  if (value is! Map) throw FormatException('$label must be an object');
   return <String, dynamic>{
     for (final entry in value.entries)
       (entry.key is String
@@ -597,12 +518,18 @@ JsonMap _jsonMap(Object? value, String label) {
   };
 }
 
-List<String> _stringList(Object? value, String label) {
-  if (value is! List) {
-    throw FormatException('$label must be a list');
-  }
-  return [for (final item in value) _requiredStringValue(item, '$label item')];
+List<T> _list<T>(Object? value, String label, T Function(Object?) parse) {
+  if (value is! List) throw FormatException('$label must be a list');
+  return [for (final item in value) parse(item)];
 }
+
+List<String> _stringList(Object? value, String label) => _list(
+  value,
+  label,
+  (item) => item is String
+      ? item
+      : throw FormatException('$label item must be a string'),
+);
 
 /// Applies a message's required `asset_dict_add` list to the connection
 /// dictionary before resolving any id references (ADR 0053).
@@ -638,42 +565,37 @@ Map<String, String?> _assetDigestUpdates(
   if (value is! Map) {
     throw FormatException('$request asset_digests must be an object');
   }
-  final updates = <String, String?>{};
-  for (final entry in value.entries) {
-    final key = entry.key;
-    if (key is! String) {
-      throw FormatException('$request asset_digests key must be a string');
-    }
-    final asset = dictionary == null
-        ? key
-        : _resolveAssetRef(
-            int.tryParse(key),
-            dictionary,
-            '$request asset_digests key',
-          );
-    final digest = entry.value;
-    if (digest != null && digest is! String) {
-      throw FormatException(
-        '$request asset_digests value must be a string or null',
-      );
-    }
-    updates[asset] = digest as String?;
-  }
-  return updates;
+  return <String, String?>{
+    for (final entry in value.entries)
+      (() {
+        final key = entry.key;
+        if (key is! String) {
+          throw FormatException('$request asset_digests key must be a string');
+        }
+        return dictionary == null
+            ? key
+            : _resolveAssetRef(
+                int.tryParse(key),
+                dictionary,
+                '$request asset_digests key',
+              );
+      })(): entry.value == null || entry.value is String
+          ? entry.value as String?
+          : throw FormatException(
+              '$request asset_digests value must be a string or null',
+            ),
+  };
 }
 
 List<String> _internedAssetList(
   Object? value,
   List<String> dictionary,
   String label,
-) {
-  if (value is! List) {
-    throw FormatException('$label must be a list');
-  }
-  return [
-    for (final item in value) _resolveAssetRef(item, dictionary, '$label item'),
-  ];
-}
+) => _list(
+  value,
+  label,
+  (item) => _resolveAssetRef(item, dictionary, '$label item'),
+);
 
 /// Rewrites an interned overlay blob descriptor's `index` keys back to asset ids.
 Map<String, Object?> _resolveOverlayBlob(
@@ -705,9 +627,5 @@ Map<String, Object?> _resolveOverlayBlob(
   return <String, Object?>{...blob, 'index': resolved};
 }
 
-List<WorkerBuildTrigger> _triggerList(Object? value, String label) {
-  if (value is! List) {
-    throw FormatException('$label must be a list');
-  }
-  return [for (final item in value) WorkerBuildTrigger.fromJson(item)];
-}
+List<WorkerBuildTrigger> _triggerList(Object? value, String label) =>
+    _list(value, label, WorkerBuildTrigger.fromJson);

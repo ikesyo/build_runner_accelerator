@@ -7,6 +7,14 @@ import 'package:path/path.dart' as p;
 
 enum _LeaseState { live, inactive, unknown }
 
+void _bestEffort(void Function() action) {
+  try {
+    action();
+  } on Object {
+    // Best-effort cleanup.
+  }
+}
+
 /// Disposable bounded generations. Ordinary lookups use only the leased pack;
 /// coordination and reclamation happen on open, explicit refresh and rollover.
 final class IndexedBlobStore {
@@ -126,18 +134,8 @@ final class IndexedBlobStore {
       // even when a failed publication closed a newly attached generation.
       if (_pack == null) _openAttempted = true;
     } finally {
-      if (locked) {
-        try {
-          control!.unlockSync();
-        } on Object {
-          /* Best effort. */
-        }
-      }
-      try {
-        control?.closeSync();
-      } on Object {
-        /* Best effort. */
-      }
+      if (locked) _bestEffort(() => control!.unlockSync());
+      _bestEffort(() => control?.closeSync());
     }
   }
 
@@ -206,16 +204,8 @@ final class IndexedBlobStore {
     try {
       lease.lockSync(FileLock.exclusive);
     } on Object {
-      try {
-        lease.closeSync();
-      } on Object {
-        /* Best effort. */
-      }
-      try {
-        File(leasePath).deleteSync();
-      } on Object {
-        /* An unknown own-PID lease conservatively blocks allocation. */
-      }
+      _bestEffort(() => lease.closeSync());
+      _bestEffort(() => File(leasePath).deleteSync());
       rethrow;
     }
     _liveLeases.add(p.normalize(p.absolute(leasePath)));
@@ -320,19 +310,11 @@ final class IndexedBlobStore {
   void close() {
     _pack?.close();
     _pack = null;
-    try {
-      _lease?.closeSync();
-    } on Object {
-      /* Best effort. */
-    }
+    _bestEffort(() => _lease?.closeSync());
     _lease = null;
     if (_leasePath != null) {
       _liveLeases.remove(p.normalize(p.absolute(_leasePath!)));
-    }
-    try {
-      if (_leasePath != null) File(_leasePath!).deleteSync();
-    } on Object {
-      /* A stale lease is safely reclaimed by a later process. */
+      _bestEffort(() => File(_leasePath!).deleteSync());
     }
     _leasePath = null;
     _name = null;
@@ -566,19 +548,10 @@ final class IndexedBlobPack {
         raf.writeFromSync(record);
         // The journal is the publication boundary. No fsync is needed for
         // disposable cache bytes; synchronous writes publish to other workers.
-        final entry = Uint8List(entryLength);
-        final entryData = ByteData.sublistView(entry)
-          ..setUint32(0, keyBytes.length, Endian.little)
-          ..setUint32(4, value.length, Endian.little)
-          ..setUint64(8, offset, Endian.little);
-        entry.setRange(_indexHeaderLength, entryCrcOffset, keyBytes);
         journal.setPositionSync(_indexedEnd);
-        entryData.setUint32(
-          entryCrcOffset,
-          _crc32(Uint8List.sublistView(entry, 0, entryCrcOffset)),
-          Endian.little,
+        journal.writeFromSync(
+          _encodeJournalEntry(keyBytes, value.length, offset),
         );
-        journal.writeFromSync(entry);
         index[key] = (offset + _headerLength + keyBytes.length, value.length);
         _indexedEnd += entryLength;
         _dataEnd = offset + recordLength;
@@ -707,19 +680,8 @@ final class IndexedBlobPack {
               _journalHeaderLength + entries.length + entryLength >
                   maxJournalBytes)
             break;
-          final metadata = ByteData(_indexHeaderLength)
-            ..setUint32(0, keyBytes.length, Endian.little)
-            ..setUint32(4, valueLength, Endian.little)
-            ..setUint64(8, data.length, Endian.little);
-          final entry =
-              (BytesBuilder(copy: false)
-                    ..add(metadata.buffer.asUint8List())
-                    ..add(keyBytes))
-                  .takeBytes();
+          entries.add(_encodeJournalEntry(keyBytes, valueLength, data.length));
           data.add(record);
-          entries
-            ..add(entry)
-            ..add(_u32(_crc32(entry)));
           records++;
         }
         // Publish metadata only after every seed payload has been written.
@@ -732,6 +694,26 @@ final class IndexedBlobPack {
     } on Object {
       // The requested put still retries through the ordinary tail repair.
     }
+  }
+
+  static Uint8List _encodeJournalEntry(
+    List<int> keyBytes,
+    int valueLength,
+    int offset,
+  ) {
+    final crcOffset = _indexHeaderLength + keyBytes.length;
+    final entry = Uint8List(crcOffset + 4);
+    final data = ByteData.sublistView(entry)
+      ..setUint32(0, keyBytes.length, Endian.little)
+      ..setUint32(4, valueLength, Endian.little)
+      ..setUint64(8, offset, Endian.little);
+    entry.setRange(_indexHeaderLength, crcOffset, keyBytes);
+    data.setUint32(
+      crcOffset,
+      _crc32(Uint8List.sublistView(entry, 0, crcOffset)),
+      Endian.little,
+    );
+    return entry;
   }
 
   /// Seed only a small recent write window at rollover. No read tracking or
@@ -797,23 +779,10 @@ final class IndexedBlobPack {
   }
 
   void close() {
-    try {
-      _raf?.closeSync();
-    } on Object {
-      /* Best effort. */
-    }
-    try {
-      _journal?.closeSync();
-    } on Object {
-      /* Best effort. */
-    }
+    _bestEffort(() => _raf?.closeSync());
+    _bestEffort(() => _journal?.closeSync());
     _raf = null;
     _journal = null;
-  }
-
-  static Uint8List _u32(int value) {
-    final data = ByteData(4)..setUint32(0, value, Endian.little);
-    return data.buffer.asUint8List();
   }
 
   static bool _equalBytes(Uint8List left, Uint8List right) {

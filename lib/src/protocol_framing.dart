@@ -293,10 +293,17 @@ class FrameWriter {
     final metadata = <String, dynamic>{...message, 'encoding': 'raw'};
     switch (message['type']) {
       case 'build_result':
-        metadata['outputs'] = _binaryOutputDescriptors(
-          message['outputs'],
-          outputBytes,
-        );
+        final rawOutputs = message['outputs'];
+        if (rawOutputs is! List) {
+          throw const FormatException('build_result outputs must be a list');
+        }
+        metadata['outputs'] = <JsonMap>[
+          for (final rawOutput in rawOutputs)
+            _binaryOutputDescriptor(
+              _asJsonMap(rawOutput, 'build output'),
+              outputBytes,
+            ),
+        ];
       case 'build_batch_result':
         final rawResults = message['results'];
         if (rawResults is! List) {
@@ -319,22 +326,6 @@ class FrameWriter {
     return metadata;
   }
 
-  List<JsonMap> _binaryOutputDescriptors(
-    dynamic rawOutputs,
-    List<Uint8List> outputBytes,
-  ) {
-    if (rawOutputs is! List) {
-      throw const FormatException('build_result outputs must be a list');
-    }
-    return <JsonMap>[
-      for (final rawOutput in rawOutputs)
-        _binaryOutputDescriptor(
-          _asJsonMap(rawOutput, 'build output'),
-          outputBytes,
-        ),
-    ];
-  }
-
   JsonMap _binaryOutputDescriptor(JsonMap output, List<Uint8List> outputBytes) {
     final asset = output['asset'];
     final rawBytes = output['bytes'];
@@ -351,9 +342,7 @@ class FrameWriter {
   }
 
   JsonMap _asJsonMap(dynamic value, String label) {
-    if (value is! Map) {
-      throw FormatException('$label must be an object');
-    }
+    if (value is! Map) throw FormatException('$label must be an object');
     return value.cast<String, dynamic>();
   }
 
@@ -398,10 +387,10 @@ class FrameWriter {
     await _sendChunks([header, metadataPayload, ...rawChunks]);
   }
 
-  /// Keeps a single-chunk frame and its flush exclusive on the shared IOSink.
-  Future<void> _sendChunk(Uint8List chunk) {
+  /// Keeps a frame and its flush exclusive on the shared IOSink.
+  Future<void> _enqueue(void Function() write) {
     final sent = _pending.then((_) async {
-      _output.add(chunk);
+      write();
       await _output.flush();
     });
     // Each caller observes its own failure; the queue must not introduce an
@@ -410,17 +399,12 @@ class FrameWriter {
     return sent;
   }
 
-  /// Keeps a whole frame and its flush exclusive on the shared IOSink.
-  Future<void> _sendChunks(List<List<int>> chunks) {
-    final sent = _pending.then((_) async {
-      for (final chunk in chunks) {
-        _output.add(chunk);
-      }
-      await _output.flush();
-    });
-    // Each caller observes its own failure; the queue must not introduce an
-    // unhandled second error or block later diagnostic/error frames.
-    _pending = sent.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return sent;
-  }
+  Future<void> _sendChunk(Uint8List chunk) =>
+      _enqueue(() => _output.add(chunk));
+
+  Future<void> _sendChunks(List<List<int>> chunks) => _enqueue(() {
+    for (final chunk in chunks) {
+      _output.add(chunk);
+    }
+  });
 }

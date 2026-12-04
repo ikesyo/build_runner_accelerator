@@ -216,60 +216,14 @@ class WorkerResolversImpl implements Resolvers {
   Set<AssetId> contentReadsFor(BuildStep buildStep) =>
       _stepResolvers.remove(buildStep)?.contentReads ?? const <AssetId>{};
 
-  /// Unit fingerprints the dep walk has learned on this resolver
-  /// (ADR 0056), keyed by asset id string; a null fingerprint marks
-  /// a unit whose fingerprint is unavailable.
-  Map<String, LearnedApiFingerprint> learnedApiFingerprints() =>
-      _analysisDriverModel.learnedApiFingerprints();
-
-  /// Clears the learned fingerprints and their memos at a build
-  /// boundary (see [WorkerAnalysisDriverModel.clearLearnedApiFingerprints]).
-  void clearLearnedApiFingerprints() =>
-      _analysisDriverModel.clearLearnedApiFingerprints();
-
-  /// Enables or disables API fingerprint learning for subsequent
-  /// dep walks on this resolver (see
-  /// [WorkerAnalysisDriverModel.setFingerprintLearningEnabled]).
-  void setFingerprintLearningEnabled(bool enabled) =>
-      _analysisDriverModel.setFingerprintLearningEnabled(enabled);
-
-  /// Whether API fingerprint learning is currently enabled on this
-  /// resolver (see [setFingerprintLearningEnabled]).
-  bool get fingerprintLearningEnabled =>
-      _analysisDriverModel.fingerprintLearningEnabled;
-
-  /// Invalidates all fingerprint state for [ids], whose bytes a
-  /// resolver reset updated or deleted (see
-  /// [WorkerAnalysisDriverModel.invalidatePendingFingerprints]).
-  void invalidatePendingFingerprints(Iterable<AssetId> ids) =>
-      _analysisDriverModel.invalidatePendingFingerprints(ids);
-
-  /// Direct resolver deps of [id] computed from explicit [content]
-  /// (ADR 0056 preflight); see
-  /// [WorkerAnalysisDriverModel.preflightUnitDeps].
-  List<AssetId> preflightUnitDeps(
-    AssetId id,
-    String content, {
-    required BuilderFilesystem builderFilesystem,
-    required int phase,
-  }) => _analysisDriverModel.preflightUnitDeps(
-    id,
-    content,
-    builderFilesystem: builderFilesystem,
-    phase: phase,
-  );
+  /// The underlying analysis driver model, used by the worker runtime to
+  /// manage fingerprints, dep-load draining, and preflight queries.
+  WorkerAnalysisDriverModel get model => _analysisDriverModel;
 
   /// Starts a build.
   ///
   /// If another build has the lock, waits for it to finish.
-  ///
   /// The lock is released on [reset].
-  ///
-  /// TODO(davidmorgan): taking the lock is not enforced because `Resolvers` is
-  /// a public API that does not support locking and `ResolversImpl` is private
-  /// implementation that needs locking. Find a way to do better. Fortunately,
-  /// only two codepaths need to care about the lock: the main build in
-  /// `build.dart` and test builds in `package:build_test` `test_builder.dart`.
   Future<void> takeLockAndStartBuild({
     required BuilderFilesystem builderFilesystem,
     required BuildInputs buildInputs,
@@ -279,16 +233,6 @@ class WorkerResolversImpl implements Resolvers {
   );
 
   PhasedAssetDeps phasedAssetDeps() => _analysisDriverModel.phasedAssetDeps();
-
-  /// Completes dep loads queued for [phase] or earlier while no action owns
-  /// the reader; see [WorkerAnalysisDriverModel.drainPendingDepLoads].
-  Future<void> drainPendingDepLoads({
-    required BuilderFilesystem builderFilesystem,
-    required int phase,
-  }) => _analysisDriverModel.drainPendingDepLoads(
-    builderFilesystem: builderFilesystem,
-    phase: phase,
-  );
 
   /// Frees the lock taken by [takeLockAndStartBuild].
   ///
@@ -476,23 +420,20 @@ class _MetricsByteStore implements ByteStore {
     final timer = Stopwatch()..start();
     final bytes = _delegate.get(key);
     final us = timer.elapsedMicroseconds;
-    final metrics = resolverActionMetrics
-      ..byteStoreGets += 1
-      ..byteStoreGetUs += us;
-    if (key.endsWith('.unlinked2')) {
-      metrics
-        ..byteStoreGetsUnlinked += 1
-        ..byteStoreGetUnlinkedUs += us;
-    } else if (key.endsWith('.linked')) {
-      metrics
-        ..byteStoreGetsLinked += 1
-        ..byteStoreGetLinkedUs += us;
-    } else {
-      metrics
-        ..byteStoreGetsOther += 1
-        ..byteStoreGetOtherUs += us;
-    }
-    if (bytes != null) resolverActionMetrics.byteStoreHits++;
+    final (countMetric, usMetric) = key.endsWith('.unlinked2')
+        ? (
+            ActionMetric.byteStoreGetsUnlinked,
+            ActionMetric.byteStoreGetUnlinkedUs,
+          )
+        : key.endsWith('.linked')
+        ? (ActionMetric.byteStoreGetsLinked, ActionMetric.byteStoreGetLinkedUs)
+        : (ActionMetric.byteStoreGetsOther, ActionMetric.byteStoreGetOtherUs);
+    resolverActionMetrics
+      ..add(ActionMetric.byteStoreGets)
+      ..add(ActionMetric.byteStoreGetUs, us)
+      ..add(countMetric)
+      ..add(usMetric, us);
+    if (bytes != null) resolverActionMetrics.add(ActionMetric.byteStoreHits);
     if (bytes == null && resolverActionMetrics.traceEnabled) {
       resolverActionMetrics.byteStoreMissKeys.add(key);
     }
@@ -504,9 +445,9 @@ class _MetricsByteStore implements ByteStore {
     final timer = Stopwatch()..start();
     final result = _delegate.putGet(key, bytes);
     resolverActionMetrics
-      ..byteStorePuts += 1
-      ..byteStorePutUs += timer.elapsedMicroseconds
-      ..byteStorePutBytes += bytes.length;
+      ..add(ActionMetric.byteStorePuts)
+      ..add(ActionMetric.byteStorePutUs, timer.elapsedMicroseconds)
+      ..add(ActionMetric.byteStorePutBytes, bytes.length);
     return result;
   }
 
@@ -531,8 +472,8 @@ class _MetricsFileContentCache implements FileContentCache {
       return _delegate.get(path);
     } finally {
       resolverActionMetrics
-        ..fileContentGets += 1
-        ..fileContentGetUs += timer.elapsedMicroseconds;
+        ..add(ActionMetric.fileContentGets)
+        ..add(ActionMetric.fileContentGetUs, timer.elapsedMicroseconds);
     }
   }
 

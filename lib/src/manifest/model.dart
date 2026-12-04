@@ -82,6 +82,9 @@ class DefinitionInfo {
 
   bool get isPostProcess => postProcess != null;
   String get key => normal?.key ?? postProcess!.key;
+  String get importUri => normal?.import ?? postProcess!.import;
+  List<String> get factories =>
+      isPostProcess ? [postProcess!.builderFactory] : normal!.builderFactories;
   TargetBuilderConfigDefaults get defaults =>
       normal?.defaults ?? postProcess!.defaults;
   Iterable<String> get appliesBuilders => normal?.appliesBuilders ?? const [];

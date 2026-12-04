@@ -154,16 +154,7 @@ Future<String> _ensureInstalledInSpawnedIsolate({
             'error': 'release downloader isolate timed out',
           },
         );
-    if (response is Map &&
-        response['ok'] == true &&
-        response['path'] is String) {
-      return response['path'] as String;
-    }
-    final error = response is Map ? response['error'] : response;
-    final stack = response is Map ? response['stack'] : null;
-    throw StateError(
-      'release artifact download failed: $error${stack is String ? '\n$stack' : ''}',
-    );
+    return _unwrapDownloaderResponse(response);
   } on TimeoutException {
     throw StateError('release downloader isolate timed out');
   } finally {
@@ -213,7 +204,10 @@ Future<String> _ensureInstalledInProcess({
   if (output.isEmpty) {
     throw StateError('release downloader process returned no result');
   }
-  final response = decodeReleaseDownloaderResponse(output);
+  return _unwrapDownloaderResponse(decodeReleaseDownloaderResponse(output));
+}
+
+String _unwrapDownloaderResponse(Object? response) {
   if (response is Map && response['ok'] == true && response['path'] is String) {
     return response['path'] as String;
   }

@@ -229,8 +229,7 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
     _contentListener = onUpdateContent;
   }
 
-  @override
-  Future<AssetContent> contentOf(AssetId id) async {
+  AssetContent? _committedOrRequireSource(AssetId id) {
     final committed = _remoteState.committedContentOf(id);
     if (committed != null) {
       _remoteReaderWriter.shadow?.record('committed_content');
@@ -242,6 +241,13 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
         'Cannot read $id, it is not a known source or generated output.',
       );
     }
+    return null;
+  }
+
+  @override
+  Future<AssetContent> contentOf(AssetId id) async {
+    final committed = _committedOrRequireSource(id);
+    if (committed != null) return committed;
     late List<int> bytes;
     try {
       // Builder steps read through here (BuildStepImpl calls
@@ -268,18 +274,9 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
   /// Dep loads avoid the builder-facing byte copy. Public contentOf/readAsBytes
   /// keep the mutable-copy behavior of stock reads.
   Future<AssetContent> _contentOfForDeps(AssetId id) async {
-    final committed = _remoteState.committedContentOf(id);
-    if (committed != null) {
-      _remoteReaderWriter.shadow?.record('committed_content');
-      _remoteState.exposedCommittedIds.add(id);
-      return committed;
-    }
-    if (!_remoteState.isSource(id)) {
-      throw StateError(
-        'Cannot read $id, it is not a known source or generated output.',
-      );
-    }
-    final timer = resolverActionMetrics.enabled ? (Stopwatch()..start()) : null;
+    final committed = _committedOrRequireSource(id);
+    if (committed != null) return committed;
+    final timer = resolverActionMetrics.startTimer();
     late AssetContent content;
     try {
       // Read the action-visible snapshot first. Never use an AssetId-only
@@ -290,15 +287,19 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
         () => _remoteReaderWriter.readContent(id),
       );
       if (resolverActionMetrics.enabled) {
-        resolverActionMetrics.depContentSnapshotBytes += snapshot.bytes.length;
+        resolverActionMetrics.add(
+          ActionMetric.depContentSnapshotBytes,
+          snapshot.bytes.length,
+        );
       }
       content = AssetContent.bytes(snapshot.bytes);
     } on AssetNotFoundException {
       await ChildProcess.exitDueToAssetDeleted(id);
     }
     if (timer != null) {
-      resolverActionMetrics.depContentCalls++;
-      resolverActionMetrics.depContentUs += timer.elapsedMicroseconds;
+      resolverActionMetrics
+        ..add(ActionMetric.depContentCalls)
+        ..stopTimer(ActionMetric.depContentUs, timer);
       timer.reset();
       // Split the work normally performed by the Analyzer content listener.
       // Invalid UTF-8 remains reported by that listener, as before.
@@ -310,16 +311,17 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
       // Non-Dart assets do not enter the Analyzer content listener: avoid
       // introducing a diagnostic-only hash that their normal read never pays.
       if (id.extension == '.dart') content.digest;
-      resolverActionMetrics.depContentDecodeHashUs += timer.elapsedMicroseconds;
+      resolverActionMetrics.stopTimer(
+        ActionMetric.depContentDecodeHashUs,
+        timer,
+      );
       timer.reset();
     }
     // Replaying both updates is required, especially after a clean resolver
     // reset with a warm read cache but an empty Analyzer filesystem.
     _remoteState.updateSourceContent(id, content);
     _contentListener?.call(id, content);
-    if (timer != null) {
-      resolverActionMetrics.depContentUpdateUs += timer.elapsedMicroseconds;
-    }
+    resolverActionMetrics.stopTimer(ActionMetric.depContentUpdateUs, timer);
     return content;
   }
 
@@ -358,7 +360,7 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
     // This adapter's empty plan declares no outputs. Rust and the reader
     // decide current visibility; unknown/missing/blocked/empty contents expire
     // at this phase and must be tried again at a later phase, as before.
-    final timer = resolverActionMetrics.enabled ? (Stopwatch()..start()) : null;
+    final timer = resolverActionMetrics.startTimer();
     final known = _remoteState.isSource(id);
     if (!known) _remoteState.addMissingSource(id);
     // The dep walk's readability probe is a resolver load too
@@ -369,9 +371,7 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
         await _remoteReaderWriter.readAsResolver(
           () => _remoteReaderWriter.canRead(id),
         );
-    if (timer != null) {
-      resolverActionMetrics.depVisibilityUs += timer.elapsedMicroseconds;
-    }
+    resolverActionMetrics.stopTimer(ActionMetric.depVisibilityUs, timer);
     if (!readable) {
       return PhasedValue.unavailable(before: '', expiresAfter: phase);
     }

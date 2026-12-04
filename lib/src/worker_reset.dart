@@ -118,7 +118,7 @@ Future<void> _runResetResolverWithTransported({
       shadowSession.evictedIds.add(id);
     }
   }
-  runtime.resolver.invalidatePendingFingerprints(changedAssets);
+  runtime.resolver.model.invalidatePendingFingerprints(changedAssets);
   // The frontend drops the recorded fingerprints for these
   // assets; if a later action relearns one and lands on the same
   // fingerprint (a body-only change), the sent delta must not

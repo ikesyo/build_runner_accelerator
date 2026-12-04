@@ -108,40 +108,25 @@ String workerSource(
       sharedParts
           ? '  sharedPartEncoder: encodeSharedPart,\n  sharedPartStepFactory: createSharedPartStep,\n'
           : '',
-    )
-    ..writeln('  catalog: <String, BuilderFactory>{');
-  for (final entry in sorted.where((entry) => !entry.isPostProcess)) {
-    output.writeln(
-      '    ' +
-          dartSourceString(entry.id) +
-          ': ' +
-          imports[entry.importUri]! +
-          '.' +
-          entry.factory +
-          ',',
     );
+
+  void emitCatalog(String field, String typeName, bool postProcess) {
+    output.writeln('  $field: <String, $typeName>{');
+    for (final entry in sorted.where((e) => e.isPostProcess == postProcess)) {
+      output.writeln(
+        '    ${dartSourceString(entry.id)}: ${imports[entry.importUri]!}.${entry.factory},',
+      );
+    }
+    output.writeln('  },');
   }
-  output
-    ..writeln('  },')
-    ..writeln('  postProcessCatalog: <String, PostProcessBuilderFactory>{');
-  for (final entry in sorted.where((entry) => entry.isPostProcess)) {
-    output.writeln(
-      '    ' +
-          dartSourceString(entry.id) +
-          ': ' +
-          imports[entry.importUri]! +
-          '.' +
-          entry.factory +
-          ',',
-    );
-  }
-  output
-    ..writeln('  },')
-    ..writeln(
-      experiments.isEmpty
-          ? ');'
-          : '), const [${experiments.map(dartSourceString).join(', ')}]);',
-    );
+
+  emitCatalog('catalog', 'BuilderFactory', false);
+  emitCatalog('postProcessCatalog', 'PostProcessBuilderFactory', true);
+  output.writeln(
+    experiments.isEmpty
+        ? ');'
+        : '), const [${experiments.map(dartSourceString).join(', ')}]);',
+  );
   if (sharedParts) output.writeln(sharedPartsImplementation);
   return output.toString();
 }

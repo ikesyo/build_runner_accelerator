@@ -267,12 +267,12 @@ class WorkerRuntime {
     // gated to opted-in build actions (ADR 0056), which have not run
     // yet when a preflight query arrives, so enable it for the query
     // and restore the caller's setting afterwards.
-    final previousLearning = resolver.fingerprintLearningEnabled;
-    resolver.setFingerprintLearningEnabled(true);
+    final previousLearning = resolver.model.fingerprintLearningEnabled;
+    resolver.model.setFingerprintLearningEnabled(true);
     try {
       return await _apiFingerprintQuery(entries);
     } finally {
-      resolver.setFingerprintLearningEnabled(previousLearning);
+      resolver.model.setFingerprintLearningEnabled(previousLearning);
       readCache.removeWhere((id, _) => !savedReadCache.containsKey(id));
       savedReadCache.forEach((id, bytes) {
         if (!identical(readCache[id], bytes)) {
@@ -307,7 +307,7 @@ class WorkerRuntime {
               ? entry.digest.substring(3)
               : entry.digest;
           if (blake3Hex(bytes) == expectedDigest) {
-            deps = resolver
+            deps = resolver.model
                 .preflightUnitDeps(
                   id,
                   content,
@@ -323,7 +323,8 @@ class WorkerRuntime {
             // re-encoded digest, and returning its fingerprint here
             // would bind it to the snapshot digest it does not
             // describe. Such units stay content-keyed (ADR 0056).
-            final learned = resolver.learnedApiFingerprints()[entry.asset];
+            final learned = resolver.model
+                .learnedApiFingerprints()[entry.asset];
             if (learned != null && learned.digest == expectedDigest) {
               fingerprint = learned.fingerprint;
             }
@@ -398,6 +399,10 @@ class WorkerRuntime {
   void refreshActionFilesystem() {
     syncShadow?.evictedGlobKeys.addAll(visibleAssetsCache.keys);
     visibleAssetsCache.clear();
+    _initBuildStateAndFilesystem();
+  }
+
+  void _initBuildStateAndFilesystem() {
     buildState = RemoteBuildState(
       buildPackages.packages.keys.toSet(),
       phaseCount: _phaseCount,
@@ -433,7 +438,7 @@ class WorkerRuntime {
     syncShadow?.evictedGlobKeys.addAll(visibleAssetsCache.keys);
     _replaceResolver();
     _buildStarted = false;
-    await _startBuild(clearReadCaches: false, clearBuilders: false);
+    await _startBuild();
     resetState.clearOverlayExtractions();
   }
 
@@ -469,7 +474,7 @@ class WorkerRuntime {
     // reach the exported dep graph.
     final readsBeforeDrain = Set<AssetId>.of(io.observedReads);
     final resolverReadsBeforeDrain = Set<AssetId>.of(io.resolverObservedReads);
-    await resolver.drainPendingDepLoads(
+    await resolver.model.drainPendingDepLoads(
       builderFilesystem: buildFilesystem,
       phase: phase,
     );
@@ -525,7 +530,7 @@ class WorkerRuntime {
   /// fingerprint is unavailable are sent as null so the frontend drops any
   /// fingerprint it recorded for an earlier content of the same asset.
   Map<String, Object?> encodeApiFingerprintsDelta() {
-    final learned = resolver.learnedApiFingerprints();
+    final learned = resolver.model.learnedApiFingerprints();
     final result = <String, Object?>{};
     for (final entry in learned.entries) {
       if (sentApiFingerprints.containsKey(entry.key) &&
@@ -578,28 +583,15 @@ class WorkerRuntime {
     // observation from an earlier build could overwrite a fresher one
     // another worker reported in the meantime. Only this build's own
     // observations may be reported.
-    resolver.clearLearnedApiFingerprints();
+    resolver.model.clearLearnedApiFingerprints();
     batchResolverEntrypoints.clear();
     builders.clear();
     postProcessBuilders.clear();
     _lastDepDrainPhase = -1;
   }
 
-  Future<void> _startBuild({
-    BuildInputs? buildInputs,
-    bool clearReadCaches = false,
-    bool clearBuilders = false,
-  }) async {
+  Future<void> _startBuild() async {
     visibleAssetsCache.clear();
-    if (clearReadCaches) {
-      readCache.clear();
-      pathCache.clear();
-      readableCache.clear();
-    }
-    if (clearBuilders) {
-      builders.clear();
-      postProcessBuilders.clear();
-    }
     final package = currentPackage;
     if (package == null) {
       throw StateError('Worker build started without an initialized package');
@@ -612,21 +604,10 @@ class WorkerRuntime {
       visibleAssetsCache: visibleAssetsCache,
       syncShadow: syncShadow,
     );
-    buildState = RemoteBuildState(
-      buildPackages.packages.keys.toSet(),
-      phaseCount: _phaseCount,
-      committedContents: producedOutputs,
-    );
-    buildFilesystem = RemoteBuilderFilesystem(
-      buildPackages: buildPackages,
-      buildState: buildState,
-      readerWriter: io,
-      inputRestrictions: inputRestrictions,
-      assetDigests: transport.assetDigests,
-    );
+    _initBuildStateAndFilesystem();
     await resolver.takeLockAndStartBuild(
       builderFilesystem: buildFilesystem,
-      buildInputs: buildInputs ?? cleanBuildInputs(),
+      buildInputs: cleanBuildInputs(),
     );
     _buildStarted = true;
   }

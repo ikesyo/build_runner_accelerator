@@ -64,7 +64,7 @@ class ResolverDependencyCache {
   /// persistent hit or miss; callers that resolve through it do.
   List<String>? _storedConditionalUris(String digest) {
     final metrics = resolverActionMetrics;
-    final lookupTimer = metrics.enabled ? (Stopwatch()..start()) : null;
+    final lookupTimer = metrics.startTimer();
     final cached = _directiveStore?.get(digest);
     List<String>? uris;
     if (cached != null) {
@@ -76,9 +76,7 @@ class ResolverDependencyCache {
         uris = null;
       }
     }
-    if (lookupTimer != null) {
-      metrics.resolverReadsCacheUs += lookupTimer.elapsedMicroseconds;
-    }
+    metrics.stopTimer(ActionMetric.resolverReadsCacheUs, lookupTimer);
     return uris;
   }
 
@@ -86,21 +84,19 @@ class ResolverDependencyCache {
     final metrics = resolverActionMetrics;
     final stored = _storedConditionalUris(digest);
     if (stored != null) {
-      metrics.resolverReadsPersistentHits++;
+      metrics.add(ActionMetric.resolverReadsPersistentHits);
       return stored;
     }
-    metrics.resolverReadsPersistentMisses++;
-    final decodeTimer = metrics.enabled ? (Stopwatch()..start()) : null;
+    metrics.add(ActionMetric.resolverReadsPersistentMisses);
+    final decodeTimer = metrics.startTimer();
     final content = utf8.decode(bytes, allowMalformed: true);
     final candidate =
         _containsNamespaceDirectiveCandidate(content) &&
         _conditionalDirectiveCandidate.hasMatch(content);
-    if (decodeTimer != null) {
-      metrics.resolverReadsDecodeUs += decodeTimer.elapsedMicroseconds;
-    }
+    metrics.stopTimer(ActionMetric.resolverReadsDecodeUs, decodeTimer);
     final uris = <String>[];
     if (candidate) {
-      final parseTimer = metrics.enabled ? (Stopwatch()..start()) : null;
+      final parseTimer = metrics.startTimer();
       for (final directive in parseResolverDirectives(content)) {
         if (directive is! NamespaceDirective ||
             directive.configurations.isEmpty) {
@@ -113,63 +109,44 @@ class ResolverDependencyCache {
           if (uri != null) uris.add(uri);
         }
       }
-      metrics.resolverReadsParses++;
-      if (parseTimer != null) {
-        metrics.resolverReadsParseUs += parseTimer.elapsedMicroseconds;
-      }
+      metrics.add(ActionMetric.resolverReadsParses);
+      metrics.stopTimer(ActionMetric.resolverReadsParseUs, parseTimer);
     }
-    final storeTimer = metrics.enabled ? (Stopwatch()..start()) : null;
+    final storeTimer = metrics.startTimer();
     _directiveStore?.put(digest, utf8.encode(jsonEncode(uris)));
-    if (storeTimer != null) {
-      metrics.resolverReadsCacheUs += storeTimer.elapsedMicroseconds;
-    }
+    metrics.stopTimer(ActionMetric.resolverReadsCacheUs, storeTimer);
     return uris;
   }
 
-  final Map<AssetId, _CachedResolverDependencies> _dependencies =
-      <AssetId, _CachedResolverDependencies>{};
+  final Map<AssetId, ({String digest, List<AssetId> deps})> _dependencies = {};
 
   /// Number of Dart assets scanned since the last [clear].
   int get scannedAssetCount => _dependencies.length;
 
-  List<AssetId>? dependenciesFor(AssetId asset, List<int> bytes) {
-    return _dependenciesForDigest(asset, _contentDigest(bytes));
-  }
+  List<AssetId>? dependenciesFor(AssetId asset, List<int> bytes) =>
+      _dependenciesForDigest(asset, blake3Hex(bytes));
 
   List<AssetId>? _dependenciesForDigest(AssetId asset, String digest) {
     final cached = _dependencies[asset];
-    if (cached == null || cached.contentDigest != digest) {
-      return null;
-    }
-    return cached.dependencies;
+    return cached != null && cached.digest == digest ? cached.deps : null;
   }
 
-  void remember(AssetId asset, List<int> bytes, List<AssetId> dependencies) {
-    _rememberDigest(asset, _contentDigest(bytes), dependencies);
-  }
+  void remember(AssetId asset, List<int> bytes, List<AssetId> dependencies) =>
+      _rememberDigest(asset, blake3Hex(bytes), dependencies);
 
   void _rememberDigest(
     AssetId asset,
     String digest,
     List<AssetId> dependencies,
   ) {
-    _dependencies[asset] = _CachedResolverDependencies(
-      digest,
-      List<AssetId>.unmodifiable(dependencies),
+    _dependencies[asset] = (
+      digest: digest,
+      deps: List<AssetId>.unmodifiable(dependencies),
     );
   }
 
   void clear() => _dependencies.clear();
 }
-
-class _CachedResolverDependencies {
-  const _CachedResolverDependencies(this.contentDigest, this.dependencies);
-
-  final String contentDigest;
-  final List<AssetId> dependencies;
-}
-
-String _contentDigest(List<int> bytes) => blake3Hex(bytes);
 
 /// Adds conditional import/export candidates to the resolver dependency set.
 ///
@@ -194,28 +171,23 @@ Future<void> collectResolverReads(
   // library loaded only by the resolver machinery is in
   // `resolverObservedReads`, and its conditional directives still
   // have to be scanned or their targets are never recorded.
-  pending.addAll(
-    io.observedReads.where(
-      (asset) => asset.extension == '.dart' && !excludeReads.contains(asset),
-    ),
-  );
-  pending.addAll(
-    io.resolverObservedReads.where(
-      (asset) => asset.extension == '.dart' && !excludeReads.contains(asset),
-    ),
-  );
+  for (final source in [io.observedReads, io.resolverObservedReads]) {
+    pending.addAll(
+      source.where(
+        (asset) => asset.extension == '.dart' && !excludeReads.contains(asset),
+      ),
+    );
+  }
   final visited = <AssetId>{};
 
   List<AssetId> resolveUris(List<String> uris, AssetId from) {
-    final resolveTimer = metrics.enabled ? (Stopwatch()..start()) : null;
+    final resolveTimer = metrics.startTimer();
     final discovered = <AssetId>{};
     for (final rawUri in uris) {
       final dependency = _resolveDirectiveUri(rawUri, from, packageConfig);
       if (dependency != null) discovered.add(dependency);
     }
-    if (resolveTimer != null) {
-      metrics.resolverReadsResolveUs += resolveTimer.elapsedMicroseconds;
-    }
+    metrics.stopTimer(ActionMetric.resolverReadsResolveUs, resolveTimer);
     return discovered.toList(growable: false);
   }
 
@@ -243,15 +215,17 @@ Future<void> collectResolverReads(
     if (frontendDigest != null) {
       var dependencies = cache._dependenciesForDigest(asset, frontendDigest);
       if (dependencies != null) {
-        metrics.resolverReadsMemoryHits++;
-        metrics.resolverReadsDigestReuses++;
+        metrics
+          ..add(ActionMetric.resolverReadsMemoryHits)
+          ..add(ActionMetric.resolverReadsDigestReuses);
         expand(dependencies);
         continue;
       }
       final uris = cache._storedConditionalUris(frontendDigest);
       if (uris != null) {
-        metrics.resolverReadsPersistentHits++;
-        metrics.resolverReadsDigestReuses++;
+        metrics
+          ..add(ActionMetric.resolverReadsPersistentHits)
+          ..add(ActionMetric.resolverReadsDigestReuses);
         dependencies = resolveUris(uris, asset);
         cache._rememberDigest(asset, frontendDigest, dependencies);
         expand(dependencies);
@@ -260,7 +234,7 @@ Future<void> collectResolverReads(
     }
 
     AssetReadContent content;
-    final readTimer = metrics.enabled ? (Stopwatch()..start()) : null;
+    final readTimer = metrics.startTimer();
     try {
       // Validate the asset under this action's visibility before consulting
       // cached parse results. This collector is resolver machinery, so the
@@ -272,29 +246,25 @@ Future<void> collectResolverReads(
       // memoize a missing asset across actions.
       continue;
     } finally {
-      if (readTimer != null) {
-        metrics.resolverReadsReadUs += readTimer.elapsedMicroseconds;
-      }
+      metrics.stopTimer(ActionMetric.resolverReadsReadUs, readTimer);
     }
 
     final bytes = content.bytes;
-    final digestTimer = metrics.enabled ? (Stopwatch()..start()) : null;
-    if (content.cachedContentDigest == null) {
-      metrics.resolverReadsDigestComputations++;
-    } else {
-      metrics.resolverReadsDigestReuses++;
-    }
+    final digestTimer = metrics.startTimer();
+    metrics.add(
+      content.cachedContentDigest == null
+          ? ActionMetric.resolverReadsDigestComputations
+          : ActionMetric.resolverReadsDigestReuses,
+    );
     final digest = content.contentDigest;
-    if (digestTimer != null) {
-      metrics.resolverReadsDigestUs += digestTimer.elapsedMicroseconds;
-    }
+    metrics.stopTimer(ActionMetric.resolverReadsDigestUs, digestTimer);
     var dependencies = cache._dependenciesForDigest(asset, digest);
     if (dependencies == null) {
       final uris = cache._conditionalUris(digest, bytes);
       dependencies = resolveUris(uris, asset);
       cache._rememberDigest(asset, digest, dependencies);
     } else {
-      metrics.resolverReadsMemoryHits++;
+      metrics.add(ActionMetric.resolverReadsMemoryHits);
     }
 
     expand(dependencies);

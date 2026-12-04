@@ -2,16 +2,9 @@ part of 'probe.dart';
 
 /// Whether the probe emitter can turn [request] into executable source —
 /// a `package:` import and identifier-shaped factory names.
-bool isProbeableRequest(FactoryProbeRequest request) {
-  if (request.definition.isPostProcess) {
-    final postProcess = request.definition.postProcess!;
-    return postProcess.import.startsWith('package:') &&
-        manifestIdentifierPattern.hasMatch(postProcess.builderFactory);
-  }
-  final normal = request.definition.normal!;
-  return normal.import.startsWith('package:') &&
-      normal.builderFactories.every(manifestIdentifierPattern.hasMatch);
-}
+bool isProbeableRequest(FactoryProbeRequest request) =>
+    request.definition.importUri.startsWith('package:') &&
+    request.definition.factories.every(manifestIdentifierPattern.hasMatch);
 
 /// Decodes a probe result and keeps only entries matching their requests.
 /// Invalid JSON is treated like an unavailable probe.
@@ -39,9 +32,7 @@ Map<String, List<FactoryMapping>> decodeFactoryProbeResult(
   for (final entry in decoded.entries) {
     final request = requestsById[entry.key];
     if (request == null || entry.value is! List) continue;
-    final expectedFactories = request.definition.isPostProcess
-        ? <String>[request.definition.postProcess!.builderFactory]
-        : request.definition.normal!.builderFactories;
+    final expectedFactories = request.definition.factories;
     final rawMappings = entry.value as List;
     if (rawMappings.length != expectedFactories.length) continue;
     final mappings = <FactoryMapping>[];
@@ -97,51 +88,35 @@ Map<String, List<FactoryMapping>> decodeFactoryProbeResult(
 }
 
 String _factoryProbeSource(Iterable<FactoryProbeRequest> requests) {
-  // These values are later emitted into executable Dart source. Keep the
-  // probe boundary as strict as the manifest converter: only package imports
-  // and identifier-shaped factory names may cross it. In particular, a raw
-  // factory value must never reach the importPrefix.factory expression below.
-  final safeRequests = requests
-      .where(isProbeableRequest)
-      .toList(growable: false);
-  final sorted = safeRequests.toList()
+  // Only package imports and identifier-shaped factory names may cross into
+  // executable Dart source.
+  final sorted = requests.where(isProbeableRequest).toList()
     ..sort((left, right) => left.id.compareTo(right.id));
   final imports = <String, String>{};
   for (final request in sorted) {
-    final importUri = request.definition.isPostProcess
-        ? request.definition.postProcess!.import
-        : request.definition.normal!.import;
     imports.putIfAbsent(
-      importUri,
-      () => 'builderImport' + imports.length.toString(),
+      request.definition.importUri,
+      () => 'builderImport${imports.length}',
     );
   }
 
   final output = StringBuffer()
-    ..writeln('import \'dart:convert\';')
-    ..writeln('import \'dart:io\';')
+    ..writeln("import 'dart:convert';")
+    ..writeln("import 'dart:io';")
     ..writeln(
       "import 'package:build/build.dart' show Builder, BuilderOptions, PostProcessBuilder;",
     );
   for (final entry in imports.entries) {
-    output.writeln(
-      'import ' + dartSourceString(entry.key) + ' as ' + entry.value + ';',
-    );
+    output.writeln('import ${dartSourceString(entry.key)} as ${entry.value};');
   }
   output
     ..writeln()
     ..writeln('void main(List<String> args) {')
-    ..writeln('  if (args.length != 2) {')
-    ..writeln('    exitCode = 64;')
-    ..writeln('    return;')
-    ..writeln('  }')
-    ..writeln('  File(args[1]).writeAsStringSync(\'ready\');')
+    ..writeln('  if (args.length != 2) { exitCode = 64; return; }')
+    ..writeln("  File(args[1]).writeAsStringSync('ready');")
     ..writeln('  final result = <String, dynamic>{};');
   for (final request in sorted) {
-    final importUri = request.definition.isPostProcess
-        ? request.definition.postProcess!.import
-        : request.definition.normal!.import;
-    final importPrefix = imports[importUri]!;
+    final importPrefix = imports[request.definition.importUri]!;
     final optionsLiteral = dartSourceString(jsonEncode(request.options));
     final builderOptions =
         'BuilderOptions('
@@ -154,10 +129,10 @@ String _factoryProbeSource(Iterable<FactoryProbeRequest> requests) {
       final factory = request.definition.postProcess!.builderFactory;
       output
         ..writeln('      <String, dynamic>{')
-        ..writeln('        \'factory\': ${dartSourceString(factory)},')
+        ..writeln("        'factory': ${dartSourceString(factory)},")
         ..writeln("        'build_extensions': <String, List<String>>{},")
         ..writeln(
-          '        \'input_extensions\': _postProcessInputExtensions('
+          "        'input_extensions': _postProcessInputExtensions("
           '$importPrefix.$factory($builderOptions)),',
         )
         ..writeln('      },');

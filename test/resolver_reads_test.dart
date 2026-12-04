@@ -51,8 +51,11 @@ void main() {
       cache.clear();
       resolverActionMetrics.beginAction();
       expect(await collect(), contains(old));
-      expect(resolverActionMetrics.resolverReadsDigestComputations, 0);
-      expect(resolverActionMetrics.resolverReadsDigestReuses, 2);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsDigestComputations],
+        0,
+      );
+      expect(resolverActionMetrics[ActionMetric.resolverReadsDigestReuses], 2);
       reads.remove(main);
       expect(await collect(deleted: true), {main});
       reads[main] = utf8.encode(
@@ -62,7 +65,10 @@ void main() {
       final recreated = await collect();
       expect(recreated, contains(next));
       expect(recreated, isNot(contains(old)));
-      expect(resolverActionMetrics.resolverReadsDigestComputations, 2);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsDigestComputations],
+        2,
+      );
       // A failed build/restart clears all bytes even if content is restored.
       reads.clear();
       cache.clear();
@@ -72,7 +78,10 @@ void main() {
       });
       resolverActionMetrics.beginAction();
       expect(await collect(), contains(old));
-      expect(resolverActionMetrics.resolverReadsDigestComputations, 2);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsDigestComputations],
+        2,
+      );
     },
   );
 
@@ -155,9 +164,15 @@ void main() {
       reads.clear();
       resolverActionMetrics.beginAction();
       expect(await collect(withDigests: true), containsAll([main, old]));
-      expect(resolverActionMetrics.resolverReadsDigestComputations, 0);
-      expect(resolverActionMetrics.resolverReadsDigestReuses, 2);
-      expect(resolverActionMetrics.resolverReadsPersistentHits, 2);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsDigestComputations],
+        0,
+      );
+      expect(resolverActionMetrics[ActionMetric.resolverReadsDigestReuses], 2);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsPersistentHits],
+        2,
+      );
 
       // A frontend digest with no store entry falls back to reading the
       // asset and computing its digest as before.
@@ -167,7 +182,10 @@ void main() {
       digests[main] = blake3Hex(utf8.encode('unrelated'));
       resolverActionMetrics.beginAction();
       expect(await collect(withDigests: true), contains(old));
-      expect(resolverActionMetrics.resolverReadsDigestComputations, 1);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsDigestComputations],
+        1,
+      );
     },
   );
 
@@ -230,7 +248,7 @@ void main() {
           AssetId('other', 'lib/base.dart'),
         ]),
       );
-      expect(resolverActionMetrics.resolverReadsParses, 1);
+      expect(resolverActionMetrics[ActionMetric.resolverReadsParses], 1);
       resolverActionMetrics.beginAction();
       final cache = newCache();
       final second = await collect(cache, configB, 'lib/nested/main.dart');
@@ -243,8 +261,11 @@ void main() {
         ]),
       );
       expect(second, isNot(contains(AssetId('old', 'lib/alternate.dart'))));
-      expect(resolverActionMetrics.resolverReadsParses, 0);
-      expect(resolverActionMetrics.resolverReadsPersistentHits, greaterThan(0));
+      expect(resolverActionMetrics[ActionMetric.resolverReadsParses], 0);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsPersistentHits],
+        greaterThan(0),
+      );
       // A package_config change also invalidates resolved in-memory AssetIds.
       final remapped = await collect(cache, configA, 'lib/nested/main.dart');
       expect(remapped, contains(AssetId('old', 'lib/alternate.dart')));
@@ -252,7 +273,7 @@ void main() {
       cache.clear();
       resolverActionMetrics.beginAction();
       await collect(cache, configA, 'lib/nested/main.dart');
-      expect(resolverActionMetrics.resolverReadsParses, 0);
+      expect(resolverActionMetrics[ActionMetric.resolverReadsParses], 0);
     },
   );
 
@@ -292,7 +313,7 @@ void main() {
         AssetId('app', 'lib/io.dart'),
       ]),
     );
-    expect(resolverActionMetrics.resolverReadsParses, 1);
+    expect(resolverActionMetrics[ActionMetric.resolverReadsParses], 1);
   });
 
   test('a hidden generated candidate is inspected when it appears', () async {
@@ -364,8 +385,11 @@ void main() {
         ResolverDependencyCache(directiveStore: store),
       );
       expect(io.observedReads, {main});
-      expect(resolverActionMetrics.resolverReadsPersistentMisses, 1);
-      expect(resolverActionMetrics.resolverReadsParses, 0);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsPersistentMisses],
+        1,
+      );
+      expect(resolverActionMetrics[ActionMetric.resolverReadsParses], 0);
     },
   );
 
@@ -556,8 +580,11 @@ final text = "export 'string.dart' if (dart.library.io) 'string_io.dart';";''',
 
       resolverActionMetrics.beginAction();
       final firstReads = await collectPass();
-      expect(resolverActionMetrics.resolverReadsDigestComputations, 9);
-      expect(resolverActionMetrics.resolverReadsDigestReuses, 0);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsDigestComputations],
+        9,
+      );
+      expect(resolverActionMetrics[ActionMetric.resolverReadsDigestReuses], 0);
       expect(
         firstReads,
         containsAll(<AssetId>[
@@ -590,8 +617,11 @@ final text = "export 'string.dart' if (dart.library.io) 'string_io.dart';";''',
 
       resolverActionMetrics.beginAction();
       final repeatedReads = await collectPass();
-      expect(resolverActionMetrics.resolverReadsDigestComputations, 0);
-      expect(resolverActionMetrics.resolverReadsDigestReuses, 9);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsDigestComputations],
+        0,
+      );
+      expect(resolverActionMetrics[ActionMetric.resolverReadsDigestReuses], 9);
       expect(
         repeatedReads,
         containsAll(<AssetId>[
@@ -617,7 +647,10 @@ final text = "export 'string.dart' if (dart.library.io) 'string_io.dart';";''',
       );
       resolverActionMetrics.beginAction();
       final samePhaseReads = await collectPass();
-      expect(resolverActionMetrics.resolverReadsDigestComputations, 3);
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsDigestComputations],
+        3,
+      );
       expect(
         samePhaseReads,
         containsAll(<AssetId>[main, replacement, replacementIo]),

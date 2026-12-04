@@ -7,36 +7,7 @@ import 'package:build_runner/src/build/input_tracker.dart' show InputTracker;
 import 'package:build_runner/src/build_plan/build_triggers.dart'
     show AnnotationBuildTrigger, BuildTrigger, ImportBuildTrigger;
 
-/// The trigger representation emitted by the Dart manifest generator.
-///
-/// It is intentionally small: parsing and matching remain in build_runner's
-/// BuildTrigger implementations, while Rust only transports this data.
-class NormalizedBuildTrigger {
-  const NormalizedBuildTrigger({required this.kind, required this.value});
-
-  final String kind;
-  final String value;
-
-  static NormalizedBuildTrigger fromJson(Object? raw) {
-    if (raw is! Map) {
-      throw const FormatException('build trigger must be an object');
-    }
-    final kind = raw['kind'];
-    final value = raw['value'];
-    if (kind is! String || value is! String) {
-      throw const FormatException(
-        'build trigger must contain string kind and value',
-      );
-    }
-    return NormalizedBuildTrigger(kind: kind, value: value);
-  }
-
-  BuildTrigger toBuildTrigger() => switch (kind) {
-    'import' => ImportBuildTrigger(value),
-    'annotation' => AnnotationBuildTrigger(value),
-    _ => throw FormatException('unsupported build trigger kind: $kind'),
-  };
-}
+import 'protocol_messages.dart' show WorkerBuildTrigger;
 
 /// Evaluates a normal action's run-only trigger gate.
 ///
@@ -44,7 +15,7 @@ class NormalizedBuildTrigger {
 /// part consulted by an annotation trigger. This makes the heuristic itself
 /// part of invalidation, matching build_runner's trigger implementation.
 Future<bool> evaluateBuildTriggers({
-  required List<NormalizedBuildTrigger> triggers,
+  required List<WorkerBuildTrigger> triggers,
   required AssetId primaryInput,
   required int phase,
   required BuilderFilesystem filesystem,
@@ -62,8 +33,8 @@ Future<bool> evaluateBuildTriggers({
   ).unit;
   List<CompilationUnit>? compilationUnits;
 
-  for (final normalized in triggers) {
-    final trigger = normalized.toBuildTrigger();
+  for (final raw in triggers) {
+    final trigger = _toBuildTrigger(raw);
     if (trigger.checksParts) {
       compilationUnits ??= await _readCompilationUnits(
         primaryInput: primaryInput,
@@ -79,6 +50,15 @@ Future<bool> evaluateBuildTriggers({
   }
   return false;
 }
+
+BuildTrigger _toBuildTrigger(WorkerBuildTrigger trigger) =>
+    switch (trigger.kind) {
+      'import' => ImportBuildTrigger(trigger.value),
+      'annotation' => AnnotationBuildTrigger(trigger.value),
+      final kind => throw FormatException(
+        'unsupported build trigger kind: $kind',
+      ),
+    };
 
 Future<List<CompilationUnit>> _readCompilationUnits({
   required AssetId primaryInput,

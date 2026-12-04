@@ -39,6 +39,31 @@ class LauncherOptions {
       return values[index + 1];
     }
 
+    (String, int) readOptionValue(String option, String argument, int index) {
+      final prefix = '$option=';
+      if (argument.startsWith(prefix)) {
+        final value = argument.substring(prefix.length);
+        if (value.isEmpty) throw FormatException('$option requires a value');
+        return (value, index);
+      }
+      return (takeValue(arguments, option, index), index + 1);
+    }
+
+    const rustFlagOptions = {'--background'};
+    const rustValueOptions = {
+      '--jobs',
+      '--interval-ms',
+      '--worker',
+      '--api-cutoff',
+    };
+    const buildValueOptions = {
+      '--build-filter',
+      '--enable-experiment',
+      '--config',
+      '-c',
+      '--define',
+    };
+
     for (var index = 0; index < arguments.length; index++) {
       final argument = arguments[index];
       if (separated) {
@@ -65,20 +90,14 @@ class LauncherOptions {
         );
       }
       if (argument == '--root' || argument.startsWith('--root=')) {
-        final value = argument.startsWith('--root=')
-            ? argument.substring('--root='.length)
-            : takeValue(arguments, '--root', index);
-        if (!argument.startsWith('--root=')) index++;
-        if (value.isEmpty) throw FormatException('--root requires a value');
+        final (value, nextIndex) = readOptionValue('--root', argument, index);
+        index = nextIndex;
         root = Directory(value).absolute.path;
         continue;
       }
       if (argument == '--dart' || argument.startsWith('--dart=')) {
-        final value = argument.startsWith('--dart=')
-            ? argument.substring('--dart='.length)
-            : takeValue(arguments, '--dart', index);
-        if (!argument.startsWith('--dart=')) index++;
-        if (value.isEmpty) throw FormatException('--dart requires a value');
+        final (value, nextIndex) = readOptionValue('--dart', argument, index);
+        index = nextIndex;
         dartBinary = value;
         dartBinaryExplicit = true;
         continue;
@@ -106,46 +125,23 @@ class LauncherOptions {
       }
 
       // Launcher controls are separate from builder settings.
-      const rustFlagOptions = {'--background'};
-      const rustValueOptions = {
-        '--jobs',
-        '--interval-ms',
-        '--worker',
-        '--api-cutoff',
-      };
+      final separator = argument.indexOf('=');
+      final optionName = separator < 0
+          ? argument
+          : argument.substring(0, separator);
       if (rustFlagOptions.contains(argument)) {
         rustArguments.add(argument);
-      } else if (rustValueOptions.contains(argument)) {
-        final value = takeValue(arguments, argument, index);
-        index++;
-        if ((argument == '--jobs' || argument == '--interval-ms') &&
+      } else if (rustValueOptions.contains(optionName)) {
+        final (value, nextIndex) = readOptionValue(optionName, argument, index);
+        index = nextIndex;
+        if ((optionName == '--jobs' || optionName == '--interval-ms') &&
             (int.tryParse(value) == null || int.parse(value) <= 0)) {
-          throw FormatException('$argument must be a positive integer');
+          throw FormatException('$optionName must be a positive integer');
         }
-        rustArguments.addAll([argument, value]);
-      } else if (argument.startsWith('--jobs=') ||
-          argument.startsWith('--interval-ms=') ||
-          argument.startsWith('--worker=') ||
-          argument.startsWith('--api-cutoff=')) {
-        final separator = argument.indexOf('=');
-        final option = argument.substring(0, separator);
-        final value = argument.substring(separator + 1);
-        if (value.isEmpty) throw FormatException('$option requires a value');
-        if ((option == '--jobs' || option == '--interval-ms') &&
-            (int.tryParse(value) == null || int.parse(value) <= 0)) {
-          throw FormatException('$option must be a positive integer');
-        }
-        rustArguments.addAll([option, value]);
+        rustArguments.addAll([optionName, value]);
       } else {
         passthrough.add(argument);
         // Configuration values may look like launcher flags.
-        const buildValueOptions = {
-          '--build-filter',
-          '--enable-experiment',
-          '--config',
-          '-c',
-          '--define',
-        };
         if (buildValueOptions.contains(argument) &&
             index + 1 < arguments.length) {
           passthrough.add(arguments[++index]);

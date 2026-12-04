@@ -7,6 +7,67 @@ import 'selection.dart';
 import 'emitter.dart';
 import 'settings.dart';
 
+typedef LoadedManifestCatalog = ({
+  String root,
+  bool buildWorkspace,
+  PackageGraph graph,
+  Map<String, BuildConfig> configs,
+  ResolvedCatalog resolved,
+  Map<String, SelectedBuilder> selected,
+});
+
+/// Shared input loading, catalog resolution, and builder selection pipeline
+/// used by both the early worker catalog generator and full manifest generator.
+Future<LoadedManifestCatalog> loadManifestCatalog(
+  String packageRoot, {
+  BuildSettings settings = const BuildSettings(),
+  bool buildWorkspace = false,
+  void Function(String stage)? onStage,
+}) async {
+  final paths = buildWorkspace || settings.workspace
+      ? manifestBuildPaths(packageRoot, buildWorkspace: true)
+      : null;
+  final root = paths?.root ?? packageRoot;
+  final effectiveWorkspace = paths?.buildWorkspace ?? false;
+  final graph = await loadPackageGraph(
+    root,
+    buildWorkspace: effectiveWorkspace,
+  );
+  if (effectiveWorkspace) {
+    validateWorkspaceCurrentPackage(graph, paths!.currentPackage, packageRoot);
+  }
+  final definitionConfigs = await loadBuildConfigs(graph);
+  final configs = settings.config == null
+      ? definitionConfigs
+      : await loadBuildConfigs(graph, configKey: settings.config);
+  onStage?.call('load-inputs');
+  final resolved = resolveBuilderCatalog(
+    graph,
+    configs,
+    definitionConfigs: definitionConfigs,
+  );
+  final selected = selectApplications(
+    rootPackageName: resolved.rootPackageName,
+    rootConfig: resolved.rootConfig,
+    orderedTargets: resolved.orderedTargets,
+    definitions: resolved.definitions,
+    workspaceOutputPackages: effectiveWorkspace
+        ? graph.allPackages.values.where((package) => package.isRoot)
+        : null,
+    release: settings.release,
+    overrides: settings.overrides(paths?.currentPackage ?? graph.root.name),
+  );
+  onStage?.call('select-builders');
+  return (
+    root: root,
+    buildWorkspace: effectiveWorkspace,
+    graph: graph,
+    configs: configs,
+    resolved: resolved,
+    selected: selected,
+  );
+}
+
 // This library deliberately does not import Analyzer or runtime mappings.
 // The authoritative generator and the early helper share these exact rules.
 Future<void> generateWorkerCatalog(
@@ -15,40 +76,15 @@ Future<void> generateWorkerCatalog(
   BuildSettings settings = const BuildSettings(),
   bool buildWorkspace = false,
 }) async {
-  final paths = buildWorkspace || settings.workspace
-      ? manifestBuildPaths(root, buildWorkspace: true)
-      : null;
-  final graph = await loadPackageGraph(
-    paths?.root ?? root,
-    buildWorkspace: paths?.buildWorkspace ?? false,
+  final loaded = await loadManifestCatalog(
+    root,
+    settings: settings,
+    buildWorkspace: buildWorkspace,
   );
-  if (paths?.buildWorkspace == true) {
-    validateWorkspaceCurrentPackage(graph, paths!.currentPackage, root);
-  }
-  final configs = await loadBuildConfigs(graph);
-  final configured = settings.config == null
-      ? configs
-      : await loadBuildConfigs(graph, configKey: settings.config);
-  final resolved = resolveBuilderCatalog(
-    graph,
-    configured,
-    definitionConfigs: configs,
-  );
-  final selected = selectApplications(
-    rootPackageName: resolved.rootPackageName,
-    rootConfig: resolved.rootConfig,
-    orderedTargets: resolved.orderedTargets,
-    definitions: resolved.definitions,
-    workspaceOutputPackages: paths?.buildWorkspace == true
-        ? graph.allPackages.values.where((package) => package.isRoot)
-        : null,
-    release: settings.release,
-    overrides: settings.overrides(paths?.currentPackage ?? graph.root.name),
-  );
-  if (selected.isNotEmpty) {
+  if (loaded.selected.isNotEmpty) {
     await emitWorkerEntrypoint(
       workerEntrypoint,
-      earlyCatalogEntries(selected),
+      earlyCatalogEntries(loaded.selected),
       experiments: settings.experiments,
     );
   }

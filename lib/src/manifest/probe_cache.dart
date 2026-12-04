@@ -133,76 +133,55 @@ Future<String?> _implementationScopedCacheKey(
   return '$cacheKey-${sha256.convert(utf8.encode(keyMaterial))}';
 }
 
-/// The workspace's package directories — [root] itself plus every member
-/// listed in the root pubspec's `workspace:` section — as canonical paths,
-/// matching the spelling `_findPackageConfigPath` and `_resolveRootUri`
-/// produce so membership checks compare like for like. Pub resolves
-/// `dev_dependencies` only for these packages, so they are the only ones
-/// whose dev dependencies can contribute to the closure. Null when the root
-/// pubspec cannot be read, since membership is then unknowable.
-Future<Set<String>?> _workspacePackageDirs(String root) async {
+Future<Map?> _loadPubspecMap(String root) async {
   try {
     final file = File(p.join(root, 'pubspec.yaml'));
     if (!file.existsSync()) return null;
     final doc = loadYaml(await file.readAsString());
-    if (doc is! Map) return null;
-    final dirs = <String>{p.canonicalize(root)};
-    final workspace = doc['workspace'];
-    if (workspace is List) {
-      for (final member in workspace) {
-        if (member is String) {
-          dirs.add(p.canonicalize(p.join(root, member)));
-        }
-      }
-    }
-    return dirs;
+    return doc is Map ? doc : null;
   } on Object {
     return null;
   }
 }
 
-/// Dependency names declared in [packageRoot]'s pubspec — the packages whose
-/// code a factory in this package can reach. `dev_dependencies` qualify only
-/// for workspace packages ([isWorkspacePackage]): a non-root pubspec's dev
-/// dependencies are neither resolved into the package config nor importable
-/// from `lib/`. `dependency_overrides` qualify only for the workspace root
-/// ([isWorkspaceRoot]) — the only pubspec whose overrides pub honors. Null
-/// when the pubspec cannot be read or parsed, since the closure is then
-/// unknowable.
+/// The workspace's package directories — [root] itself plus every member
+/// listed in the root pubspec's `workspace:` section — as canonical paths.
+Future<Set<String>?> _workspacePackageDirs(String root) async {
+  final doc = await _loadPubspecMap(root);
+  if (doc == null) return null;
+  final workspace = doc['workspace'];
+  return <String>{
+    p.canonicalize(root),
+    if (workspace is List)
+      for (final member in workspace)
+        if (member is String) p.canonicalize(p.join(root, member)),
+  };
+}
+
+/// Dependency names declared in [packageRoot]'s pubspec (`dev_dependencies`
+/// only for workspace packages; `dependency_overrides` only for workspace root).
 Future<Set<String>?> _dependencyNames(
   String packageRoot, {
   required bool isWorkspacePackage,
   required bool isWorkspaceRoot,
 }) async {
-  try {
-    final file = File(p.join(packageRoot, 'pubspec.yaml'));
-    if (!file.existsSync()) return null;
-    final doc = loadYaml(await file.readAsString());
-    if (doc is! Map) return null;
-    final names = <String>{};
+  final doc = await _loadPubspecMap(packageRoot);
+  if (doc == null) return null;
+  return <String>{
     for (final section in [
       'dependencies',
       if (isWorkspacePackage) 'dev_dependencies',
       if (isWorkspaceRoot) 'dependency_overrides',
-    ]) {
-      final dependencies = doc[section];
-      if (dependencies is! Map) continue;
-      for (final name in dependencies.keys) {
-        if (name is String) names.add(name);
-      }
-    }
-    return names;
-  } on Object {
-    return null;
-  }
+    ])
+      if (doc[section] is Map)
+        for (final name in (doc[section] as Map).keys)
+          if (name is String) name,
+  };
 }
 
-/// The package name a `package:` import URI resolves to, or null for other
-/// schemes (non-package imports can never be emitted into the probe).
+/// The package name a `package:` import URI resolves to, or null for other schemes.
 String? _importPackage(FactoryProbeRequest request) {
-  final import = request.definition.isPostProcess
-      ? request.definition.postProcess!.import
-      : request.definition.normal!.import;
+  final import = request.definition.importUri;
   if (!import.startsWith('package:')) return null;
   final slash = import.indexOf('/', 'package:'.length);
   return slash < 0 ? null : import.substring('package:'.length, slash);
