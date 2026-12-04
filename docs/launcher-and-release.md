@@ -325,8 +325,9 @@ with it, running 200 actions versus none; in the other lanes the
 cutoff-on ranges overlapped the cutoff-off ranges, so the
 comparison does not resolve a preflight cost at this size. The
 full table is in the stage 6
-follow-up in ADR 0056. Reproduce with
-`scripts/benchmark_api_cutoff.sh`.
+follow-up in ADR 0056 (the one-off `scripts/benchmark_api_cutoff.sh`
+harness is retired from the live tree and available in git history prior
+to PR #286).
 
 To see why an opt-in did or did not skip work, run with
 `BUILD_RUNNER_ACCELERATOR_METRICS=1`: a build where the cutoff

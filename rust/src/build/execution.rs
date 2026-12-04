@@ -81,7 +81,6 @@ pub(super) struct PoolInit<'a> {
     pub(super) package: &'a str,
     pub(super) config_digest: &'a str,
     pub(super) phase_count: usize,
-    pub(super) requires_optional_builder: bool,
     pub(super) api_cutoff: &'a BTreeSet<String>,
     pub(super) retained_output_guard: bool,
     pub(super) native_overlay: bool,
@@ -102,7 +101,6 @@ pub(super) fn configure_and_initialize_pool(
             init.package,
             init.config_digest,
             init.phase_count,
-            init.requires_optional_builder,
             init.api_cutoff,
         )
     {
@@ -113,7 +111,6 @@ pub(super) fn configure_and_initialize_pool(
         init.package,
         init.config_digest,
         init.phase_count,
-        init.requires_optional_builder,
         init.api_cutoff,
     )
 }
@@ -197,10 +194,6 @@ pub(super) fn run(
     let mut transaction = PendingTransaction::new(&dirty, state, deleted_actions);
     let lazy_specs_by_output = optional_specs_by_output(specs);
     let mut lazy_demand_possible = !lazy_force_keys.is_empty() && !lazy_specs_by_output.is_empty();
-    // The optional-builder capability flag is part of the pool signature, so
-    // derive it from the plan rather than the dirty set: an optional spec
-    // leaving the dirty set must not restart the resident workers.
-    let optional_builder_capability_required = !lazy_specs_by_output.is_empty();
     let mut lazy_state = LazyBuildState::new(lazy_force_keys);
     let mut pruned_optional = false;
     drop(setup);
@@ -251,7 +244,6 @@ pub(super) fn run(
                 package: &first_package,
                 config_digest,
                 phase_count,
-                requires_optional_builder: optional_builder_capability_required,
                 api_cutoff: &options.api_cutoff,
                 retained_output_guard,
                 native_overlay: has_shared_parts,
@@ -354,7 +346,6 @@ pub(super) fn run(
                                 &mut initialized_package,
                                 config_digest,
                                 phase_count,
-                                optional_builder_capability_required,
                                 &options.api_cutoff,
                                 &mut transaction,
                                 state,
@@ -468,7 +459,6 @@ pub(super) fn run(
                     &mut initialized_package,
                     config_digest,
                     phase_count,
-                    optional_builder_capability_required,
                     &options.api_cutoff,
                     &mut transaction,
                     state,
@@ -622,7 +612,6 @@ fn ensure_pool_ready_for_package(
     initialized_package: &mut String,
     config_digest: &str,
     phase_count: usize,
-    optional_builder_capability_required: bool,
     api_cutoff: &BTreeSet<String>,
     transaction: &mut PendingTransaction,
     state: &mut GraphState,
@@ -630,14 +619,7 @@ fn ensure_pool_ready_for_package(
     check_pending_changes: bool,
 ) -> io::Result<()> {
     if package != initialized_package.as_str() {
-        active_pool.initialize(
-            workspace,
-            package,
-            config_digest,
-            phase_count,
-            optional_builder_capability_required,
-            api_cutoff,
-        )?;
+        active_pool.initialize(workspace, package, config_digest, phase_count, api_cutoff)?;
         *initialized_package = package.to_owned();
         transaction.resolver.clear();
         *resolver_needs_reset = false;

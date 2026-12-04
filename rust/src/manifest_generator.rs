@@ -142,7 +142,7 @@ fn resolve_root_uri(config_dir: &Path, root_uri: &str) -> Option<PathBuf> {
         if !file_path.starts_with('/') {
             return None;
         }
-        let path = percent_decode(file_path)?;
+        let path = crate::workspace::percent_decode_strict(file_path)?;
         #[cfg(windows)]
         let path = if path.as_bytes().get(2) == Some(&b':') {
             path.strip_prefix('/').unwrap_or(&path).to_owned()
@@ -154,37 +154,9 @@ fn resolve_root_uri(config_dir: &Path, root_uri: &str) -> Option<PathBuf> {
         if root_uri.contains(':') || root_uri.contains('?') || root_uri.contains('#') {
             return None;
         }
-        percent_decode(root_uri)?
+        crate::workspace::percent_decode_strict(root_uri)?
     };
     Some(config_dir.join(value))
-}
-
-fn percent_decode(value: &str) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            // Decode bytes, never slice UTF-8 at arbitrary byte boundaries.
-            let high = hex_digit(*bytes.get(index + 1)?)?;
-            let low = hex_digit(*bytes.get(index + 2)?)?;
-            out.push(high * 16 + low);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn hex_digit(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        b'A'..=b'F' => Some(value - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn is_current(kernel: &Path, metadata: &Path, key: &str, generator: &Path) -> bool {

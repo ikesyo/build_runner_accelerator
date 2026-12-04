@@ -146,7 +146,7 @@ mod tests {
             crate::build::graph_path(&self.workspace)
         }
         fn state(&self, digest: &str) -> GraphState {
-            let state = GraphState {
+            let mut state = GraphState {
                 schema_version: GRAPH_SCHEMA_VERSION,
                 config_digest: digest.to_owned(),
                 ..GraphState::default()

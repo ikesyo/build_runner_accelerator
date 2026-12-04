@@ -149,6 +149,7 @@ pub struct BinaryFrame {
     bytes_start: usize,
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub enum IncomingFrame {
     Json(Value),
@@ -326,9 +327,7 @@ pub fn read_message_with_size<R: Read>(
     read_message_with_size_buffered(reader, &mut buffer)
 }
 
-/// Reads one frame into a reusable receive buffer. JSON frames decode in place
-/// and keep buffer capacity up to `IPC_BUFFER_CAPACITY`; binary frames move
-/// ownership of the payload vector without copying.
+#[cfg(test)]
 pub fn read_message_with_size_buffered<R: Read>(
     reader: &mut R,
     buffer: &mut Vec<u8>,
@@ -385,6 +384,7 @@ fn read_frame_payload<R: Read>(reader: &mut R, buffer: &mut Vec<u8>) -> io::Resu
     Ok(Some(length + 4))
 }
 
+#[cfg(test)]
 fn decode_payload_buffered(payload: &mut Vec<u8>) -> io::Result<IncomingFrame> {
     if let Some(frame) = decode_binary_payload_buffered(payload)? {
         return Ok(IncomingFrame::Binary(frame));

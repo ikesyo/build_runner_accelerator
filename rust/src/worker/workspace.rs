@@ -1,5 +1,5 @@
 //! Bounded workspace leases with one package context per resident process.
-use super::client::{WORKSPACE_RESET_DELTA_CAPABILITY, WorkerClient, WorkspaceResetDeltaRequest};
+use super::client::{WorkerClient, WorkspaceResetDeltaRequest};
 use super::overlay_blob::{OverlayBlob, empty_overlay_blob_metadata};
 use super::request::BuildRequest;
 use crate::builder::BuildTo;
@@ -18,31 +18,21 @@ use std::time::{Duration, Instant};
 
 static NEXT_BASELINE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Per-reset transfer aggregates for the workspace delta path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WorkspaceResetMetrics {
-    pub full_overlay_entries: u64,
-    pub full_deleted_entries: u64,
-    pub full_overlay_bytes: u64,
-    pub delta_puts: u64,
-    pub delta_deletes: u64,
-    pub delta_releases: u64,
-    pub blob_bytes_written: u64,
-    pub blob_files_written: u64,
+crate::metrics::define_counter_metrics! {
+    /// Per-reset transfer aggregates for the workspace delta path.
+    pub struct WorkspaceResetMetrics {
+        pub full_overlay_entries => "workspace_reset_full_overlay_entries",
+        pub full_deleted_entries => "workspace_reset_full_deleted_entries",
+        pub full_overlay_bytes => "workspace_reset_full_overlay_bytes",
+        pub delta_puts => "workspace_reset_delta_puts",
+        pub delta_deletes => "workspace_reset_delta_deletes",
+        pub delta_releases => "workspace_reset_delta_releases",
+        pub blob_bytes_written => "workspace_reset_blob_bytes_written",
+        pub blob_files_written => "workspace_reset_blob_files_written",
+    }
 }
 
 impl WorkspaceResetMetrics {
-    pub(super) fn add(&mut self, other: Self) {
-        self.full_overlay_entries += other.full_overlay_entries;
-        self.full_deleted_entries += other.full_deleted_entries;
-        self.full_overlay_bytes += other.full_overlay_bytes;
-        self.delta_puts += other.delta_puts;
-        self.delta_deletes += other.delta_deletes;
-        self.delta_releases += other.delta_releases;
-        self.blob_bytes_written += other.blob_bytes_written;
-        self.blob_files_written += other.blob_files_written;
-    }
-
     fn record(
         &mut self,
         target: &WorkspaceBaseline,
@@ -595,9 +585,8 @@ pub(super) fn run_worker(
             let package_changed = package.as_ref() != Some(&lease.package);
             let mut reset_to_empty_context = false;
             if package_changed {
-                let preserved = if package.is_some() && worker.set_package_capable {
-                    let preserve_state = worker.package_switch_preserve_state_capable;
-                    let preserved = match worker.set_package(&lease.package, preserve_state) {
+                let preserved = if package.is_some() {
+                    let preserved = match worker.set_package(&lease.package, true) {
                         Ok(preserved) => preserved,
                         Err(error) => {
                             // A failed switch leaves the worker's package state
@@ -613,18 +602,11 @@ pub(super) fn run_worker(
                         &factory.workspace.root,
                         &lease.package,
                         factory.phase_count,
-                        false,
                         &factory.restrictions,
                         factory.retained_output_guard,
                     ) {
                         retire_worker = true;
                         return Err(error);
-                    }
-                    if !worker.workspace_reset_delta_capable {
-                        retire_worker = true;
-                        return Err(io::Error::other(format!(
-                            "worker does not support required capability: {WORKSPACE_RESET_DELTA_CAPABILITY}"
-                        )));
                     }
                     outcome.initializes += 1;
                     false

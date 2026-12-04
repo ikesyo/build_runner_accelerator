@@ -2,7 +2,7 @@ use super::asset_request::{AssetOp, AssetRequest};
 use super::asset_rpc::{
     batch_asset_request_context, missing_asset_response, validate_asset_request_context,
 };
-use super::client::{has_capability, is_worker_script, require_overlay_blob_capability};
+use super::client::{has_capability, is_worker_script};
 use super::overlay_blob::{OverlayBlobEntry, OverlayBlobMetadata, empty_overlay_blob_metadata};
 use super::pool::{
     homogeneous_resolver_usage_key, remember_resolver_usage, target_worker_count,
@@ -10,10 +10,9 @@ use super::pool::{
 };
 use super::request::{BuildRequest, batch_blocked_assets};
 use super::wire::{
-    AssetInterner, BatchWire, BlockedAssetsCache, PlainAssetIds, ResetDeltaFields,
-    batch_request_wires, batch_request_wires_with, batch_shared_fields, batch_shared_request_wires,
-    build_wire, compute_asset_digest_delta, reset_resolver_wire, rollback_asset_dictionary,
-    write_batch_frame, write_reset_frame,
+    AssetInterner, BlockedAssetsCache, ResetDeltaFields, batch_shared_fields,
+    batch_shared_request_wires_with, build_wire, compute_asset_digest_delta, emit_batch_frame,
+    reset_resolver_wire, rollback_asset_dictionary, write_reset_frame,
 };
 use crate::visibility::AssetVisibility;
 use serde_json::json;
@@ -203,18 +202,14 @@ done
         }
         assert_eq!(outcome.resets, 2);
 
-        let read_request = |id| -> io::Result<Value> {
-            Ok(serde_json::from_reader(fs::File::open(
-                root.0.join(format!("request-{id}.json")),
-            )?)?)
-        };
-        let first_reset = read_request(2)?;
+        let requests = read_resolved_requests(&root.0, 6)?;
+        let first_reset = &requests[1];
         assert_eq!(first_reset["epoch"], 1);
         assert_eq!(first_reset["base"], 0);
         assert_eq!(first_reset["target"], initial.id());
         assert_eq!(first_reset["updated_sources"], json!([removed]));
-        assert_eq!(read_request(4)?["type"], "build_batch");
-        let reset = read_request(5)?;
+        assert_eq!(requests[3]["type"], "build_batch");
+        let reset = &requests[4];
         assert_eq!(reset["type"], "reset_resolver");
         assert_eq!(reset["epoch"], 1);
         assert_eq!(reset["base"], initial.id());
@@ -224,17 +219,75 @@ done
         assert_eq!(reset["deleted_cache"], json!([]));
         assert_eq!(reset["released_sources"], json!([]));
         assert_eq!(reset["released_cache"], json!([]));
-        assert_eq!(
-            read_request(6)?["blocked_assets"],
-            json!([missing, removed])
-        );
+        assert_eq!(requests[3]["blocked_assets"], json!([missing, removed]));
+        assert_eq!(requests[5]["blocked_assets"], json!([]));
+        assert_eq!(requests[5]["blocked_assets_reuse"], json!(true));
         Ok(())
     }
 
-    fn run_workspace_package_switch(
-        set_package_capable: bool,
-        switch_fails: bool,
-    ) -> io::Result<()> {
+    fn read_resolved_requests(root: &std::path::Path, count: usize) -> io::Result<Vec<Value>> {
+        let mut dict = Vec::<String>::new();
+        let mut out = Vec::with_capacity(count);
+        for id in 1..=count {
+            let path = root.join(format!("request-{id}.json"));
+            if !path.exists() {
+                break;
+            }
+            let mut req: Value = serde_json::from_reader(std::fs::File::open(&path)?)?;
+            resolve_interned_request(&mut req, &mut dict);
+            out.push(req);
+        }
+        Ok(out)
+    }
+
+    fn resolve_interned_request(req: &mut Value, dict: &mut Vec<String>) {
+        if req["type"] == "initialize" {
+            dict.clear();
+            return;
+        }
+        if let Some(additions) = req.get("asset_dict_add").and_then(Value::as_array) {
+            for item in additions {
+                dict.push(item.as_str().expect("string dict entry").to_owned());
+            }
+        }
+        for field in [
+            "updated_sources",
+            "deleted_sources",
+            "updated_cache",
+            "deleted_cache",
+            "released_sources",
+            "released_cache",
+            "blocked_assets",
+        ] {
+            if let Some(list) = req.get_mut(field).and_then(Value::as_array_mut) {
+                for item in list.iter_mut() {
+                    if let Some(idx) = item.as_u64() {
+                        *item = Value::String(dict[idx as usize].clone());
+                    }
+                }
+            }
+        }
+        if let Some(index) = req
+            .get_mut("overlay_blob")
+            .and_then(|blob| blob.get_mut("index"))
+            .and_then(Value::as_object_mut)
+        {
+            let resolved = index
+                .iter()
+                .map(|(k, v)| {
+                    let key = k
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|idx| dict.get(idx).cloned())
+                        .unwrap_or_else(|| k.clone());
+                    (key, v.clone())
+                })
+                .collect();
+            *index = resolved;
+        }
+    }
+
+    fn run_workspace_package_switch(switch_fails: bool) -> io::Result<()> {
         use super::super::workspace::{
             ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
@@ -257,63 +310,32 @@ done
         )?;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
 
-        let mut capabilities = vec![
-            "asset-rpc-binary-read-v1",
-            "build-result-binary-v1",
-            "shared-blocked-assets-v1",
-            "reset-overlay-blob-v1",
-            "workspace-reset-delta-v1",
-        ];
-        if set_package_capable {
-            capabilities.push("set-package-v1");
-        }
         write_frame(
             &mut fs::File::create(root.0.join("response-1.bin"))?,
             &json!({
                 "v": 1, "type": "initialized", "id": 1,
                 "accelerator_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": capabilities
+                "capabilities": []
             }),
         )?;
         let switch_response = if switch_fails {
             json!({"v": 1, "type": "error", "id": 3, "error": "package switch rejected"})
-        } else if set_package_capable {
-            json!({"v": 1, "type": "package_set", "id": 3, "package": "other"})
         } else {
-            json!({
-                "v": 1, "type": "initialized", "id": 3,
-                "accelerator_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": capabilities
-            })
+            json!({"v": 1, "type": "package_set", "id": 3, "package": "other", "preserve_state": true})
         };
         write_frame(
             &mut fs::File::create(root.0.join("response-3.bin"))?,
             &switch_response,
         )?;
         for id in [2, 4] {
-            write_binary_frame_with_magic(
-                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
-                BINARY_BUILD_RESULT_MAGIC,
-                &json!({
-                    "v": 1, "type": "build_batch_result", "id": id, "encoding": "raw",
-                    "results": [{
-                        "v": 1, "type": "build_result", "id": 0, "status": "success",
-                        "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
-                        "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
-                        "glob_reads": [], "diagnostics": []
-                    }],
-                    "dep_graph": {}
-                }),
-                &[],
-            )?;
+            write_empty_batch_response(&root.0.join(format!("response-{id}.bin")), id)?;
         }
 
         let visibility = AssetVisibility::default();
         let empty = BTreeSet::new();
         let first_baseline =
             WorkspaceBaseline::new(&BTreeMap::new(), &empty, &empty, &visibility, &empty);
-        let second_baseline =
-            WorkspaceBaseline::new(&BTreeMap::new(), &empty, &empty, &visibility, &empty);
+        let second_baseline = first_baseline.clone();
         let requests = Arc::new(vec![build_request(0, false), build_request(0, false)]);
         let (leases, work) = mpsc::sync_channel(2);
         let (completed, results) = mpsc::channel();
@@ -376,29 +398,22 @@ done
         assert_eq!(read_request(2)?["type"], "build_batch");
         let third = read_request(3)?;
         assert_eq!(third["package"], "other");
+        assert_eq!(third["type"], "set_package");
         if switch_fails {
-            assert_eq!(third["type"], "set_package");
             assert_eq!(outcome.initializes, 1);
             assert_eq!(outcome.package_switches, 0);
             assert!(outcome.worker.is_none());
             return Ok(());
         }
         assert_eq!(read_request(4)?["type"], "build_batch");
-        if set_package_capable {
-            assert_eq!(third["type"], "set_package");
-            assert_eq!(outcome.initializes, 1);
-            assert_eq!(outcome.package_switches, 1);
-        } else {
-            assert_eq!(third["type"], "initialize");
-            assert_eq!(outcome.initializes, 2);
-            assert_eq!(outcome.package_switches, 0);
-        }
+        assert_eq!(outcome.initializes, 1);
+        assert_eq!(outcome.package_switches, 1);
         Ok(())
     }
 
     #[test]
-    fn workspace_lease_uses_set_package_when_worker_supports_it() -> io::Result<()> {
-        run_workspace_package_switch(true, false)
+    fn workspace_lease_uses_set_package() -> io::Result<()> {
+        run_workspace_package_switch(false)
     }
 
     #[test]
@@ -407,7 +422,7 @@ done
         const CHILD: &str = "BRA_TEST_BATCH_TRACE_CHILD";
         if std::env::var_os(CHILD).is_some() {
             let _session = crate::wall::Session::new();
-            run_workspace_package_switch(true, false)?;
+            run_workspace_package_switch(false)?;
             discarded_prepared_batch_frame_rolls_back_dictionary_and_preserves_digest_delta()?;
             return check_response(true, BatchReply::Complete);
         }
@@ -441,25 +456,16 @@ done
             assert_eq!(spans.len(), expected_packages.len(), "{stage}");
             for (span, package) in spans.into_iter().zip(expected_packages) {
                 assert_eq!(span["package"].as_str(), package);
-                if stage == "worker_batch" && package.is_none() {
-                    assert!(span.get("builder").is_none() && span.get("phase").is_none());
-                } else {
-                    assert_eq!(span["phase"], 0);
-                    assert_eq!(span["builder"], "example:builder");
-                }
+                assert_eq!(span["phase"], 0);
+                assert_eq!(span["builder"], "example:builder");
             }
         }
         Ok(())
     }
 
     #[test]
-    fn workspace_lease_falls_back_to_initialize_without_set_package_capability() -> io::Result<()> {
-        run_workspace_package_switch(false, false)
-    }
-
-    #[test]
     fn workspace_lease_retires_worker_after_failed_set_package() -> io::Result<()> {
-        run_workspace_package_switch(true, true)
+        run_workspace_package_switch(true)
     }
 
     fn write_empty_batch_response(path: &std::path::Path, id: u64) -> io::Result<()> {
@@ -506,74 +512,6 @@ fi
         }
         std::fs::write(executable, script)?;
         std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o700))
-    }
-
-    #[test]
-    fn workspace_delta_rejects_worker_without_capability() -> io::Result<()> {
-        use super::super::workspace::{
-            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
-        };
-        use std::fs;
-        use std::sync::{OnceLock, mpsc};
-
-        let (root, workspace) = TemporaryRoot::workspace()?;
-        let executable = root.0.join("worker.sh");
-        write_capturing_worker_script(&executable, 1, None)?;
-        write_frame(
-            &mut fs::File::create(root.0.join("response-1.bin"))?,
-            &json!({
-                "v": 1, "type": "initialized", "id": 1,
-                "accelerator_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
-                    "shared-blocked-assets-v1", "reset-overlay-blob-v1"]
-            }),
-        )?;
-
-        let visibility = AssetVisibility::default();
-        let empty = BTreeSet::new();
-        let baseline =
-            WorkspaceBaseline::new(&BTreeMap::new(), &empty, &empty, &visibility, &empty);
-        let requests = Arc::new(vec![build_request(0, false)]);
-        let (leases, work) = mpsc::sync_channel(1);
-        let (completed, results) = mpsc::channel();
-        leases
-            .send(WorkspaceLease {
-                trace_context: None,
-                queued: None,
-                application: 0,
-                package: "example".into(),
-                requests,
-                range: 0..1,
-                baseline,
-            })
-            .unwrap();
-        drop(leases);
-
-        let outcome = run_worker(
-            0,
-            &WorkspaceWorkerFactory {
-                reset_blobs: ResetBlobCache::default(),
-                workspace: &workspace,
-                dart_binary: "unused",
-                worker_executable: "unused",
-                auto_worker_artifact: false,
-                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
-                phase_count: 1,
-                restrictions: BTreeMap::new(),
-                retained_output_guard: false,
-                asset_digests: None,
-                visibility: &visibility,
-            },
-            work,
-            completed,
-            None,
-        );
-        let completion = results.recv().unwrap();
-        let error = completion.results.unwrap_err().to_string();
-        assert!(error.contains("workspace-reset-delta-v1"), "{error}");
-        assert!(outcome.worker.is_none());
-        assert_eq!(outcome.initializes, 0);
-        Ok(())
     }
 
     #[test]
@@ -746,11 +684,8 @@ fi
         }
         assert_eq!(outcome.resets, 3);
 
-        let read_request = |id| -> io::Result<Value> {
-            Ok(serde_json::from_reader(fs::File::open(
-                root.0.join(format!("request-{id}.json")),
-            )?)?)
-        };
+        let requests = read_resolved_requests(&root.0, 10)?;
+        let read_request = |id: usize| -> io::Result<Value> { Ok(requests[id - 1].clone()) };
 
         // Reset 1 (id=2): empty -> A
         let r1 = read_request(2)?;
@@ -887,9 +822,7 @@ fi
                 &json!({
                     "v": 1, "type": "initialized", "id": 1,
                     "accelerator_version": env!("CARGO_PKG_VERSION"),
-                    "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
-                        "shared-blocked-assets-v1", "reset-overlay-blob-v1",
-                        "workspace-reset-delta-v1"]
+                    "capabilities": []
                 }),
             )?;
             write_frame(
@@ -943,7 +876,7 @@ fi
             for _ in 0..2 {
                 assert_eq!(results.recv().unwrap().results?.len(), 1);
             }
-            let req = serde_json::from_reader(fs::File::open(root.0.join("request-4.json"))?)?;
+            let req = read_resolved_requests(&root.0, 5)?[3].clone();
             let blob = fs::read(root.0.join("blob-4.bin"))?;
             Ok((req, blob))
         };
@@ -962,7 +895,7 @@ fi
         Ok(())
     }
 
-    const PRESERVE_SWITCH_CAPS: &[&str] = &["set-package-v1", "package-switch-preserve-state-v1"];
+    const PRESERVE_SWITCH_CAPS: &[&str] = &[];
 
     fn source_baseline(
         entries: &[(&str, &[u8])],
@@ -1019,14 +952,6 @@ fi
                 let path = root.0.join(format!("response-{id}.bin"));
                 match reply {
                     SwitchReply::Init(extra) => {
-                        let mut capabilities = vec![
-                            "asset-rpc-binary-read-v1",
-                            "build-result-binary-v1",
-                            "shared-blocked-assets-v1",
-                            "reset-overlay-blob-v1",
-                            "workspace-reset-delta-v1",
-                        ];
-                        capabilities.extend_from_slice(extra);
                         write_frame(
                             &mut std::fs::File::create(&path)?,
                             &json!({
@@ -1034,7 +959,7 @@ fi
                                 "type": "initialized",
                                 "id": id,
                                 "accelerator_version": env!("CARGO_PKG_VERSION"),
-                                "capabilities": capabilities,
+                                "capabilities": extra,
                             }),
                         )?;
                     }
@@ -1123,9 +1048,10 @@ fi
         }
 
         fn request(&self, id: usize) -> io::Result<Value> {
-            Ok(serde_json::from_reader(std::fs::File::open(
-                self.root.0.join(format!("request-{id}.json")),
-            )?)?)
+            let resolved = read_resolved_requests(&self.root.0, id)?;
+            resolved.into_iter().nth(id - 1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("request-{id}.json"))
+            })
         }
 
         fn blob(&self, id: usize) -> io::Result<Vec<u8>> {
@@ -1147,86 +1073,6 @@ fi
                 assert_eq!(completion.results.as_ref().unwrap().len(), 1);
             }
         }
-    }
-
-    #[test]
-    fn workspace_delta_package_switch_and_reinitialize_restart_from_empty() -> io::Result<()> {
-        let baseline_a = source_baseline(&[("example|lib/a.dart", b"aaa")]);
-        let baseline_b = source_baseline(&[("other|lib/b.dart", b"bbb")]);
-
-        for set_package_capable in [true, false] {
-            let caps: &[&str] = if set_package_capable {
-                &["set-package-v1"]
-            } else {
-                &[]
-            };
-            let switch_reply = |package| {
-                if set_package_capable {
-                    SwitchReply::PackageSet {
-                        package,
-                        preserve_state: None,
-                    }
-                } else {
-                    SwitchReply::Init(caps)
-                }
-            };
-            let run = SwitchHarness::run(
-                &[
-                    SwitchReply::Init(caps),
-                    SwitchReply::Reset {
-                        epoch: 1,
-                        target: baseline_a.id(),
-                    },
-                    SwitchReply::Batch,
-                    switch_reply("other"),
-                    SwitchReply::Reset {
-                        epoch: 2,
-                        target: baseline_b.id(),
-                    },
-                    SwitchReply::Batch,
-                    switch_reply("example"),
-                    SwitchReply::Reset {
-                        epoch: 3,
-                        target: baseline_a.id(),
-                    },
-                    SwitchReply::Batch,
-                ],
-                &[
-                    ("example", baseline_a.clone()),
-                    ("other", baseline_b.clone()),
-                    ("example", baseline_a.clone()),
-                ],
-            )?;
-
-            run.assert_all_succeeded(3);
-            assert_eq!(run.outcome.resets, 3);
-            for id in [4, 7] {
-                let switch_req = run.request(id)?;
-                assert!(switch_req.get("preserve_state").is_none());
-                assert_eq!(
-                    switch_req["type"],
-                    if set_package_capable {
-                        "set_package"
-                    } else {
-                        "initialize"
-                    }
-                );
-            }
-            if set_package_capable {
-                assert_eq!(run.outcome.initializes, 1);
-                assert_eq!(run.outcome.package_switches, 2);
-            } else {
-                assert_eq!(run.outcome.initializes, 3);
-                assert_eq!(run.outcome.package_switches, 0);
-            }
-            let r3 = run.request(8)?;
-            assert_eq!(r3["epoch"], 3);
-            assert_eq!(r3["base"], 0);
-            assert_eq!(r3["target"], baseline_a.id());
-            assert_eq!(r3["updated_sources"], json!(["example|lib/a.dart"]));
-            assert_eq!(r3["released_sources"], json!([]));
-        }
-        Ok(())
     }
 
     #[test]
@@ -1436,132 +1282,108 @@ fi
     }
 
     #[test]
-    fn workspace_delta_asset_interning_on_and_off() -> io::Result<()> {
+    fn workspace_delta_asset_interning() -> io::Result<()> {
         use super::super::workspace::{
             ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
 
-        for interning in [true, false] {
-            let (root, workspace) = TemporaryRoot::workspace()?;
-            let executable = root.0.join("worker.sh");
-            write_capturing_worker_script(&executable, 5, None)?;
-            let mut capabilities = vec![
-                "asset-rpc-binary-read-v1",
-                "build-result-binary-v1",
-                "shared-blocked-assets-v1",
-                "reset-overlay-blob-v1",
-                "workspace-reset-delta-v1",
-            ];
-            if interning {
-                capabilities.push("asset-id-interning-v1");
-            }
-            write_frame(
-                &mut fs::File::create(root.0.join("response-1.bin"))?,
-                &json!({
-                    "v": 1, "type": "initialized", "id": 1,
-                    "accelerator_version": env!("CARGO_PKG_VERSION"),
-                    "capabilities": capabilities
-                }),
-            )?;
-            let a = "example|lib/a.dart";
-            let b = "example|lib/b.dart";
-            let visibility = AssetVisibility::default();
-            let empty = BTreeSet::new();
-            let first = WorkspaceBaseline::new(
-                &BTreeMap::from([(a.into(), Arc::<[u8]>::from(&b"one"[..]))]),
-                &empty,
-                &empty,
-                &visibility,
-                &empty,
-            );
-            let second = WorkspaceBaseline::new(
-                &BTreeMap::from([(b.into(), Arc::<[u8]>::from(&b"two"[..]))]),
-                &empty,
-                &empty,
-                &visibility,
-                &empty,
-            );
-            write_frame(
-                &mut fs::File::create(root.0.join("response-2.bin"))?,
-                &json!({"v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": first.id()}),
-            )?;
-            write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
-            write_frame(
-                &mut fs::File::create(root.0.join("response-4.bin"))?,
-                &json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 1, "target": second.id()}),
-            )?;
-            write_empty_batch_response(&root.0.join("response-5.bin"), 5)?;
+        let (root, workspace) = TemporaryRoot::workspace()?;
+        let executable = root.0.join("worker.sh");
+        write_capturing_worker_script(&executable, 5, None)?;
+        write_frame(
+            &mut fs::File::create(root.0.join("response-1.bin"))?,
+            &json!({
+                "v": 1, "type": "initialized", "id": 1,
+                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                "capabilities": []
+            }),
+        )?;
+        let a = "example|lib/a.dart";
+        let b = "example|lib/b.dart";
+        let visibility = AssetVisibility::default();
+        let empty = BTreeSet::new();
+        let first = WorkspaceBaseline::new(
+            &BTreeMap::from([(a.into(), Arc::<[u8]>::from(&b"one"[..]))]),
+            &empty,
+            &empty,
+            &visibility,
+            &empty,
+        );
+        let second = WorkspaceBaseline::new(
+            &BTreeMap::from([(b.into(), Arc::<[u8]>::from(&b"two"[..]))]),
+            &empty,
+            &empty,
+            &visibility,
+            &empty,
+        );
+        write_frame(
+            &mut fs::File::create(root.0.join("response-2.bin"))?,
+            &json!({"v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": first.id()}),
+        )?;
+        write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
+        write_frame(
+            &mut fs::File::create(root.0.join("response-4.bin"))?,
+            &json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 1, "target": second.id()}),
+        )?;
+        write_empty_batch_response(&root.0.join("response-5.bin"), 5)?;
 
-            let requests = Arc::new(vec![build_request(0, false), build_request(1, false)]);
-            let (leases, work) = mpsc::sync_channel(2);
-            let (completed, results) = mpsc::channel();
-            for (index, baseline) in [first.clone(), second.clone()].into_iter().enumerate() {
-                leases
-                    .send(WorkspaceLease {
-                        trace_context: None,
-                        queued: None,
-                        application: index,
-                        package: "example".into(),
-                        requests: requests.clone(),
-                        range: index..index + 1,
-                        baseline,
-                    })
-                    .unwrap();
-            }
-            drop(leases);
-
-            let outcome = run_worker(
-                0,
-                &WorkspaceWorkerFactory {
-                    reset_blobs: ResetBlobCache::default(),
-                    workspace: &workspace,
-                    dart_binary: "unused",
-                    worker_executable: "unused",
-                    auto_worker_artifact: false,
-                    artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
-                    phase_count: 2,
-                    restrictions: BTreeMap::new(),
-                    retained_output_guard: false,
-                    asset_digests: None,
-                    visibility: &visibility,
-                },
-                work,
-                completed,
-                None,
-            );
-            assert_eq!(outcome.resets, 2);
-            for _ in 0..2 {
-                assert_eq!(results.recv().unwrap().results?.len(), 1);
-            }
-            let r1: Value =
-                serde_json::from_reader(fs::File::open(root.0.join("request-2.json"))?)?;
-            let r2: Value =
-                serde_json::from_reader(fs::File::open(root.0.join("request-4.json"))?)?;
-            if interning {
-                assert_eq!(r1["asset_dict_add"], json!([a]));
-                assert_eq!(r1["updated_sources"], json!([0]));
-                assert!(r1["overlay_blob"]["index"].get("0").is_some());
-                // `a` was interned at index 0 in reset 1; `b` is added in reset 2.
-                let dict_add_2 = r2["asset_dict_add"].as_array().unwrap();
-                assert!(dict_add_2.iter().any(|v| v == b));
-                let b_index = r2["updated_sources"][0].as_u64().unwrap();
-                assert_eq!(r2["released_sources"], json!([0]));
-                assert!(
-                    r2["overlay_blob"]["index"]
-                        .get(b_index.to_string())
-                        .is_some()
-                );
-            } else {
-                assert!(r1.get("asset_dict_add").is_none());
-                assert_eq!(r1["updated_sources"], json!([a]));
-                assert!(r1["overlay_blob"]["index"].get(a).is_some());
-                assert_eq!(r2["updated_sources"], json!([b]));
-                assert_eq!(r2["released_sources"], json!([a]));
-                assert!(r2["overlay_blob"]["index"].get(b).is_some());
-            }
+        let requests = Arc::new(vec![build_request(0, false), build_request(1, false)]);
+        let (leases, work) = mpsc::sync_channel(2);
+        let (completed, results) = mpsc::channel();
+        for (index, baseline) in [first.clone(), second.clone()].into_iter().enumerate() {
+            leases
+                .send(WorkspaceLease {
+                    trace_context: None,
+                    queued: None,
+                    application: index,
+                    package: "example".into(),
+                    requests: requests.clone(),
+                    range: index..index + 1,
+                    baseline,
+                })
+                .unwrap();
         }
+        drop(leases);
+
+        let outcome = run_worker(
+            0,
+            &WorkspaceWorkerFactory {
+                reset_blobs: ResetBlobCache::default(),
+                workspace: &workspace,
+                dart_binary: "unused",
+                worker_executable: "unused",
+                auto_worker_artifact: false,
+                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
+                phase_count: 2,
+                restrictions: BTreeMap::new(),
+                retained_output_guard: false,
+                asset_digests: None,
+                visibility: &visibility,
+            },
+            work,
+            completed,
+            None,
+        );
+        assert_eq!(outcome.resets, 2);
+        for _ in 0..2 {
+            assert_eq!(results.recv().unwrap().results?.len(), 1);
+        }
+        let r1: Value = serde_json::from_reader(fs::File::open(root.0.join("request-2.json"))?)?;
+        let r2: Value = serde_json::from_reader(fs::File::open(root.0.join("request-4.json"))?)?;
+        assert_eq!(r1["asset_dict_add"], json!([a]));
+        assert_eq!(r1["updated_sources"], json!([0]));
+        assert!(r1["overlay_blob"]["index"].get("0").is_some());
+        let dict_add_2 = r2["asset_dict_add"].as_array().unwrap();
+        assert!(dict_add_2.iter().any(|v| v == b));
+        let b_index = r2["updated_sources"][0].as_u64().unwrap();
+        assert_eq!(r2["released_sources"], json!([0]));
+        assert!(
+            r2["overlay_blob"]["index"]
+                .get(b_index.to_string())
+                .is_some()
+        );
         Ok(())
     }
 
@@ -1721,140 +1543,126 @@ fi
             request
         };
 
-        for interning in [true, false] {
-            let (root_direct, _) = TemporaryRoot::workspace()?;
-            let (root_prepared, _) = TemporaryRoot::workspace()?;
-            let mut direct = root_direct.replay(Vec::new(), "#!/bin/sh\nexec cat\n")?;
-            let mut prepared_client = root_prepared.replay(Vec::new(), "#!/bin/sh\nexec cat\n")?;
+        let (root_direct, _) = TemporaryRoot::workspace()?;
+        let (root_prepared, _) = TemporaryRoot::workspace()?;
+        let mut direct = root_direct.replay(Vec::new(), "#!/bin/sh\nexec cat\n")?;
+        let mut prepared_client = root_prepared.replay(Vec::new(), "#!/bin/sh\nexec cat\n")?;
 
-            let initial_digests = Arc::new(BTreeMap::from([
-                ("example|lib/shared.dart".to_owned(), "aaa111".to_owned()),
-                ("example|lib/removed.dart".to_owned(), "bbb222".to_owned()),
-            ]));
-            for client in [&mut direct, &mut prepared_client] {
-                client.asset_interning_capable = interning;
-                client.batch_shared_fields_capable = true;
-                client.asset_digests_capable = true;
-                client.blocked_assets_cache = BlockedAssetsCache::new(true);
-                client.stage_asset_digests(Some(Arc::clone(&initial_digests)));
-            }
-
-            let visibility = AssetVisibility::default();
-            let prior_requests = [
-                make_request(0, "example|lib/shared.dart", "example|lib/shared.g.dart"),
-                make_request(0, "example|lib/prior.dart", "example|lib/prior.g.dart"),
-            ];
-            let prior_deleted = BTreeSet::from(["example|lib/prior_del.dart".to_owned()]);
-            for client in [&mut direct, &mut prepared_client] {
-                let id = client.next_id();
-                let (blocked, reuse) = client.blocked_assets_cache.prepare(
-                    &prior_requests,
-                    &visibility,
-                    &prior_deleted,
-                )?;
-                client.send_batch(id, &prior_requests, &blocked, reuse)?;
-                let _ = client.read_raw_frame()?;
-            }
-            if interning {
-                assert!(!direct.asset_dictionary.is_empty());
-            }
-
-            // Stage updated + removed digests so the next batch carries a non-empty delta.
-            let next_digests = Arc::new(BTreeMap::from([
-                ("example|lib/shared.dart".to_owned(), "ccc333".to_owned()),
-                ("example|lib/added.dart".to_owned(), "ddd444".to_owned()),
-            ]));
-            direct.stage_asset_digests(Some(Arc::clone(&next_digests)));
-            prepared_client.stage_asset_digests(Some(Arc::clone(&next_digests)));
-
-            let target_requests = [
-                make_request(
-                    1,
-                    "example|lib/shared.dart",
-                    "example|lib/shared.freezed.dart",
-                ),
-                make_request(
-                    1,
-                    "example|lib/new_input.dart",
-                    "example|lib/new_input.g.dart",
-                ),
-            ];
-            let target_deleted = BTreeSet::from([
-                "example|lib/prior_del.dart".to_owned(),
-                "example|lib/new_del.dart".to_owned(),
-            ]);
-
-            let direct_id = direct.next_id();
-            let (direct_blocked, direct_reuse) = direct.blocked_assets_cache.prepare(
-                &target_requests,
-                &visibility,
-                &target_deleted,
-            )?;
-            direct.send_batch(direct_id, &target_requests, &direct_blocked, direct_reuse)?;
-            let direct_bytes = direct.read_raw_frame()?;
-
-            let frames_before = prepared_client.metrics.ipc_frames_sent;
-            let bytes_before = prepared_client.metrics.ipc_bytes_sent;
-            let digests_before = prepared_client.sent_asset_digests.clone();
-
-            let prepared = prepared_client.prepare_batch_frame(
-                &target_requests,
-                &visibility,
-                &target_deleted,
-            )?;
-            assert_eq!(prepared.bytes(), direct_bytes.as_slice());
-            assert_eq!(prepared_client.metrics.ipc_frames_sent, frames_before);
-            assert_eq!(prepared_client.metrics.ipc_bytes_sent, bytes_before);
-            assert_eq!(prepared_client.sent_asset_digests, digests_before);
-            assert_eq!(prepared_client.metrics.batch_pre_encoded, 1);
-
-            prepared_client.send_prepared_batch_frame(prepared)?;
-            let prepared_bytes = prepared_client.read_raw_frame()?;
-            assert_eq!(prepared_bytes, direct_bytes);
-            assert_eq!(prepared_client.asset_dictionary, direct.asset_dictionary);
-            assert_eq!(
-                prepared_client.asset_dictionary_index,
-                direct.asset_dictionary_index
-            );
-            assert_eq!(
-                prepared_client.sent_asset_digests,
-                direct.sent_asset_digests
-            );
-            assert_eq!(
-                prepared_client.metrics.ipc_frames_sent,
-                direct.metrics.ipc_frames_sent
-            );
-            assert_eq!(
-                prepared_client.metrics.ipc_bytes_sent,
-                direct.metrics.ipc_bytes_sent
-            );
-
-            // A subsequent normal batch must also produce identical bytes on both paths.
-            let follow_up_requests = [
-                make_request(
-                    1,
-                    "example|lib/new_input.dart",
-                    "example|lib/final_a.g.dart",
-                ),
-                make_request(
-                    1,
-                    "example|lib/follow_up.dart",
-                    "example|lib/final_b.g.dart",
-                ),
-            ];
-            let mut follow_up_frames = Vec::new();
-            for client in [&mut direct, &mut prepared_client] {
-                let id = client.next_id();
-                let (blocked, reuse) = client.blocked_assets_cache.prepare(
-                    &follow_up_requests,
-                    &visibility,
-                    &target_deleted,
-                )?;
-                client.send_batch(id, &follow_up_requests, &blocked, reuse)?;
-                follow_up_frames.push(client.read_raw_frame()?);
-            }
-            assert_eq!(follow_up_frames[0], follow_up_frames[1]);
+        let initial_digests = Arc::new(BTreeMap::from([
+            ("example|lib/shared.dart".to_owned(), "aaa111".to_owned()),
+            ("example|lib/removed.dart".to_owned(), "bbb222".to_owned()),
+        ]));
+        for client in [&mut direct, &mut prepared_client] {
+            client.stage_asset_digests(Some(Arc::clone(&initial_digests)));
         }
+
+        let visibility = AssetVisibility::default();
+        let prior_requests = [
+            make_request(0, "example|lib/shared.dart", "example|lib/shared.g.dart"),
+            make_request(0, "example|lib/prior.dart", "example|lib/prior.g.dart"),
+        ];
+        let prior_deleted = BTreeSet::from(["example|lib/prior_del.dart".to_owned()]);
+        for client in [&mut direct, &mut prepared_client] {
+            let id = client.next_id();
+            let (blocked, reuse) = client.blocked_assets_cache.prepare(
+                &prior_requests,
+                &visibility,
+                &prior_deleted,
+            )?;
+            client.send_batch(id, &prior_requests, &blocked, reuse)?;
+            let _ = client.read_raw_frame()?;
+        }
+        assert!(!direct.asset_dictionary.is_empty());
+
+        let next_digests = Arc::new(BTreeMap::from([
+            ("example|lib/shared.dart".to_owned(), "ccc333".to_owned()),
+            ("example|lib/added.dart".to_owned(), "ddd444".to_owned()),
+        ]));
+        direct.stage_asset_digests(Some(Arc::clone(&next_digests)));
+        prepared_client.stage_asset_digests(Some(Arc::clone(&next_digests)));
+
+        let target_requests = [
+            make_request(
+                1,
+                "example|lib/shared.dart",
+                "example|lib/shared.freezed.dart",
+            ),
+            make_request(
+                1,
+                "example|lib/new_input.dart",
+                "example|lib/new_input.g.dart",
+            ),
+        ];
+        let target_deleted = BTreeSet::from([
+            "example|lib/prior_del.dart".to_owned(),
+            "example|lib/new_del.dart".to_owned(),
+        ]);
+
+        let direct_id = direct.next_id();
+        let (direct_blocked, direct_reuse) =
+            direct
+                .blocked_assets_cache
+                .prepare(&target_requests, &visibility, &target_deleted)?;
+        direct.send_batch(direct_id, &target_requests, &direct_blocked, direct_reuse)?;
+        let direct_bytes = direct.read_raw_frame()?;
+
+        let frames_before = prepared_client.metrics.ipc_frames_sent;
+        let bytes_before = prepared_client.metrics.ipc_bytes_sent;
+        let digests_before = prepared_client.sent_asset_digests.clone();
+
+        let prepared =
+            prepared_client.prepare_batch_frame(&target_requests, &visibility, &target_deleted)?;
+        assert_eq!(prepared.bytes(), direct_bytes.as_slice());
+        assert_eq!(prepared_client.metrics.ipc_frames_sent, frames_before);
+        assert_eq!(prepared_client.metrics.ipc_bytes_sent, bytes_before);
+        assert_eq!(prepared_client.sent_asset_digests, digests_before);
+        assert_eq!(prepared_client.metrics.batch_pre_encoded, 1);
+
+        prepared_client.send_prepared_batch_frame(prepared)?;
+        let prepared_bytes = prepared_client.read_raw_frame()?;
+        assert_eq!(prepared_bytes, direct_bytes);
+        assert_eq!(prepared_client.asset_dictionary, direct.asset_dictionary);
+        assert_eq!(
+            prepared_client.asset_dictionary_index,
+            direct.asset_dictionary_index
+        );
+        assert_eq!(
+            prepared_client.sent_asset_digests,
+            direct.sent_asset_digests
+        );
+        assert_eq!(
+            prepared_client.metrics.ipc_frames_sent,
+            direct.metrics.ipc_frames_sent
+        );
+        assert_eq!(
+            prepared_client.metrics.ipc_bytes_sent,
+            direct.metrics.ipc_bytes_sent
+        );
+
+        let follow_up_requests = [
+            make_request(
+                1,
+                "example|lib/new_input.dart",
+                "example|lib/final_a.g.dart",
+            ),
+            make_request(
+                1,
+                "example|lib/follow_up.dart",
+                "example|lib/final_b.g.dart",
+            ),
+        ];
+        let mut follow_up_frames = Vec::new();
+        for client in [&mut direct, &mut prepared_client] {
+            let id = client.next_id();
+            let (blocked, reuse) = client.blocked_assets_cache.prepare(
+                &follow_up_requests,
+                &visibility,
+                &target_deleted,
+            )?;
+            client.send_batch(id, &follow_up_requests, &blocked, reuse)?;
+            follow_up_frames.push(client.read_raw_frame()?);
+        }
+        assert_eq!(follow_up_frames[0], follow_up_frames[1]);
         Ok(())
     }
 
@@ -1884,10 +1692,6 @@ fi
         let empty_blob = empty_overlay_blob_metadata();
 
         for client in [&mut baseline, &mut discarded] {
-            client.asset_interning_capable = true;
-            client.batch_shared_fields_capable = true;
-            client.asset_digests_capable = true;
-            client.blocked_assets_cache = BlockedAssetsCache::new(true);
             client.stage_asset_digests(Some(Arc::clone(&staged_digests)));
             let _pending = client.send_reset_resolver_delta(&WorkspaceResetDeltaRequest {
                 epoch: 1,
@@ -1909,7 +1713,7 @@ fi
         assert_eq!(checkpoint, 1);
 
         let visibility = AssetVisibility::default();
-        let mut discarded_requests = [
+        let discarded_requests = [
             make_request(
                 0,
                 "example|lib/discard_a.dart",
@@ -1921,7 +1725,6 @@ fi
                 "example|lib/discard_b.g.dart",
             ),
         ];
-        discarded_requests[1].builder = "example:other".into();
         let discarded_deleted = BTreeSet::from(["example|lib/discard_del.dart".to_owned()]);
         let frames_before = discarded.metrics.ipc_frames_sent;
 
@@ -1970,11 +1773,8 @@ fi
     fn send_prepared_batch_frame_write_error_rolls_back_dictionary() -> io::Result<()> {
         let (root, _) = TemporaryRoot::workspace()?;
         let mut worker = root.replay(Vec::new(), "#!/bin/sh\nexit 0\n")?;
-        // Wait until the child has exited and closed its stdin pipe.
         worker.wait_for_stdout_eof()?;
 
-        worker.asset_interning_capable = true;
-        worker.asset_digests_capable = true;
         worker
             .asset_dictionary
             .push("example|lib/kept.dart".to_owned());
@@ -2290,7 +2090,7 @@ exit 0
             response,
             "#!/bin/sh\ndd bs=1 count=4 of=/dev/null 2>/dev/null\ncat response.bin\n",
         )?;
-        worker.blocked_assets_cache = super::super::wire::BlockedAssetsCache::new(true);
+        worker.blocked_assets_cache = super::super::wire::BlockedAssetsCache::default();
         worker
             .blocked_assets_cache
             .prepare_list(vec!["example|old.dart".to_owned()]);
@@ -2687,65 +2487,24 @@ fn typed_build_wires_match_the_json_message_shape() {
     normal.outputs = vec!["example|lib/input.out".to_owned()];
     normal.options =
         serde_json::Map::from_iter([("flag".to_owned(), serde_json::Value::Bool(true))]);
-    let post = build_request(2, true);
-    let requests = vec![normal, post];
     let blocked = vec!["example|hidden.dart".to_owned()];
 
-    let wires = batch_request_wires(&requests, &mut PlainAssetIds);
-    let wire = BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 9,
-        asset_dict_add: None,
-        blocked_assets: blocked.as_slice(),
-        blocked_assets_reuse: false,
-        shared: None,
-        asset_digests: None,
-        requests: &wires,
-    };
-    let value = json!({
-        "v": 1,
-        "type": "build_batch",
-        "id": 9,
-        "blocked_assets": blocked,
-        "blocked_assets_reuse": false,
-        "requests": requests.iter().enumerate().map(|(index, request)| json!({
-            "id": index as u64,
-            "builder": request.builder,
-            "input": request.input,
-            "kind": if request.post_process { "post_process" } else { "normal" },
-            "allowed_outputs": request.outputs,
-            "options": request.options,
-            "phase": request.phase,
-            "part_phase_index": request.part_phase_index,
-            "instance_key": request.instance_key,
-            "is_root": request.is_root,
-            "triggers": request.triggers,
-        })).collect::<Vec<_>>(),
-    });
-    assert_eq!(serde_json::to_value(&wire).unwrap(), value);
-    assert_eq!(
-        serde_json::to_string(&wire).unwrap(),
-        serde_json::to_string(&value).unwrap(),
-        "serialized bytes keep the historical key order",
-    );
-
-    let single = build_wire(7, &requests[0], &blocked);
+    let single = build_wire(7, &normal, &blocked);
     let single_value = json!({
         "v": 1,
         "type": "build",
         "id": 7,
-        "builder": requests[0].builder,
-        "input": requests[0].input,
+        "builder": normal.builder,
+        "input": normal.input,
         "kind": "normal",
-        "allowed_outputs": requests[0].outputs,
-        "options": requests[0].options,
-        "phase": requests[0].phase,
-        "part_phase_index": requests[0].part_phase_index,
-        "instance_key": requests[0].instance_key,
-        "is_root": requests[0].is_root,
+        "allowed_outputs": normal.outputs,
+        "options": normal.options,
+        "phase": normal.phase,
+        "part_phase_index": normal.part_phase_index,
+        "instance_key": normal.instance_key,
+        "is_root": normal.is_root,
         "blocked_assets": blocked,
-        "triggers": requests[0].triggers,
+        "triggers": normal.triggers,
     });
     assert_eq!(serde_json::to_value(&single).unwrap(), single_value);
     assert_eq!(
@@ -2767,7 +2526,10 @@ fn batch_wires_carry_telemetry_contexts_in_order() {
     ]
     .into_iter();
     let mut calls = 0usize;
-    let wires = batch_request_wires_with(&requests, &mut PlainAssetIds, || {
+    let mut dictionary = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
+    let wires = batch_shared_request_wires_with(&requests, &mut interner, || {
         calls += 1;
         scripted.next().unwrap_or(None)
     });
@@ -2788,7 +2550,7 @@ fn batch_wires_carry_telemetry_contexts_in_order() {
     // Without a session the provider is probed exactly once and no
     // telemetry fields are emitted.
     let mut calls = 0usize;
-    let wires = batch_request_wires_with(&requests, &mut PlainAssetIds, || {
+    let wires = batch_shared_request_wires_with(&requests, &mut interner, || {
         calls += 1;
         None
     });
@@ -2813,55 +2575,53 @@ fn api_cutoff_rides_requests_only_when_opted_in() {
     let value = serde_json::to_value(&wire).unwrap();
     assert_eq!(value["api_cutoff"], serde_json::json!(true));
 
-    let wires = batch_request_wires(std::slice::from_ref(&opted), &mut PlainAssetIds);
-    let value = serde_json::to_value(&wires[0]).unwrap();
-    assert_eq!(value["api_cutoff"], serde_json::json!(true));
-
     let opted_batch = [opted.clone(), opted];
-    let shared = batch_shared_fields(&opted_batch).expect("uniform opted batch");
+    let shared = batch_shared_fields(&opted_batch)
+        .unwrap()
+        .expect("uniform opted batch");
     let value = serde_json::to_value(&shared).unwrap();
     assert_eq!(value["api_cutoff"], serde_json::json!(true));
 
     let mut mixed_opted = build_request(2, false);
     mixed_opted.api_cutoff = true;
     let mixed = vec![build_request(2, false), mixed_opted];
-    assert!(batch_shared_fields(&mixed).is_none(), "mixed cutoff");
+    assert!(batch_shared_fields(&mixed).is_err(), "mixed cutoff");
 }
 
 #[test]
-fn shared_batch_fields_require_a_uniform_multi_request_batch() {
+fn shared_batch_fields_require_a_uniform_batch() {
     let requests = vec![build_request(2, false), build_request(2, false)];
-    assert!(batch_shared_fields(&requests).is_some());
+    assert!(batch_shared_fields(&requests).unwrap().is_some());
     assert!(
-        batch_shared_fields(&requests[..1]).is_none(),
-        "single request"
+        batch_shared_fields(&requests[..1]).unwrap().is_some(),
+        "single request also carries shared metadata"
     );
-    assert!(batch_shared_fields(&[]).is_none(), "empty batch");
+    assert!(batch_shared_fields(&[]).unwrap().is_none(), "empty batch");
 
     let mixed_phase = vec![build_request(2, false), build_request(3, false)];
-    assert!(batch_shared_fields(&mixed_phase).is_none(), "mixed phase");
+    assert!(batch_shared_fields(&mixed_phase).is_err(), "mixed phase");
 
     let mixed_kind = vec![build_request(2, false), build_request(2, true)];
-    assert!(batch_shared_fields(&mixed_kind).is_none(), "mixed kind");
+    assert!(batch_shared_fields(&mixed_kind).is_err(), "mixed kind");
 
     let mut other_instance = build_request(2, false);
     other_instance.instance_key = "other".to_owned();
     let mixed_instance = vec![build_request(2, false), other_instance];
     assert!(
-        batch_shared_fields(&mixed_instance).is_none(),
+        batch_shared_fields(&mixed_instance).is_err(),
         "mixed instance"
     );
 
     let mut other_root = build_request(2, false);
     other_root.is_root = false;
     let mixed_root = vec![build_request(2, false), other_root];
-    assert!(batch_shared_fields(&mixed_root).is_none(), "mixed is_root");
+    assert!(batch_shared_fields(&mixed_root).is_err(), "mixed is_root");
 
     let mut other_part = build_request(2, false);
     other_part.part_phase_index = Some(0);
     let mixed_part = vec![build_request(2, false), other_part];
     assert!(
-        batch_shared_fields(&mixed_part).is_none(),
+        batch_shared_fields(&mixed_part).is_err(),
         "mixed part index"
     );
 
@@ -2869,78 +2629,23 @@ fn shared_batch_fields_require_a_uniform_multi_request_batch() {
     other_builder.builder = "example:other".to_owned();
     let mixed_builder = vec![build_request(2, false), other_builder];
     assert!(
-        batch_shared_fields(&mixed_builder).is_none(),
+        batch_shared_fields(&mixed_builder).is_err(),
         "mixed builder"
     );
-}
-
-#[test]
-fn shared_batch_merges_back_to_the_full_batch_requests() {
-    // See typed_build_wires_match_the_json_message_shape for why telemetry
-    // must be inactive.
-    if crate::telemetry::request_context().is_some() {
-        return;
-    }
-    let requests = vec![build_request(2, false), build_request(2, false)];
-    let blocked = vec!["example|hidden.dart".to_owned()];
-    let shared = batch_shared_fields(&requests).expect("uniform batch lifts");
-    let wires = batch_shared_request_wires(&requests, &mut PlainAssetIds);
-    let value = serde_json::to_value(&BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 9,
-        asset_dict_add: None,
-        blocked_assets: blocked.as_slice(),
-        blocked_assets_reuse: false,
-        shared: Some(shared),
-        asset_digests: None,
-        requests: &wires,
-    })
-    .unwrap();
-
-    // Simulate the worker-side merge: shared fields under each request,
-    // with request fields winning.
-    let shared_map = value["shared"].as_object().unwrap().clone();
-    let merged: Vec<serde_json::Value> = value["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|request| {
-            let mut merged = shared_map.clone();
-            merged.extend(request.as_object().unwrap().clone());
-            serde_json::Value::Object(merged)
-        })
-        .collect();
-
-    let full_wires = batch_request_wires(&requests, &mut PlainAssetIds);
-    let full = serde_json::to_value(&BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 9,
-        asset_dict_add: None,
-        blocked_assets: blocked.as_slice(),
-        blocked_assets_reuse: false,
-        shared: None,
-        asset_digests: None,
-        requests: &full_wires,
-    })
-    .unwrap();
-    assert_eq!(serde_json::Value::Array(merged), full["requests"]);
 }
 
 #[test]
 fn required_worker_capabilities_are_detected() {
     let response = json!({
         "capabilities": [
-            "asset-rpc-v1",
-            "asset-rpc-binary-read-v1",
-            "shared-blocked-assets-v1"
+            "shared-library-parts-v1",
+            "example:builder"
         ]
     });
-    assert!(has_capability(&response, "asset-rpc-binary-read-v1"));
-    assert!(has_capability(&response, "shared-blocked-assets-v1"));
+    assert!(has_capability(&response, "shared-library-parts-v1"));
+    assert!(has_capability(&response, "example:builder"));
     assert!(!has_capability(&response, "other-capability"));
-    assert!(!has_capability(&json!({}), "asset-rpc-binary-read-v1"));
+    assert!(!has_capability(&json!({}), "shared-library-parts-v1"));
 }
 
 #[test]
@@ -2961,12 +2666,7 @@ fn dart_scripts_bypass_package_runner_and_kernel() {
 #[test]
 fn asset_request_constructors_agree_on_operations_and_defaults() {
     let asset = "example|lib/input.txt";
-    let mixed_assets = [
-        String::new(),
-        asset.to_owned(),
-        String::new(),
-        String::new(),
-    ];
+    let single_asset = [asset.to_owned()];
     for (parameters, operation) in [
         (
             json!({"op": "read", "asset": asset}),
@@ -2978,7 +2678,7 @@ fn asset_request_constructors_agree_on_operations_and_defaults() {
         ),
         (
             json!({"op": "resolve_assets", "assets": [asset]}),
-            AssetOp::ResolveAssets(Some(&mixed_assets[1..2])),
+            AssetOp::ResolveAssets(Some(&single_asset)),
         ),
         (
             json!({"op": "find_assets", "package": "example", "pattern": "lib/**"}),
@@ -3003,10 +2703,6 @@ fn asset_request_constructors_agree_on_operations_and_defaults() {
         (
             json!({"op": "resolve_assets", "assets": []}),
             AssetOp::ResolveAssets(Some(&[])),
-        ),
-        (
-            json!({"op": "resolve_assets", "assets": [42, asset, {"nested": ["value"]}, null]}),
-            AssetOp::ResolveAssets(Some(&mixed_assets)),
         ),
         (
             json!({"op": "find_assets"}),
@@ -3044,10 +2740,20 @@ fn asset_request_constructors_agree_on_operations_and_defaults() {
 
 #[test]
 fn malformed_and_duplicate_asset_fields_require_value_decoding() {
+    let mixed_assets = [
+        String::new(),
+        "example|lib/input.txt".to_owned(),
+        String::new(),
+        String::new(),
+    ];
     for (payload, operation) in [
         (
             r#"{"v":1,"type":"asset_request","op":"resolve_assets","assets":42}"#,
             AssetOp::ResolveAssets(None),
+        ),
+        (
+            r#"{"v":1,"type":"asset_request","op":"resolve_assets","assets":[42,"example|lib/input.txt",{"nested":["value"]},null]}"#,
+            AssetOp::ResolveAssets(Some(&mixed_assets)),
         ),
         (
             r#"{"v":1,"type":"asset_request","op":"can_read","asset":42}"#,
@@ -3137,16 +2843,6 @@ fn batch_asset_request_context_uses_the_matching_build_item() {
 }
 
 #[test]
-fn old_workers_cannot_silently_ignore_overlay_blobs() {
-    let old = json!({"capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1", "shared-blocked-assets-v1"]});
-    assert!(require_overlay_blob_capability(&old).is_err());
-    assert!(
-        require_overlay_blob_capability(&json!({"capabilities": ["reset-overlay-blob-v1"]}))
-            .is_ok()
-    );
-}
-
-#[test]
 fn memory_transport_rejects_missing_source_and_cache_updates() {
     let source = "app|lib/generated.dart".to_string();
     let cache = "app|lib/generated.part".to_string();
@@ -3171,17 +2867,13 @@ fn memory_transport_rejects_missing_source_and_cache_updates() {
 fn blocked_assets_reuse_tracks_exact_lists_per_connection() {
     let assets = vec!["example|lib/hidden.dart".to_owned()];
     let mut cache = BlockedAssetsCache::default();
-    // A worker without the capability always receives the full list.
-    assert_eq!(cache.prepare_list(assets.clone()), (assets.clone(), false));
-    assert_eq!(cache.prepare_list(assets.clone()), (assets.clone(), false));
-    cache.capable = true;
     assert_eq!(cache.prepare_list(assets.clone()), (assets.clone(), false));
     assert_eq!(cache.prepare_list(assets.clone()), (vec![], true));
     // Phase/deletion/context changes replace the cache, including an empty list.
     assert_eq!(cache.prepare_list(vec![]), (vec![], false));
     assert_eq!(cache.prepare_list(vec![]), (vec![], true));
     assert_eq!(cache.prepare_list(assets.clone()), (assets.clone(), false));
-    let mut other = BlockedAssetsCache::new(true);
+    let mut other = BlockedAssetsCache::default();
     assert_eq!(other.prepare_list(assets.clone()), (assets, false));
 }
 
@@ -3228,9 +2920,6 @@ fn failed_reset_frame_write_rolls_back_dictionary_additions() {
     drop(interner);
     let checkpoint = dictionary.len();
 
-    // The sequence send_reset_resolver performs on an interned connection:
-    // encode and write the frame through the interner, and on error roll
-    // the dictionary back to the pre-message checkpoint.
     let updated = vec!["pkg|lib/failed.dart".to_owned()];
     let empty: Vec<String> = Vec::new();
     let mut buffer = Vec::new();
@@ -3250,66 +2939,14 @@ fn failed_reset_frame_write_rolls_back_dictionary_additions() {
     );
     assert!(result.is_err());
     drop(interner);
-    // The failed frame interned the new asset into the dictionary even
-    // though the worker never received it.
     assert_eq!(dictionary, ["pkg|lib/kept.dart", "pkg|lib/failed.dart"]);
     rollback_asset_dictionary(&mut dictionary, &mut index, checkpoint);
     assert_eq!(dictionary, ["pkg|lib/kept.dart"]);
     assert_eq!(index.len(), 1);
 
-    // Re-encoding the same reset after the rollback assigns the same
-    // dictionary index the failed frame used.
     let mut interner = AssetInterner::new(&mut dictionary, &mut index);
     assert_eq!(interner.intern("pkg|lib/failed.dart"), 1);
     assert_eq!(interner.intern("pkg|lib/kept.dart"), 0);
-}
-
-#[test]
-fn interned_batch_wire_replaces_ids_with_dictionary_indexes() {
-    let mut first = build_request(2, false);
-    first.outputs = vec!["example|lib/out.txt".to_owned()];
-    let mut second = build_request(2, false);
-    second.input = "example|lib/other.txt".to_owned();
-    let requests = vec![first, second];
-    let mut dictionary = Vec::new();
-    let mut index = std::collections::HashMap::new();
-    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let blocked = interner.intern_list(&["example|lib/hidden.dart".to_owned()]);
-    let wires = batch_request_wires_with(&requests, &mut interner, || None);
-    let wire = BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 9,
-        asset_dict_add: Some(interner.additions),
-        blocked_assets: blocked,
-        blocked_assets_reuse: false,
-        shared: None,
-        asset_digests: None,
-        requests: &wires,
-    };
-    let value = serde_json::to_value(&wire).unwrap();
-    assert_eq!(
-        value["asset_dict_add"],
-        json!([
-            "example|lib/hidden.dart",
-            "example|lib/input.txt",
-            "example|lib/out.txt",
-            "example|lib/other.txt",
-        ])
-    );
-    assert_eq!(value["blocked_assets"], json!([0]));
-    assert_eq!(value["requests"][0]["input"], json!(1));
-    assert_eq!(value["requests"][0]["allowed_outputs"], json!([2]));
-    assert_eq!(value["requests"][1]["input"], json!(3));
-    assert_eq!(dictionary.len(), 4);
-
-    // A later message over the same dictionary adds nothing and reuses
-    // the established indexes.
-    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let wires = batch_request_wires_with(&requests, &mut interner, || None);
-    assert!(interner.additions.is_empty());
-    let value = serde_json::to_value(&wires[0]).unwrap();
-    assert_eq!(value["input"], json!(1));
 }
 
 #[test]
@@ -3329,17 +2966,14 @@ fn asset_digest_delta_reports_updates_and_removals() {
     .into_iter()
     .collect();
 
-    // Capability off or nothing staged: no delta is ever attached.
-    assert!(compute_asset_digest_delta(false, &sent, Some(&staged)).is_empty());
-    assert!(compute_asset_digest_delta(true, &sent, None).is_empty());
-    // Already current: no delta.
+    assert!(compute_asset_digest_delta(&sent, None).is_empty());
     let current: std::collections::BTreeMap<String, String> = sent
         .iter()
         .map(|(asset, digest)| (asset.clone(), digest.clone()))
         .collect();
-    assert!(compute_asset_digest_delta(true, &sent, Some(&current)).is_empty());
+    assert!(compute_asset_digest_delta(&sent, Some(&current)).is_empty());
 
-    let mut delta = compute_asset_digest_delta(true, &sent, Some(&staged));
+    let mut delta = compute_asset_digest_delta(&sent, Some(&staged));
     delta.sort();
     assert_eq!(
         delta,
@@ -3352,65 +2986,7 @@ fn asset_digest_delta_reports_updates_and_removals() {
 }
 
 #[test]
-fn interned_batch_wire_carries_asset_digests_by_index() {
-    let requests = vec![build_request(2, false)];
-    let mut dictionary = Vec::new();
-    let mut index = std::collections::HashMap::new();
-    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let wires = batch_request_wires_with(&requests, &mut interner, || None);
-    let digests: std::collections::BTreeMap<String, Option<String>> = [
-        (
-            interner.intern("example|lib/input.txt").to_string(),
-            Some("2cf24dba".to_owned()),
-        ),
-        (interner.intern("example|lib/gone.txt").to_string(), None),
-    ]
-    .into_iter()
-    .collect();
-    let wire = BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 11,
-        asset_dict_add: Some(interner.additions),
-        blocked_assets: Vec::<u32>::new(),
-        blocked_assets_reuse: false,
-        shared: None,
-        asset_digests: Some(digests),
-        requests: &wires,
-    };
-    let value = serde_json::to_value(&wire).unwrap();
-    assert_eq!(value["asset_digests"], json!({"0": "2cf24dba", "1": null}));
-}
-
-#[test]
-fn interned_shared_batch_wire_keeps_indexes_outside_shared_fields() {
-    let requests = vec![build_request(2, false), build_request(2, false)];
-    let shared = batch_shared_fields(&requests).expect("uniform batch");
-    let mut dictionary = Vec::new();
-    let mut index = std::collections::HashMap::new();
-    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let wires = batch_shared_request_wires(&requests, &mut interner);
-    let wire = BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 10,
-        asset_dict_add: Some(interner.additions),
-        blocked_assets: Vec::<u32>::new(),
-        blocked_assets_reuse: true,
-        shared: Some(shared),
-        asset_digests: None,
-        requests: &wires,
-    };
-    let value = serde_json::to_value(&wire).unwrap();
-    assert_eq!(value["asset_dict_add"], json!(["example|lib/input.txt"]));
-    assert_eq!(value["shared"]["builder"], json!("example:builder"));
-    assert_eq!(value["requests"][0]["input"], json!(0));
-    assert_eq!(value["requests"][1]["input"], json!(0));
-    assert!(value["requests"][0].get("builder").is_none());
-}
-
-#[test]
-fn reset_resolver_wire_pool_form_matches_json_plain_and_interned() {
+fn reset_resolver_wire_pool_and_delta_forms_match_interned_json() {
     let updated_sources = vec![
         "example|lib/src_a.dart".to_owned(),
         "example|lib/src_b.dart".to_owned(),
@@ -3418,6 +2994,8 @@ fn reset_resolver_wire_pool_form_matches_json_plain_and_interned() {
     let deleted_sources = vec!["example|lib/del_src.dart".to_owned()];
     let updated_cache = vec!["example|lib/cache_a.part".to_owned()];
     let deleted_cache = vec!["example|lib/del_cache.part".to_owned()];
+    let released_sources = vec!["example|lib/rel_src.dart".to_owned()];
+    let released_cache = vec!["example|lib/rel_cache.part".to_owned()];
     let blob = OverlayBlobMetadata {
         path: Some(std::path::PathBuf::from("/workspace/blob.bin")),
         length: 9,
@@ -3446,50 +3024,11 @@ fn reset_resolver_wire_pool_form_matches_json_plain_and_interned() {
         ]),
     };
 
-    // Plain codec with non-empty overlay descriptor.
-    let plain_wire = reset_resolver_wire(
-        7,
-        &updated_sources,
-        &deleted_sources,
-        &updated_cache,
-        &deleted_cache,
-        None,
-        true,
-        Some(&blob),
-        &mut PlainAssetIds,
-    );
-    let expected_plain = json!({
-        "v": 1,
-        "type": "reset_resolver",
-        "id": 7,
-        "updated_sources": ["example|lib/src_a.dart", "example|lib/src_b.dart"],
-        "deleted_sources": ["example|lib/del_src.dart"],
-        "updated_cache": ["example|lib/cache_a.part"],
-        "deleted_cache": ["example|lib/del_cache.part"],
-        "incremental": true,
-        "overlay_blob": {
-            "path": "/workspace/blob.bin",
-            "length": 9,
-            "index": {
-                "example|lib/cache_a.part": {"offset": 0, "length": 2},
-                "example|lib/extra_overlay.dart": {"offset": 2, "length": 4},
-                "example|lib/src_b.dart": {"offset": 6, "length": 3},
-            },
-        },
-    });
-    let plain_json = serde_json::to_string(&plain_wire).unwrap();
-    assert_eq!(plain_json, serde_json::to_string(&expected_plain).unwrap());
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&plain_json).unwrap(),
-        expected_plain
-    );
-
-    // Interned codec with non-empty overlay descriptor: lists intern first,
-    // then overlay index keys in contiguous-offset order.
+    // Pool form with overlay descriptor: lists intern first, then overlay keys.
     let mut dictionary = Vec::new();
     let mut index = std::collections::HashMap::new();
     let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let interned_wire = reset_resolver_wire(
+    let pool_wire = reset_resolver_wire(
         8,
         &updated_sources,
         &deleted_sources,
@@ -3500,7 +3039,7 @@ fn reset_resolver_wire_pool_form_matches_json_plain_and_interned() {
         Some(&blob),
         &mut interner,
     );
-    let expected_interned = json!({
+    let expected_pool = json!({
         "v": 1,
         "type": "reset_resolver",
         "id": 8,
@@ -3527,53 +3066,15 @@ fn reset_resolver_wire_pool_form_matches_json_plain_and_interned() {
             },
         },
     });
-    let interned_json = serde_json::to_string(&interned_wire).unwrap();
     assert_eq!(
-        interned_json,
-        serde_json::to_string(&expected_interned).unwrap()
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&interned_json).unwrap(),
-        expected_interned
+        serde_json::to_string(&pool_wire).unwrap(),
+        serde_json::to_string(&expected_pool).unwrap()
     );
 
     // Pool single-worker in-memory transport sends explicit `"overlay_blob":null`
-    // in both plain and interned modes, and keeps empty `"asset_dict_add":[]`
-    // when all assets are already in the dictionary.
-    let plain_null_wire = reset_resolver_wire(
-        9,
-        &updated_sources,
-        &[],
-        &[],
-        &[],
-        None,
-        false,
-        None,
-        &mut PlainAssetIds,
-    );
-    let expected_plain_null = json!({
-        "v": 1,
-        "type": "reset_resolver",
-        "id": 9,
-        "updated_sources": ["example|lib/src_a.dart", "example|lib/src_b.dart"],
-        "deleted_sources": [],
-        "updated_cache": [],
-        "deleted_cache": [],
-        "incremental": false,
-        "overlay_blob": null,
-    });
-    let plain_null_json = serde_json::to_string(&plain_null_wire).unwrap();
-    assert_eq!(
-        plain_null_json,
-        serde_json::to_string(&expected_plain_null).unwrap()
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&plain_null_json).unwrap(),
-        expected_plain_null
-    );
-
+    // and keeps empty `"asset_dict_add":[]` when all assets are already interned.
     let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let interned_null_wire = reset_resolver_wire(
+    let pool_null = reset_resolver_wire(
         10,
         &updated_sources,
         &[],
@@ -3584,7 +3085,7 @@ fn reset_resolver_wire_pool_form_matches_json_plain_and_interned() {
         None,
         &mut interner,
     );
-    let expected_interned_null = json!({
+    let expected_pool_null = json!({
         "v": 1,
         "type": "reset_resolver",
         "id": 10,
@@ -3596,111 +3097,17 @@ fn reset_resolver_wire_pool_form_matches_json_plain_and_interned() {
         "incremental": false,
         "overlay_blob": null,
     });
-    let interned_null_json = serde_json::to_string(&interned_null_wire).unwrap();
     assert_eq!(
-        interned_null_json,
-        serde_json::to_string(&expected_interned_null).unwrap()
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&interned_null_json).unwrap(),
-        expected_interned_null
-    );
-}
-
-#[test]
-fn reset_resolver_wire_delta_form_matches_json_plain_and_interned() {
-    let updated_sources = vec!["example|lib/src.dart".to_owned()];
-    let deleted_sources = vec!["example|lib/del_src.dart".to_owned()];
-    let updated_cache = vec!["example|lib/cache.part".to_owned()];
-    let deleted_cache = vec!["example|lib/del_cache.part".to_owned()];
-    let released_sources = vec!["example|lib/rel_src.dart".to_owned()];
-    let released_cache = vec!["example|lib/rel_cache.part".to_owned()];
-    let blob = OverlayBlobMetadata {
-        path: Some(std::path::PathBuf::from("/workspace/delta.blob")),
-        length: 8,
-        index: BTreeMap::from([
-            (
-                "example|lib/cache.part".to_owned(),
-                OverlayBlobEntry {
-                    offset: 0,
-                    length: 2,
-                },
-            ),
-            (
-                "example|lib/extra.dart".to_owned(),
-                OverlayBlobEntry {
-                    offset: 2,
-                    length: 1,
-                },
-            ),
-            (
-                "example|lib/src.dart".to_owned(),
-                OverlayBlobEntry {
-                    offset: 3,
-                    length: 5,
-                },
-            ),
-        ]),
-    };
-
-    // Delta form, plain codec, non-empty descriptor.
-    let plain_wire = reset_resolver_wire(
-        12,
-        &updated_sources,
-        &deleted_sources,
-        &updated_cache,
-        &deleted_cache,
-        Some(ResetDeltaFields {
-            epoch: 2,
-            base: 3,
-            target: 5,
-            released_sources: &released_sources,
-            released_cache: &released_cache,
-        }),
-        true,
-        Some(&blob),
-        &mut PlainAssetIds,
-    );
-    let expected_plain = json!({
-        "v": 1,
-        "type": "reset_resolver",
-        "id": 12,
-        "epoch": 2,
-        "base": 3,
-        "target": 5,
-        "updated_sources": ["example|lib/src.dart"],
-        "deleted_sources": ["example|lib/del_src.dart"],
-        "updated_cache": ["example|lib/cache.part"],
-        "deleted_cache": ["example|lib/del_cache.part"],
-        "released_sources": ["example|lib/rel_src.dart"],
-        "released_cache": ["example|lib/rel_cache.part"],
-        "incremental": true,
-        "overlay_blob": {
-            "path": "/workspace/delta.blob",
-            "length": 8,
-            "index": {
-                "example|lib/cache.part": {"offset": 0, "length": 2},
-                "example|lib/extra.dart": {"offset": 2, "length": 1},
-                "example|lib/src.dart": {"offset": 3, "length": 5},
-            },
-        },
-    });
-    let plain_json = serde_json::to_string(&plain_wire).unwrap();
-    assert_eq!(plain_json, serde_json::to_string(&expected_plain).unwrap());
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&plain_json).unwrap(),
-        expected_plain
+        serde_json::to_string(&pool_null).unwrap(),
+        serde_json::to_string(&expected_pool_null).unwrap()
     );
 
-    // Delta form, interned codec, non-empty descriptor: epoch/base/target
-    // precede asset_dict_add, released_* follow deleted_cache, and overlay
-    // index keys intern after all six lists.
-    let mut dictionary = Vec::new();
-    let mut index = std::collections::HashMap::new();
+    // Delta form: epoch/base/target precede asset_dict_add, released_* follow deleted_cache.
     let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let interned_wire = reset_resolver_wire(
+    let empty_blob = empty_overlay_blob_metadata();
+    let delta_wire = reset_resolver_wire(
         13,
-        &updated_sources,
+        &updated_sources[..1],
         &deleted_sources,
         &updated_cache,
         &deleted_cache,
@@ -3712,10 +3119,10 @@ fn reset_resolver_wire_delta_form_matches_json_plain_and_interned() {
             released_cache: &released_cache,
         }),
         true,
-        Some(&blob),
+        Some(&empty_blob),
         &mut interner,
     );
-    let expected_interned = json!({
+    let expected_delta = json!({
         "v": 1,
         "type": "reset_resolver",
         "id": 13,
@@ -3723,74 +3130,15 @@ fn reset_resolver_wire_delta_form_matches_json_plain_and_interned() {
         "base": 3,
         "target": 5,
         "asset_dict_add": [
-            "example|lib/src.dart",
-            "example|lib/del_src.dart",
-            "example|lib/cache.part",
-            "example|lib/del_cache.part",
             "example|lib/rel_src.dart",
             "example|lib/rel_cache.part",
-            "example|lib/extra.dart",
         ],
         "updated_sources": [0],
-        "deleted_sources": [1],
-        "updated_cache": [2],
-        "deleted_cache": [3],
-        "released_sources": [4],
-        "released_cache": [5],
-        "incremental": true,
-        "overlay_blob": {
-            "path": "/workspace/delta.blob",
-            "length": 8,
-            "index": {
-                "2": {"offset": 0, "length": 2},
-                "6": {"offset": 2, "length": 1},
-                "0": {"offset": 3, "length": 5},
-            },
-        },
-    });
-    let interned_json = serde_json::to_string(&interned_wire).unwrap();
-    assert_eq!(
-        interned_json,
-        serde_json::to_string(&expected_interned).unwrap()
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&interned_json).unwrap(),
-        expected_interned
-    );
-
-    // Explicit empty descriptor (`path: null, length: 0, index: {}`) on delta
-    // path in both plain and interned modes.
-    let empty_blob = empty_overlay_blob_metadata();
-    let plain_empty_wire = reset_resolver_wire(
-        14,
-        &[],
-        &[],
-        &[],
-        &[],
-        Some(ResetDeltaFields {
-            epoch: 2,
-            base: 5,
-            target: 0,
-            released_sources: &released_sources,
-            released_cache: &[],
-        }),
-        true,
-        Some(&empty_blob),
-        &mut PlainAssetIds,
-    );
-    let expected_plain_empty = json!({
-        "v": 1,
-        "type": "reset_resolver",
-        "id": 14,
-        "epoch": 2,
-        "base": 5,
-        "target": 0,
-        "updated_sources": [],
-        "deleted_sources": [],
-        "updated_cache": [],
-        "deleted_cache": [],
-        "released_sources": ["example|lib/rel_src.dart"],
-        "released_cache": [],
+        "deleted_sources": [2],
+        "updated_cache": [3],
+        "deleted_cache": [4],
+        "released_sources": [6],
+        "released_cache": [7],
         "incremental": true,
         "overlay_blob": {
             "path": null,
@@ -3798,63 +3146,9 @@ fn reset_resolver_wire_delta_form_matches_json_plain_and_interned() {
             "index": {},
         },
     });
-    let plain_empty_json = serde_json::to_string(&plain_empty_wire).unwrap();
     assert_eq!(
-        plain_empty_json,
-        serde_json::to_string(&expected_plain_empty).unwrap()
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&plain_empty_json).unwrap(),
-        expected_plain_empty
-    );
-
-    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let interned_empty_wire = reset_resolver_wire(
-        15,
-        &[],
-        &[],
-        &[],
-        &[],
-        Some(ResetDeltaFields {
-            epoch: 2,
-            base: 5,
-            target: 0,
-            released_sources: &released_sources,
-            released_cache: &[],
-        }),
-        true,
-        Some(&empty_blob),
-        &mut interner,
-    );
-    let expected_interned_empty = json!({
-        "v": 1,
-        "type": "reset_resolver",
-        "id": 15,
-        "epoch": 2,
-        "base": 5,
-        "target": 0,
-        "asset_dict_add": [],
-        "updated_sources": [],
-        "deleted_sources": [],
-        "updated_cache": [],
-        "deleted_cache": [],
-        "released_sources": [4],
-        "released_cache": [],
-        "incremental": true,
-        "overlay_blob": {
-            "path": null,
-            "length": 0,
-            "index": {},
-        },
-    });
-    let interned_empty_json = serde_json::to_string(&interned_empty_wire).unwrap();
-    assert_eq!(
-        interned_empty_json,
-        serde_json::to_string(&expected_interned_empty).unwrap()
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&interned_empty_json).unwrap(),
-        expected_interned_empty
+        serde_json::to_string(&delta_wire).unwrap(),
+        serde_json::to_string(&expected_delta).unwrap()
     );
 }
 
@@ -3897,8 +3191,6 @@ fn interned_reset_wire_reuses_list_indexes_and_preserves_overlay_order() {
     assert_eq!(framed.len(), frame_size);
     let payload: serde_json::Value = serde_json::from_slice(&framed[4..]).unwrap();
     assert_eq!(payload["updated_sources"], json!([0, 1]));
-    // The overlay index reuses the index the list just established, and its
-    // offsets and descriptor fields pass through unchanged.
     assert_eq!(
         payload["overlay_blob"],
         json!({
@@ -3907,7 +3199,6 @@ fn interned_reset_wire_reuses_list_indexes_and_preserves_overlay_order() {
             "index": {"1": {"offset": 0, "length": 3}},
         })
     );
-    // The blob introduced no additions beyond the list's own two ids.
     assert_eq!(
         payload["asset_dict_add"],
         json!(["example|lib/a.dart", "example|lib/b.dart"])
@@ -3962,170 +3253,7 @@ fn interned_reset_wire_reuses_list_indexes_and_preserves_overlay_order() {
 }
 
 #[test]
-fn interned_batch_wire_preserves_exact_key_order_and_empty_dict_add() {
-    if crate::telemetry::request_context().is_some() {
-        return;
-    }
-    let mut request = build_request(2, false);
-    request.outputs = vec!["example|lib/out.txt".to_owned()];
-    let requests = vec![request];
-    let blocked = vec!["example|lib/hidden.dart".to_owned()];
-
-    let mut dictionary = Vec::new();
-    let mut index = std::collections::HashMap::new();
-    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let interned_blocked = interner.intern_list(&blocked);
-    let wires = batch_request_wires(&requests, &mut interner);
-    let wire = BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 9,
-        asset_dict_add: Some(interner.additions),
-        blocked_assets: interned_blocked,
-        blocked_assets_reuse: false,
-        shared: None,
-        asset_digests: None,
-        requests: &wires,
-    };
-    let expected = json!({
-        "v": 1,
-        "type": "build_batch",
-        "id": 9,
-        "asset_dict_add": [
-            "example|lib/hidden.dart",
-            "example|lib/input.txt",
-            "example|lib/out.txt",
-        ],
-        "blocked_assets": [0],
-        "blocked_assets_reuse": false,
-        "requests": [{
-            "id": 0,
-            "builder": "example:builder",
-            "input": 1,
-            "kind": "normal",
-            "allowed_outputs": [2],
-            "options": {},
-            "phase": 2,
-            "part_phase_index": null,
-            "instance_key": "example",
-            "is_root": true,
-            "triggers": [],
-        }],
-    });
-    assert_eq!(
-        serde_json::to_string(&wire).unwrap(),
-        serde_json::to_string(&expected).unwrap(),
-        "interned envelope must place asset_dict_add right after id",
-    );
-
-    // An interned envelope with no new dictionary entries must still emit
-    // `"asset_dict_add":[]` so the worker recognizes interned mode.
-    let mut interner = AssetInterner::new(&mut dictionary, &mut index);
-    let interned_blocked = interner.intern_list(&blocked);
-    let wires = batch_request_wires(&requests, &mut interner);
-    assert!(interner.additions.is_empty());
-    let wire_empty_add = BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 10,
-        asset_dict_add: Some(interner.additions),
-        blocked_assets: interned_blocked,
-        blocked_assets_reuse: true,
-        shared: None,
-        asset_digests: None,
-        requests: &wires,
-    };
-    let expected_empty_add = json!({
-        "v": 1,
-        "type": "build_batch",
-        "id": 10,
-        "asset_dict_add": [],
-        "blocked_assets": [0],
-        "blocked_assets_reuse": true,
-        "requests": [{
-            "id": 0,
-            "builder": "example:builder",
-            "input": 1,
-            "kind": "normal",
-            "allowed_outputs": [2],
-            "options": {},
-            "phase": 2,
-            "part_phase_index": null,
-            "instance_key": "example",
-            "is_root": true,
-            "triggers": [],
-        }],
-    });
-    assert_eq!(
-        serde_json::to_string(&wire_empty_add).unwrap(),
-        serde_json::to_string(&expected_empty_add).unwrap(),
-    );
-
-    // Plain mode omits `asset_dict_add` completely.
-    let plain_wires = batch_request_wires(&requests, &mut PlainAssetIds);
-    let plain_wire = BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 11,
-        asset_dict_add: None,
-        blocked_assets: blocked.as_slice(),
-        blocked_assets_reuse: false,
-        shared: None,
-        asset_digests: None,
-        requests: &plain_wires,
-    };
-    assert!(
-        !serde_json::to_string(&plain_wire)
-            .unwrap()
-            .contains("\"asset_dict_add\"")
-    );
-}
-
-#[test]
-fn shared_batch_request_omits_part_phase_index_so_merge_preserves_shared_value() {
-    if crate::telemetry::request_context().is_some() {
-        return;
-    }
-    let mut first = build_request(2, false);
-    first.part_phase_index = Some(1);
-    let mut second = build_request(2, false);
-    second.part_phase_index = Some(1);
-    second.input = "example|lib/other.txt".to_owned();
-    let requests = vec![first, second];
-
-    let shared = batch_shared_fields(&requests).expect("uniform batch lifts");
-    let wires = batch_shared_request_wires(&requests, &mut PlainAssetIds);
-    let value = serde_json::to_value(&BatchWire {
-        v: 1,
-        message_type: "build_batch",
-        id: 4,
-        asset_dict_add: None,
-        blocked_assets: &[] as &[String],
-        blocked_assets_reuse: false,
-        shared: Some(shared),
-        asset_digests: None,
-        requests: &wires,
-    })
-    .unwrap();
-
-    assert_eq!(value["shared"]["part_phase_index"], json!(1));
-    for child in value["requests"].as_array().unwrap() {
-        assert!(
-            child.get("part_phase_index").is_none(),
-            "child must omit part_phase_index so worker merge does not clobber shared.part_phase_index"
-        );
-    }
-
-    let shared_map = value["shared"].as_object().unwrap().clone();
-    for child in value["requests"].as_array().unwrap() {
-        let mut merged = shared_map.clone();
-        merged.extend(child.as_object().unwrap().clone());
-        assert_eq!(merged["part_phase_index"], json!(1));
-    }
-}
-
-#[test]
-fn write_batch_frame_matches_all_four_wire_modes_byte_for_byte() {
+fn emit_batch_frame_writes_interned_shared_envelope_and_reuses_dictionary() {
     if crate::telemetry::request_context().is_some() {
         return;
     }
@@ -4149,142 +3277,26 @@ fn write_batch_frame_matches_all_four_wire_modes_byte_for_byte() {
         String::from_utf8(framed[4..].to_vec()).unwrap()
     };
 
-    let mut buffer = Vec::new();
-
-    // 1. Plain + full
-    let mut framed = Vec::new();
-    let written = write_batch_frame(
-        &mut framed,
-        &mut buffer,
-        1,
-        &requests,
-        &blocked,
-        false,
-        &digest_delta,
-        None,
-        &mut PlainAssetIds,
-    )
-    .unwrap();
-    assert_eq!(written, framed.len());
-    let expected_plain_full = json!({
-        "v": 1,
-        "type": "build_batch",
-        "id": 1,
-        "blocked_assets": ["example|lib/hidden.dart"],
-        "blocked_assets_reuse": false,
-        "asset_digests": {
-            "example|lib/gone.txt": null,
-            "example|lib/input.txt": "aaa",
-        },
-        "requests": [
-            {
-                "id": 0,
-                "builder": "example:builder",
-                "input": "example|lib/input.txt",
-                "kind": "normal",
-                "allowed_outputs": ["example|lib/first.out"],
-                "options": {},
-                "phase": 2,
-                "part_phase_index": 1,
-                "instance_key": "example",
-                "is_root": true,
-                "triggers": [],
-            },
-            {
-                "id": 1,
-                "builder": "example:builder",
-                "input": "example|lib/second.txt",
-                "kind": "normal",
-                "allowed_outputs": ["example|lib/second.out"],
-                "options": {},
-                "phase": 2,
-                "part_phase_index": 1,
-                "instance_key": "example",
-                "is_root": true,
-                "triggers": [],
-            },
-        ],
-    });
-    assert_eq!(
-        decode_payload(&framed),
-        serde_json::to_string(&expected_plain_full).unwrap(),
-    );
-
-    // 2. Plain + shared
-    let mut framed = Vec::new();
-    let shared = batch_shared_fields(&requests);
-    let written = write_batch_frame(
-        &mut framed,
-        &mut buffer,
-        2,
-        &requests,
-        &blocked,
-        true,
-        &digest_delta,
-        shared,
-        &mut PlainAssetIds,
-    )
-    .unwrap();
-    assert_eq!(written, framed.len());
-    let expected_plain_shared = json!({
-        "v": 1,
-        "type": "build_batch",
-        "id": 2,
-        "blocked_assets": ["example|lib/hidden.dart"],
-        "blocked_assets_reuse": true,
-        "shared": {
-            "builder": "example:builder",
-            "phase": 2,
-            "kind": "normal",
-            "part_phase_index": 1,
-            "instance_key": "example",
-            "is_root": true,
-        },
-        "asset_digests": {
-            "example|lib/gone.txt": null,
-            "example|lib/input.txt": "aaa",
-        },
-        "requests": [
-            {
-                "id": 0,
-                "input": "example|lib/input.txt",
-                "allowed_outputs": ["example|lib/first.out"],
-                "options": {},
-                "triggers": [],
-            },
-            {
-                "id": 1,
-                "input": "example|lib/second.txt",
-                "allowed_outputs": ["example|lib/second.out"],
-                "options": {},
-                "triggers": [],
-            },
-        ],
-    });
-    assert_eq!(
-        decode_payload(&framed),
-        serde_json::to_string(&expected_plain_shared).unwrap(),
-    );
-
-    // 3. Interned + full (order: blocked -> digest_delta -> requests)
     let mut dictionary = Vec::new();
     let mut index = std::collections::HashMap::new();
+    let mut buffer = Vec::new();
+
+    // First send: populates dictionary in exact order (blocked -> digests -> requests).
     let mut interner = AssetInterner::new(&mut dictionary, &mut index);
     let mut framed = Vec::new();
-    let written = write_batch_frame(
-        &mut framed,
+    let written = emit_batch_frame(
+        Some(&mut framed),
         &mut buffer,
         3,
         &requests,
         &blocked,
         false,
         &digest_delta,
-        None,
         &mut interner,
     )
     .unwrap();
     assert_eq!(written, framed.len());
-    let expected_interned_full = json!({
+    let expected_first = json!({
         "v": 1,
         "type": "build_batch",
         "id": 3,
@@ -4298,6 +3310,14 @@ fn write_batch_frame_matches_all_four_wire_modes_byte_for_byte() {
         ],
         "blocked_assets": [0],
         "blocked_assets_reuse": false,
+        "shared": {
+            "builder": "example:builder",
+            "phase": 2,
+            "kind": "normal",
+            "part_phase_index": 1,
+            "instance_key": "example",
+            "is_root": true,
+        },
         "asset_digests": {
             "1": "aaa",
             "2": null,
@@ -4305,55 +3325,47 @@ fn write_batch_frame_matches_all_four_wire_modes_byte_for_byte() {
         "requests": [
             {
                 "id": 0,
-                "builder": "example:builder",
                 "input": 1,
-                "kind": "normal",
                 "allowed_outputs": [3],
                 "options": {},
-                "phase": 2,
-                "part_phase_index": 1,
-                "instance_key": "example",
-                "is_root": true,
                 "triggers": [],
             },
             {
                 "id": 1,
-                "builder": "example:builder",
                 "input": 4,
-                "kind": "normal",
                 "allowed_outputs": [5],
                 "options": {},
-                "phase": 2,
-                "part_phase_index": 1,
-                "instance_key": "example",
-                "is_root": true,
                 "triggers": [],
             },
         ],
     });
     assert_eq!(
         decode_payload(&framed),
-        serde_json::to_string(&expected_interned_full).unwrap(),
+        serde_json::to_string(&expected_first).unwrap(),
     );
 
-    // 4. Interned + shared (reusing dictionary -> empty asset_dict_add)
+    // Child requests omit part_phase_index so worker merge preserves shared.part_phase_index.
+    let parsed: serde_json::Value = serde_json::from_str(&decode_payload(&framed)).unwrap();
+    for child in parsed["requests"].as_array().unwrap() {
+        assert!(child.get("part_phase_index").is_none());
+    }
+
+    // Second send over the same dictionary emits empty `asset_dict_add: []`.
     let mut interner = AssetInterner::new(&mut dictionary, &mut index);
     let mut framed = Vec::new();
-    let shared = batch_shared_fields(&requests);
-    let written = write_batch_frame(
-        &mut framed,
+    let written = emit_batch_frame(
+        Some(&mut framed),
         &mut buffer,
         4,
         &requests,
         &blocked,
         true,
         &digest_delta,
-        shared,
         &mut interner,
     )
     .unwrap();
     assert_eq!(written, framed.len());
-    let expected_interned_shared = json!({
+    let expected_second = json!({
         "v": 1,
         "type": "build_batch",
         "id": 4,
@@ -4391,6 +3403,6 @@ fn write_batch_frame_matches_all_four_wire_modes_byte_for_byte() {
     });
     assert_eq!(
         decode_payload(&framed),
-        serde_json::to_string(&expected_interned_shared).unwrap(),
+        serde_json::to_string(&expected_second).unwrap(),
     );
 }

@@ -9,6 +9,8 @@ import 'package:build_runner_accelerator/src/frontend_binary_resolver.dart'
 import 'package:build_runner_accelerator/src/protocol.dart';
 import 'package:test/test.dart';
 
+import 'support/worker_test_harness.dart';
+
 List<int> _frame(List<int> payload) {
   final header = ByteData(4)..setUint32(0, payload.length);
   return [...header.buffer.asUint8List(), ...payload];
@@ -112,10 +114,11 @@ void main() {
         await diagnostics.cancel();
         dir.deleteSync(recursive: true);
       });
+      final interner = TestAssetInterner();
       var sequence = 0;
       Future<JsonMap> send(JsonMap message, {String? expectedError}) async {
         final request = ++sequence;
-        await writer.send({'v': 1, 'id': request, ...message});
+        await writer.send({'v': 1, 'id': request, ...interner.encode(message)});
         while (true) {
           final response = await reader.next().timeout(
             const Duration(seconds: 60),
@@ -1462,11 +1465,12 @@ class _WorkerSession {
   late final StreamQueue<Map<String, dynamic>> _resetTraces;
   late final StreamQueue<Map<String, dynamic>> _actionMetrics;
   final List<Map<String, dynamic>> resetTraces = <Map<String, dynamic>>[];
+  final _interner = TestAssetInterner();
   var _sequence = 0;
 
   Future<JsonMap> send(JsonMap message) async {
     final request = ++_sequence;
-    await _writer.send({'v': 1, 'id': request, ...message});
+    await _writer.send({'v': 1, 'id': request, ..._interner.encode(message)});
     while (true) {
       final response = await _reader.next().timeout(
         const Duration(seconds: 60),

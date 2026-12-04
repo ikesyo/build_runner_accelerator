@@ -282,7 +282,7 @@ impl<'a> SharedLibraryCoordinator<'a> {
             } else {
                 pending
                     .pending_deletions
-                    .push((spec.instance.builder.clone(), id.clone()));
+                    .push((spec.instance.builder.build_to, id.clone()));
             }
             if library.generated_input {
                 continue;

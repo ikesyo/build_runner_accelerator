@@ -7,17 +7,24 @@ import 'package:build_runner_accelerator/src/frontend_binary_resolver.dart'
 void main() {
   group('WorkerMessage.decode', () {
     test('decodes cache deltas on clean resolver resets', () {
+      final dictionary = <String>[];
       final message = WorkerMessage.decode(<String, dynamic>{
         'v': 1,
         'type': 'reset_resolver',
         'id': 4,
-        'updated_sources': <dynamic>['app|lib/generated.dart'],
-        'deleted_sources': <dynamic>['app|lib/old.dart'],
-        'updated_cache': <dynamic>['app|lib/generated.json'],
-        'deleted_cache': <dynamic>['app|lib/old.json'],
+        'asset_dict_add': [
+          'app|lib/generated.dart',
+          'app|lib/old.dart',
+          'app|lib/generated.json',
+          'app|lib/old.json',
+        ],
+        'updated_sources': <int>[0],
+        'deleted_sources': <int>[1],
+        'updated_cache': <int>[2],
+        'deleted_cache': <int>[3],
         'incremental': false,
         'overlay_blob': null,
-      });
+      }, assetDictionary: dictionary);
 
       expect(message, isA<WorkerResetResolverMessage>());
       final reset = message as WorkerResetResolverMessage;
@@ -73,15 +80,30 @@ void main() {
       );
     });
 
-    test('rejects resolver resets with omitted deltas', () {
+    test('rejects resolver resets with omitted deltas or dictionary', () {
       expect(
         () => WorkerMessage.decode(<String, dynamic>{
           'v': 1,
           'type': 'reset_resolver',
           'id': 5,
+          'asset_dict_add': <String>[],
           'incremental': false,
-        }),
+        }, assetDictionary: <String>[]),
         throwsA(isA<FormatException>()),
+      );
+      expect(
+        () => WorkerMessage.decode(<String, dynamic>{
+          'v': 1,
+          'type': 'reset_resolver',
+          'id': 5,
+          'updated_sources': <String>[],
+          'deleted_sources': <String>[],
+          'updated_cache': <String>[],
+          'deleted_cache': <String>[],
+          'incremental': false,
+          'overlay_blob': null,
+        }, assetDictionary: <String>[]),
+        throwsFormatException,
       );
     });
 
@@ -91,11 +113,12 @@ void main() {
           'v': 1,
           'type': 'reset_resolver',
           'id': 6,
-          'updated_sources': <dynamic>[],
-          'deleted_sources': <dynamic>[],
-          'updated_cache': <dynamic>[],
-          'deleted_cache': <dynamic>[],
-        }),
+          'asset_dict_add': <String>[],
+          'updated_sources': <int>[],
+          'deleted_sources': <int>[],
+          'updated_cache': <int>[],
+          'deleted_cache': <int>[],
+        }, assetDictionary: <String>[]),
         throwsA(isA<FormatException>()),
       );
     });
@@ -107,24 +130,37 @@ void main() {
           'v': 1,
           'type': 'reset_resolver',
           'id': 8,
-          'updated_sources': ['app|lib/a.dart'],
-          'deleted_sources': <String>[],
-          'updated_cache': <String>[],
-          'deleted_cache': <String>[],
+          'asset_dict_add': ['app|lib/a.dart'],
+          'updated_sources': <int>[0],
+          'deleted_sources': <int>[],
+          'updated_cache': <int>[],
+          'deleted_cache': <int>[],
           'incremental': true,
         };
-        expect(() => WorkerMessage.decode(message), throwsFormatException);
+        expect(
+          () => WorkerMessage.decode(message, assetDictionary: <String>[]),
+          throwsFormatException,
+        );
         final blob = {
+          'path': '/tmp/reset.blob',
+          'length': 2,
+          'index': {
+            '0': {'offset': 0, 'length': 2},
+          },
+        };
+        final reset =
+            WorkerMessage.decode({
+                  ...message,
+                  'overlay_blob': blob,
+                }, assetDictionary: <String>[])
+                as WorkerResetResolverMessage;
+        expect(reset.overlayBlob, {
           'path': '/tmp/reset.blob',
           'length': 2,
           'index': {
             'app|lib/a.dart': {'offset': 0, 'length': 2},
           },
-        };
-        final reset =
-            WorkerMessage.decode({...message, 'overlay_blob': blob})
-                as WorkerResetResolverMessage;
-        expect(reset.overlayBlob, equals(blob));
+        });
       },
     );
 
@@ -133,10 +169,11 @@ void main() {
         'v': 1,
         'type': 'reset_resolver',
         'id': 9,
-        'updated_sources': <String>[],
-        'deleted_sources': <String>[],
-        'updated_cache': <String>[],
-        'deleted_cache': <String>[],
+        'asset_dict_add': <String>[],
+        'updated_sources': <int>[],
+        'deleted_sources': <int>[],
+        'updated_cache': <int>[],
+        'deleted_cache': <int>[],
         'incremental': true,
       };
       for (final value in [
@@ -146,7 +183,10 @@ void main() {
         <Object?, Object?>{1: 'invalid key'},
       ]) {
         expect(
-          () => WorkerMessage.decode({...message, 'overlay_blob': value}),
+          () => WorkerMessage.decode({
+            ...message,
+            'overlay_blob': value,
+          }, assetDictionary: <String>[]),
           throwsFormatException,
         );
       }
@@ -184,6 +224,7 @@ void main() {
         'type': 'set_package',
         'id': 9,
         'package': 'other_app',
+        'preserve_state': false,
       });
 
       expect(message, isA<WorkerSetPackageMessage>());
@@ -199,28 +240,55 @@ void main() {
                 'type': 'set_package',
                 'id': 10,
                 'package': 'other_app',
+                'preserve_state': true,
                 'asset_digests': <String, dynamic>{
                   'app|lib/a.dart': 'aaaa',
                   'app|lib/b.dart': null,
                 },
               })
               as WorkerSetPackageMessage;
+      expect(withDigests.preserveState, isTrue);
       expect(withDigests.assetDigestUpdates, {
         'app|lib/a.dart': 'aaaa',
         'app|lib/b.dart': null,
       });
 
       for (final invalid in <Map<String, dynamic>>[
-        {'v': 1, 'type': 'set_package', 'id': 9},
-        {'v': 1, 'type': 'set_package', 'id': 9, 'package': ''},
-        {'v': 1, 'type': 'set_package', 'id': 9, 'package': 42},
-        {'v': 1, 'type': 'set_package', 'package': 'other_app'},
-        {'v': 1, 'type': 'set_package', 'id': '9', 'package': 'other_app'},
+        {'v': 1, 'type': 'set_package', 'id': 9, 'preserve_state': false},
+        {
+          'v': 1,
+          'type': 'set_package',
+          'id': 9,
+          'package': '',
+          'preserve_state': false,
+        },
+        {
+          'v': 1,
+          'type': 'set_package',
+          'id': 9,
+          'package': 42,
+          'preserve_state': false,
+        },
+        {
+          'v': 1,
+          'type': 'set_package',
+          'package': 'other_app',
+          'preserve_state': false,
+        },
+        {
+          'v': 1,
+          'type': 'set_package',
+          'id': '9',
+          'package': 'other_app',
+          'preserve_state': false,
+        },
+        {'v': 1, 'type': 'set_package', 'id': 9, 'package': 'other_app'},
         {
           'v': 1,
           'type': 'set_package',
           'id': 9,
           'package': 'other_app',
+          'preserve_state': false,
           'asset_digests': <String, dynamic>{'app|lib/a.dart': 42},
         },
       ]) {
@@ -228,13 +296,14 @@ void main() {
       }
     });
 
-    test('set_package preserve_state is optional and strictly boolean', () {
+    test('set_package preserve_state is required and strictly boolean', () {
       final valid = <String, dynamic>{
         'v': 1,
         'type': 'set_package',
         'id': 11,
         'package': 'other_app',
       };
+      expect(() => WorkerMessage.decode(valid), throwsFormatException);
       for (final enabled in [false, true]) {
         final decoded =
             WorkerMessage.decode({...valid, 'preserve_state': enabled})
@@ -307,7 +376,13 @@ void main() {
         'v': 1,
         'type': 'build_batch',
         'id': 20,
-        'blocked_assets': <dynamic>['app|lib/blocked.dart'],
+        'asset_dict_add': [
+          'app|lib/blocked.dart',
+          'app|lib/one.dart',
+          'app|lib/two.dart',
+        ],
+        'blocked_assets': <int>[0],
+        'blocked_assets_reuse': false,
         'requests': <dynamic>[
           <String, dynamic>{
             'id': 21,
@@ -315,13 +390,13 @@ void main() {
             'traceparent':
                 '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01',
             'builder': 'app|one',
-            'input': 'app|lib/one.dart',
+            'input': 1,
             'kind': 'normal',
             'phase': 0,
             'instance_key': 'one',
             'is_root': true,
             'options': <String, dynamic>{},
-            'allowed_outputs': <String>[],
+            'allowed_outputs': <int>[],
             'triggers': <dynamic>[],
           },
           <String, dynamic>{
@@ -330,17 +405,17 @@ void main() {
             'traceparent':
                 '00-0123456789abcdef0123456789abcdef-0123456789abcdef-01',
             'builder': 'app|two',
-            'input': 'app|lib/two.dart',
+            'input': 2,
             'kind': 'normal',
             'phase': 0,
             'instance_key': 'two',
             'is_root': false,
             'options': <String, dynamic>{},
-            'allowed_outputs': <String>[],
+            'allowed_outputs': <int>[],
             'triggers': <dynamic>[],
           },
         ],
-      });
+      }, assetDictionary: <String>[]);
 
       expect(message, isA<WorkerBuildBatchMessage>());
       final batch = message as WorkerBuildBatchMessage;
@@ -368,7 +443,13 @@ void main() {
         'v': 1,
         'type': 'build_batch',
         'id': 20,
-        'blocked_assets': <dynamic>['app|lib/blocked.dart'],
+        'asset_dict_add': [
+          'app|lib/blocked.dart',
+          'app|lib/one.dart',
+          'app|lib/two.dart',
+        ],
+        'blocked_assets': <int>[0],
+        'blocked_assets_reuse': false,
         'shared': <String, dynamic>{
           'builder': 'app|one',
           'phase': 0,
@@ -380,21 +461,21 @@ void main() {
         'requests': <dynamic>[
           <String, dynamic>{
             'id': 21,
-            'input': 'app|lib/one.dart',
+            'input': 1,
             'options': <String, dynamic>{},
-            'allowed_outputs': <String>[],
+            'allowed_outputs': <int>[],
             'triggers': <dynamic>[],
           },
           <String, dynamic>{
             'id': 22,
-            'input': 'app|lib/two.dart',
+            'input': 2,
             'is_root': false,
             'options': <String, dynamic>{},
-            'allowed_outputs': <String>[],
+            'allowed_outputs': <int>[],
             'triggers': <dynamic>[],
           },
         ],
-      });
+      }, assetDictionary: <String>[]);
 
       expect(message, isA<WorkerBuildBatchMessage>());
       final batch = message as WorkerBuildBatchMessage;
@@ -423,6 +504,7 @@ void main() {
                   'app|lib/one.g.dart',
                 ],
                 'blocked_assets': [0],
+                'blocked_assets_reuse': false,
                 'requests': <dynamic>[
                   <String, dynamic>{
                     'id': 31,
@@ -457,6 +539,7 @@ void main() {
                 'id': 32,
                 'asset_dict_add': <String>[],
                 'blocked_assets': [0],
+                'blocked_assets_reuse': false,
                 'requests': <dynamic>[],
               }, assetDictionary: dictionary)
               as WorkerBuildBatchMessage;
@@ -464,68 +547,57 @@ void main() {
       expect(dictionary, hasLength(3));
     });
 
-    test('decodes asset digests in plain and interned batches', () {
-      final plain =
-          WorkerMessage.decode(<String, dynamic>{
-                'v': 1,
-                'type': 'build_batch',
-                'id': 34,
-                'blocked_assets': <String>[],
-                'requests': <dynamic>[],
-                'asset_digests': <String, dynamic>{
-                  'app|lib/one.dart': 'aaaa',
-                  'app|lib/two.dart': null,
-                },
-              })
-              as WorkerBuildBatchMessage;
-      expect(plain.assetDigestUpdates, {
-        'app|lib/one.dart': 'aaaa',
-        'app|lib/two.dart': null,
-      });
+    test(
+      'decodes asset digests in interned batches and rejects malformed keys',
+      () {
+        final dictionary = <String>['app|lib/one.dart', 'app|lib/two.dart'];
+        final interned =
+            WorkerMessage.decode(<String, dynamic>{
+                  'v': 1,
+                  'type': 'build_batch',
+                  'id': 35,
+                  'asset_dict_add': <String>[],
+                  'blocked_assets': <int>[],
+                  'blocked_assets_reuse': false,
+                  'requests': <dynamic>[],
+                  'asset_digests': <String, dynamic>{'0': 'bbbb', '1': null},
+                }, assetDictionary: dictionary)
+                as WorkerBuildBatchMessage;
+        expect(interned.assetDigestUpdates, {
+          'app|lib/one.dart': 'bbbb',
+          'app|lib/two.dart': null,
+        });
 
-      final dictionary = <String>['app|lib/one.dart', 'app|lib/two.dart'];
-      final interned =
-          WorkerMessage.decode(<String, dynamic>{
-                'v': 1,
-                'type': 'build_batch',
-                'id': 35,
-                'asset_dict_add': <String>[],
-                'blocked_assets': <int>[],
-                'requests': <dynamic>[],
-                'asset_digests': <String, dynamic>{'0': 'bbbb', '1': null},
-              }, assetDictionary: dictionary)
-              as WorkerBuildBatchMessage;
-      expect(interned.assetDigestUpdates, {
-        'app|lib/one.dart': 'bbbb',
-        'app|lib/two.dart': null,
-      });
-
-      // A non-string digest value is a protocol error.
-      expect(
-        () => WorkerMessage.decode(<String, dynamic>{
-          'v': 1,
-          'type': 'build_batch',
-          'id': 36,
-          'blocked_assets': <String>[],
-          'requests': <dynamic>[],
-          'asset_digests': <String, dynamic>{'app|lib/one.dart': 42},
-        }),
-        throwsFormatException,
-      );
-      // An interned digest key outside the dictionary is a protocol error.
-      expect(
-        () => WorkerMessage.decode(<String, dynamic>{
-          'v': 1,
-          'type': 'build_batch',
-          'id': 37,
-          'asset_dict_add': <String>[],
-          'blocked_assets': <int>[],
-          'requests': <dynamic>[],
-          'asset_digests': <String, dynamic>{'9': 'cccc'},
-        }, assetDictionary: dictionary),
-        throwsFormatException,
-      );
-    });
+        // A non-string digest value is a protocol error.
+        expect(
+          () => WorkerMessage.decode(<String, dynamic>{
+            'v': 1,
+            'type': 'build_batch',
+            'id': 36,
+            'asset_dict_add': <String>[],
+            'blocked_assets': <int>[],
+            'blocked_assets_reuse': false,
+            'requests': <dynamic>[],
+            'asset_digests': <String, dynamic>{'0': 42},
+          }, assetDictionary: dictionary),
+          throwsFormatException,
+        );
+        // An interned digest key outside the dictionary is a protocol error.
+        expect(
+          () => WorkerMessage.decode(<String, dynamic>{
+            'v': 1,
+            'type': 'build_batch',
+            'id': 37,
+            'asset_dict_add': <String>[],
+            'blocked_assets': <int>[],
+            'blocked_assets_reuse': false,
+            'requests': <dynamic>[],
+            'asset_digests': <String, dynamic>{'9': 'cccc'},
+          }, assetDictionary: dictionary),
+          throwsFormatException,
+        );
+      },
+    );
 
     test('rejects interned messages with invalid references', () {
       final batch = <String, dynamic>{
@@ -534,6 +606,7 @@ void main() {
         'id': 33,
         'asset_dict_add': ['app|lib/one.dart'],
         'blocked_assets': [1],
+        'blocked_assets_reuse': false,
         'requests': <dynamic>[],
       };
       // Index 1 is out of range for a one-entry dictionary.
@@ -543,6 +616,14 @@ void main() {
       );
       // asset_dict_add without a dictionary is an error.
       expect(() => WorkerMessage.decode(batch), throwsFormatException);
+      // Omitting asset_dict_add on build_batch is an error.
+      expect(
+        () => WorkerMessage.decode(
+          Map<String, dynamic>.of(batch)..remove('asset_dict_add'),
+          assetDictionary: <String>[],
+        ),
+        throwsFormatException,
+      );
       // A string where an index is required is an error.
       final stringRef = {
         ...batch,
@@ -634,83 +715,56 @@ void main() {
       },
     );
 
-    test(
-      'decodes workspace delta resolver resets in plain and interned forms',
-      () {
-        final plain =
-            WorkerMessage.decode(<String, dynamic>{
-                  'v': 1,
-                  'type': 'reset_resolver',
-                  'id': 35,
-                  'epoch': 2,
-                  'base': 1,
-                  'target': 4,
-                  'updated_sources': ['app|lib/a.dart'],
-                  'deleted_sources': ['app|lib/del.dart'],
-                  'updated_cache': <String>[],
-                  'deleted_cache': ['app|lib/del.json'],
-                  'released_sources': ['app|lib/rel.dart'],
-                  'released_cache': ['app|lib/rel.json'],
-                  'incremental': true,
-                  'overlay_blob': {
-                    'path': '/tmp/delta.blob',
-                    'length': 3,
-                    'index': {
-                      'app|lib/a.dart': {'offset': 0, 'length': 3},
-                    },
+    test('decodes workspace delta resolver resets in interned form', () {
+      final dictionary = <String>[];
+      final interned =
+          WorkerMessage.decode(<String, dynamic>{
+                'v': 1,
+                'type': 'reset_resolver',
+                'id': 36,
+                'epoch': 2,
+                'base': 1,
+                'target': 4,
+                'asset_dict_add': [
+                  'app|lib/put.dart',
+                  'app|lib/del.dart',
+                  'app|lib/del.json',
+                  'app|lib/rel_s.dart',
+                  'app|lib/rel_c.json',
+                ],
+                'updated_sources': [0],
+                'deleted_sources': [1],
+                'updated_cache': <int>[],
+                'deleted_cache': [2],
+                'released_sources': [3],
+                'released_cache': [4],
+                'incremental': true,
+                'overlay_blob': {
+                  'path': '/tmp/delta.blob',
+                  'length': 3,
+                  'index': {
+                    '0': {'offset': 0, 'length': 3},
                   },
-                })
-                as WorkerResetResolverMessage;
-        final delta = plain.workspaceDelta!;
-        expect(delta.epoch, 2);
-        expect(delta.base, 1);
-        expect(delta.target, 4);
-        expect(delta.updatedSources, ['app|lib/a.dart']);
-        expect(delta.deletedSources, ['app|lib/del.dart']);
-        expect(delta.deletedCache, ['app|lib/del.json']);
-        expect(delta.releasedSources, ['app|lib/rel.dart']);
-        expect(delta.releasedCache, ['app|lib/rel.json']);
-
-        final dictionary = <String>[];
-        final interned =
-            WorkerMessage.decode(<String, dynamic>{
-                  'v': 1,
-                  'type': 'reset_resolver',
-                  'id': 36,
-                  'epoch': 1,
-                  'base': 0,
-                  'target': 2,
-                  'asset_dict_add': [
-                    'app|lib/put.dart',
-                    'app|lib/rel_s.dart',
-                    'app|lib/rel_c.json',
-                  ],
-                  'updated_sources': [0],
-                  'deleted_sources': <int>[],
-                  'updated_cache': <int>[],
-                  'deleted_cache': <int>[],
-                  'released_sources': [1],
-                  'released_cache': [2],
-                  'incremental': true,
-                  'overlay_blob': {
-                    'path': null,
-                    'length': 0,
-                    'index': <String, Object?>{},
-                  },
-                }, assetDictionary: dictionary)
-                as WorkerResetResolverMessage;
-        expect(interned.workspaceDelta!.updatedSources, ['app|lib/put.dart']);
-        expect(interned.workspaceDelta!.releasedSources, [
-          'app|lib/rel_s.dart',
-        ]);
-        expect(interned.workspaceDelta!.releasedCache, ['app|lib/rel_c.json']);
-        expect(interned.overlayBlob, {
-          'path': null,
-          'length': 0,
-          'index': <String, Object?>{},
-        });
-      },
-    );
+                },
+              }, assetDictionary: dictionary)
+              as WorkerResetResolverMessage;
+      final delta = interned.workspaceDelta!;
+      expect(delta.epoch, 2);
+      expect(delta.base, 1);
+      expect(delta.target, 4);
+      expect(delta.updatedSources, ['app|lib/put.dart']);
+      expect(delta.deletedSources, ['app|lib/del.dart']);
+      expect(delta.deletedCache, ['app|lib/del.json']);
+      expect(delta.releasedSources, ['app|lib/rel_s.dart']);
+      expect(delta.releasedCache, ['app|lib/rel_c.json']);
+      expect(interned.overlayBlob, {
+        'path': '/tmp/delta.blob',
+        'length': 3,
+        'index': {
+          'app|lib/put.dart': {'offset': 0, 'length': 3},
+        },
+      });
+    });
 
     test('rejects malformed workspace delta resolver resets', () {
       final valid = <String, dynamic>{
@@ -720,12 +774,13 @@ void main() {
         'epoch': 1,
         'base': 0,
         'target': 1,
-        'updated_sources': <String>[],
-        'deleted_sources': <String>[],
-        'updated_cache': <String>[],
-        'deleted_cache': <String>[],
-        'released_sources': <String>[],
-        'released_cache': <String>[],
+        'asset_dict_add': <String>[],
+        'updated_sources': <int>[],
+        'deleted_sources': <int>[],
+        'updated_cache': <int>[],
+        'deleted_cache': <int>[],
+        'released_sources': <int>[],
+        'released_cache': <int>[],
         'incremental': true,
         'overlay_blob': {
           'path': null,
@@ -735,7 +790,10 @@ void main() {
       };
       // Null overlay_blob is rejected on workspace delta resets.
       expect(
-        () => WorkerMessage.decode({...valid, 'overlay_blob': null}),
+        () => WorkerMessage.decode({
+          ...valid,
+          'overlay_blob': null,
+        }, assetDictionary: <String>[]),
         throwsFormatException,
       );
       // Partial delta fields are rejected.
@@ -747,19 +805,31 @@ void main() {
         'released_cache',
       ]) {
         final partial = Map<String, dynamic>.of(valid)..remove(omitted);
-        expect(() => WorkerMessage.decode(partial), throwsFormatException);
+        expect(
+          () => WorkerMessage.decode(partial, assetDictionary: <String>[]),
+          throwsFormatException,
+        );
       }
       // Invalid epoch/base/target bounds are rejected.
       expect(
-        () => WorkerMessage.decode({...valid, 'epoch': 0}),
+        () => WorkerMessage.decode({
+          ...valid,
+          'epoch': 0,
+        }, assetDictionary: <String>[]),
         throwsFormatException,
       );
       expect(
-        () => WorkerMessage.decode({...valid, 'base': -1}),
+        () => WorkerMessage.decode({
+          ...valid,
+          'base': -1,
+        }, assetDictionary: <String>[]),
         throwsFormatException,
       );
       expect(
-        () => WorkerMessage.decode({...valid, 'target': -1}),
+        () => WorkerMessage.decode({
+          ...valid,
+          'target': -1,
+        }, assetDictionary: <String>[]),
         throwsFormatException,
       );
     });
@@ -769,82 +839,120 @@ void main() {
         'v': 1,
         'type': 'build_batch',
         'id': 20,
-        'blocked_assets': ['app|lib/hidden.dart'],
+        'asset_dict_add': ['app|lib/hidden.dart'],
+        'blocked_assets': <int>[0],
+        'blocked_assets_reuse': false,
         'requests': <dynamic>[],
       };
-      final first = WorkerMessage.decode(full) as WorkerBuildBatchMessage;
+      final first =
+          WorkerMessage.decode(full, assetDictionary: <String>[])
+              as WorkerBuildBatchMessage;
       final reuse = {
         ...full,
-        'blocked_assets': <String>[],
+        'asset_dict_add': <String>[],
+        'blocked_assets': <int>[],
         'blocked_assets_reuse': true,
       };
       final second =
           WorkerMessage.decode(
                 reuse,
                 previousBatchBlockedAssets: first.blockedAssets,
+                assetDictionary: <String>[],
               )
               as WorkerBuildBatchMessage;
       expect(second.blockedAssets, same(first.blockedAssets));
-      expect(() => WorkerMessage.decode(reuse), throwsFormatException);
+      expect(
+        () => WorkerMessage.decode(reuse, assetDictionary: <String>[]),
+        throwsFormatException,
+      );
       expect(
         () => first.blockedAssets.add('app|lib/other.dart'),
         throwsUnsupportedError,
       );
       final empty =
-          WorkerMessage.decode({...full, 'blocked_assets': <String>[]})
+          WorkerMessage.decode({
+                ...full,
+                'asset_dict_add': <String>[],
+                'blocked_assets': <int>[],
+              }, assetDictionary: <String>[])
               as WorkerBuildBatchMessage;
       final reusedEmpty =
           WorkerMessage.decode(
                 reuse,
                 previousBatchBlockedAssets: empty.blockedAssets,
+                assetDictionary: <String>[],
               )
               as WorkerBuildBatchMessage;
       expect(reusedEmpty.blockedAssets, isEmpty);
       expect(reusedEmpty.blockedAssets, same(empty.blockedAssets));
       final changed =
-          WorkerMessage.decode({
-                ...full,
-                'blocked_assets': ['app|lib/new-phase.dart'],
-                'blocked_assets_reuse': false,
-              }, previousBatchBlockedAssets: first.blockedAssets)
+          WorkerMessage.decode(
+                {
+                  ...full,
+                  'asset_dict_add': ['app|lib/new-phase.dart'],
+                  'blocked_assets': <int>[0],
+                  'blocked_assets_reuse': false,
+                },
+                previousBatchBlockedAssets: first.blockedAssets,
+                assetDictionary: <String>[],
+              )
               as WorkerBuildBatchMessage;
       expect(changed.blockedAssets, ['app|lib/new-phase.dart']);
       final reusedChanged =
           WorkerMessage.decode(
                 reuse,
                 previousBatchBlockedAssets: changed.blockedAssets,
+                assetDictionary: <String>[],
               )
               as WorkerBuildBatchMessage;
       expect(reusedChanged.blockedAssets, same(changed.blockedAssets));
       expect(first.blockedAssets, ['app|lib/hidden.dart']);
     });
 
-    test('batch reuse rejects malformed flags and conflicting lists', () {
-      final full = <String, dynamic>{
-        'v': 1,
-        'type': 'build_batch',
-        'id': 20,
-        'blocked_assets': <String>[],
-        'requests': <dynamic>[],
-      };
-      for (final flag in [null, 'true', 1, <dynamic>[]]) {
+    test(
+      'batch reuse rejects missing/malformed flags and conflicting lists',
+      () {
+        final full = <String, dynamic>{
+          'v': 1,
+          'type': 'build_batch',
+          'id': 20,
+          'asset_dict_add': <String>[],
+          'blocked_assets': <int>[],
+          'requests': <dynamic>[],
+        };
         expect(
-          () => WorkerMessage.decode({
-            ...full,
-            'blocked_assets_reuse': flag,
-          }, previousBatchBlockedAssets: const []),
+          () => WorkerMessage.decode(
+            full,
+            previousBatchBlockedAssets: const [],
+            assetDictionary: <String>[],
+          ),
           throwsFormatException,
         );
-      }
-      expect(
-        () => WorkerMessage.decode({
-          ...full,
-          'blocked_assets': ['app|lib/conflict.dart'],
-          'blocked_assets_reuse': true,
-        }, previousBatchBlockedAssets: const []),
-        throwsFormatException,
-      );
-    });
+        for (final flag in [null, 'true', 1, <dynamic>[]]) {
+          expect(
+            () => WorkerMessage.decode(
+              {...full, 'blocked_assets_reuse': flag},
+              previousBatchBlockedAssets: const [],
+              assetDictionary: <String>[],
+            ),
+            throwsFormatException,
+          );
+        }
+        expect(
+          () => WorkerMessage.decode(
+            {
+              ...full,
+              'asset_dict_add': ['app|lib/conflict.dart'],
+              'blocked_assets': <int>[0],
+              'blocked_assets_reuse': true,
+            },
+            previousBatchBlockedAssets: const [],
+            assetDictionary: <String>[],
+          ),
+          throwsFormatException,
+        );
+      },
+    );
 
     test('retains unsupported messages for the worker error response', () {
       final message = WorkerMessage.decode(<String, dynamic>{

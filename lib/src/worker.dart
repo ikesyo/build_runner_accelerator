@@ -124,22 +124,6 @@ Future<void> runWorker({
               'id': initialize.id,
               'capabilities': <String>[
                 ...catalog.keys,
-                'asset-rpc-v1',
-                'asset-rpc-binary-read-v1',
-                'build-result-binary-v1',
-                'optional-builder-demand-v1',
-                'shared-blocked-assets-v1',
-                'blocked-assets-reuse-v1',
-                'batch-shared-fields-v1',
-                'asset-id-interning-v1',
-                'asset-digests-v1',
-                'api-fingerprints-v1',
-                'reset-overlay-blob-v1',
-                'workspace-reset-delta-v1',
-                'build-runner-current-v1',
-                'retained-output-guard-v1',
-                'set-package-v1',
-                'package-switch-preserve-state-v1',
                 if (runtime.supportsSharedParts) 'shared-library-parts-v1',
               ],
             });
@@ -156,7 +140,7 @@ Future<void> runWorker({
               'type': 'package_set',
               'id': setPackage.id,
               'package': setPackage.package,
-              if (setPackage.preserveState) 'preserve_state': preserved,
+              'preserve_state': preserved,
             });
           case WorkerResetMessage reset:
             await runtime.reset();

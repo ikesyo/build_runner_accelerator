@@ -45,7 +45,7 @@ pub(super) fn record_missing_primary_input(
             pending.deleted_notify.insert(output.clone());
             pending
                 .pending_deletions
-                .push((spec.instance.builder.clone(), output));
+                .push((spec.instance.builder.build_to, output));
         }
     }
     pending
@@ -130,7 +130,7 @@ pub(super) fn record_build_result(
             pending.resolver.mark_deleted(builder.build_to, deleted);
             pending
                 .pending_deletions
-                .push((spec.instance.builder.clone(), deleted.clone()));
+                .push((builder.build_to, deleted.clone()));
         }
     }
 
@@ -219,7 +219,7 @@ pub(super) fn record_build_result(
                     .mark_deleted(builder.build_to, previous_output);
                 pending
                     .pending_deletions
-                    .push((spec.instance.builder.clone(), previous_output.clone()));
+                    .push((builder.build_to, previous_output.clone()));
             }
         }
     }
@@ -237,7 +237,7 @@ pub(super) fn record_build_result(
                 pending.deleted_notify.insert(expected.clone());
                 pending
                     .pending_deletions
-                    .push((spec.instance.builder.clone(), expected.clone()));
+                    .push((builder.build_to, expected.clone()));
             }
         }
     }

@@ -139,6 +139,7 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
     let mutations = prepare_journal(
         workspace,
         state_path,
+        state.verified_disk_hash(),
         build_config,
         &expected_outputs,
         &transaction,
@@ -169,16 +170,8 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
             Err(error) => return Err(error),
         }
     }
-    for (location, asset) in transaction.pending_location_deletions {
-        let path = match location {
-            crate::builder::BuildTo::Source => workspace.path_for_asset(&asset)?,
-            crate::builder::BuildTo::Cache => workspace.cache_path_for_asset(&asset)?,
-        };
-        remove_output(&path)?;
-    }
-    for (builder, asset) in transaction.pending_deletions {
-        let path = output_path(workspace, builder.as_ref(), &asset)?;
-        remove_output(&path)?;
+    for (location, asset) in transaction.pending_deletions {
+        remove_output(&location_path(workspace, location, &asset)?)?;
     }
     // Remove obsolete action outputs before publishing new results: a new
     // post-process action may reuse a dynamic output from a deleted action.
@@ -295,6 +288,17 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
     })
 }
 
+fn location_path(
+    workspace: &Workspace,
+    location: crate::builder::BuildTo,
+    asset: &str,
+) -> io::Result<std::path::PathBuf> {
+    match location {
+        crate::builder::BuildTo::Source => workspace.path_for_asset(asset),
+        crate::builder::BuildTo::Cache => workspace.cache_path_for_asset(asset),
+    }
+}
+
 /// Assets whose bytes this transaction writes, deletes, or source-edits. A
 /// fingerprint learned during the build describes the bytes the walk read,
 /// which a later change may postdate; the graph update drops those assets'
@@ -303,9 +307,6 @@ fn collect_transaction_changed(transaction: &PendingTransaction) -> BTreeSet<Str
     let mut transaction_changed: BTreeSet<String> =
         transaction.pending_outputs.keys().cloned().collect();
     for (_, asset) in &transaction.pending_deletions {
-        transaction_changed.insert(asset.clone());
-    }
-    for (_, asset) in &transaction.pending_location_deletions {
         transaction_changed.insert(asset.clone());
     }
     for (_, action) in &transaction.deleted_actions {
@@ -320,6 +321,7 @@ fn collect_transaction_changed(transaction: &PendingTransaction) -> BTreeSet<Str
 fn prepare_journal(
     workspace: &Workspace,
     state_path: &Path,
+    verified_graph_hash: Option<&[u8; 32]>,
     build_config: &RustBuildConfig,
     expected_outputs: &BTreeSet<String>,
     transaction: &PendingTransaction,
@@ -333,15 +335,8 @@ fn prepare_journal(
             &mut changes,
         )?;
     }
-    for (location, asset) in &transaction.pending_location_deletions {
-        let path = match location {
-            crate::builder::BuildTo::Source => workspace.path_for_asset(asset)?,
-            crate::builder::BuildTo::Cache => workspace.cache_path_for_asset(asset)?,
-        };
-        changes.insert(path, Change::Delete);
-    }
-    for (builder, asset) in &transaction.pending_deletions {
-        changes.insert(output_path(workspace, builder, asset)?, Change::Delete);
+    for (location, asset) in &transaction.pending_deletions {
+        changes.insert(location_path(workspace, *location, asset)?, Change::Delete);
     }
     for (_, action) in &transaction.deleted_actions {
         let builder = build_config
@@ -386,7 +381,7 @@ fn prepare_journal(
     if changes.is_empty() {
         Ok(BTreeSet::new())
     } else {
-        super::recovery::prepare(state_path, changes)
+        super::recovery::prepare(state_path, changes, verified_graph_hash)
     }
 }
 
@@ -514,13 +509,8 @@ fn verify_outputs(state: &GraphState, inputs: &CommitInputs<'_>) -> io::Result<(
     let workspace = inputs.workspace;
     let transaction = &inputs.transaction;
     let mut changes = BTreeMap::new();
-    for (location, asset) in &transaction.pending_location_deletions {
+    for (location, asset) in &transaction.pending_deletions {
         if *location == BuildTo::Source {
-            changes.insert(asset.clone(), None);
-        }
-    }
-    for (builder, asset) in &transaction.pending_deletions {
-        if builder.build_to == BuildTo::Source {
             changes.insert(asset.clone(), None);
         }
     }
@@ -546,8 +536,7 @@ fn verify_outputs(state: &GraphState, inputs: &CommitInputs<'_>) -> io::Result<(
         }
     }
     for (asset, edit) in &transaction.source_edits {
-        let bytes = &edit.updated;
-        changes.insert(asset.clone(), Some(bytes.as_ref()));
+        changes.insert(asset.clone(), Some(edit.updated.as_ref()));
     }
     let mut lines = Vec::new();
     for (asset, expected) in changes {

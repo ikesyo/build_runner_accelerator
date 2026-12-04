@@ -72,7 +72,8 @@ under `.dart_tool/cold-aot-final-json10/`. Source and binary identities:
 - Candidate Dart sources SHA-256: `e4fee46e2577c2cdd66d5b8fcaf331f67b8600e58486b87775234c25db411e14`
 - Native binary SHA-256: `de9555e1084d5106f84c99ead8361c416757e1dfffdce9a107ef92a2d935df4d`
 
-Reproduction from an extracted baseline source tree:
+Reproduction from an extracted baseline source tree (archived: check out the
+retired `scripts/benchmark_cold_aot.py` from git history prior to PR #286):
 
 ```bash
 python3 scripts/benchmark_cold_aot.py \

@@ -323,34 +323,26 @@ above supplies reset-stage summaries, but not raw captures or an isolated
 directive/Analyzer CPU breakdown; further controlled measurements are needed
 before an application optimization claim.
 
-## Reproduction
+## Reproduction (archived)
 
-Build unchanged main, this diagnostic candidate, and (only for comparison) a
-candidate with `rejected-spool.patch` applied. Use the same SDK, package config,
-pub cache, worker and shared cache directory for both lanes. Prime the generated
-worker/SDK summaries before timing. If a local Dart wrapper is needed, place it
-in the selected SDK's `bin` directory so native manifest-kernel selection finds
-that SDK; do not pass CLI-only analytics flags to VM invocations.
+The one-off October 2026 experiment harnesses (`scripts/prepare_cycle_read_fixture.py`,
+`scripts/benchmark_frontend_regen.py`, `docs/benchmarks/phase-reset-2026-10/capture_resets.py`,
+`docs/benchmarks/phase-reset-2026-10/benchmark_mixed.py`, and `probe_builder.dart`) have been
+retired from the live tree; this document retains the recorded measurements, `speed-samples.csv`,
+and `rejected-spool.patch` as historical evidence. To re-run the original experiment, check out
+those helpers from git history (prior to PR #286) and run against the same SDK, package config,
+pub cache, worker, and shared cache directory for both lanes.
 
 ```bash
+# Historical commands (require checking out the retired 2026-10 helpers from git history):
 python3 scripts/prepare_cycle_read_fixture.py --root "$cycle"
 # Resolve pub and prime its default native worker, outside timings.
-python3 scripts/benchmark_cold_build.py   --baseline "$diagnostic_native" --candidate "$experiment_native"   --frontend-dart "$dart" --root "$cycle" --cache "$cache"   --results "$prepared_results" --fixture-kind riverpod-cycle   --worker "$cycle/.dart_tool/build_runner_accelerator/aot-sdk/bin/dynamic_worker"   --jobs 2 4 --repeats 3 --stock-check
-python3 scripts/benchmark_frontend_regen.py   --baseline "$diagnostic_native" --candidate "$experiment_native"   --dart "$dart" --root "$cycle" --cache "$cache" --results "$regen_results"   --stock-reference "$prepared_results/stock-outputs.json" --jobs 2 4 --repeats 3
-python3 docs/benchmarks/phase-reset-2026-10/capture_resets.py   --baseline "$diagnostic_native" --candidate "$experiment_native"   --dart "$dart" --root "$cycle" --cache "$cache" --results "$wall_results"   --stock-reference "$prepared_results/stock-outputs.json" --repeats 3
-python3 docs/benchmarks/phase-reset-2026-10/benchmark_mixed.py   --baseline "$main_native" --candidate "$diagnostic_native" --dart "$dart"   --root "$mixed" --cache "$mixed_cache" --results "$mixed_speed" --repeats 3
-python3 docs/benchmarks/phase-reset-2026-10/benchmark_mixed.py   --baseline "$diagnostic_native" --candidate "$experiment_native" --dart "$dart"   --root "$mixed" --cache "$mixed_cache" --results "$mixed_wall" --wall   --stock-reference "$mixed_speed/stock-outputs.json" --repeats 3
-# For separate driver/resolver/traffic diagnostics, use --wall --metrics --repeats 1.
+python3 scripts/benchmark_cold_build.py --baseline "$diagnostic_native" --candidate "$experiment_native" --frontend-dart "$dart" --root "$cycle" --cache "$cache" --results "$prepared_results" --fixture-kind riverpod-cycle --worker "$cycle/.dart_tool/build_runner_accelerator/aot-sdk/bin/dynamic_worker" --jobs 2 4 --repeats 3 --stock-check
+python3 scripts/benchmark_frontend_regen.py --baseline "$diagnostic_native" --candidate "$experiment_native" --dart "$dart" --root "$cycle" --cache "$cache" --results "$regen_results" --stock-reference "$prepared_results/stock-outputs.json" --jobs 2 4 --repeats 3
+python3 docs/benchmarks/phase-reset-2026-10/capture_resets.py --baseline "$diagnostic_native" --candidate "$experiment_native" --dart "$dart" --root "$cycle" --cache "$cache" --results "$wall_results" --stock-reference "$prepared_results/stock-outputs.json" --repeats 3
+python3 docs/benchmarks/phase-reset-2026-10/benchmark_mixed.py --baseline "$main_native" --candidate "$diagnostic_native" --dart "$dart" --root "$mixed" --cache "$mixed_cache" --results "$mixed_speed" --repeats 3
+python3 docs/benchmarks/phase-reset-2026-10/benchmark_mixed.py --baseline "$diagnostic_native" --candidate "$experiment_native" --dart "$dart" --root "$mixed" --cache "$mixed_cache" --results "$mixed_wall" --wall --stock-reference "$mixed_speed/stock-outputs.json" --repeats 3
 ```
-
-Repeat the cycle speed/capture routes with main/diagnostic binaries for the
-instrumentation controls. The mixed helper prepares 384-artifact stock
-references itself; wall/metrics runs reuse that checked reference. All roots,
-caches and results are disposable and disjoint. For the actual application,
-run its unchanged regen procedure with `WALL_TRACE=1`, action metrics disabled,
-and collect both frontend `phase_resets` and `BRA_RESET_TRACE` records. Compare
-repeated trace-disabled baseline/candidate builds separately; do not subtract
-worker durations from the application's native wall.
 
 ## Subsequent blob transport experiment
 

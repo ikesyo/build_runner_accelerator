@@ -1,10 +1,14 @@
 /// Algorithm-tagged BLAKE3-256 identity for disposable accelerator state.
 /// This internal digest is not build_runner's AssetGraph format or a stable API.
 pub fn digest_bytes(bytes: &[u8]) -> String {
-    let hash = blake3::hash(bytes).to_hex();
-    let mut digest = String::with_capacity(3 + hash.len());
+    format_blake3(&blake3::hash(bytes))
+}
+
+pub(crate) fn format_blake3(hash: &blake3::Hash) -> String {
+    let hex = hash.to_hex();
+    let mut digest = String::with_capacity(3 + hex.len());
     digest.push_str("b3-");
-    digest.push_str(hash.as_str());
+    digest.push_str(hex.as_str());
     digest
 }
 

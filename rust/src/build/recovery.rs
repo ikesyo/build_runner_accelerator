@@ -28,6 +28,8 @@ struct Journal {
     graph_path: PathBuf,
     entries: Vec<Entry>,
     graph: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    discard_graph_on_recovery: bool,
 }
 
 fn directory(graph: &Path) -> PathBuf {
@@ -170,6 +172,7 @@ pub(super) enum Change<'a> {
 pub(super) fn prepare(
     graph: &Path,
     changes: BTreeMap<PathBuf, Change<'_>>,
+    verified_graph_hash: Option<&[u8; 32]>,
 ) -> io::Result<BTreeSet<PathBuf>> {
     if pending(graph) {
         return Err(io::Error::other(
@@ -231,15 +234,34 @@ pub(super) fn prepare(
     }
     let destinations = entries.iter().map(|entry| entry.path.clone()).collect();
     let before_graph = read_optional(graph)?;
-    if let Some(bytes) = &before_graph {
-        check_no_symlinks(&dir.join("graph"))?;
-        fs::write(dir.join("graph"), bytes)?;
-    }
+    let (graph_digest, discard_graph_on_recovery) = match before_graph {
+        Some(bytes) => {
+            let hash = blake3::hash(&bytes);
+            let verified = verified_graph_hash == Some(hash.as_bytes());
+            if verified {
+                check_no_symlinks(&dir.join("graph"))?;
+                fs::write(dir.join("graph"), &bytes)?;
+                (Some(crate::digest::format_blake3(&hash)), false)
+            } else {
+                match GraphState::decode_checked(&bytes, false) {
+                    Ok(_) => {
+                        check_no_symlinks(&dir.join("graph"))?;
+                        fs::write(dir.join("graph"), &bytes)?;
+                        (Some(crate::digest::format_blake3(&hash)), false)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => (None, true),
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        None => (None, false),
+    };
     let journal = Journal {
         version: JOURNAL_VERSION,
         graph_path: graph.to_owned(),
         entries,
-        graph: before_graph.as_deref().map(digest_bytes),
+        graph: graph_digest,
+        discard_graph_on_recovery,
     };
     write_atomic(&dir.join("journal.json"), &serde_json::to_vec(&journal)?)?;
     Ok(destinations)
@@ -321,6 +343,9 @@ pub(crate) fn recover(graph: &Path) -> io::Result<bool> {
         if !matches!(journal.version, 1 | JOURNAL_VERSION) || journal.graph_path != graph {
             return Err(io::Error::other("unsupported or relocated undo journal"));
         }
+        if journal.discard_graph_on_recovery && (journal.version == 1 || journal.graph.is_some()) {
+            return Err(io::Error::other("inconsistent undo journal graph policy"));
+        }
         for (index, entry) in journal.entries.iter().enumerate() {
             if !entry.path.is_absolute()
                 || entry
@@ -351,10 +376,17 @@ pub(crate) fn recover(graph: &Path) -> io::Result<bool> {
         // Also reject a graph/parent link before restoring any output.
         read_optional(graph)?;
         validate_temporary(graph)?;
-        eprintln!(
-            "build_runner_accelerator: recovering interrupted commit ({} outputs)",
-            journal.entries.len()
-        );
+        if journal.discard_graph_on_recovery {
+            eprintln!(
+                "build_runner_accelerator: recovering interrupted commit ({} outputs; discarding obsolete graph)",
+                journal.entries.len()
+            );
+        } else {
+            eprintln!(
+                "build_runner_accelerator: recovering interrupted commit ({} outputs)",
+                journal.entries.len()
+            );
+        }
         // These paths were absent and reserved before publication. Do not scan
         // for unrelated sibling files; an unknown file is never swept.
         for entry in &journal.entries {
@@ -415,6 +447,7 @@ mod tests {
             prepare(
                 &self.graph(),
                 BTreeMap::from([(self.output(), write(b"new", false))]),
+                None,
             )
             .unwrap();
         }
@@ -506,6 +539,7 @@ mod tests {
         let paths = prepare(
             &fixture.graph(),
             BTreeMap::from([(fixture.output(), write(b"same", false))]),
+            None,
         )
         .unwrap();
         assert!(paths.is_empty());
@@ -528,6 +562,7 @@ mod tests {
                     remove_first: false,
                 },
             )]),
+            None,
         )
         .unwrap();
         assert_eq!(paths, BTreeSet::from([fixture.output()]));
@@ -544,6 +579,7 @@ mod tests {
         let paths = prepare(
             &fixture.graph(),
             BTreeMap::from([(fixture.output(), write(b"same", true))]),
+            None,
         )
         .unwrap();
         assert_eq!(paths, BTreeSet::from([fixture.output()]));
@@ -564,6 +600,7 @@ mod tests {
                 (unchanged.clone(), write(b"same", false)),
                 (fixture.output(), write(b"new", false)),
             ]),
+            None,
         )
         .unwrap();
         assert_eq!(paths, BTreeSet::from([fixture.output()]));
@@ -624,6 +661,7 @@ mod tests {
                 (fixture.output(), write(b"new first", false)),
                 (later.clone(), write(b"new last", false)),
             ]),
+            None,
         )
         .unwrap();
         fs::write(fixture.output(), b"new first").unwrap();
@@ -674,7 +712,8 @@ mod tests {
         assert!(
             prepare(
                 &fixture.graph(),
-                BTreeMap::from([(fixture.output(), write(b"new", false))])
+                BTreeMap::from([(fixture.output(), write(b"new", false))]),
+                None,
             )
             .is_err()
         );
@@ -698,7 +737,8 @@ mod tests {
         assert!(
             prepare(
                 &fixture.graph(),
-                BTreeMap::from([(fixture.output(), write(b"new", false)),])
+                BTreeMap::from([(fixture.output(), write(b"new", false)),]),
+                None,
             )
             .is_err()
         );
@@ -713,7 +753,7 @@ mod tests {
         recover(&fixture.graph()).unwrap();
         fs::create_dir(fixture.0.join("manual-dir")).unwrap();
         symlink(fixture.0.join("manual-dir"), directory(&fixture.graph())).unwrap();
-        assert!(prepare(&fixture.graph(), BTreeMap::new()).is_err());
+        assert!(prepare(&fixture.graph(), BTreeMap::new(), None).is_err());
         assert_eq!(
             fs::read_dir(fixture.0.join("manual-dir")).unwrap().count(),
             0
@@ -737,10 +777,32 @@ mod tests {
                 .is_symlink()
         );
     }
+    fn write_existing_graph_journal(fixture: &Fixture, backed_up_graph: &[u8]) {
+        let dir = directory(&fixture.graph());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("0"), b"old").unwrap();
+        fs::write(dir.join("graph"), backed_up_graph).unwrap();
+        let journal = Journal {
+            version: JOURNAL_VERSION,
+            graph_path: fixture.graph(),
+            entries: vec![Entry {
+                path: fixture.output(),
+                before: Some(digest_bytes(b"old")),
+                after: Some(digest_bytes(b"new")),
+            }],
+            graph: Some(digest_bytes(backed_up_graph)),
+            discard_graph_on_recovery: false,
+        };
+        fs::write(
+            dir.join("journal.json"),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn malformed_obsolete_undo_graph_is_not_reset_during_recovery() {
         let fixture = Fixture::new();
-        fs::write(fixture.output(), b"old").unwrap();
         crate::graph::GraphState {
             schema_version: crate::graph::GRAPH_SCHEMA_VERSION - 1,
             ..Default::default()
@@ -750,10 +812,10 @@ mod tests {
         let mut bytes = fs::read(fixture.graph()).unwrap();
         // Keep a valid binary envelope/checksum but break its payload layout.
         bytes.push(0);
-        let length = u32::try_from(bytes.len() - 9).unwrap();
-        bytes[5..9].copy_from_slice(&length.to_be_bytes());
+        let length = u32::try_from(bytes.len() - 13).unwrap();
+        bytes[9..13].copy_from_slice(&length.to_be_bytes());
         fs::write(fixture.graph(), &bytes).unwrap();
-        fixture.prepare();
+        write_existing_graph_journal(&fixture, &bytes);
         fs::write(fixture.output(), b"new").unwrap();
 
         assert!(recover_and_load(&fixture.graph()).is_err());
@@ -763,14 +825,175 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_undo_graph_blocks_recovery_before_any_output_write() {
+    fn obsolete_brag_v3_graph_is_discarded_when_new_journal_recovers() {
         let fixture = Fixture::new();
         fs::write(fixture.output(), b"old").unwrap();
-        fs::write(fixture.graph(), b"old corrupt graph").unwrap();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"BRAG");
+        legacy.push(3);
+        let payload = [0_u8, 0, 0, 10, 0, 0, 0, 0];
+        legacy.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        legacy.extend_from_slice(&payload);
+        fs::write(fixture.graph(), &legacy).unwrap();
         fixture.prepare();
+
+        let dir = directory(&fixture.graph());
+        let journal: Journal =
+            serde_json::from_slice(&fs::read(dir.join("journal.json")).unwrap()).unwrap();
+        assert!(journal.discard_graph_on_recovery);
+        assert!(journal.graph.is_none());
+        assert!(!dir.join("graph").exists());
+
+        fs::write(fixture.output(), b"new").unwrap();
+        fs::write(fixture.graph(), b"partially published graph").unwrap();
+
+        let state = recover_and_load(&fixture.graph()).unwrap();
+        assert_eq!(fs::read(fixture.output()).unwrap(), b"old");
+        assert!(!fixture.graph().exists());
+        assert!(!pending(&fixture.graph()));
+        assert!(!dir.exists());
+        assert_eq!(state.schema_version, crate::graph::GRAPH_SCHEMA_VERSION);
+        assert!(state.actions.is_empty());
+
+        // An inconsistent journal combining discard_graph_on_recovery with a graph backup is rejected.
+        write_existing_graph_journal(&fixture, &legacy);
+        let mut inconsistent: Journal =
+            serde_json::from_slice(&fs::read(dir.join("journal.json")).unwrap()).unwrap();
+        inconsistent.discard_graph_on_recovery = true;
+        fs::write(
+            dir.join("journal.json"),
+            serde_json::to_vec(&inconsistent).unwrap(),
+        )
+        .unwrap();
+        fs::write(fixture.output(), b"new").unwrap();
+        assert!(recover_and_load(&fixture.graph()).is_err());
+        assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
+        assert!(pending(&fixture.graph()));
+    }
+
+    #[test]
+    fn legacy_binary_unfinished_v3_graph_journal_refuses_recovery_and_preserves_backups() {
+        let fixture = Fixture::new();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"BRAG");
+        legacy.push(3);
+        let payload = [0_u8, 0, 0, 10, 0, 0, 0, 0];
+        legacy.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        legacy.extend_from_slice(&payload);
+        write_existing_graph_journal(&fixture, &legacy);
+        fs::write(fixture.output(), b"new").unwrap();
+        fs::write(fixture.graph(), b"partially published graph").unwrap();
+
+        assert!(recover_and_load(&fixture.graph()).is_err());
+        assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
+        assert_eq!(
+            fs::read(fixture.graph()).unwrap(),
+            b"partially published graph"
+        );
+        assert!(pending(&fixture.graph()));
+        assert_eq!(
+            fs::read(directory(&fixture.graph()).join("graph")).unwrap(),
+            legacy
+        );
+        assert_eq!(
+            fs::read(directory(&fixture.graph()).join("0")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[test]
+    fn corrupt_undo_graph_blocks_recovery_before_any_output_write() {
+        let fixture = Fixture::new();
+        fs::write(fixture.graph(), b"old corrupt graph").unwrap();
+        write_existing_graph_journal(&fixture, b"old corrupt graph");
         fs::write(fixture.output(), b"new").unwrap();
         assert!(recover_and_load(&fixture.graph()).is_err());
         assert!(pending(&fixture.graph()));
         assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
+    }
+
+    #[test]
+    fn prepare_reuses_verified_graph_hash_without_redecoding() {
+        let fixture = Fixture::new();
+        let sentinel = b"already-validated-sentinel";
+        let sentinel_hash = *blake3::hash(sentinel).as_bytes();
+        fs::write(fixture.output(), b"old").unwrap();
+        fs::write(fixture.graph(), sentinel).unwrap();
+
+        // A matching verified hash avoids calling GraphState::decode_checked on
+        // the on-disk bytes (sentinel bytes would otherwise fail decode_checked).
+        prepare(
+            &fixture.graph(),
+            BTreeMap::from([(fixture.output(), write(b"new", false))]),
+            Some(&sentinel_hash),
+        )
+        .unwrap();
+        let dir = directory(&fixture.graph());
+        let journal: Journal =
+            serde_json::from_slice(&fs::read(dir.join("journal.json")).unwrap()).unwrap();
+        assert!(!journal.discard_graph_on_recovery);
+        assert_eq!(journal.graph, Some(digest_bytes(sentinel)));
+        assert_eq!(fs::read(dir.join("graph")).unwrap(), sentinel);
+        finish(&fixture.graph()).unwrap();
+
+        // If the file on disk changed after verification, prepare must fall back
+        // to decode_checked rather than blindly trusting the stale hash.
+        fs::write(fixture.graph(), b"different invalid bytes").unwrap();
+        prepare(
+            &fixture.graph(),
+            BTreeMap::from([(fixture.output(), write(b"new", false))]),
+            Some(&sentinel_hash),
+        )
+        .unwrap();
+        let journal: Journal =
+            serde_json::from_slice(&fs::read(dir.join("journal.json")).unwrap()).unwrap();
+        assert!(journal.discard_graph_on_recovery);
+        assert!(journal.graph.is_none());
+        assert!(!dir.join("graph").exists());
+    }
+
+    #[test]
+    fn loaded_and_saved_graph_record_verified_disk_hash() {
+        let fixture = Fixture::new();
+        let mut state = GraphState {
+            schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
+            config_digest: "cfg".to_owned(),
+            ..Default::default()
+        };
+        assert!(state.verified_disk_hash().is_none());
+        state.save(&fixture.graph()).unwrap();
+        let raw = fs::read(fixture.graph()).unwrap();
+        let expected_hash = *blake3::hash(&raw).as_bytes();
+        assert_eq!(state.verified_disk_hash(), Some(&expected_hash));
+
+        let loaded = recover_and_load(&fixture.graph()).unwrap();
+        assert_eq!(loaded, state);
+        assert_eq!(loaded.verified_disk_hash(), Some(&expected_hash));
+
+        fs::write(fixture.output(), b"old").unwrap();
+        prepare(
+            &fixture.graph(),
+            BTreeMap::from([(fixture.output(), write(b"new", false))]),
+            loaded.verified_disk_hash(),
+        )
+        .unwrap();
+        fs::write(fixture.output(), b"new").unwrap();
+        fs::write(fixture.graph(), b"partial").unwrap();
+        let restored = recover_and_load(&fixture.graph()).unwrap();
+        assert_eq!(fs::read(fixture.output()).unwrap(), b"old");
+        assert_eq!(fs::read(fixture.graph()).unwrap(), raw);
+        assert_eq!(restored, state);
+        assert_eq!(restored.verified_disk_hash(), Some(&expected_hash));
+
+        // Invalidated obsolete schemas do not decode the payload during load, so
+        // they must leave verified_disk_hash unset for prepare() to check.
+        GraphState {
+            schema_version: crate::graph::GRAPH_SCHEMA_VERSION - 1,
+            ..Default::default()
+        }
+        .save(&fixture.graph())
+        .unwrap();
+        let invalidated = recover_and_load(&fixture.graph()).unwrap();
+        assert!(invalidated.verified_disk_hash().is_none());
     }
 }

@@ -69,7 +69,9 @@ fixture's `aot-sdk/bin` with SDK `lib`/`version` links; use the actual Dart SDK
 binary for `--frontend-dart`/`--dart`, not a shell wrapper. Set an explicit cache
 outside the watched workspace for verification.
 
-Reproduction (disposable fixture/cache only):
+Reproduction (archived — check out the retired
+`scripts/prepare_resolver_digest_fixture.py` from git history prior to PR #286;
+disposable fixture/cache only):
 
 ```bash
 python3 scripts/prepare_resolver_digest_fixture.py --root /absolute/new/fixture

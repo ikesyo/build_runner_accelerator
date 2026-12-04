@@ -2,7 +2,7 @@ mod graph;
 
 use self::graph::ResidentGraph;
 use crate::build;
-use crate::builder::{ConfiguredBuilder, RustBuildConfig};
+use crate::builder::{BuildTo, BuilderKind, ConfiguredBuilder, RustBuildConfig};
 use crate::cli::Options;
 use crate::frontend::{
     NativeFrontend, contextual_error, prepare_native_frontend, unsupported, worker_executable,
@@ -181,8 +181,6 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
     let aliased_config = stock_config_path
         .as_ref()
         .is_some_and(|raw| normalized_config_path.as_ref() != Some(raw));
-    let mut source_post_process_outputs = BTreeSet::new();
-
     let mut native_build_succeeded = match run_watch_build(
         options,
         &mut pool,
@@ -200,6 +198,8 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
         }
     };
 
+    let mut last_build_succeeded = native_build_succeeded;
+
     // Preserve watch recovery when the first native attempt fails before plan
     // selection reaches the early subscription point.
     if watch_state.events.is_none() {
@@ -207,10 +207,14 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
         watch_state.events = Some(WatchEvents::new(&workspace)?);
     }
     let root = watch_state.events.as_ref().unwrap().paths.root.clone();
-    if native_build_succeeded {
-        source_post_process_outputs =
-            load_source_post_process_outputs(&root, watch_state.graph.committed());
-    }
+    let mut generated_outputs = GeneratedOutputs::load(
+        &root,
+        watch_state.cached_configuration.as_ref(),
+        native_build_succeeded
+            .then(|| watch_state.graph.committed())
+            .flatten(),
+        native_build_succeeded,
+    );
     println!("Watching {} (native filesystem events)", root.display());
 
     loop {
@@ -236,10 +240,11 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
         let (configuration_changed, changed_paths) = wait_for_relevant_event(
             &events.receiver,
             paths,
-            &source_post_process_outputs,
+            &generated_outputs,
             options.interval_ms,
             stock_config_path.as_deref(),
             previous_state,
+            last_build_succeeded,
             !settings.build_filters.is_empty(),
         )?;
 
@@ -255,11 +260,17 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
         ) {
             Ok(()) => {
                 native_build_succeeded = true;
-                source_post_process_outputs =
-                    load_source_post_process_outputs(&root, watch_state.graph.committed());
+                last_build_succeeded = true;
+                generated_outputs = GeneratedOutputs::load(
+                    &root,
+                    watch_state.cached_configuration.as_ref(),
+                    watch_state.graph.committed(),
+                    true,
+                );
             }
             Err(error) if crate::frontend::is_terminal_frontend_error(&error) => return Err(error),
             Err(error) => {
+                last_build_succeeded = false;
                 eprintln!("watch build failed: {error}");
             }
         }
@@ -478,13 +489,15 @@ fn run_watch_build_inner(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_relevant_event(
     receiver: &Receiver<notify::Result<Event>>,
     workspace: &WatchPaths,
-    source_post_process_outputs: &BTreeSet<String>,
+    generated_outputs: &GeneratedOutputs,
     debounce_ms: u64,
     stock_config_path: Option<&str>,
     previous_state: Option<&GraphState>,
+    last_build_succeeded: bool,
     filtered: bool,
 ) -> io::Result<(bool, WatchChanges)> {
     loop {
@@ -493,9 +506,10 @@ fn wait_for_relevant_event(
         if !is_relevant_event(
             workspace,
             &event,
-            source_post_process_outputs,
+            generated_outputs,
             stock_config_path,
             previous_state,
+            last_build_succeeded,
             filtered,
         ) {
             continue;
@@ -530,9 +544,10 @@ fn wait_for_relevant_event(
                     if is_relevant_event(
                         workspace,
                         &event,
-                        source_post_process_outputs,
+                        generated_outputs,
                         stock_config_path,
                         previous_state,
+                        last_build_succeeded,
                         filtered,
                     ) {
                         configuration_changed |=
@@ -607,99 +622,136 @@ fn is_configuration_event(workspace: &WatchPaths, event: &Event, selected: Optio
     })
 }
 
-fn load_source_post_process_outputs(
-    root: &Path,
-    committed: Option<&GraphState>,
-) -> BTreeSet<String> {
-    let manifest_path = root.join(".dart_tool/build_runner_accelerator/builder-manifest.json");
-    let Ok(contents) = fs::read_to_string(manifest_path) else {
-        return BTreeSet::new();
-    };
-    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&contents) else {
-        return BTreeSet::new();
-    };
-    let Some(builders) = manifest.get("builders").and_then(|value| value.as_array()) else {
-        return BTreeSet::new();
-    };
-    let source_post_process_ids = builders
-        .iter()
-        .filter(|builder| {
-            builder.get("kind").and_then(|value| value.as_str()) == Some("post_process")
-                && builder.get("build_to").and_then(|value| value.as_str()) == Some("source")
-        })
-        .filter_map(|builder| builder.get("id").and_then(|value| value.as_str()))
-        .collect::<BTreeSet<_>>();
-    if source_post_process_ids.is_empty() {
-        return BTreeSet::new();
-    }
-
-    let graph_path = root.join(".dart_tool/build_runner_accelerator/graph-v3.bin");
-    let loaded;
-    let state = match committed {
-        Some(state) => state,
-        None => {
-            loaded = match load_watch_graph(&graph_path, "post_process_outputs") {
-                Ok(state) => state,
-                Err(_) => return BTreeSet::new(),
-            };
-            &loaded
-        }
-    };
-    state
-        .actions
-        .values()
-        .filter(|action| source_post_process_ids.contains(action.builder.as_str()))
-        .flat_map(|action| action.outputs.iter())
-        .filter_map(|output| output.split_once('|').map(|_| output.clone()))
-        .collect()
+#[derive(Default)]
+struct GeneratedOutputs {
+    source_patterns: Vec<String>,
+    source_post_process_outputs: BTreeSet<String>,
 }
 
-fn is_generated_output(
-    root: &Path,
-    path: &Path,
-    root_package: &str,
-    source_post_process_outputs: &BTreeSet<String>,
-) -> bool {
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    let Some(relative) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
-        return false;
-    };
-    let manifest_path = root.join(".dart_tool/build_runner_accelerator/builder-manifest.json");
-    let Ok(contents) = fs::read_to_string(manifest_path) else {
-        return false;
-    };
-    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&contents) else {
-        return false;
-    };
-    let Some(builders) = manifest.get("builders").and_then(|value| value.as_array()) else {
-        return false;
-    };
-    if builders.iter().any(|builder| {
-        builder.get("build_to").and_then(|value| value.as_str()) == Some("source")
-            && builder
-                .get("extensions")
-                .and_then(|value| value.as_array())
-                .is_some_and(|extensions| {
-                    extensions.iter().any(|extension| {
-                        extension
-                            .get("output_suffixes")
-                            .and_then(|value| value.as_array())
-                            .is_some_and(|suffixes| {
-                                suffixes
-                                    .iter()
-                                    .filter_map(|suffix| suffix.as_str())
-                                    .any(|suffix| output_pattern_matches(relative, name, suffix))
-                            })
-                    })
-                })
-    }) {
-        return true;
+impl GeneratedOutputs {
+    fn load(
+        root: &Path,
+        config: Option<&RustBuildConfig>,
+        committed: Option<&GraphState>,
+        include_post_process: bool,
+    ) -> Self {
+        let (source_patterns, source_post_process_ids) = match config {
+            Some(config) => {
+                let mut patterns = BTreeSet::new();
+                let mut post_process = BTreeSet::new();
+                for configured in &config.builders {
+                    let definition = &configured.definition;
+                    if definition.build_to != BuildTo::Source {
+                        continue;
+                    }
+                    let extensions = configured
+                        .runtime_extensions
+                        .as_deref()
+                        .unwrap_or(&definition.extensions);
+                    for extension in extensions {
+                        patterns.extend(extension.output_suffixes.iter().cloned());
+                    }
+                    if definition.kind == BuilderKind::PostProcess {
+                        post_process.insert(definition.id.clone());
+                    }
+                }
+                (patterns.into_iter().collect(), post_process)
+            }
+            None => Self::read_manifest(root),
+        };
+        let source_post_process_outputs =
+            if !include_post_process || source_post_process_ids.is_empty() {
+                BTreeSet::new()
+            } else {
+                let graph_path = root.join(".dart_tool/build_runner_accelerator/graph-v3.bin");
+                let loaded;
+                let state = match committed {
+                    Some(state) => Some(state),
+                    None => match load_watch_graph(&graph_path, "post_process_outputs") {
+                        Ok(state) => {
+                            loaded = state;
+                            Some(&loaded)
+                        }
+                        Err(_) => None,
+                    },
+                };
+                state
+                    .into_iter()
+                    .flat_map(|state| state.actions.values())
+                    .filter(|action| source_post_process_ids.contains(action.builder.as_str()))
+                    .flat_map(|action| action.outputs.iter())
+                    .filter(|output| output.contains('|'))
+                    .cloned()
+                    .collect()
+            };
+        Self {
+            source_patterns,
+            source_post_process_outputs,
+        }
     }
 
-    let asset = format!("{root_package}|{}", relative.replace('\\', "/"));
-    source_post_process_outputs.contains(&asset)
+    fn read_manifest(root: &Path) -> (Vec<String>, BTreeSet<String>) {
+        #[derive(serde::Deserialize)]
+        struct Manifest {
+            #[serde(default)]
+            builders: Vec<Builder>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Builder {
+            id: Option<String>,
+            kind: Option<String>,
+            build_to: Option<String>,
+            #[serde(default)]
+            extensions: Vec<Extension>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Extension {
+            #[serde(default)]
+            output_suffixes: Vec<String>,
+        }
+
+        let manifest_path = root.join(".dart_tool/build_runner_accelerator/builder-manifest.json");
+        let Ok(contents) = fs::read_to_string(manifest_path) else {
+            return (Vec::new(), BTreeSet::new());
+        };
+        let Ok(manifest) = serde_json::from_str::<Manifest>(&contents) else {
+            return (Vec::new(), BTreeSet::new());
+        };
+        let mut patterns = BTreeSet::new();
+        let mut post_process = BTreeSet::new();
+        for builder in manifest.builders {
+            if builder.build_to.as_deref() != Some("source") {
+                continue;
+            }
+            for extension in builder.extensions {
+                patterns.extend(extension.output_suffixes);
+            }
+            if builder.kind.as_deref() == Some("post_process")
+                && let Some(id) = builder.id
+            {
+                post_process.insert(id);
+            }
+        }
+        (patterns.into_iter().collect(), post_process)
+    }
+
+    fn matches(&self, root: &Path, path: &Path, root_package: &str) -> bool {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        let Some(relative) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            return false;
+        };
+        if self
+            .source_patterns
+            .iter()
+            .any(|pattern| output_pattern_matches(relative, name, pattern))
+        {
+            return true;
+        }
+        let asset = format!("{root_package}|{}", relative.replace('\\', "/"));
+        self.source_post_process_outputs.contains(&asset)
+    }
 }
 
 fn output_pattern_matches(relative: &str, name: &str, pattern: &str) -> bool {
@@ -712,9 +764,10 @@ fn output_pattern_matches(relative: &str, name: &str, pattern: &str) -> bool {
 fn is_relevant_event(
     workspace: &WatchPaths,
     event: &Event,
-    source_post_process_outputs: &BTreeSet<String>,
+    generated_outputs: &GeneratedOutputs,
     selected: Option<&str>,
     previous_state: Option<&GraphState>,
+    last_build_succeeded: bool,
     filtered: bool,
 ) -> bool {
     if !matches!(
@@ -770,12 +823,7 @@ fn is_relevant_event(
             return false;
         }
         if is_root_package
-            && is_generated_output(
-                &workspace.root,
-                &path,
-                &workspace.root_package,
-                source_post_process_outputs,
-            )
+            && generated_outputs.matches(&workspace.root, &path, &workspace.root_package)
         {
             if filtered && let Some(state) = previous_state {
                 // Filtered state omits undemanded outputs. Their external
@@ -794,9 +842,16 @@ fn is_relevant_event(
                 }
                 return true;
             }
-            // Ignore our own generated writes, but rebuild if a generated
-            // source file was removed by the user.
-            return matches!(event.kind, EventKind::Remove(_));
+            // Ignore our own generated writes, and ignore removals of stale
+            // generated files already dropped by the last successful build,
+            // while rebuilding when a live generated source output (or a
+            // conflicting file after a failed build) is removed.
+            return matches!(event.kind, EventKind::Remove(_))
+                && (!last_build_succeeded
+                    || previous_state.is_none_or(|state| {
+                        state.output_locations.get(&asset) == Some(&false)
+                            || state.assets.contains_key(&asset)
+                    }));
         }
         !name.contains(".build-runner-accelerator-")
     })
@@ -931,9 +986,10 @@ mod manifest_tests {
                     is_relevant_event(
                         &workspace,
                         &event,
-                        &BTreeSet::new(),
+                        &GeneratedOutputs::default(),
                         Some("selected/config.yaml"),
                         Some(&state),
+                        true,
                         false
                     ),
                     relevant,
@@ -968,7 +1024,10 @@ mod manifest_tests {
         fs::write(&output, "generated").unwrap();
         let workspace = Workspace::load(root.clone()).unwrap();
         let workspace = WatchPaths::new(&workspace);
+        let generated = GeneratedOutputs::load(&root, None, None, false);
         let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(output.clone());
+        let remove =
+            Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path(output.clone());
         let mut state = GraphState::default();
         state
             .output_locations
@@ -988,19 +1047,31 @@ mod manifest_tests {
         assert!(!is_relevant_event(
             &workspace,
             &event,
-            &BTreeSet::new(),
+            &generated,
             None,
             Some(&state),
+            true,
             true
         ));
         fs::write(&output, "external edit").unwrap();
         assert!(is_relevant_event(
             &workspace,
             &event,
-            &BTreeSet::new(),
+            &generated,
             None,
             Some(&state),
+            true,
             true
+        ));
+        // Removing a live committed source output triggers restoration.
+        assert!(is_relevant_event(
+            &workspace,
+            &remove,
+            &generated,
+            None,
+            Some(&state),
+            true,
+            false
         ));
         // An undemanded output has no committed digest, even when an external
         // write leaves the same bytes on disk. It must reach conflict cleanup.
@@ -1009,19 +1080,36 @@ mod manifest_tests {
         assert!(is_relevant_event(
             &workspace,
             &event,
-            &BTreeSet::new(),
+            &generated,
             None,
             Some(&state),
+            true,
             true
+        ));
+        // Removing a stale generated output already dropped by a successful
+        // build does not trigger a redundant no-op rebuild, while removal
+        // after a failed build still retries conflict resolution.
+        assert!(!is_relevant_event(
+            &workspace,
+            &remove,
+            &generated,
+            None,
+            Some(&state),
+            true,
+            false
+        ));
+        assert!(is_relevant_event(
+            &workspace,
+            &remove,
+            &generated,
+            None,
+            Some(&state),
+            false,
+            false
         ));
         // Ordinary watch retains its existing event contract.
         assert!(!is_relevant_event(
-            &workspace,
-            &event,
-            &BTreeSet::new(),
-            None,
-            None,
-            false
+            &workspace, &event, &generated, None, None, false, false
         ));
         fs::remove_dir_all(root).unwrap();
     }
@@ -1082,9 +1170,87 @@ mod manifest_tests {
         let path = root.join("lib/model.g.dart");
         let manifest_path = state.join("builder-manifest.json");
         fs::write(&manifest_path, r#"{"version":9,"builders":[{"build_to":"source","extensions":[{"input_suffix":".dart","output_suffixes":[".g.dart"]}]}]}"#).unwrap();
-        assert!(is_generated_output(&root, &path, "app", &BTreeSet::new()));
+        assert!(GeneratedOutputs::load(&root, None, None, false).matches(&root, &path, "app"));
         fs::write(&manifest_path, r#"{"version":8,"builders":[{"build_to":"source","output_suffix":".g.dart","output_suffixes":[".g.dart"]}]}"#).unwrap();
-        assert!(!is_generated_output(&root, &path, "app", &BTreeSet::new()));
+        assert!(!GeneratedOutputs::load(&root, None, None, false).matches(&root, &path, "app"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn watch_generated_outputs_ignores_disabled_definitions() {
+        use crate::builder::{
+            BuilderDefinition, BuilderExtension, ConfiguredBuilder, RustBuildConfig,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let enabled_def = Arc::new(BuilderDefinition {
+            id: "app:enabled".to_owned(),
+            kind: BuilderKind::Normal,
+            extensions: vec![BuilderExtension {
+                input_suffix: ".dart".to_owned(),
+                input_is_exact: false,
+                input_is_capture: false,
+                input_is_all: false,
+                input_is_anchored: false,
+                output_suffixes: vec![".g.dart".to_owned()],
+            }],
+            post_process_input_extensions: Vec::new(),
+            build_to: BuildTo::Source,
+            phase: 0,
+            is_optional: false,
+            output_is_optional: false,
+            adds_to_library: false,
+            required_input_suffixes: Vec::new(),
+            excluded_input_suffixes: Vec::new(),
+            applies_builder: None,
+            triggers: Vec::new(),
+        });
+        let disabled_def = Arc::new(BuilderDefinition {
+            id: "app:disabled".to_owned(),
+            extensions: vec![BuilderExtension {
+                input_suffix: ".txt".to_owned(),
+                input_is_exact: false,
+                input_is_capture: false,
+                input_is_all: false,
+                input_is_anchored: false,
+                output_suffixes: vec![".meta.txt".to_owned()],
+            }],
+            ..(*enabled_def).clone()
+        });
+        let config = RustBuildConfig {
+            asset_sources: None,
+            builders: vec![ConfiguredBuilder {
+                definition: enabled_def.clone(),
+                target: "app:app".to_owned(),
+                package: "app".to_owned(),
+                is_root: true,
+                target_order: 0,
+                target_dependencies: None,
+                package_dependencies: None,
+                phase: 0,
+                excluded_input_suffixes: Vec::new(),
+                generate_for: vec!["lib/**".to_owned()],
+                generate_for_exclude: Vec::new(),
+                target_sources: vec!["**".to_owned()],
+                target_sources_exclude: Vec::new(),
+                options: serde_json::Map::new(),
+                runtime_extensions: None,
+                runtime_post_process_input_extensions: None,
+                part_directive_suffix: None,
+            }],
+            worker_entrypoint: None,
+            manifest_signature: None,
+            trigger_digest: None,
+            definitions: BTreeMap::from([
+                (enabled_def.id.clone(), enabled_def),
+                (disabled_def.id.clone(), disabled_def),
+            ]),
+        };
+
+        let root = Path::new("/workspace");
+        let generated = GeneratedOutputs::load(root, Some(&config), None, false);
+        assert!(generated.matches(root, &root.join("lib/model.g.dart"), "app"));
+        assert!(!generated.matches(root, &root.join("lib/rules.meta.txt"), "app"));
     }
 }

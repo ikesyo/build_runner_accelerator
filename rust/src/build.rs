@@ -424,14 +424,14 @@ pub(crate) fn run_with_config_session(
             for (asset, _) in workspace.list_cached_package_assets(package)? {
                 if state.output_locations.get(&asset) != Some(&true) {
                     transaction
-                        .pending_location_deletions
+                        .pending_deletions
                         .push((crate::builder::BuildTo::Cache, asset));
                 }
             }
         }
         state.was_filtered = false;
     }
-    transaction.pending_location_deletions.extend(
+    transaction.pending_deletions.extend(
         cache_source_conflicts
             .into_iter()
             .map(|asset| (crate::builder::BuildTo::Source, asset)),
@@ -665,7 +665,6 @@ fn prepare_cutoff(
             package: &assessment.first_package,
             config_digest,
             phase_count: build_config.phase_count(),
-            requires_optional_builder: plan.has_optional_normal_outputs(),
             api_cutoff: &options.api_cutoff,
             retained_output_guard,
             native_overlay: has_shared_parts,

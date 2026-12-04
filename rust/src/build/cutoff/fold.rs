@@ -145,37 +145,34 @@ pub(super) fn fold_all(
 /// absent from the result. Folds are per-unit values, so one
 /// computation serves every candidate that shares the dependency
 /// tree.
-pub(super) fn fold_map(
-    reachable: &BTreeSet<String>,
-    graph: &GraphView<'_>,
-    fingerprints: &FingerprintView<'_>,
-    seed: &str,
-) -> BTreeMap<String, String> {
-    // Iterative Tarjan: SCCs are emitted in reverse topological order
-    // (dependencies first), which is the order folds are computed in.
-    let mut index_of: HashMap<&str, usize> = HashMap::new();
-    let mut lowlink: HashMap<&str, usize> = HashMap::new();
-    let mut on_stack: BTreeSet<&str> = BTreeSet::new();
-    let mut tarjan_stack: Vec<&str> = Vec::new();
+/// Iterative Tarjan SCC in reverse topological order (dependencies first).
+pub(super) fn strongly_connected_components<'a>(
+    nodes: impl IntoIterator<Item = &'a str>,
+    mut neighbors: impl FnMut(&'a str) -> &'a [String],
+    mut include: impl FnMut(&'a str) -> bool,
+) -> Vec<Vec<&'a str>> {
+    let mut index_of: HashMap<&'a str, usize> = HashMap::new();
+    let mut lowlink: HashMap<&'a str, usize> = HashMap::new();
+    let mut on_stack: BTreeSet<&'a str> = BTreeSet::new();
+    let mut tarjan_stack: Vec<&'a str> = Vec::new();
     let mut next_index = 0usize;
-    let mut sccs: Vec<Vec<&str>> = Vec::new();
-    for root in reachable {
-        if index_of.contains_key(root.as_str()) {
+    let mut sccs: Vec<Vec<&'a str>> = Vec::new();
+    for root in nodes {
+        if index_of.contains_key(root) {
             continue;
         }
-        // Each frame: (node, next dep position to visit).
-        let mut frames: Vec<(&str, usize)> = vec![(root.as_str(), 0)];
-        index_of.insert(root.as_str(), next_index);
-        lowlink.insert(root.as_str(), next_index);
+        let mut frames: Vec<(&'a str, usize)> = vec![(root, 0)];
+        index_of.insert(root, next_index);
+        lowlink.insert(root, next_index);
         next_index += 1;
-        tarjan_stack.push(root.as_str());
-        on_stack.insert(root.as_str());
+        tarjan_stack.push(root);
+        on_stack.insert(root);
         while let Some(&(node, child)) = frames.last() {
-            let deps = graph.deps(node);
+            let deps = neighbors(node);
             if child < deps.len() {
                 frames.last_mut().expect("frame exists").1 += 1;
                 let dep = deps[child].as_str();
-                if !reachable.contains(dep) {
+                if !include(dep) {
                     continue;
                 }
                 if !index_of.contains_key(dep) {
@@ -212,9 +209,22 @@ pub(super) fn fold_map(
             }
         }
     }
+    sccs
+}
+
+pub(super) fn fold_map(
+    reachable: &BTreeSet<String>,
+    graph: &GraphView<'_>,
+    fingerprints: &FingerprintView<'_>,
+    seed: &str,
+) -> BTreeMap<String, String> {
+    let sccs = strongly_connected_components(
+        reachable.iter().map(String::as_str),
+        |node| graph.deps(node),
+        |dep| reachable.contains(dep),
+    );
     let mut scc_fold: HashMap<&str, String> = HashMap::new();
-    for scc in &sccs {
-        let mut members: Vec<&str> = scc.clone();
+    for mut members in sccs {
         members.sort_unstable();
         let mut external: BTreeMap<&str, &str> = BTreeMap::new();
         let mut computable = true;

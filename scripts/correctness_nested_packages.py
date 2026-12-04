@@ -121,7 +121,7 @@ def obsolete_state(tmp, location):
     assert code == 0, log
     # Mark real alias actions as obsolete; schema 4 used overbroad defaults.
     data = bytearray(graph(native).read_bytes())
-    data[9:13] = struct.pack('>I', 4)
+    data[5:9] = struct.pack('>I', 4)
     graph(native).write_bytes(data)
     cfg = native / 'build.yaml'
     cfg.write_text(cfg.read_text().split('\ntargets:')[0])
@@ -155,7 +155,7 @@ def empty_cold_recovery(stock, native):
         (root / 'lib/other.noise').unlink()
     check(stock, native)
     data = bytearray(graph(native).read_bytes())
-    data[9:13] = struct.pack('>I', 4)
+    data[5:9] = struct.pack('>I', 4)
     graph(native).write_bytes(data)
     stale = native / '.dart_tool/build_runner_accelerator/cache/build_filter_app/dep/lib/a.mid'
     stale.parent.mkdir(parents=True, exist_ok=True)

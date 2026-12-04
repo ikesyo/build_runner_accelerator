@@ -247,14 +247,19 @@ Replaying 12 saved traces preserved all wall/batch timing fields after summary
 deduplication; a fresh runtime trace also formed a complete wall partition.
 Full `cargo fmt --check` retains main's same 23 pre-existing failing files.
 
-## Reproduction and unresolved work
+## Reproduction (archived) and unresolved work
 
-Resolve the disposable cycle fixture and perform an untimed default AOT prime
-with the same SDK/package configuration. Build an unchanged main binary and the
-candidate release binary. `benchmark_cold_build.py --stock-check` prepares stock
-references; source and cache hashes are both required.
+The one-off October 2026 helpers (`scripts/prepare_cycle_read_fixture.py` and
+`scripts/benchmark_frontend_regen.py`) have been retired from the live tree; to
+re-run the fixture comparison below, check those helpers out from git history
+(prior to PR #286). Resolve the disposable cycle fixture and perform an untimed
+default AOT prime with the same SDK/package configuration. Build an unchanged
+main binary and the candidate release binary. `benchmark_cold_build.py
+--stock-check` prepares stock references; source and cache hashes are both
+required.
 
 ```bash
+# Historical commands (require checking out the retired 2026-10 helpers from git history):
 python3 scripts/benchmark_cold_build.py \
   --baseline "$main_native" --candidate "$candidate_native" \
   --frontend-dart "$dart" --root "$fixture" --cache "$cache" \

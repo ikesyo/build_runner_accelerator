@@ -120,6 +120,7 @@ for directory in ['/workspace/fvm-stock', '/workspace/fvm-native']:
 PY
 (cd /workspace/fvm-stock && "$DART_BIN" pub get --enforce-lockfile)
 (cd /workspace/fvm-native && "$DART_BIN" pub get --enforce-lockfile)
+# Archived helper: check out scripts/probe_fvm.py from git history (prior to PR #286) to re-run.
 PYTHONDONTWRITEBYTECODE=1 python3 scripts/probe_fvm.py \
   /workspace/fvm-stock /workspace/fvm-native /workspace/fvm-evidence
 ```

@@ -265,9 +265,14 @@ both main/candidate watch passed, and all remaining full-suite scopes passed.
 No watcher behavior was changed. The initially failing default-cache run is an
 environment limitation, not excluded evidence.
 
-## Reproduction
+## Reproduction (archived)
+
+The one-off fixture generator `scripts/prepare_cycle_read_fixture.py` has been
+retired from the live tree; to re-run this historical experiment, check it out
+from git history (prior to PR #286):
 
 ```bash
+# Historical commands (require checking out scripts/prepare_cycle_read_fixture.py from git history):
 python3 scripts/prepare_cycle_read_fixture.py --root "$fixture"
 # Resolve pub dependencies with the selected SDK/pub cache. Prepare a catalog,
 # then compile its dynamic_worker.dart using baseline/candidate package roots
