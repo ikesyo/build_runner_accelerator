@@ -14,7 +14,7 @@ pub const GRAPH_SCHEMA_VERSION: u32 = 10;
 
 /// Persisted observations for one builder action, used to decide reuse and
 /// retain the actual output set from its last successful execution.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ActionState {
     pub shared_part: Option<crate::shared_library::SharedContribution>,
     pub builder: String,
@@ -39,7 +39,7 @@ pub struct ActionState {
 /// Incremental evidence committed after a successful build. In particular,
 /// `output_locations` records where outputs were actually written, rather than
 /// guessing from whichever path currently exists.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct GraphState {
     pub schema_version: u32,
     pub config_digest: String,
@@ -58,6 +58,7 @@ pub struct GraphState {
     pub asset_fingerprints: BTreeMap<String, crate::protocol::ApiFingerprintRecord>,
     /// Runtime-only per-build API fingerprint report and conflict tracking;
     /// never saved.
+    #[serde(skip)]
     pub(crate) fingerprint_tracker: FingerprintTracker,
     /// Actual output location at the successful commit (true means cache).
     pub output_locations: BTreeMap<String, bool>,

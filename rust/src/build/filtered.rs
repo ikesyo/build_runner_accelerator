@@ -257,7 +257,7 @@ pub(super) fn run(
                         || plan.visibility.location(output) != Some(previous_location)))
             {
                 transaction
-                    .pending_location_deletions
+                    .pending_deletions
                     .push((previous_location, output.clone()));
             }
         }
@@ -283,7 +283,7 @@ pub(super) fn run(
                     && plan.visibility.location(&asset) == Some(crate::builder::BuildTo::Cache);
                 if !previously_actual_cache && !currently_actual_cache {
                     transaction
-                        .pending_location_deletions
+                        .pending_deletions
                         .push((crate::builder::BuildTo::Cache, asset));
                 }
             }
@@ -298,18 +298,16 @@ pub(super) fn run(
             if spec.instance.builder.build_to == crate::builder::BuildTo::Cache
                 && workspace.asset_exists_at(output, crate::builder::BuildTo::Source)?
             {
-                let mut source_builder = (*spec.instance.builder).clone();
-                source_builder.build_to = crate::builder::BuildTo::Source;
                 transaction
                     .pending_deletions
-                    .push((std::sync::Arc::new(source_builder), output.clone()));
+                    .push((crate::builder::BuildTo::Source, output.clone()));
             }
             if spec.instance.builder.build_to == crate::builder::BuildTo::Source
                 && (session_start || !compatible)
                 && workspace.asset_exists_at(output, crate::builder::BuildTo::Cache)?
             {
                 transaction
-                    .pending_location_deletions
+                    .pending_deletions
                     .push((crate::builder::BuildTo::Cache, output.clone()));
             }
             let source_conflict_changed = spec.instance.builder.build_to
@@ -330,7 +328,7 @@ pub(super) fn run(
             {
                 transaction
                     .pending_deletions
-                    .push((spec.instance.builder.clone(), output.clone()));
+                    .push((spec.instance.builder.build_to, output.clone()));
             }
         }
     }

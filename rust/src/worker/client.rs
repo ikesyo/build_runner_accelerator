@@ -115,68 +115,36 @@ pub struct WorkerClient {
     pub(super) api_fingerprints: BTreeMap<String, Option<crate::protocol::ApiFingerprintRecord>>,
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct WorkerClientMetrics {
-    pub(crate) worker_start_us: u64,
-    pub(crate) worker_initialize_us: u64,
-    pub(crate) worker_package_switch_us: u64,
-    pub(crate) worker_reset_us: u64,
-    pub(crate) resolver_reset_us: u64,
-    pub(crate) build_us: u64,
-    pub(crate) asset_rpc_us: u64,
-    pub(crate) ipc_frames_sent: u64,
-    pub(crate) ipc_frames_received: u64,
-    pub(crate) ipc_bytes_sent: u64,
-    pub(crate) ipc_bytes_received: u64,
-    pub(crate) build_result_frames: u64,
-    pub(crate) build_result_bytes: u64,
-    pub(crate) build_result_json_bytes: u64,
-    pub(crate) batch_pre_encoded: u64,
-    pub(crate) batch_pre_encode_us: u64,
-    pub(crate) asset_requests: u64,
-    pub(crate) read_requests: u64,
-    pub(crate) read_bytes: u64,
-    pub(crate) binary_read_responses: u64,
-    pub(crate) path_read_responses: u64,
-    pub(crate) can_read_requests: u64,
-    pub(crate) find_assets_requests: u64,
-    pub(crate) find_assets_results: u64,
-    pub(crate) list_visible_assets_requests: u64,
-    pub(crate) list_visible_assets_results: u64,
-    pub(crate) resolve_assets_requests: u64,
-    pub(crate) resolve_assets_results: u64,
-}
-
-impl WorkerClientMetrics {
-    pub(super) fn add(&mut self, other: Self) {
-        self.worker_start_us += other.worker_start_us;
-        self.worker_initialize_us += other.worker_initialize_us;
-        self.worker_package_switch_us += other.worker_package_switch_us;
-        self.worker_reset_us += other.worker_reset_us;
-        self.resolver_reset_us += other.resolver_reset_us;
-        self.build_us += other.build_us;
-        self.asset_rpc_us += other.asset_rpc_us;
-        self.ipc_frames_sent += other.ipc_frames_sent;
-        self.ipc_frames_received += other.ipc_frames_received;
-        self.ipc_bytes_sent += other.ipc_bytes_sent;
-        self.ipc_bytes_received += other.ipc_bytes_received;
-        self.build_result_frames += other.build_result_frames;
-        self.build_result_bytes += other.build_result_bytes;
-        self.build_result_json_bytes += other.build_result_json_bytes;
-        self.batch_pre_encoded += other.batch_pre_encoded;
-        self.batch_pre_encode_us += other.batch_pre_encode_us;
-        self.asset_requests += other.asset_requests;
-        self.read_requests += other.read_requests;
-        self.read_bytes += other.read_bytes;
-        self.binary_read_responses += other.binary_read_responses;
-        self.path_read_responses += other.path_read_responses;
-        self.can_read_requests += other.can_read_requests;
-        self.find_assets_requests += other.find_assets_requests;
-        self.find_assets_results += other.find_assets_results;
-        self.list_visible_assets_requests += other.list_visible_assets_requests;
-        self.list_visible_assets_results += other.list_visible_assets_results;
-        self.resolve_assets_requests += other.resolve_assets_requests;
-        self.resolve_assets_results += other.resolve_assets_results;
+crate::metrics::define_counter_metrics! {
+    pub(crate) struct WorkerClientMetrics {
+        pub(crate) worker_start_us,
+        pub(crate) worker_initialize_us,
+        pub(crate) worker_package_switch_us,
+        pub(crate) worker_reset_us,
+        pub(crate) resolver_reset_us,
+        pub(crate) build_us,
+        pub(crate) asset_rpc_us,
+        pub(crate) ipc_frames_sent,
+        pub(crate) ipc_frames_received,
+        pub(crate) ipc_bytes_sent,
+        pub(crate) ipc_bytes_received,
+        pub(crate) build_result_frames,
+        pub(crate) build_result_bytes,
+        pub(crate) build_result_json_bytes,
+        pub(crate) batch_pre_encoded,
+        pub(crate) batch_pre_encode_us,
+        pub(crate) asset_requests,
+        pub(crate) read_requests,
+        pub(crate) read_bytes,
+        pub(crate) binary_read_responses,
+        pub(crate) path_read_responses,
+        pub(crate) can_read_requests,
+        pub(crate) find_assets_requests,
+        pub(crate) find_assets_results,
+        pub(crate) list_visible_assets_requests,
+        pub(crate) list_visible_assets_results,
+        pub(crate) resolve_assets_requests,
+        pub(crate) resolve_assets_results,
     }
 }
 

@@ -10,7 +10,7 @@ const PARALLEL_SCAN_THRESHOLD: usize = 64;
 const MIN_FILES_PER_WORKER: usize = 32;
 const MAX_SCAN_WORKERS: usize = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AssetSnapshot {
     pub exists: bool,
     pub digest: String,
@@ -54,6 +54,7 @@ pub fn glob_digest(matches: &[String]) -> String {
 }
 
 #[allow(dead_code)]
+#[cfg(test)]
 fn scan_packages_sequential(
     workspace: &Workspace,
     packages: &BTreeSet<String>,

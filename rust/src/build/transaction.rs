@@ -101,8 +101,7 @@ pub(super) struct PendingTransaction {
     // Assets that may need invalidation if deleted later in this attempt.
     pub(super) deleted_notify: BTreeSet<String>,
     pub(super) pending_outputs: BTreeMap<String, PendingOutput>,
-    pub(super) pending_deletions: Vec<(Arc<BuilderDefinition>, String)>,
-    pub(super) pending_location_deletions: Vec<(crate::builder::BuildTo, String)>,
+    pub(super) pending_deletions: Vec<(BuildTo, String)>,
     pub(super) clean_artifact_tree: bool,
     pub(super) pending_actions: BTreeMap<String, ActionState>,
     pub(super) source_edit_evidence: BTreeMap<String, crate::shared_library::SourceEditEvidence>,
@@ -263,7 +262,6 @@ impl PendingTransaction {
             deleted_overlay: BTreeSet::new(),
             pending_outputs: BTreeMap::new(),
             pending_deletions: Vec::new(),
-            pending_location_deletions: Vec::new(),
             clean_artifact_tree: state.config_digest.is_empty(),
             pending_actions: BTreeMap::new(),
             source_edit_evidence: BTreeMap::new(),

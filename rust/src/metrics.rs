@@ -212,63 +212,59 @@ pub(crate) fn print_scheduler_metrics(metrics: SchedulerMetrics) {
     );
 }
 
+macro_rules! define_counter_metrics {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $name:ident {
+            $($field_vis:vis $field:ident $(=> $label:literal)?),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        $vis struct $name {
+            $($field_vis $field: u64,)*
+        }
+
+        impl $name {
+            pub(crate) fn add(&mut self, other: Self) {
+                $(self.$field += other.$field;)*
+            }
+
+            pub(crate) fn append_kv(&self, out: &mut String, skip_field: Option<&str>) {
+                use std::fmt::Write as _;
+                $(
+                    let key = $crate::metrics::define_counter_metrics!(@label $field $(, $label)?);
+                    if skip_field != Some(key) {
+                        let _ = write!(out, " {key}={}", self.$field);
+                    }
+                )*
+            }
+        }
+    };
+    (@label $field:ident, $label:literal) => { $label };
+    (@label $field:ident) => { stringify!($field) };
+}
+pub(crate) use define_counter_metrics;
+
 pub(crate) fn print_pool_metrics(metrics: PoolMetrics, full: bool) {
     eprintln!("{}", format_pool_metrics(metrics, full));
 }
 
 fn format_pool_metrics(metrics: PoolMetrics, full: bool) -> String {
-    let json_size = if full {
-        format!(
-            " build_result_json_bytes={}",
-            metrics.client.build_result_json_bytes
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "Rust metrics: workers_active={} worker_starts_total={} worker_initializes_total={} worker_package_switches_total={} worker_resets_total={} resolver_resets_total={} worker_start_us={} worker_initialize_us={} worker_package_switch_us={} worker_reset_us={} resolver_reset_us={} build_us={} asset_rpc_us={} ipc_frames_sent={} ipc_frames_received={} ipc_bytes_sent={} ipc_bytes_received={} build_result_frames={} build_result_bytes={}{json_size} batch_pre_encoded={} batch_pre_encode_us={} asset_requests={} read_requests={} read_bytes={} binary_read_responses={} path_read_responses={} can_read_requests={} find_assets_requests={} find_assets_results={} list_visible_assets_requests={} list_visible_assets_results={} resolve_assets_requests={} resolve_assets_results={} workspace_reset_full_overlay_entries={} workspace_reset_full_deleted_entries={} workspace_reset_full_overlay_bytes={} workspace_reset_delta_puts={} workspace_reset_delta_deletes={} workspace_reset_delta_releases={} workspace_reset_blob_bytes_written={} workspace_reset_blob_files_written={}",
+    let mut out = format!(
+        "Rust metrics: workers_active={} worker_starts_total={} worker_initializes_total={} worker_package_switches_total={} worker_resets_total={} resolver_resets_total={}",
         metrics.active_workers,
         metrics.worker_starts,
         metrics.worker_initializes,
         metrics.worker_package_switches,
         metrics.worker_resets,
         metrics.resolver_resets,
-        metrics.client.worker_start_us,
-        metrics.client.worker_initialize_us,
-        metrics.client.worker_package_switch_us,
-        metrics.client.worker_reset_us,
-        metrics.client.resolver_reset_us,
-        metrics.client.build_us,
-        metrics.client.asset_rpc_us,
-        metrics.client.ipc_frames_sent,
-        metrics.client.ipc_frames_received,
-        metrics.client.ipc_bytes_sent,
-        metrics.client.ipc_bytes_received,
-        metrics.client.build_result_frames,
-        metrics.client.build_result_bytes,
-        metrics.client.batch_pre_encoded,
-        metrics.client.batch_pre_encode_us,
-        metrics.client.asset_requests,
-        metrics.client.read_requests,
-        metrics.client.read_bytes,
-        metrics.client.binary_read_responses,
-        metrics.client.path_read_responses,
-        metrics.client.can_read_requests,
-        metrics.client.find_assets_requests,
-        metrics.client.find_assets_results,
-        metrics.client.list_visible_assets_requests,
-        metrics.client.list_visible_assets_results,
-        metrics.client.resolve_assets_requests,
-        metrics.client.resolve_assets_results,
-        metrics.workspace_reset.full_overlay_entries,
-        metrics.workspace_reset.full_deleted_entries,
-        metrics.workspace_reset.full_overlay_bytes,
-        metrics.workspace_reset.delta_puts,
-        metrics.workspace_reset.delta_deletes,
-        metrics.workspace_reset.delta_releases,
-        metrics.workspace_reset.blob_bytes_written,
-        metrics.workspace_reset.blob_files_written,
-    )
+    );
+    metrics
+        .client
+        .append_kv(&mut out, (!full).then_some("build_result_json_bytes"));
+    metrics.workspace_reset.append_kv(&mut out, None);
+    out
 }
 
 pub(crate) fn print_workspace_read_metrics(metrics: WorkspaceReadMetrics) {

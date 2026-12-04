@@ -150,7 +150,7 @@ fn resolver_cycle_detection_handles_shared_children_and_missing_leaves() {
         .insert("leaf".to_owned(), vec!["a".to_owned()]);
     assert!(state.has_resolver_cycle());
 }
-use super::codec::{Encoder, GRAPH_FORMAT_VERSION, GRAPH_MAGIC};
+use super::codec::{GRAPH_FORMAT_VERSION, GRAPH_MAGIC};
 use super::{ActionState, GraphState};
 use crate::protocol::GlobRead;
 use crate::snapshot::{AssetSnapshot, Snapshot, glob_asset_key};
@@ -254,94 +254,6 @@ fn missing_dependency_becoming_present_marks_action_dirty() {
     );
 
     assert!(state.changed_since_previous(&action, &current, &BTreeMap::new()));
-}
-
-#[test]
-fn schema_8_graph_body_decodes_for_recovery_validation() {
-    // A journal written by the schema 8 binary lacks the schema 9
-    // fields. Publication recovery validates that body with
-    // decode_checked(.., false) before ordinary load invalidation
-    // can run, so it must decode with its own layout.
-    let previous = GraphState {
-        schema_version: 8,
-        config_digest: "previous configuration".to_owned(),
-        asset_fingerprints: BTreeMap::from([(
-            "app|lib/model.dart".to_owned(),
-            crate::protocol::ApiFingerprintRecord {
-                digest: "digest".to_owned(),
-                fingerprint: "fingerprint".to_owned(),
-            },
-        )]),
-        actions: BTreeMap::from([(
-            "step".to_owned(),
-            ActionState {
-                resolver_content_reads: vec!["app|lib/dep.dart".to_owned()],
-                ..ActionState::default()
-            },
-        )]),
-        ..GraphState::default()
-    };
-    let mut encoder = Encoder::new();
-    encoder.write_graph_state(&previous).unwrap();
-    let payload = encoder.finish();
-    let mut bytes = GRAPH_MAGIC.to_vec();
-    bytes.push(GRAPH_FORMAT_VERSION);
-    bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(&payload);
-    let decoded = GraphState::decode_checked(&bytes, false).unwrap();
-    assert_eq!(decoded.config_digest, "previous configuration");
-    assert!(decoded.asset_fingerprints.is_empty());
-    assert!(decoded.actions["step"].resolver_content_reads.is_empty());
-}
-
-#[test]
-fn schema_9_graph_body_decodes_for_recovery_validation() {
-    // A journal written by the schema 9 binary stores bare
-    // fingerprint strings and already has resolver content
-    // reads. Publication recovery validates that body with
-    // decode_checked(.., false) before ordinary load
-    // invalidation can run, so it must decode with its own
-    // layout; the fingerprints come back with an empty digest,
-    // which no snapshot digest can match.
-    let previous = GraphState {
-        schema_version: 9,
-        config_digest: "previous configuration".to_owned(),
-        asset_fingerprints: BTreeMap::from([(
-            "app|lib/model.dart".to_owned(),
-            crate::protocol::ApiFingerprintRecord {
-                digest: "digest".to_owned(),
-                fingerprint: "fingerprint".to_owned(),
-            },
-        )]),
-        actions: BTreeMap::from([(
-            "step".to_owned(),
-            ActionState {
-                resolver_content_reads: vec!["app|lib/dep.dart".to_owned()],
-                ..ActionState::default()
-            },
-        )]),
-        ..GraphState::default()
-    };
-    let mut encoder = Encoder::new();
-    encoder.write_graph_state(&previous).unwrap();
-    let payload = encoder.finish();
-    let mut bytes = GRAPH_MAGIC.to_vec();
-    bytes.push(GRAPH_FORMAT_VERSION);
-    bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(&payload);
-    let decoded = GraphState::decode_checked(&bytes, false).unwrap();
-    assert_eq!(decoded.config_digest, "previous configuration");
-    assert_eq!(
-        decoded.asset_fingerprints["app|lib/model.dart"],
-        crate::protocol::ApiFingerprintRecord {
-            digest: String::new(),
-            fingerprint: "fingerprint".to_owned(),
-        }
-    );
-    assert_eq!(
-        decoded.actions["step"].resolver_content_reads,
-        vec!["app|lib/dep.dart".to_owned()]
-    );
 }
 
 #[test]
@@ -675,9 +587,9 @@ fn old_binary_format_and_schema_are_discarded_without_removing_files() {
     for (format, schema) in [
         (1, super::GRAPH_SCHEMA_VERSION),
         (2, super::GRAPH_SCHEMA_VERSION),
+        (3, super::GRAPH_SCHEMA_VERSION),
         (99, super::GRAPH_SCHEMA_VERSION),
         (GRAPH_FORMAT_VERSION, 1),
-        (GRAPH_FORMAT_VERSION, 7),
         (GRAPH_FORMAT_VERSION, 8),
     ] {
         let previous = GraphState {
@@ -685,21 +597,8 @@ fn old_binary_format_and_schema_are_discarded_without_removing_files() {
             config_digest: "obsolete configuration".to_owned(),
             ..GraphState::default()
         };
-        let mut encoder = Encoder::new();
-        encoder.write_graph_state(&previous).unwrap();
-        let mut payload = encoder.finish();
-        match format {
-            // Empty format-1 metadata ends after resolver edges.
-            1 => payload.truncate(payload.len() - 17),
-            2 => {
-                payload.pop();
-            }
-            _ => {}
-        }
-        let mut bytes = GRAPH_MAGIC.to_vec();
-        bytes.push(format);
-        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        bytes.extend_from_slice(&payload);
+        let mut bytes = previous.encode().unwrap();
+        bytes[GRAPH_MAGIC.len()] = format;
         std::fs::write(&path, &bytes).unwrap();
         let state = GraphState::load_without_recovery(&path).unwrap();
         assert!(state.actions.is_empty());

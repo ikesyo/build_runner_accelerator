@@ -594,7 +594,7 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
     }
     transaction
         .pending_deletions
-        .push((builder.definition, delete.into()));
+        .push((builder.definition.build_to, delete.into()));
     transaction.source_edits.insert(
         edit.into(),
         SourceEdit {
@@ -4909,9 +4909,10 @@ fn recovery_commit_fixture(root: &std::path::Path) -> io::Result<()> {
             updated: Arc::from(&b"part '_br_/edited.part.dart';\nclass Model {}\n"[..]),
         },
     );
-    transaction
-        .pending_deletions
-        .push((source.definition.clone(), "app|lib/obsolete.out".to_owned()));
+    transaction.pending_deletions.push((
+        source.definition.build_to,
+        "app|lib/obsolete.out".to_owned(),
+    ));
     transaction.pending_outputs.insert(
         "app|lib/updated.out".to_owned(),
         super::transaction::PendingOutput::new(
@@ -4941,7 +4942,7 @@ fn recovery_commit_fixture(root: &std::path::Path) -> io::Result<()> {
     }
     transaction
         .pending_deletions
-        .push((source.definition.clone(), "app|lib/recreated.out".into()));
+        .push((source.definition.build_to, "app|lib/recreated.out".into()));
     commit(
         &mut state,
         CommitInputs {

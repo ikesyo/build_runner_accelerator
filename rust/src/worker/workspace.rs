@@ -18,31 +18,21 @@ use std::time::{Duration, Instant};
 
 static NEXT_BASELINE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Per-reset transfer aggregates for the workspace delta path.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WorkspaceResetMetrics {
-    pub full_overlay_entries: u64,
-    pub full_deleted_entries: u64,
-    pub full_overlay_bytes: u64,
-    pub delta_puts: u64,
-    pub delta_deletes: u64,
-    pub delta_releases: u64,
-    pub blob_bytes_written: u64,
-    pub blob_files_written: u64,
+crate::metrics::define_counter_metrics! {
+    /// Per-reset transfer aggregates for the workspace delta path.
+    pub struct WorkspaceResetMetrics {
+        pub full_overlay_entries => "workspace_reset_full_overlay_entries",
+        pub full_deleted_entries => "workspace_reset_full_deleted_entries",
+        pub full_overlay_bytes => "workspace_reset_full_overlay_bytes",
+        pub delta_puts => "workspace_reset_delta_puts",
+        pub delta_deletes => "workspace_reset_delta_deletes",
+        pub delta_releases => "workspace_reset_delta_releases",
+        pub blob_bytes_written => "workspace_reset_blob_bytes_written",
+        pub blob_files_written => "workspace_reset_blob_files_written",
+    }
 }
 
 impl WorkspaceResetMetrics {
-    pub(super) fn add(&mut self, other: Self) {
-        self.full_overlay_entries += other.full_overlay_entries;
-        self.full_deleted_entries += other.full_deleted_entries;
-        self.full_overlay_bytes += other.full_overlay_bytes;
-        self.delta_puts += other.delta_puts;
-        self.delta_deletes += other.delta_deletes;
-        self.delta_releases += other.delta_releases;
-        self.blob_bytes_written += other.blob_bytes_written;
-        self.blob_files_written += other.blob_files_written;
-    }
-
     fn record(
         &mut self,
         target: &WorkspaceBaseline,

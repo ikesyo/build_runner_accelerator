@@ -351,19 +351,13 @@ fn producer_consumed_assets(
     consumed.into_iter().collect()
 }
 
-/// Producers sitting on a multi-producer cycle of the
-/// consumption graph (producer -> producers of the generated
-/// assets it consumes), by Kosaraju's algorithm over the
-/// subgraph's producers. Single-producer components are not
-/// cycles: own outputs never appear in consumed sets, so no
-/// self-edge exists.
+/// Producers sitting on a multi-producer cycle of the consumption graph.
+/// Own outputs never appear in consumed sets, so no self-edge exists.
 fn producer_cycle_members(
     consumed_by: &BTreeMap<String, Vec<String>>,
     producers: &BTreeMap<&str, &BuildSpec>,
 ) -> BTreeSet<String> {
-    // Edges between producer action keys.
     let mut edges: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (key, consumed) in consumed_by {
         let mut targets: Vec<String> = Vec::new();
         for asset in consumed {
@@ -378,59 +372,16 @@ fn producer_cycle_members(
         targets.dedup();
         edges.insert(key.as_str(), targets);
     }
-    for (key, targets) in &edges {
-        for target in targets {
-            reverse.entry(target.as_str()).or_default().push(key);
-        }
-    }
-    // First pass: finishing order by iterative DFS.
-    let mut finished: Vec<&str> = Vec::new();
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
-    for start in edges.keys() {
-        if !seen.insert(start) {
-            continue;
-        }
-        let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
-        while let Some((node, index)) = stack.last_mut() {
-            let node = *node;
-            let targets = &edges[node];
-            if *index < targets.len() {
-                let next = targets[*index].as_str();
-                *index += 1;
-                if seen.insert(next) {
-                    stack.push((next, 0));
-                }
-            } else {
-                finished.push(node);
-                stack.pop();
-            }
-        }
-    }
-    // Second pass: components on the reversed graph, in reverse
-    // finishing order.
-    let mut assigned: BTreeSet<&str> = BTreeSet::new();
-    let mut members = BTreeSet::new();
-    for start in finished.iter().rev() {
-        if !assigned.insert(start) {
-            continue;
-        }
-        let mut component: Vec<&str> = vec![start];
-        let mut stack: Vec<&str> = vec![start];
-        while let Some(node) = stack.pop() {
-            if let Some(parents) = reverse.get(node) {
-                for parent in parents {
-                    if assigned.insert(parent) {
-                        component.push(parent);
-                        stack.push(parent);
-                    }
-                }
-            }
-        }
-        if component.len() > 1 {
-            members.extend(component.iter().map(|key| (*key).to_owned()));
-        }
-    }
-    members
+    super::fold::strongly_connected_components(
+        edges.keys().copied(),
+        |node| edges.get(node).map(Vec::as_slice).unwrap_or(&[]),
+        |dep| edges.contains_key(dep),
+    )
+    .into_iter()
+    .filter(|scc| scc.len() > 1)
+    .flatten()
+    .map(str::to_owned)
+    .collect()
 }
 
 /// Whether one unit's recorded fingerprint is bound to the
