@@ -5,9 +5,10 @@ from pathlib import Path
 class Reader:
     def __init__(self, path):
         self.data = Path(path).read_bytes()
-        assert self.data[:5] == b'BRAG\x03'
-        assert int.from_bytes(self.data[5:9], 'big') == len(self.data) - 9
-        self.offset = 9
+        assert self.data[:5] == b'BRAG\x04', self.data[:5]
+        self.header_schema = int.from_bytes(self.data[5:9], 'big')
+        assert int.from_bytes(self.data[9:13], 'big') == len(self.data) - 13
+        self.offset = 13
 
     def take(self, n):
         end = self.offset + n
@@ -16,18 +17,30 @@ class Reader:
         self.offset = end
         return value
 
-    def u32(self):
-        return int.from_bytes(self.take(4), 'big')
+    def varint(self):
+        value = 0
+        shift = 0
+        while True:
+            byte = self.take(1)[0]
+            value |= (byte & 0x7F) << shift
+            if (byte & 0x80) == 0:
+                return value
+            shift += 7
+
+    def boolean(self):
+        byte = self.take(1)
+        assert byte in (b'\x00', b'\x01')
+        return byte == b'\x01'
 
     def string(self):
-        return self.take(self.u32()).decode()
+        return self.take(self.varint()).decode()
 
     def strings(self):
-        return [self.string() for _ in range(self.u32())]
+        return [self.string() for _ in range(self.varint())]
 
     def mapping(self, value):
         result = {}
-        for _ in range(self.u32()):
+        for _ in range(self.varint()):
             key = self.string()
             result[key] = value()
         return result
@@ -35,22 +48,21 @@ class Reader:
 
 def native_graph(root):
     r = Reader(root / '.dart_tool/build_runner_accelerator/graph-v3.bin')
-    assert r.u32() == 10, 'update the pinned native graph reader'
+    assert r.header_schema == 10, 'update the pinned native graph reader'
+    assert r.varint() == 10, 'update the pinned native graph reader'
     r.string()
-    r.take(1)
-    for _ in range(r.u32()):
-        r.string(); r.take(1); r.string(); r.take(8)
+    r.boolean()
+    for _ in range(r.varint()):
+        r.string(); r.boolean(); r.string(); r.varint()
     actions = {}
-    for _ in range(r.u32()):
+    for _ in range(r.varint()):
         key = r.string()
-        has_part = r.take(1)
-        assert has_part in (b'\x00', b'\x01')
-        if has_part == b'\x01':
+        if r.boolean():
             r.string(); r.string(); r.string()
         builder, primary = r.string(), r.string()
         reads, resolver_reads = r.strings(), r.strings()
         content_reads, entrypoints = r.strings(), r.strings()
-        globs = [(r.string(), r.string()) for _ in range(r.u32())]
+        globs = [(r.string(), r.string()) for _ in range(r.varint())]
         outputs = r.strings()
         r.mapping(r.string)
         status = r.string()
@@ -61,10 +73,10 @@ def native_graph(root):
     r.mapping(r.strings)
     # API fingerprint records carry a digest and a fingerprint.
     r.mapping(lambda: (r.string(), r.string()))
-    r.mapping(lambda: r.take(1))
+    r.mapping(r.boolean)
     inputs = r.mapping(r.strings)
     globs = r.mapping(lambda: r.mapping(r.strings))
     r.strings()
-    r.take(1)
+    r.boolean()
     assert r.offset == len(r.data)
     return actions, inputs, globs
