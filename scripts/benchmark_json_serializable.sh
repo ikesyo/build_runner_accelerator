@@ -80,7 +80,7 @@ run_frontend() {
 }
 
 run_traced() {
-  if [[ "$io_trace_available" == 1 ]]; then
+  if [[ "$io_trace_available" == 1 && -n "$io_trace_path" ]]; then
     "$strace_bin" -f -qq -e trace=read,open,openat,openat2,creat \
       -o "$io_trace_path" "$@"
   else

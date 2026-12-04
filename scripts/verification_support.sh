@@ -447,7 +447,8 @@ verification_bench_measure() {
   local label=$1
   shift
   local status=0
-  if [[ -x /usr/bin/time ]]; then
+  if [[ -x /usr/bin/time && "$(type -t "$1" || true)" == file ]] && \
+    /usr/bin/time -f '' true >/dev/null 2>&1; then
     /usr/bin/time -f "$label real=%e user=%U sys=%S maxrss_kb=%M" \
       "$@" >"$results_dir/$label.stdout" 2>"$results_dir/$label.stderr" || status=$?
   else
