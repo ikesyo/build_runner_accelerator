@@ -1179,7 +1179,7 @@ mod manifest_tests {
     #[test]
     fn watch_generated_outputs_ignores_disabled_definitions() {
         use crate::builder::{
-            BuilderDefinition, BuilderExtension, ConfiguredBuilder, RustBuildConfig,
+            BuilderDefinition, BuilderExtension, ConfiguredBuilder, InputMatch, RustBuildConfig,
         };
         use std::collections::BTreeMap;
         use std::sync::Arc;
@@ -1189,9 +1189,7 @@ mod manifest_tests {
             kind: BuilderKind::Normal,
             extensions: vec![BuilderExtension {
                 input_suffix: ".dart".to_owned(),
-                input_is_exact: false,
-                input_is_capture: false,
-                input_is_all: false,
+                input_match: InputMatch::Suffix,
                 input_is_anchored: false,
                 output_suffixes: vec![".g.dart".to_owned()],
             }],
@@ -1210,9 +1208,7 @@ mod manifest_tests {
             id: "app:disabled".to_owned(),
             extensions: vec![BuilderExtension {
                 input_suffix: ".txt".to_owned(),
-                input_is_exact: false,
-                input_is_capture: false,
-                input_is_all: false,
+                input_match: InputMatch::Suffix,
                 input_is_anchored: false,
                 output_suffixes: vec![".meta.txt".to_owned()],
             }],

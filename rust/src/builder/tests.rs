@@ -729,7 +729,10 @@ fn dynamic_manifest_accepts_multiple_extension_mappings() {
         config.builders[0].definition.extensions[1].output_suffixes,
         ["lib/special.generated.txt"]
     );
-    assert!(config.builders[0].definition.extensions[1].input_is_exact);
+    assert_eq!(
+        config.builders[0].definition.extensions[1].input_match,
+        crate::builder::InputMatch::Exact
+    );
 }
 
 #[test]
@@ -791,9 +794,7 @@ fn dynamic_manifest_accepts_all_input_mapping() {
     .unwrap();
     let config = rust_build_config_from_manifest(manifest).unwrap();
     let extension = &config.builders[0].definition.extensions[0];
-    assert!(extension.input_is_all);
-    assert!(!extension.input_is_exact);
-    assert!(!extension.input_is_capture);
+    assert_eq!(extension.input_match, crate::builder::InputMatch::All);
     assert_eq!(extension.input_suffix, "");
 }
 
@@ -1030,7 +1031,10 @@ fn dynamic_manifest_accepts_capture_mapping() {
     }))
     .unwrap();
     let config = rust_build_config_from_manifest(manifest).unwrap();
-    assert!(config.builders[0].definition.extensions[0].input_is_capture);
+    assert_eq!(
+        config.builders[0].definition.extensions[0].input_match,
+        crate::builder::InputMatch::Capture
+    );
     assert!(config.builders[0].definition.extensions[0].input_is_anchored);
 }
 #[test]

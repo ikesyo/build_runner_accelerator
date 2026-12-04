@@ -1649,9 +1649,7 @@ fn planning_fixture(
         };
         builder.runtime_extensions = Some(vec![BuilderExtension {
             input_suffix: ".txt".into(),
-            input_is_exact: false,
-            input_is_capture: false,
-            input_is_all: false,
+            input_match: crate::builder::InputMatch::Suffix,
             input_is_anchored: false,
             output_suffixes: vec![format!("{suffix}.one"), format!("{suffix}.two")],
         }]);

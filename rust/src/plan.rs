@@ -1,5 +1,6 @@
 use crate::builder::{
-    BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, ConfiguredBuilder, RustBuildConfig,
+    BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, ConfiguredBuilder, InputMatch,
+    RustBuildConfig,
 };
 use crate::digest::digest_bytes;
 use crate::pattern::{expand_capture_template, match_capture_pattern};
@@ -333,17 +334,15 @@ pub(crate) fn outputs_for(builder: &BuilderDefinition, input: &str) -> io::Resul
 }
 
 fn extension_matches(extension: &BuilderExtension, path: &str) -> bool {
-    if extension.input_is_all {
-        return true;
+    match extension.input_match {
+        InputMatch::All => true,
+        InputMatch::Exact => path == extension.input_suffix,
+        InputMatch::Capture => {
+            match_capture_pattern(path, &extension.input_suffix, extension.input_is_anchored)
+                .is_some()
+        }
+        InputMatch::Suffix => path.ends_with(extension.input_suffix.as_str()),
     }
-    if extension.input_is_exact {
-        return path == extension.input_suffix;
-    }
-    if extension.input_is_capture {
-        return match_capture_pattern(path, &extension.input_suffix, extension.input_is_anchored)
-            .is_some();
-    }
-    path.ends_with(extension.input_suffix.as_str())
 }
 
 fn output_for(
@@ -351,65 +350,62 @@ fn output_for(
     input: &str,
     output_suffix: &str,
 ) -> io::Result<String> {
-    if extension.input_is_all {
-        let (package, path) = input
+    let split = || {
+        input
             .split_once('|')
-            .ok_or_else(|| io::Error::other(format!("invalid AssetId: {input}")))?;
-        return Ok(format!("{package}|{path}{output_suffix}"));
-    }
-    if extension.input_is_exact {
-        let (package, path) = input
-            .split_once('|')
-            .ok_or_else(|| io::Error::other(format!("invalid AssetId: {input}")))?;
-        if path != extension.input_suffix {
-            return Err(io::Error::other(format!(
-                "input does not match {}: {input}",
-                extension.input_suffix
-            )));
+            .ok_or_else(|| io::Error::other(format!("invalid AssetId: {input}")))
+    };
+    match extension.input_match {
+        InputMatch::All => {
+            let (package, path) = split()?;
+            Ok(format!("{package}|{path}{output_suffix}"))
         }
-        return Ok(format!("{package}|{output_suffix}"));
-    }
-    if extension.input_is_capture {
-        let (package, path) = input
-            .split_once('|')
-            .ok_or_else(|| io::Error::other(format!("invalid AssetId: {input}")))?;
-        let matched =
-            match_capture_pattern(path, &extension.input_suffix, extension.input_is_anchored)
-                .ok_or_else(|| {
+        InputMatch::Exact => {
+            let (package, path) = split()?;
+            if path != extension.input_suffix {
+                return Err(io::Error::other(format!(
+                    "input does not match {}: {input}",
+                    extension.input_suffix
+                )));
+            }
+            Ok(format!("{package}|{output_suffix}"))
+        }
+        InputMatch::Capture => {
+            let (package, path) = split()?;
+            let matched =
+                match_capture_pattern(path, &extension.input_suffix, extension.input_is_anchored)
+                    .ok_or_else(|| {
                     io::Error::other(format!(
                         "input does not match capture pattern {}: {input}",
                         extension.input_suffix
                     ))
                 })?;
-        let names = crate::pattern::capture_names(&extension.input_suffix)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let resolved_output = expand_capture_template(output_suffix, &names, &matched.values)
-            .ok_or_else(|| {
+            let names = crate::pattern::capture_names(&extension.input_suffix)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let resolved_output = expand_capture_template(output_suffix, &names, &matched.values)
+                .ok_or_else(|| {
                 io::Error::other(format!(
                     "output does not match capture pattern: {output_suffix}"
                 ))
             })?;
-        return Ok(format!(
-            "{package}|{}{}",
-            &path[..matched.start],
-            resolved_output
-        ));
-    }
-    if !input.ends_with(extension.input_suffix.as_str()) {
-        return Err(io::Error::other(format!(
-            "input does not end with {}: {input}",
-            extension.input_suffix
-        )));
-    }
-    let stem = input
-        .strip_suffix(extension.input_suffix.as_str())
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "input does not end with {}: {input}",
-                extension.input_suffix
+            Ok(format!(
+                "{package}|{}{}",
+                &path[..matched.start],
+                resolved_output
             ))
-        })?;
-    Ok(format!("{stem}{output_suffix}"))
+        }
+        InputMatch::Suffix => {
+            let stem = input
+                .strip_suffix(extension.input_suffix.as_str())
+                .ok_or_else(|| {
+                    io::Error::other(format!(
+                        "input does not end with {}: {input}",
+                        extension.input_suffix
+                    ))
+                })?;
+            Ok(format!("{stem}{output_suffix}"))
+        }
+    }
 }
 
 pub(crate) fn output_path(
@@ -435,26 +431,36 @@ pub(crate) fn output_digest(path: &std::path::Path) -> io::Result<Option<String>
 #[cfg(test)]
 mod tests {
     use super::{BuildAction, BuilderInstance, outputs_for, validate_unique_outputs};
-    use crate::builder::{BuildTo, BuilderDefinition, BuilderExtension, BuilderKind};
+    use crate::builder::{BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, InputMatch};
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    #[test]
-    fn outputs_for_uses_builder_definition_metadata() {
-        let builder = Arc::new(BuilderDefinition {
+    fn test_ext(
+        input_suffix: &str,
+        input_match: InputMatch,
+        input_is_anchored: bool,
+        output_suffixes: &[&str],
+    ) -> BuilderExtension {
+        BuilderExtension {
+            input_suffix: input_suffix.to_owned(),
+            input_match,
+            input_is_anchored,
+            output_suffixes: output_suffixes.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn test_builder(
+        id: &str,
+        build_to: BuildTo,
+        extensions: Vec<BuilderExtension>,
+    ) -> Arc<BuilderDefinition> {
+        Arc::new(BuilderDefinition {
             adds_to_library: false,
-            id: "example:builder".to_owned(),
+            id: id.to_owned(),
             kind: BuilderKind::Normal,
-            extensions: vec![BuilderExtension {
-                input_suffix: ".dart".to_owned(),
-                input_is_exact: false,
-                input_is_capture: false,
-                input_is_all: false,
-                input_is_anchored: false,
-                output_suffixes: vec![".one.dart".to_owned(), ".two.dart".to_owned()],
-            }],
+            extensions,
             post_process_input_extensions: Vec::new(),
-            build_to: BuildTo::Source,
+            build_to,
             phase: 0,
             is_optional: false,
             output_is_optional: false,
@@ -462,7 +468,21 @@ mod tests {
             excluded_input_suffixes: Vec::new(),
             applies_builder: None,
             triggers: Vec::new(),
-        });
+        })
+    }
+
+    #[test]
+    fn outputs_for_uses_builder_definition_metadata() {
+        let builder = test_builder(
+            "example:builder",
+            BuildTo::Source,
+            vec![test_ext(
+                ".dart",
+                InputMatch::Suffix,
+                false,
+                &[".one.dart", ".two.dart"],
+            )],
+        );
         assert_eq!(
             outputs_for(&builder, "app|lib/model.dart").unwrap(),
             vec!["app|lib/model.one.dart", "app|lib/model.two.dart"]
@@ -471,28 +491,16 @@ mod tests {
 
     #[test]
     fn exact_input_outputs_preserve_package_and_use_literal_paths() {
-        let builder = Arc::new(BuilderDefinition {
-            adds_to_library: false,
-            id: "example:builder".to_owned(),
-            kind: BuilderKind::Normal,
-            extensions: vec![BuilderExtension {
-                input_suffix: "lib/special.txt".to_owned(),
-                input_is_exact: true,
-                input_is_capture: false,
-                input_is_all: false,
-                input_is_anchored: true,
-                output_suffixes: vec!["lib/special.generated.txt".to_owned()],
-            }],
-            post_process_input_extensions: Vec::new(),
-            build_to: BuildTo::Source,
-            phase: 0,
-            is_optional: false,
-            output_is_optional: false,
-            required_input_suffixes: Vec::new(),
-            excluded_input_suffixes: Vec::new(),
-            applies_builder: None,
-            triggers: Vec::new(),
-        });
+        let builder = test_builder(
+            "example:builder",
+            BuildTo::Source,
+            vec![test_ext(
+                "lib/special.txt",
+                InputMatch::Exact,
+                true,
+                &["lib/special.generated.txt"],
+            )],
+        );
         assert_eq!(
             outputs_for(&builder, "app|lib/special.txt").unwrap(),
             vec!["app|lib/special.generated.txt"]
@@ -507,38 +515,19 @@ mod tests {
 
     #[test]
     fn multiple_mappings_union_outputs_for_overlapping_input() {
-        let builder = Arc::new(BuilderDefinition {
-            adds_to_library: false,
-            id: "example:builder".to_owned(),
-            kind: BuilderKind::Normal,
-            extensions: vec![
-                BuilderExtension {
-                    input_suffix: ".txt".to_owned(),
-                    input_is_exact: false,
-                    input_is_capture: false,
-                    input_is_all: false,
-                    input_is_anchored: false,
-                    output_suffixes: vec![".multi".to_owned()],
-                },
-                BuilderExtension {
-                    input_suffix: "lib/special.txt".to_owned(),
-                    input_is_exact: true,
-                    input_is_capture: false,
-                    input_is_all: false,
-                    input_is_anchored: true,
-                    output_suffixes: vec!["lib/special.generated.txt".to_owned()],
-                },
+        let builder = test_builder(
+            "example:builder",
+            BuildTo::Source,
+            vec![
+                test_ext(".txt", InputMatch::Suffix, false, &[".multi"]),
+                test_ext(
+                    "lib/special.txt",
+                    InputMatch::Exact,
+                    true,
+                    &["lib/special.generated.txt"],
+                ),
             ],
-            post_process_input_extensions: Vec::new(),
-            build_to: BuildTo::Source,
-            phase: 0,
-            is_optional: false,
-            output_is_optional: false,
-            required_input_suffixes: Vec::new(),
-            excluded_input_suffixes: Vec::new(),
-            applies_builder: None,
-            triggers: Vec::new(),
-        });
+        );
         assert_eq!(
             outputs_for(&builder, "app|lib/input.txt").unwrap(),
             vec!["app|lib/input.multi"]
@@ -551,28 +540,16 @@ mod tests {
 
     #[test]
     fn capture_input_outputs_replace_named_parts_and_preserve_package() {
-        let builder = Arc::new(BuilderDefinition {
-            adds_to_library: false,
-            id: "example:builder".to_owned(),
-            kind: BuilderKind::Normal,
-            extensions: vec![BuilderExtension {
-                input_suffix: "assets/{{dir}}/{{file}}.txt".to_owned(),
-                input_is_exact: false,
-                input_is_capture: true,
-                input_is_all: false,
-                input_is_anchored: true,
-                output_suffixes: vec!["lib/generated/{{dir}}/{{file}}.dart".to_owned()],
-            }],
-            post_process_input_extensions: Vec::new(),
-            build_to: BuildTo::Source,
-            phase: 0,
-            is_optional: false,
-            output_is_optional: false,
-            required_input_suffixes: Vec::new(),
-            excluded_input_suffixes: Vec::new(),
-            applies_builder: None,
-            triggers: Vec::new(),
-        });
+        let builder = test_builder(
+            "example:builder",
+            BuildTo::Source,
+            vec![test_ext(
+                "assets/{{dir}}/{{file}}.txt",
+                InputMatch::Capture,
+                true,
+                &["lib/generated/{{dir}}/{{file}}.dart"],
+            )],
+        );
         assert_eq!(
             outputs_for(&builder, "app|assets/nested/input.txt").unwrap(),
             vec!["app|lib/generated/nested/input.dart"]
@@ -582,64 +559,38 @@ mod tests {
 
     #[test]
     fn duplicate_outputs_are_rejected_before_execution() {
-        let first = Arc::new(BuilderDefinition {
-            adds_to_library: false,
-            id: "example:first".to_owned(),
-            kind: BuilderKind::Normal,
-            extensions: vec![BuilderExtension {
-                input_suffix: "lib/input.txt".to_owned(),
-                input_is_exact: true,
-                input_is_capture: false,
-                input_is_all: false,
-                input_is_anchored: true,
-                output_suffixes: vec!["lib/generated.txt".to_owned()],
-            }],
-            post_process_input_extensions: Vec::new(),
-            build_to: BuildTo::Source,
-            phase: 0,
-            is_optional: false,
-            output_is_optional: false,
-            required_input_suffixes: Vec::new(),
-            excluded_input_suffixes: Vec::new(),
-            applies_builder: None,
-            triggers: Vec::new(),
-        });
+        let first = test_builder(
+            "example:first",
+            BuildTo::Source,
+            vec![test_ext(
+                "lib/input.txt",
+                InputMatch::Exact,
+                true,
+                &["lib/generated.txt"],
+            )],
+        );
         let second = Arc::new(BuilderDefinition {
             id: "example:second".to_owned(),
             ..(*first).clone()
         });
-        let specs = vec![
+        let action = |builder, key: &str| {
             Arc::new(BuildAction {
                 instance: Arc::new(BuilderInstance {
-                    builder: first,
+                    builder,
                     target: "app:app".to_owned(),
                     package: "app".to_owned(),
                     is_root: true,
                     phase: 0,
-                    instance_key: "first".to_owned(),
+                    instance_key: key.to_owned(),
                     options: serde_json::Map::new(),
                     part_directive_suffix: None,
                     api_cutoff: false,
                 }),
                 input: "app|lib/input.txt".to_owned(),
                 outputs: vec!["app|lib/generated.txt".to_owned()],
-            }),
-            Arc::new(BuildAction {
-                instance: Arc::new(BuilderInstance {
-                    builder: second,
-                    target: "app:app".to_owned(),
-                    package: "app".to_owned(),
-                    is_root: true,
-                    phase: 0,
-                    instance_key: "second".to_owned(),
-                    options: serde_json::Map::new(),
-                    part_directive_suffix: None,
-                    api_cutoff: false,
-                }),
-                input: "app|lib/input.txt".to_owned(),
-                outputs: vec!["app|lib/generated.txt".to_owned()],
-            }),
-        ];
+            })
+        };
+        let specs = vec![action(first, "first"), action(second, "second")];
         let error = validate_unique_outputs(&specs).unwrap_err();
         assert!(error.to_string().contains("builder outputs collide"));
         assert!(error.to_string().contains("app|lib/generated.txt"));
@@ -647,38 +598,14 @@ mod tests {
 
     #[test]
     fn empty_input_mapping_matches_every_asset_and_coexists_with_suffixes() {
-        let builder = Arc::new(BuilderDefinition {
-            adds_to_library: false,
-            id: "example:builder".to_owned(),
-            kind: BuilderKind::Normal,
-            extensions: vec![
-                BuilderExtension {
-                    input_suffix: ".txt".to_owned(),
-                    input_is_exact: false,
-                    input_is_capture: false,
-                    input_is_all: false,
-                    input_is_anchored: false,
-                    output_suffixes: vec![".regular".to_owned()],
-                },
-                BuilderExtension {
-                    input_suffix: String::new(),
-                    input_is_exact: false,
-                    input_is_capture: false,
-                    input_is_all: true,
-                    input_is_anchored: false,
-                    output_suffixes: vec![".all".to_owned()],
-                },
+        let builder = test_builder(
+            "example:builder",
+            BuildTo::Source,
+            vec![
+                test_ext(".txt", InputMatch::Suffix, false, &[".regular"]),
+                test_ext("", InputMatch::All, false, &[".all"]),
             ],
-            post_process_input_extensions: Vec::new(),
-            build_to: BuildTo::Source,
-            phase: 0,
-            is_optional: false,
-            output_is_optional: false,
-            required_input_suffixes: Vec::new(),
-            excluded_input_suffixes: Vec::new(),
-            applies_builder: None,
-            triggers: Vec::new(),
-        });
+        );
         assert_eq!(
             outputs_for(&builder, "app|lib/README").unwrap(),
             vec!["app|lib/README.all"]
@@ -695,28 +622,11 @@ mod tests {
 
     #[test]
     fn empty_output_mapping_is_a_valid_expected_output_plan() {
-        let builder = Arc::new(BuilderDefinition {
-            adds_to_library: false,
-            id: "example:builder".to_owned(),
-            kind: BuilderKind::Normal,
-            extensions: vec![BuilderExtension {
-                input_suffix: ".dart".to_owned(),
-                input_is_exact: false,
-                input_is_capture: false,
-                input_is_all: false,
-                input_is_anchored: false,
-                output_suffixes: Vec::new(),
-            }],
-            post_process_input_extensions: Vec::new(),
-            build_to: BuildTo::Cache,
-            phase: 0,
-            is_optional: false,
-            output_is_optional: false,
-            required_input_suffixes: Vec::new(),
-            excluded_input_suffixes: Vec::new(),
-            applies_builder: None,
-            triggers: Vec::new(),
-        });
+        let builder = test_builder(
+            "example:builder",
+            BuildTo::Cache,
+            vec![test_ext(".dart", InputMatch::Suffix, false, &[])],
+        );
         assert_eq!(
             outputs_for(&builder, "app|lib/model.dart").unwrap(),
             Vec::<String>::new()

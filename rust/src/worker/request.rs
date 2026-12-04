@@ -25,6 +25,28 @@ pub struct BuildRequest {
     pub triggers: Vec<crate::builder::BuilderTrigger>,
 }
 
+impl BuildRequest {
+    pub(crate) fn from_spec(
+        spec: &crate::plan::BuildSpec,
+        part_phase_index: Option<u32>,
+        outputs: Vec<String>,
+    ) -> Self {
+        Self {
+            part_phase_index,
+            builder: spec.instance.builder.id.clone(),
+            input: spec.input.clone(),
+            outputs,
+            options: spec.instance.options.clone(),
+            phase: spec.instance.phase,
+            instance_key: spec.instance.instance_key.clone(),
+            is_root: spec.instance.is_root,
+            api_cutoff: spec.instance.api_cutoff,
+            post_process: spec.instance.builder.kind == BuilderKind::PostProcess,
+            triggers: spec.instance.builder.triggers.clone(),
+        }
+    }
+}
+
 pub(super) fn build_request_kind(request: &BuildRequest) -> BuilderKind {
     if request.post_process {
         BuilderKind::PostProcess

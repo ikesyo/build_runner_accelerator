@@ -3,7 +3,10 @@ use super::cutoff::{
     BoundaryCounts, BoundaryOutcome, DeferredAction, DeferredActions, boundary_outcome,
 };
 use super::dirty::DirtyPlan;
-use super::execution::{ExecutionInputs, ExecutionResult, execution_order, require_settled};
+use super::execution::{
+    BuilderSlot, ExecutionInputs, ExecutionResult, builder_slot, execution_order,
+    init_boundary_metrics, print_execution_metrics, require_settled, spec_slot,
+};
 use super::part_directive::{
     empty_build_result, part_directive_filter_disabled, part_directive_skips,
 };
@@ -82,24 +85,6 @@ fn execution_phases(builders: &[ConfiguredBuilder]) -> Vec<Vec<usize>> {
     phases
 }
 
-type BuilderSlot<'a> = (&'a str, &'a str, u32);
-
-fn builder_slot(builder: &ConfiguredBuilder) -> BuilderSlot<'_> {
-    (
-        builder.target.as_str(),
-        builder.definition.id.as_str(),
-        builder.phase,
-    )
-}
-
-fn spec_slot(spec: &BuildSpec) -> BuilderSlot<'_> {
-    (
-        spec.instance.target.as_str(),
-        spec.instance.builder.id.as_str(),
-        spec.instance.phase,
-    )
-}
-
 struct PreparedApplication {
     specs: Vec<BuildSpec>,
     requests: Arc<Vec<BuildRequest>>,
@@ -126,7 +111,7 @@ struct Schedule<'a> {
     part_filtered_actions: &'a mut usize,
     metrics_enabled: bool,
     boundary_metrics: &'a mut BTreeMap<String, BoundaryCounts>,
-    dispatch_metrics: &'a mut BTreeMap<String, usize>,
+    dispatch_metrics: &'a mut BTreeMap<String, (usize, usize)>,
 }
 
 impl Schedule<'_> {
@@ -176,27 +161,15 @@ impl Schedule<'_> {
             }
         }
         if self.metrics_enabled && !specs.is_empty() {
-            *self
-                .dispatch_metrics
+            self.dispatch_metrics
                 .entry(builder.definition.id.clone())
-                .or_default() += specs.len();
+                .or_default()
+                .0 += specs.len();
         }
         let requests = Arc::new(
             specs
                 .iter()
-                .map(|spec| BuildRequest {
-                    part_phase_index: None,
-                    builder: spec.instance.builder.id.clone(),
-                    input: spec.input.clone(),
-                    outputs: spec.outputs.clone(),
-                    options: spec.instance.options.clone(),
-                    phase: spec.instance.phase,
-                    instance_key: spec.instance.instance_key.clone(),
-                    is_root: spec.instance.is_root,
-                    api_cutoff: spec.instance.api_cutoff,
-                    post_process: spec.instance.builder.kind == BuilderKind::PostProcess,
-                    triggers: spec.instance.builder.triggers.clone(),
-                })
+                .map(|spec| BuildRequest::from_spec(spec, None, spec.outputs.clone()))
                 .collect::<Vec<_>>(),
         );
 
@@ -451,16 +424,8 @@ pub(super) fn run(
     let mut pool_metrics = None;
     let mut scheduler_metrics = None;
     let metrics_enabled = crate::metrics::full_enabled();
-    let mut boundary_metrics = BTreeMap::<String, BoundaryCounts>::new();
-    let mut dispatch_metrics = BTreeMap::<String, usize>::new();
-    if metrics_enabled {
-        for builder in other_dirty {
-            boundary_metrics
-                .entry(builder)
-                .or_default()
-                .record(BoundaryOutcome::RanOtherDirty);
-        }
-    }
+    let mut boundary_metrics = init_boundary_metrics(metrics_enabled, other_dirty);
+    let mut dispatch_metrics = BTreeMap::<String, (usize, usize)>::new();
     if !dirty.is_empty() || !pending.is_empty() {
         let mut owned_pool = None;
         let active_pool = match pool {
@@ -525,14 +490,7 @@ pub(super) fn run(
         )?);
         pool_metrics = Some(active_pool.metrics());
     }
-    for (builder, counts) in &boundary_metrics {
-        counts.print(builder);
-    }
-    for (builder, dispatched) in &dispatch_metrics {
-        eprintln!(
-            "Rust execution metrics: builder={builder} dispatched={dispatched} replay_dispatched=0",
-        );
-    }
+    print_execution_metrics(&boundary_metrics, &dispatch_metrics);
     Ok(ExecutionResult {
         transaction,
         expected_outputs: plan.expected_outputs(),

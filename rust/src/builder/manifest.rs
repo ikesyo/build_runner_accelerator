@@ -41,7 +41,7 @@ pub(crate) struct BuilderManifestDefinition {
     #[serde(default)]
     pub(crate) adds_to_library: bool,
     pub(crate) id: String,
-    pub(crate) kind: String,
+    pub(crate) kind: BuilderKind,
     #[serde(default)]
     pub(crate) extensions: Vec<BuilderManifestExtension>,
     #[serde(default)]
@@ -53,7 +53,7 @@ pub(crate) struct BuilderManifestDefinition {
     /// manifest boundary so Rust never guesses package-specific behavior.
     #[serde(default)]
     pub(crate) runtime_mapping: Option<BuilderManifestRuntime>,
-    pub(crate) build_to: String,
+    pub(crate) build_to: BuildTo,
     pub(crate) phase: u32,
     pub(crate) is_optional: bool,
     pub(crate) output_is_optional: bool,
@@ -123,16 +123,8 @@ pub(crate) fn rust_build_config_from_manifest(
                 ),
             )
         })?;
-        let expected_kind = match definition.kind {
-            BuilderKind::Normal => "normal",
-            BuilderKind::PostProcess => "post_process",
-        };
-        let expected_build_to = match definition.build_to {
-            BuildTo::Source => "source",
-            BuildTo::Cache => "cache",
-        };
-        if entry.kind != expected_kind
-            || entry.build_to != expected_build_to
+        if entry.kind != definition.kind
+            || entry.build_to != definition.build_to
             || entry.adds_to_library != definition.adds_to_library
         {
             return Err(io::Error::new(

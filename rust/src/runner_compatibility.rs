@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const CONFIG: &str = ".dart_tool/build_runner_accelerator/runner-package_config.json";
 #[cfg(test)]
@@ -173,28 +172,7 @@ pub(crate) fn publish_config_at(
     config: &Value,
 ) -> io::Result<PathBuf> {
     let destination = root.join(relative);
-    fs::create_dir_all(destination.parent().unwrap())?;
-    let bytes = serde_json::to_vec(config)?;
-    if fs::read(&destination).ok().as_deref() != Some(&bytes) {
-        let temporary = temporary_path(&destination);
-        fs::write(&temporary, &bytes)?;
-        #[cfg(windows)]
-        if destination.exists() && fs::read(&destination).ok().as_deref() != Some(&bytes) {
-            fs::remove_file(&destination)?;
-        }
-        match fs::rename(&temporary, &destination) {
-            Ok(()) => {}
-            Err(_) if fs::read(&destination).ok().as_deref() == Some(&bytes) => {
-                // Concurrent prewarm published the identical resolution. In
-                // particular, never remove that config on Windows.
-                let _ = fs::remove_file(&temporary);
-            }
-            Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                return Err(error);
-            }
-        }
-    }
+    crate::atomic_file::write_atomic_concurrent(&destination, &serde_json::to_vec(config)?)?;
     Ok(destination)
 }
 
@@ -237,7 +215,7 @@ pub(crate) fn collect(
 pub(crate) fn publish(slot: &Path, files: &BTreeMap<PathBuf, Vec<u8>>) -> io::Result<()> {
     if !slot.exists() {
         fs::create_dir_all(slot.parent().unwrap())?;
-        let temporary = temporary_path(slot);
+        let temporary = crate::atomic_file::temporary_path(slot);
         fs::create_dir(&temporary)?;
         let result = (|| {
             for (path, bytes) in files {
@@ -290,15 +268,6 @@ fn invalid_copy() -> io::Error {
     io::Error::other("invalid runner-compat cache; remove it and retry")
 }
 
-fn temporary_path(path: &Path) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
-}
-
 pub(crate) fn file_uri(path: &Path) -> String {
     let normalized = path.to_string_lossy().replace('\\', "/");
     let mut uri = if normalized.starts_with('/') {
@@ -331,7 +300,9 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let root = temporary_path(&std::env::temp_dir().join("runner compatibility ü #"));
+            let root = crate::atomic_file::temporary_path(
+                &std::env::temp_dir().join("runner compatibility ü #"),
+            );
             fs::create_dir_all(root.join(".dart_tool")).unwrap();
             fs::write(root.join("pubspec.yaml"), "name: app\n").unwrap();
             let runner = root.join("upstream runner");

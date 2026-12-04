@@ -1,59 +1,62 @@
 use super::manifest::{BuilderManifestDefinition, BuilderManifestRuntime};
-use super::model::{BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, BuilderTrigger};
+use super::model::{
+    BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, BuilderTrigger, InputMatch,
+};
 use crate::pattern::{capture_names, validate_capture_output};
 use std::io;
+
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn invalid_suffix(value: &str) -> bool {
+    value.is_empty()
+        || value
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '{' | '}' | '[' | ']'))
+}
+
+fn invalid_path(value: &str) -> bool {
+    invalid_suffix(value)
+        || value.starts_with('/')
+        || value.contains('\\')
+        || value.contains('|')
+        || value.contains("..")
+}
+
+fn invalid_capture_path(value: &str) -> bool {
+    value.is_empty()
+        || value.starts_with('/')
+        || value.contains('\\')
+        || value.contains('|')
+        || value.contains("..")
+        || value.chars().any(|c| matches!(c, '*' | '?' | '[' | ']'))
+}
 
 pub(super) fn dynamic_builder_definition(
     entry: BuilderManifestDefinition,
 ) -> io::Result<BuilderDefinition> {
-    let kind = match entry.kind.as_str() {
-        "normal" => BuilderKind::Normal,
-        "post_process" => BuilderKind::PostProcess,
-        value => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported builder kind for {}: {value}", entry.id),
-            ));
-        }
-    };
-    validate_triggers(&entry.id, kind, &entry.triggers)?;
-    if kind == BuilderKind::PostProcess {
-        let invalid_extension = |value: &str| {
-            value.is_empty()
-                || !value.starts_with('.')
-                || value
-                    .chars()
-                    .any(|character| matches!(character, '*' | '?' | '{' | '}' | '[' | ']'))
-        };
-        let build_to = match entry.build_to.as_str() {
-            "cache" => BuildTo::Cache,
-            "source" => BuildTo::Source,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsupported post-process metadata for {}", entry.id),
-                ));
-            }
-        };
+    validate_triggers(&entry.id, entry.kind, &entry.triggers)?;
+    if entry.kind == BuilderKind::PostProcess {
         if entry.input_extensions.is_empty()
             || entry
                 .input_extensions
                 .iter()
-                .any(|extension| invalid_extension(extension))
+                .any(|ext| !ext.starts_with('.') || invalid_suffix(ext))
             || !entry.extensions.is_empty()
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported post-process metadata for {}", entry.id),
-            ));
+            return Err(invalid_data(format!(
+                "unsupported post-process metadata for {}",
+                entry.id
+            )));
         }
         return Ok(BuilderDefinition {
             adds_to_library: entry.adds_to_library,
             id: entry.id,
-            kind,
+            kind: entry.kind,
             extensions: Vec::new(),
             post_process_input_extensions: entry.input_extensions,
-            build_to,
+            build_to: entry.build_to,
             phase: entry.phase,
             is_optional: false,
             output_is_optional: true,
@@ -63,162 +66,111 @@ pub(super) fn dynamic_builder_definition(
             triggers: entry.triggers,
         });
     }
-    let build_to = match entry.build_to.as_str() {
-        "cache" => BuildTo::Cache,
-        "source" => BuildTo::Source,
-        value => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported build_to for {}: {value}", entry.id),
-            ));
-        }
-    };
 
-    let invalid_suffix = |value: &str| {
-        value.is_empty()
-            || value
-                .chars()
-                .any(|character| matches!(character, '*' | '?' | '{' | '}' | '[' | ']'))
-    };
-    let invalid_path = |value: &str| {
-        invalid_suffix(value)
-            || value.starts_with('/')
-            || value.contains('\\')
-            || value.contains('|')
-            || value.contains("..")
-    };
-    let invalid_capture_path = |value: &str| {
-        value.is_empty()
-            || value.starts_with('/')
-            || value.contains('\\')
-            || value.contains('|')
-            || value.contains("..")
-            || value.contains('*')
-            || value.contains('?')
-            || value.contains('[')
-            || value.contains(']')
-    };
-    let manifest_extensions = entry.extensions;
-    if manifest_extensions.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported build extension metadata for {}", entry.id),
-        ));
+    if entry.extensions.is_empty() {
+        return Err(invalid_data(format!(
+            "unsupported build extension metadata for {}",
+            entry.id
+        )));
     }
 
-    let mut extensions = Vec::with_capacity(manifest_extensions.len());
-    for manifest_extension in manifest_extensions {
-        let input_is_all = manifest_extension.input_match == "all";
-        let input_is_capture = manifest_extension.input_match == "capture";
-        let input_is_exact = match manifest_extension.input_match.as_str() {
-            "suffix" | "capture" | "all" => false,
-            "exact" => true,
+    let mut extensions = Vec::with_capacity(entry.extensions.len());
+    for ext in entry.extensions {
+        let input_match = match ext.input_match.as_str() {
+            "suffix" => InputMatch::Suffix,
+            "exact" => InputMatch::Exact,
+            "capture" => InputMatch::Capture,
+            "all" => InputMatch::All,
             value => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unsupported input match for {}: {value}", entry.id),
-                ));
+                return Err(invalid_data(format!(
+                    "unsupported input match for {}: {value}",
+                    entry.id
+                )));
             }
         };
-        let capture_group_names = if input_is_capture {
-            Some(
-                capture_names(&manifest_extension.input_suffix).map_err(|error| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "unsupported build extension metadata for {}: {error}",
-                            entry.id
-                        ),
-                    )
-                })?,
-            )
+        let capture_group_names = if input_match == InputMatch::Capture {
+            Some(capture_names(&ext.input_suffix).map_err(|error| {
+                invalid_data(format!(
+                    "unsupported build extension metadata for {}: {error}",
+                    entry.id
+                ))
+            })?)
         } else {
             None
         };
-        let invalid_input = if input_is_all {
-            !manifest_extension.input_suffix.is_empty() || manifest_extension.input_anchored
-        } else if input_is_capture {
-            invalid_capture_path(&manifest_extension.input_suffix)
-        } else if input_is_exact {
-            invalid_path(&manifest_extension.input_suffix)
-        } else {
-            invalid_suffix(&manifest_extension.input_suffix)
+        let invalid_input = match input_match {
+            InputMatch::All => !ext.input_suffix.is_empty() || ext.input_anchored,
+            InputMatch::Capture => invalid_capture_path(&ext.input_suffix),
+            InputMatch::Exact => invalid_path(&ext.input_suffix),
+            InputMatch::Suffix => invalid_suffix(&ext.input_suffix),
         };
-        let invalid_output = manifest_extension.output_suffixes.iter().any(|suffix| {
-            if input_is_all {
-                invalid_suffix(suffix)
-            } else if input_is_capture {
+        let invalid_output = ext.output_suffixes.iter().any(|suffix| match input_match {
+            InputMatch::All | InputMatch::Suffix => invalid_suffix(suffix),
+            InputMatch::Exact => invalid_path(suffix),
+            InputMatch::Capture => {
                 invalid_capture_path(suffix)
                     || validate_capture_output(
                         capture_group_names.as_deref().unwrap_or_default(),
                         suffix,
                     )
                     .is_err()
-            } else if input_is_exact {
-                invalid_path(suffix)
-            } else {
-                invalid_suffix(suffix)
             }
         });
         if invalid_input || invalid_output {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported build extension metadata for {}", entry.id),
-            ));
+            return Err(invalid_data(format!(
+                "unsupported build extension metadata for {}",
+                entry.id
+            )));
         }
         extensions.push(BuilderExtension {
-            input_suffix: manifest_extension.input_suffix,
-            input_is_exact,
-            input_is_capture,
-            input_is_all,
-            input_is_anchored: manifest_extension.input_anchored,
-            output_suffixes: manifest_extension.output_suffixes,
+            input_suffix: ext.input_suffix,
+            input_match,
+            input_is_anchored: ext.input_anchored,
+            output_suffixes: ext.output_suffixes,
         });
     }
 
-    let required_input_suffixes = entry.required_input_suffixes;
     if entry.adds_to_library
-        && (build_to != BuildTo::Source
+        && (entry.build_to != BuildTo::Source
             || entry.is_optional
             || extensions
                 .iter()
-                .any(|extension| !extension.input_suffix.ends_with(".dart")))
+                .any(|ext| !ext.input_suffix.ends_with(".dart")))
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "shared-part builders require non-optional Dart inputs and build_to: source",
         ));
     }
-    let invalid_required_input = |suffix: &str| invalid_suffix(suffix) || !suffix.starts_with('.');
     if entry.id.is_empty()
-        || required_input_suffixes
+        || entry
+            .required_input_suffixes
             .iter()
-            .any(|suffix| invalid_required_input(suffix))
-        || entry.excluded_input_suffixes.iter().any(|suffix| {
-            if suffix.contains("{{") {
-                invalid_capture_path(suffix) || capture_names(suffix).is_err()
+            .any(|s| invalid_suffix(s) || !s.starts_with('.'))
+        || entry.excluded_input_suffixes.iter().any(|s| {
+            if s.contains("{{") {
+                invalid_capture_path(s) || capture_names(s).is_err()
             } else {
-                invalid_suffix(suffix)
+                invalid_suffix(s)
             }
         })
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported build extension metadata for {}", entry.id),
-        ));
+        return Err(invalid_data(format!(
+            "unsupported build extension metadata for {}",
+            entry.id
+        )));
     }
 
     Ok(BuilderDefinition {
         adds_to_library: entry.adds_to_library,
         id: entry.id,
-        kind,
+        kind: entry.kind,
         extensions,
         post_process_input_extensions: Vec::new(),
-        build_to,
+        build_to: entry.build_to,
         phase: entry.phase,
         is_optional: entry.is_optional,
         output_is_optional: entry.output_is_optional,
-        required_input_suffixes,
+        required_input_suffixes: entry.required_input_suffixes,
         excluded_input_suffixes: entry.excluded_input_suffixes,
         applies_builder: entry.applies_builder,
         triggers: entry.triggers,
@@ -231,48 +183,36 @@ fn validate_triggers(
     triggers: &[BuilderTrigger],
 ) -> io::Result<()> {
     if kind == BuilderKind::PostProcess && !triggers.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported triggers for post-process builder: {builder_id}"),
-        ));
+        return Err(invalid_data(format!(
+            "unsupported triggers for post-process builder: {builder_id}"
+        )));
     }
     for trigger in triggers {
         let valid = match trigger.kind.as_str() {
-            "import" => valid_import_trigger(&trigger.value),
-            "annotation" => valid_annotation_trigger(&trigger.value),
+            "import" => {
+                let mut chars = trigger.value.chars();
+                chars.next().is_some_and(|c| c.is_ascii_lowercase())
+                    && chars.all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '/' | '.')
+                    })
+            }
+            "annotation" => {
+                let mut chars = trigger.value.chars();
+                chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
             _ => false,
         };
         if !valid {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "unsupported trigger for {builder_id}: {} {}",
-                    trigger.kind, trigger.value
-                ),
-            ));
+            return Err(invalid_data(format!(
+                "unsupported trigger for {builder_id}: {} {}",
+                trigger.kind, trigger.value
+            )));
         }
     }
     Ok(())
-}
-
-fn valid_import_trigger(value: &str) -> bool {
-    let mut characters = value.chars();
-    characters
-        .next()
-        .is_some_and(|character| character.is_ascii_lowercase())
-        && characters.all(|character| {
-            character.is_ascii_lowercase()
-                || character.is_ascii_digit()
-                || matches!(character, '_' | '/' | '.')
-        })
-}
-
-fn valid_annotation_trigger(value: &str) -> bool {
-    let mut characters = value.chars();
-    characters
-        .next()
-        .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
-        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
 type RuntimeMapping = (Option<Vec<BuilderExtension>>, Option<Vec<String>>);
@@ -281,41 +221,35 @@ pub(super) fn runtime_mapping_from_manifest(
     entry: &BuilderManifestDefinition,
     mapping: BuilderManifestRuntime,
 ) -> io::Result<RuntimeMapping> {
-    let invalid = |message: &str| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid runtime mapping for {}: {message}", entry.id),
-        )
-    };
-    match entry.kind.as_str() {
-        "normal" => {
+    let invalid =
+        |msg: &str| invalid_data(format!("invalid runtime mapping for {}: {msg}", entry.id));
+    let mut runtime_entry = entry.clone();
+    runtime_entry.runtime_mapping = None;
+    match entry.kind {
+        BuilderKind::Normal => {
             if mapping.input_extensions.is_some() {
                 return Err(invalid("normal builders cannot carry input_extensions"));
             }
-            let extensions = mapping
+            runtime_entry.extensions = mapping
                 .extensions
                 .ok_or_else(|| invalid("normal builders require extensions"))?;
-            let mut runtime_entry = entry.clone();
-            runtime_entry.extensions = extensions;
-            runtime_entry.runtime_mapping = None;
-            let runtime = dynamic_builder_definition(runtime_entry)?;
-            Ok((Some(runtime.extensions), None))
+            Ok((
+                Some(dynamic_builder_definition(runtime_entry)?.extensions),
+                None,
+            ))
         }
-        "post_process" => {
+        BuilderKind::PostProcess => {
             if mapping.extensions.is_some() {
                 return Err(invalid("post-process builders cannot carry extensions"));
             }
-            let input_extensions = mapping
+            runtime_entry.extensions = Vec::new();
+            runtime_entry.input_extensions = mapping
                 .input_extensions
                 .ok_or_else(|| invalid("post-process builders require input_extensions"))?;
-            let mut runtime_entry = entry.clone();
-            runtime_entry.kind = "post_process".to_owned();
-            runtime_entry.extensions = Vec::new();
-            runtime_entry.input_extensions = input_extensions;
-            runtime_entry.runtime_mapping = None;
-            let runtime = dynamic_builder_definition(runtime_entry)?;
-            Ok((None, Some(runtime.post_process_input_extensions)))
+            Ok((
+                None,
+                Some(dynamic_builder_definition(runtime_entry)?.post_process_input_extensions),
+            ))
         }
-        kind => Err(invalid(&format!("unsupported builder kind: {kind}"))),
     }
 }

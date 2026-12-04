@@ -4,24 +4,34 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum BuildTo {
     Cache,
     Source,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum BuilderKind {
     Normal,
     PostProcess,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum InputMatch {
+    #[default]
+    Suffix = 0,
+    Exact = 1,
+    Capture = 2,
+    All = 3,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuilderExtension {
     pub(crate) input_suffix: String,
-    pub(crate) input_is_exact: bool,
-    pub(crate) input_is_capture: bool,
-    pub(crate) input_is_all: bool,
+    pub(crate) input_match: InputMatch,
     pub(crate) input_is_anchored: bool,
     pub(crate) output_suffixes: Vec<String>,
 }
