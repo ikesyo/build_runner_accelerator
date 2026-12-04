@@ -26,7 +26,14 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-fail() { VERIFY_SCRIPT_LABEL=prewarm-background VERIFY_FAIL_LOG_DIR="$temporary_dir" verification_fail "$@"; }
+fail() {
+  local prewarm_log="$workspace/.dart_tool/build_runner_accelerator/prewarm.log"
+  if [[ -f "$prewarm_log" ]]; then
+    printf '%s\n' "--- $prewarm_log ---" >&2
+    sed -n '1,260p' "$prewarm_log" >&2
+  fi
+  VERIFY_SCRIPT_LABEL=prewarm-background VERIFY_FAIL_LOG_DIR="$temporary_dir" verification_fail "$@"
+}
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
 worker_ensure_frontend || fail 'Rust frontend build failed'
