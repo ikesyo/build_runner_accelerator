@@ -198,6 +198,8 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
         }
     };
 
+    let mut last_build_succeeded = native_build_succeeded;
+
     // Preserve watch recovery when the first native attempt fails before plan
     // selection reaches the early subscription point.
     if watch_state.events.is_none() {
@@ -242,6 +244,7 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
             options.interval_ms,
             stock_config_path.as_deref(),
             previous_state,
+            last_build_succeeded,
             !settings.build_filters.is_empty(),
         )?;
 
@@ -257,6 +260,7 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
         ) {
             Ok(()) => {
                 native_build_succeeded = true;
+                last_build_succeeded = true;
                 generated_outputs = GeneratedOutputs::load(
                     &root,
                     watch_state.cached_configuration.as_ref(),
@@ -266,6 +270,7 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
             }
             Err(error) if crate::frontend::is_terminal_frontend_error(&error) => return Err(error),
             Err(error) => {
+                last_build_succeeded = false;
                 eprintln!("watch build failed: {error}");
             }
         }
@@ -484,6 +489,7 @@ fn run_watch_build_inner(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_relevant_event(
     receiver: &Receiver<notify::Result<Event>>,
     workspace: &WatchPaths,
@@ -491,6 +497,7 @@ fn wait_for_relevant_event(
     debounce_ms: u64,
     stock_config_path: Option<&str>,
     previous_state: Option<&GraphState>,
+    last_build_succeeded: bool,
     filtered: bool,
 ) -> io::Result<(bool, WatchChanges)> {
     loop {
@@ -502,6 +509,7 @@ fn wait_for_relevant_event(
             generated_outputs,
             stock_config_path,
             previous_state,
+            last_build_succeeded,
             filtered,
         ) {
             continue;
@@ -539,6 +547,7 @@ fn wait_for_relevant_event(
                         generated_outputs,
                         stock_config_path,
                         previous_state,
+                        last_build_succeeded,
                         filtered,
                     ) {
                         configuration_changed |=
@@ -753,6 +762,7 @@ fn is_relevant_event(
     generated_outputs: &GeneratedOutputs,
     selected: Option<&str>,
     previous_state: Option<&GraphState>,
+    last_build_succeeded: bool,
     filtered: bool,
 ) -> bool {
     if !matches!(
@@ -827,9 +837,16 @@ fn is_relevant_event(
                 }
                 return true;
             }
-            // Ignore our own generated writes, but rebuild if a generated
-            // source file was removed by the user.
-            return matches!(event.kind, EventKind::Remove(_));
+            // Ignore our own generated writes, and ignore removals of stale
+            // generated files already dropped by the last successful build,
+            // while rebuilding when a live generated source output (or a
+            // conflicting file after a failed build) is removed.
+            return matches!(event.kind, EventKind::Remove(_))
+                && (!last_build_succeeded
+                    || previous_state.is_none_or(|state| {
+                        state.output_locations.get(&asset) == Some(&false)
+                            || state.assets.contains_key(&asset)
+                    }));
         }
         !name.contains(".build-runner-accelerator-")
     })
@@ -967,6 +984,7 @@ mod manifest_tests {
                         &GeneratedOutputs::default(),
                         Some("selected/config.yaml"),
                         Some(&state),
+                        true,
                         false
                     ),
                     relevant,
@@ -1003,6 +1021,8 @@ mod manifest_tests {
         let workspace = WatchPaths::new(&workspace);
         let generated = GeneratedOutputs::load(&root, None, None, false);
         let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(output.clone());
+        let remove =
+            Event::new(EventKind::Remove(notify::event::RemoveKind::File)).add_path(output.clone());
         let mut state = GraphState::default();
         state
             .output_locations
@@ -1025,6 +1045,7 @@ mod manifest_tests {
             &generated,
             None,
             Some(&state),
+            true,
             true
         ));
         fs::write(&output, "external edit").unwrap();
@@ -1034,7 +1055,18 @@ mod manifest_tests {
             &generated,
             None,
             Some(&state),
+            true,
             true
+        ));
+        // Removing a live committed source output triggers restoration.
+        assert!(is_relevant_event(
+            &workspace,
+            &remove,
+            &generated,
+            None,
+            Some(&state),
+            true,
+            false
         ));
         // An undemanded output has no committed digest, even when an external
         // write leaves the same bytes on disk. It must reach conflict cleanup.
@@ -1046,11 +1078,33 @@ mod manifest_tests {
             &generated,
             None,
             Some(&state),
+            true,
             true
+        ));
+        // Removing a stale generated output already dropped by a successful
+        // build does not trigger a redundant no-op rebuild, while removal
+        // after a failed build still retries conflict resolution.
+        assert!(!is_relevant_event(
+            &workspace,
+            &remove,
+            &generated,
+            None,
+            Some(&state),
+            true,
+            false
+        ));
+        assert!(is_relevant_event(
+            &workspace,
+            &remove,
+            &generated,
+            None,
+            Some(&state),
+            false,
+            false
         ));
         // Ordinary watch retains its existing event contract.
         assert!(!is_relevant_event(
-            &workspace, &event, &generated, None, None, false
+            &workspace, &event, &generated, None, None, false, false
         ));
         fs::remove_dir_all(root).unwrap();
     }
