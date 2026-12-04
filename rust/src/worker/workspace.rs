@@ -287,35 +287,46 @@ impl WorkspaceBaseline {
     }
 }
 
+fn push_partitioned(
+    is_cache: bool,
+    cache: &mut Vec<String>,
+    source: &mut Vec<String>,
+    asset: &str,
+) {
+    if is_cache {
+        cache.push(asset.to_owned());
+    } else {
+        source.push(asset.to_owned());
+    }
+}
+
 fn push_release(diff: &mut WorkspaceBaselineDiff, asset: &str, state: ResetEntryState<'_>) {
     let is_cache = match state {
         ResetEntryState::Overlay { is_cache, .. } | ResetEntryState::Deleted { is_cache } => {
             is_cache
         }
     };
-    if is_cache {
-        diff.release_cache.push(asset.to_owned());
-    } else {
-        diff.release_sources.push(asset.to_owned());
-    }
+    push_partitioned(
+        is_cache,
+        &mut diff.release_cache,
+        &mut diff.release_sources,
+        asset,
+    );
 }
 
 fn push_target_only(diff: &mut WorkspaceBaselineDiff, asset: &str, state: ResetEntryState<'_>) {
     match state {
         ResetEntryState::Overlay { bytes, is_cache } => {
             diff.put_bytes += bytes.len() as u64;
-            if is_cache {
-                diff.put_cache.push(asset.to_owned());
-            } else {
-                diff.put_sources.push(asset.to_owned());
-            }
+            push_partitioned(is_cache, &mut diff.put_cache, &mut diff.put_sources, asset);
         }
         ResetEntryState::Deleted { is_cache } => {
-            if is_cache {
-                diff.delete_cache.push(asset.to_owned());
-            } else {
-                diff.delete_sources.push(asset.to_owned());
-            }
+            push_partitioned(
+                is_cache,
+                &mut diff.delete_cache,
+                &mut diff.delete_sources,
+                asset,
+            );
         }
     }
 }
@@ -326,7 +337,7 @@ fn push_changed(
     base: ResetEntryState<'_>,
     target: ResetEntryState<'_>,
 ) {
-    match (base, target) {
+    let unchanged = match (base, target) {
         (
             ResetEntryState::Overlay {
                 bytes: a_bytes,
@@ -337,51 +348,18 @@ fn push_changed(
                 is_cache: b_cache,
             },
         ) => {
-            let same_content = a_cache == b_cache
+            a_cache == b_cache
                 && (Arc::ptr_eq(a_bytes, b_bytes)
-                    || (a_bytes.len() == b_bytes.len() && a_bytes.as_ref() == b_bytes.as_ref()));
-            if !same_content {
-                diff.put_bytes += b_bytes.len() as u64;
-                if b_cache {
-                    diff.put_cache.push(asset.to_owned());
-                } else {
-                    diff.put_sources.push(asset.to_owned());
-                }
-            }
-        }
-        (
-            ResetEntryState::Deleted { .. },
-            ResetEntryState::Overlay {
-                bytes: b_bytes,
-                is_cache: b_cache,
-            },
-        ) => {
-            diff.put_bytes += b_bytes.len() as u64;
-            if b_cache {
-                diff.put_cache.push(asset.to_owned());
-            } else {
-                diff.put_sources.push(asset.to_owned());
-            }
-        }
-        (ResetEntryState::Overlay { .. }, ResetEntryState::Deleted { is_cache: b_cache }) => {
-            if b_cache {
-                diff.delete_cache.push(asset.to_owned());
-            } else {
-                diff.delete_sources.push(asset.to_owned());
-            }
+                    || (a_bytes.len() == b_bytes.len() && a_bytes.as_ref() == b_bytes.as_ref()))
         }
         (
             ResetEntryState::Deleted { is_cache: a_cache },
             ResetEntryState::Deleted { is_cache: b_cache },
-        ) => {
-            if a_cache != b_cache {
-                if b_cache {
-                    diff.delete_cache.push(asset.to_owned());
-                } else {
-                    diff.delete_sources.push(asset.to_owned());
-                }
-            }
-        }
+        ) => a_cache == b_cache,
+        _ => false,
+    };
+    if !unchanged {
+        push_target_only(diff, asset, target);
     }
 }
 

@@ -18,49 +18,89 @@ use std::io;
 use std::sync::Arc;
 use std::time::Instant;
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Glob results use the same phase-aware transaction view as asset RPC"
-)]
-fn filtered_glob_members(
-    workspace: &Workspace,
-    package: &str,
-    pattern: &str,
-    overlay: &BTreeMap<String, Arc<[u8]>>,
-    deleted: &BTreeSet<String>,
-    visibility: &AssetVisibility,
-    phase: u32,
-    kind: BuilderKind,
-    specs: &BTreeMap<String, BuildSpec>,
-) -> io::Result<Vec<String>> {
-    let context = AssetRpcContext {
-        workspace,
-        overlay,
-        deleted_overlay: deleted,
-        visibility,
-        phase,
-        kind,
-    };
-    collect_glob_members(
-        &context,
-        package,
-        pattern,
-        |asset| specs.contains_key(asset),
-        // The filtered path keeps its original existence check: candidates
-        // from find_assets already passed source-policy filtering, so only
-        // the resolved path is checked here.
-        |asset| {
-            if overlay.contains_key(asset) {
-                return Ok(true);
+struct DemandCtx<'a> {
+    workspace: &'a Workspace,
+    overlay: &'a mut BTreeMap<String, Arc<[u8]>>,
+    deleted_overlay: &'a mut BTreeSet<String>,
+    visibility: &'a AssetVisibility,
+    lazy_specs: &'a BTreeMap<String, BuildSpec>,
+    lazy: &'a mut LazyBuildState,
+}
+
+impl DemandCtx<'_> {
+    fn filtered_glob_members(
+        &self,
+        package: &str,
+        pattern: &str,
+        phase: u32,
+        kind: BuilderKind,
+    ) -> io::Result<Vec<String>> {
+        let context = AssetRpcContext {
+            workspace: self.workspace,
+            overlay: self.overlay,
+            deleted_overlay: self.deleted_overlay,
+            visibility: self.visibility,
+            phase,
+            kind,
+        };
+        collect_glob_members(
+            &context,
+            package,
+            pattern,
+            |asset| self.lazy_specs.contains_key(asset),
+            // Candidates from find_assets already passed source-policy
+            // filtering, so only the resolved path is checked here.
+            |asset| {
+                if self.overlay.contains_key(asset) {
+                    return Ok(true);
+                }
+                self.workspace.asset_exists_at(
+                    asset,
+                    self.visibility
+                        .location(asset)
+                        .unwrap_or(crate::builder::BuildTo::Source),
+                )
+            },
+        )
+    }
+
+    /// Returns `Ok(true)` if `spec.input` is a declared generated asset whose
+    /// producer emitted nothing and `spec` has been recorded as skipped.
+    fn skip_missing_primary(&mut self, spec: &BuildSpec, key: &str) -> io::Result<bool> {
+        if self.lazy_specs.contains_key(&spec.input)
+            && (self.deleted_overlay.contains(&spec.input)
+                || (!self.overlay.contains_key(&spec.input)
+                    && !self.workspace.asset_exists_at(
+                        &spec.input,
+                        self.visibility
+                            .location(&spec.input)
+                            .unwrap_or(spec.instance.builder.build_to),
+                    )?))
+        {
+            let result = crate::build::empty_filtered_result(spec);
+            for output in &spec.outputs {
+                self.deleted_overlay.insert(output.clone());
+                self.overlay.remove(output);
             }
-            workspace.asset_exists_at(
-                asset,
-                visibility
-                    .location(asset)
-                    .unwrap_or(crate::builder::BuildTo::Source),
-            )
-        },
-    )
+            self.lazy.built_keys.insert(key.to_owned());
+            self.lazy
+                .update_outputs(spec, self.overlay, self.deleted_overlay);
+            self.lazy.results.push(LazyBuildResult {
+                spec: Arc::clone(spec),
+                result,
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn producer_is_filtered_dirty(&self, asset: &str) -> bool {
+        self.lazy_specs.get(asset).is_some_and(|producer| {
+            self.lazy
+                .filtered_state()
+                .is_some_and(|filtered| filtered.dirty_keys.contains(&producer.action_key()))
+        })
+    }
 }
 
 enum FilteredExecution<'a> {
@@ -80,22 +120,22 @@ impl LazyBuildState {
     ) -> io::Result<Vec<String>> {
         let mut dirty_roots = Vec::new();
         let mut execution = FilteredExecution::Probe;
+        let mut ctx = DemandCtx {
+            workspace,
+            overlay,
+            deleted_overlay,
+            visibility,
+            lazy_specs: specs,
+            lazy: self,
+        };
         for root in roots {
-            self.filtered_mut()
+            ctx.lazy
+                .filtered_mut()
                 .expect("probe_filtered_roots requires filtered LazyBuildState")
                 .probe_root_dirty = false;
-            execution.ensure_optional_output(
-                workspace,
-                root,
-                overlay,
-                deleted_overlay,
-                visibility,
-                u32::MAX,
-                BuilderKind::Normal,
-                specs,
-                self,
-            )?;
-            if self
+            execution.ensure_optional_output(&mut ctx, root, u32::MAX, BuilderKind::Normal)?;
+            if ctx
+                .lazy
                 .filtered_state()
                 .expect("probe_filtered_roots requires filtered LazyBuildState")
                 .probe_root_dirty
@@ -103,7 +143,8 @@ impl LazyBuildState {
                 dirty_roots.push(root.clone());
             }
         }
-        self.filtered_mut()
+        ctx.lazy
+            .filtered_mut()
             .expect("probe_filtered_roots requires filtered LazyBuildState")
             .probe_root_dirty = false;
         Ok(dirty_roots)
@@ -114,43 +155,36 @@ impl WorkerClient {
     /// Runs one action requested by a suspended asset RPC. The Dart worker
     /// receives this as a nested `build` message and returns before the
     /// original asset request is answered.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "IPC operations pass workspace, visibility, and transaction state explicitly"
-    )]
     fn build_lazy(
         &mut self,
-        workspace: &Workspace,
+        ctx: &mut DemandCtx<'_>,
         request: &BuildRequest,
-        overlay: &mut BTreeMap<String, Arc<[u8]>>,
-        deleted_overlay: &mut BTreeSet<String>,
-        visibility: &AssetVisibility,
-        lazy_specs: &BTreeMap<String, BuildSpec>,
-        lazy: &mut LazyBuildState,
     ) -> io::Result<BuildResult> {
         let started = Instant::now();
         let id = self.next_id();
         let _wall = self.wall_span("worker_build_lazy", Some(id));
         let metrics_before = self.metrics;
         let effective_deleted;
-        let deleted = if lazy.is_filtered() {
+        let deleted = if ctx.lazy.is_filtered() {
             // Pending producers must still reach the demand RPC even if their
             // stale artifact is logically deleted. Keep phase blocking intact.
-            effective_deleted = deleted_overlay
+            effective_deleted = ctx
+                .deleted_overlay
                 .iter()
                 .filter(|asset| {
-                    !lazy_specs
+                    !ctx.lazy_specs
                         .get(*asset)
-                        .is_some_and(|spec| !lazy.built_keys.contains(&spec.action_key()))
+                        .is_some_and(|spec| !ctx.lazy.built_keys.contains(&spec.action_key()))
                 })
                 .cloned()
                 .collect();
             &effective_deleted
         } else {
-            &*deleted_overlay
+            &*ctx.deleted_overlay
         };
         let blocked_assets =
-            visibility.blocked_assets(request.phase, build_request_kind(request), deleted);
+            ctx.visibility
+                .blocked_assets(request.phase, build_request_kind(request), deleted);
         self.send_serialized(&super::super::wire::build_wire(
             id,
             request,
@@ -159,17 +193,9 @@ impl WorkerClient {
 
         loop {
             match self.receive_asset_rpc_frame()? {
-                AssetRpcFrame::AssetRequest(asset_request) => self.handle_lazy_asset_request(
-                    workspace,
-                    &asset_request,
-                    overlay,
-                    deleted_overlay,
-                    visibility,
-                    request,
-                    id,
-                    lazy_specs,
-                    lazy,
-                )?,
+                AssetRpcFrame::AssetRequest(asset_request) => {
+                    self.handle_lazy_asset_request(ctx, &asset_request, request, id)?
+                }
                 AssetRpcFrame::Json(response) => match response.get("type").and_then(Value::as_str)
                 {
                     Some("build_result") => {
@@ -185,7 +211,7 @@ impl WorkerClient {
                         let edges: BTreeMap<String, Vec<String>> =
                             serde_json::from_value(graph.clone()).map_err(io::Error::other)?;
                         self.dep_graph.extend(edges);
-                    } else if lazy.is_filtered() {
+                    } else if ctx.lazy.is_filtered() {
                         return Err(io::Error::other(
                             "filtered demand requires single-result resolver dependency metadata",
                         ));
@@ -202,12 +228,12 @@ impl WorkerClient {
                         );
                     }
                     let result = decode_build_result_frame(frame)?;
-                    if lazy.is_filtered() && result.stock_inputs.is_none() {
+                    if ctx.lazy.is_filtered() && result.stock_inputs.is_none() {
                         return Err(io::Error::other(
                             "filtered demand requires ordered stock inputs",
                         ));
                     }
-                    if lazy.is_filtered() && result.stock_globs.is_none() {
+                    if ctx.lazy.is_filtered() && result.stock_globs.is_none() {
                         return Err(io::Error::other(
                             "filtered demand requires stock glob results",
                         ));
@@ -226,7 +252,7 @@ impl WorkerClient {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "IPC operations pass workspace, visibility, and transaction state explicitly"
+        reason = "Public worker entry point passes workspace, visibility, and transaction state"
     )]
     pub(in crate::worker) fn build_batch_lazy(
         &mut self,
@@ -244,36 +270,25 @@ impl WorkerClient {
             visibility,
             deleted_overlay,
             |client, deleted_overlay, response, active_request, build_id| {
-                client.handle_lazy_asset_request(
+                let mut ctx = DemandCtx {
                     workspace,
-                    response,
                     overlay,
                     deleted_overlay,
                     visibility,
-                    active_request,
-                    build_id,
                     lazy_specs,
                     lazy,
-                )
+                };
+                client.handle_lazy_asset_request(&mut ctx, response, active_request, build_id)
             },
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "IPC operations pass workspace, visibility, and transaction state explicitly"
-    )]
     fn handle_lazy_asset_request(
         &mut self,
-        workspace: &Workspace,
+        ctx: &mut DemandCtx<'_>,
         request: &AssetRequest,
-        overlay: &mut BTreeMap<String, Arc<[u8]>>,
-        deleted_overlay: &mut BTreeSet<String>,
-        visibility: &AssetVisibility,
         active_request: &BuildRequest,
         expected_build_id: u64,
-        lazy_specs: &BTreeMap<String, BuildSpec>,
-        lazy: &mut LazyBuildState,
     ) -> io::Result<()> {
         let _wall = self.wall_span("asset_rpc_lazy", None);
         validate_asset_request_context(request, active_request, expected_build_id)?;
@@ -282,10 +297,7 @@ impl WorkerClient {
         match request.operation() {
             AssetOp::ResolveAssets(_) => {
                 // Speculative reads must not bypass demand-driven optional
-                // builders or cache their previous on-disk outputs. Keep
-                // this path sequential: the worker treats a failed prefetch
-                // as a cache miss, and read/can_read below ensure the output
-                // is rebuilt only when the resolver actually requests it.
+                // builders or cache their previous on-disk outputs.
                 return self.send_asset_error(
                     request,
                     &io::Error::other("dependency prefetch disabled during lazy builds"),
@@ -294,8 +306,6 @@ impl WorkerClient {
             AssetOp::ListVisibleAssets(_) => {
                 // Demand-driven globs must trigger optional builders only for
                 // matching patterns and see newly materialized outputs mid-phase.
-                // Decline package-wide listing so the worker falls back to
-                // per-glob `find_assets`.
                 return self.send_asset_error(
                     request,
                     &io::Error::other("visible asset listing disabled during lazy builds"),
@@ -303,65 +313,40 @@ impl WorkerClient {
             }
             AssetOp::Read(asset) | AssetOp::CanRead(asset) => {
                 if let Some(asset) = asset
-                    && let Err(error) = self.ensure_optional_output(
-                        workspace,
-                        asset,
-                        overlay,
-                        deleted_overlay,
-                        visibility,
-                        phase,
-                        kind,
-                        lazy_specs,
-                        lazy,
-                    )
+                    && let Err(error) = FilteredExecution::Worker(self)
+                        .ensure_optional_output(ctx, asset, phase, kind)
                 {
-                    lazy.record_demand_failure(&error);
+                    ctx.lazy.record_demand_failure(&error);
                     return self.send_asset_error(request, &error);
                 }
             }
             AssetOp::FindAssets { package, pattern } => {
-                let package = package.unwrap_or(&workspace.root_package);
+                let package = package.unwrap_or(&ctx.workspace.root_package);
                 let pattern = pattern.unwrap_or("**");
-                let candidates = glob_candidates(lazy_specs, package, pattern)
+                let candidates = glob_candidates(ctx.lazy_specs, package, pattern)
                     .filter(|asset| asset_matches_glob(asset, package, pattern))
                     .cloned()
                     .collect::<Vec<_>>();
                 for asset in candidates {
-                    if !lazy.is_filtered()
-                        && visibility.is_blocked(&asset, phase, kind, deleted_overlay)
+                    if !ctx.lazy.is_filtered()
+                        && ctx
+                            .visibility
+                            .is_blocked(&asset, phase, kind, ctx.deleted_overlay)
                     {
                         continue;
                     }
                     // Filtered demand decides deletion visibility after checking
                     // whether this asset has an unbuilt replacement producer.
-                    if let Err(error) = self.ensure_optional_output(
-                        workspace,
-                        &asset,
-                        overlay,
-                        deleted_overlay,
-                        visibility,
-                        phase,
-                        kind,
-                        lazy_specs,
-                        lazy,
-                    ) {
-                        lazy.record_demand_failure(&error);
+                    if let Err(error) = FilteredExecution::Worker(self)
+                        .ensure_optional_output(ctx, &asset, phase, kind)
+                    {
+                        ctx.lazy.record_demand_failure(&error);
                         return self.send_asset_error(request, &error);
                     }
                 }
-                if lazy.is_filtered() {
+                if ctx.lazy.is_filtered() {
                     let started = Instant::now();
-                    let assets = filtered_glob_members(
-                        workspace,
-                        package,
-                        pattern,
-                        overlay,
-                        deleted_overlay,
-                        visibility,
-                        phase,
-                        kind,
-                        lazy_specs,
-                    )?;
+                    let assets = ctx.filtered_glob_members(package, pattern, phase, kind)?;
                     self.metrics.find_assets_requests += 1;
                     self.metrics.asset_requests += 1;
                     self.metrics.find_assets_results += assets.len() as u64;
@@ -379,10 +364,10 @@ impl WorkerClient {
             AssetOp::Unknown(_) => {}
         }
         let context = AssetRpcContext::for_request(
-            workspace,
-            overlay,
-            deleted_overlay,
-            visibility,
+            ctx.workspace,
+            ctx.overlay,
+            ctx.deleted_overlay,
+            ctx.visibility,
             active_request,
         );
         self.handle_asset_request(
@@ -390,7 +375,10 @@ impl WorkerClient {
             request,
             active_request,
             expected_build_id,
-            Some(FilteredAssetEvidence { lazy, lazy_specs }),
+            Some(FilteredAssetEvidence {
+                lazy: ctx.lazy,
+                lazy_specs: ctx.lazy_specs,
+            }),
         )
     }
 
@@ -409,7 +397,7 @@ impl WorkerClient {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "IPC operations pass workspace, visibility, and transaction state explicitly"
+        reason = "Public worker entry point passes workspace, visibility, and transaction state"
     )]
     pub(in crate::worker) fn ensure_optional_output(
         &mut self,
@@ -423,24 +411,21 @@ impl WorkerClient {
         lazy_specs: &BTreeMap<String, BuildSpec>,
         lazy: &mut LazyBuildState,
     ) -> io::Result<()> {
-        let mut execution = FilteredExecution::Worker(self);
-        execution.ensure_optional_output(
+        let mut ctx = DemandCtx {
             workspace,
-            asset,
             overlay,
             deleted_overlay,
             visibility,
-            phase,
-            kind,
             lazy_specs,
             lazy,
-        )
+        };
+        FilteredExecution::Worker(self).ensure_optional_output(&mut ctx, asset, phase, kind)
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Demand eligibility checks share the same visibility and transaction state"
+    reason = "Pure demand eligibility helper takes explicit read-only slices for unit tests"
 )]
 fn resolve_demand_target(
     asset: &str,
@@ -477,290 +462,148 @@ fn resolve_demand_target(
     Some((spec.clone(), key))
 }
 
-/// Returns `Ok(true)` if `spec.input` is a declared generated asset whose
-/// producer emitted nothing and `spec` has been recorded as skipped.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Demand skip checks share the same visibility and transaction state"
-)]
-fn skip_missing_primary(
-    workspace: &Workspace,
-    spec: &BuildSpec,
-    key: &str,
-    overlay: &mut BTreeMap<String, Arc<[u8]>>,
-    deleted_overlay: &mut BTreeSet<String>,
-    visibility: &AssetVisibility,
-    lazy_specs: &BTreeMap<String, BuildSpec>,
-    lazy: &mut LazyBuildState,
-) -> io::Result<bool> {
-    if lazy_specs.contains_key(&spec.input)
-        && (deleted_overlay.contains(&spec.input)
-            || (!overlay.contains_key(&spec.input)
-                && !workspace.asset_exists_at(
-                    &spec.input,
-                    visibility
-                        .location(&spec.input)
-                        .unwrap_or(spec.instance.builder.build_to),
-                )?))
-    {
-        let result = crate::build::empty_filtered_result(spec);
-        for output in &spec.outputs {
-            deleted_overlay.insert(output.clone());
-            overlay.remove(output);
-        }
-        lazy.built_keys.insert(key.to_owned());
-        lazy.update_outputs(spec, overlay, deleted_overlay);
-        lazy.results.push(LazyBuildResult {
-            spec: Arc::clone(spec),
-            result,
-        });
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 impl FilteredExecution<'_> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Filtered demand shares one reuse path between probe and worker execution"
-    )]
     fn ensure_optional_output(
         &mut self,
-        workspace: &Workspace,
+        ctx: &mut DemandCtx<'_>,
         asset: &str,
-        overlay: &mut BTreeMap<String, Arc<[u8]>>,
-        deleted_overlay: &mut BTreeSet<String>,
-        visibility: &AssetVisibility,
         phase: u32,
         kind: BuilderKind,
-        lazy_specs: &BTreeMap<String, BuildSpec>,
-        lazy: &mut LazyBuildState,
     ) -> io::Result<()> {
         let Some((spec, key)) = resolve_demand_target(
             asset,
-            overlay,
-            deleted_overlay,
-            visibility,
+            ctx.overlay,
+            ctx.deleted_overlay,
+            ctx.visibility,
             phase,
             kind,
-            lazy_specs,
-            lazy,
+            ctx.lazy_specs,
+            ctx.lazy,
         ) else {
             return Ok(());
         };
         let coordinator = match self {
-            Self::Worker(_) => lazy.coordinator(),
+            Self::Worker(_) => ctx.lazy.coordinator(),
             Self::Probe => None,
         };
-        let Some(coordinator) = coordinator else {
-            if !lazy.building_keys.insert(key.clone()) {
+        let mut owner = if let Some(coordinator) = coordinator {
+            if ctx.lazy.building_keys.contains(&key) {
+                return Err(io::Error::other(format!(
+                    "filtered dependency cycle while reading {asset}"
+                )));
+            }
+            if let Some(error) = coordinator.failure() {
+                return Err(io::Error::other(error));
+            }
+            ctx.lazy.demanded_keys.insert(key.clone());
+            let parent = ctx.lazy.building_stack.last().map(String::as_str);
+            let worker = ctx
+                .lazy
+                .filtered_state()
+                .and_then(|filtered| filtered.worker.as_ref())
+                .expect("coordinated demand requires filtered worker context")
+                .worker;
+            let claim = match coordinator.claim(&key, parent, worker) {
+                Ok(claim) => claim,
+                Err(error) => {
+                    ctx.lazy.record_demand_failure(&error);
+                    return Err(error);
+                }
+            };
+            match claim {
+                DemandClaim::Complete(publication) => {
+                    ctx.lazy.apply_publication(
+                        &spec,
+                        &publication,
+                        ctx.overlay,
+                        ctx.deleted_overlay,
+                    );
+                    return Ok(());
+                }
+                DemandClaim::Owner(owner) => Some(owner),
+            }
+        } else {
+            if ctx.lazy.building_keys.contains(&key) {
                 return Err(io::Error::other(format!(
                     "optional builder dependency cycle while reading {asset}"
                 )));
             }
-            lazy.demanded_keys.insert(key.clone());
-            lazy.building_stack.push(key.clone());
-            let result = self.ensure_optional_output_body(
-                workspace,
-                spec,
-                key.clone(),
-                overlay,
-                deleted_overlay,
-                visibility,
-                lazy_specs,
-                lazy,
-            );
-            lazy.building_stack.pop();
-            lazy.building_keys.remove(&key);
+            ctx.lazy.demanded_keys.insert(key.clone());
+            None
+        };
+
+        let coordinated = owner.is_some();
+        ctx.lazy.building_keys.insert(key.clone());
+        ctx.lazy.building_stack.push(key.clone());
+        let result = self.ensure_optional_output_body(ctx, spec.clone(), key.clone());
+        ctx.lazy.building_stack.pop();
+        ctx.lazy.building_keys.remove(&key);
+        if !coordinated {
             return result;
-        };
-
-        if lazy.building_keys.contains(&key) {
-            return Err(io::Error::other(format!(
-                "filtered dependency cycle while reading {asset}"
-            )));
         }
-        if let Some(error) = coordinator.failure() {
-            return Err(io::Error::other(error));
-        }
-        lazy.demanded_keys.insert(key.clone());
-        let parent = lazy.building_stack.last().map(String::as_str);
-        let worker = lazy
-            .filtered_state()
-            .and_then(|filtered| filtered.worker.as_ref())
-            .expect("coordinated demand requires filtered worker context")
-            .worker;
-        let claim = match coordinator.claim(&key, parent, worker) {
-            Ok(claim) => claim,
-            Err(error) => {
-                lazy.record_demand_failure(&error);
-                return Err(error);
-            }
-        };
-        let mut owner = match claim {
-            DemandClaim::Complete(publication) => {
-                lazy.apply_publication(&spec, &publication, overlay, deleted_overlay);
-                return Ok(());
-            }
-            DemandClaim::Owner(owner) => Some(owner),
-        };
-
-        lazy.building_keys.insert(key.clone());
-        lazy.building_stack.push(key.clone());
-        let result = self.ensure_optional_output_body(
-            workspace,
-            spec.clone(),
-            key.clone(),
-            overlay,
-            deleted_overlay,
-            visibility,
-            lazy_specs,
-            lazy,
-        );
-        lazy.building_stack.pop();
-        lazy.building_keys.remove(&key);
         match result {
             Ok(()) => {
-                lazy.complete_action(&spec, &mut owner, overlay, deleted_overlay);
+                ctx.lazy
+                    .complete_action(&spec, &mut owner, ctx.overlay, ctx.deleted_overlay);
                 Ok(())
             }
             Err(error) => {
                 if let Some(owner) = owner.as_mut() {
                     owner.fail(error.to_string());
                 }
-                lazy.record_demand_failure(&error);
+                ctx.lazy.record_demand_failure(&error);
                 Err(error)
             }
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "IPC operations pass workspace, visibility, and transaction state explicitly"
-    )]
     fn ensure_optional_output_body(
         &mut self,
-        workspace: &Workspace,
+        ctx: &mut DemandCtx<'_>,
         spec: BuildSpec,
         key: String,
-        overlay: &mut BTreeMap<String, Arc<[u8]>>,
-        deleted_overlay: &mut BTreeSet<String>,
-        visibility: &AssetVisibility,
-        lazy_specs: &BTreeMap<String, BuildSpec>,
-        lazy: &mut LazyBuildState,
     ) -> io::Result<()> {
-        if lazy.is_filtered() {
-            // Stock computes a generated primary input before checking reuse.
+        let is_filtered = ctx.lazy.is_filtered();
+        if is_filtered || ctx.lazy_specs.contains_key(&spec.input) {
+            // Compute a generated primary input before checking reuse or
+            // skipping an absent input.
             self.ensure_optional_output(
-                workspace,
+                ctx,
                 &spec.input,
-                overlay,
-                deleted_overlay,
-                visibility,
                 spec.instance.phase,
                 BuilderKind::Normal,
-                lazy_specs,
-                lazy,
             )?;
-            // A probe cannot know whether a dirty generated primary will
-            // exist until its producer executes. Do not classify its parent
-            // from stale on-disk bytes or as skipped-missing-input.
-            if lazy_specs.get(&spec.input).is_some_and(|producer| {
-                lazy.filtered_state()
-                    .is_some_and(|filtered| filtered.dirty_keys.contains(&producer.action_key()))
-            }) {
-                lazy.mark_filtered_dirty(&spec);
+            if is_filtered && ctx.producer_is_filtered_dirty(&spec.input) {
+                // A probe cannot know whether a dirty generated primary will
+                // exist until its producer executes.
+                ctx.lazy.mark_filtered_dirty(&spec);
                 return Ok(());
             }
-            // Stock skips a missing generated primary before examining any
-            // old secondary dependency. Such dependencies must leave demand
-            // state even if their retained physical outputs still exist.
-            if skip_missing_primary(
-                workspace,
-                &spec,
-                &key,
-                overlay,
-                deleted_overlay,
-                visibility,
-                lazy_specs,
-                lazy,
-            )? {
+            if ctx.skip_missing_primary(&spec, &key)? {
                 return Ok(());
             }
-            if self.check_filtered_reuse(
-                workspace,
-                &spec,
-                &key,
-                overlay,
-                deleted_overlay,
-                visibility,
-                lazy_specs,
-                lazy,
-            )? {
-                return Ok(());
-            }
-        } else if lazy_specs.contains_key(&spec.input) {
-            // Ordinary optional chains have the same missing-primary rule as
-            // filtered demand: run the producer first, then skip an absent input.
-            self.ensure_optional_output(
-                workspace,
-                &spec.input,
-                overlay,
-                deleted_overlay,
-                visibility,
-                spec.instance.phase,
-                BuilderKind::Normal,
-                lazy_specs,
-                lazy,
-            )?;
-            if skip_missing_primary(
-                workspace,
-                &spec,
-                &key,
-                overlay,
-                deleted_overlay,
-                visibility,
-                lazy_specs,
-                lazy,
-            )? {
+            if is_filtered && self.check_filtered_reuse(ctx, &spec, &key)? {
                 return Ok(());
             }
         }
 
         if matches!(self, FilteredExecution::Probe) {
-            lazy.mark_filtered_dirty(&spec);
+            ctx.lazy.mark_filtered_dirty(&spec);
             return Ok(());
         }
 
-        self.run_and_validate_lazy_action(
-            workspace,
-            spec,
-            key,
-            overlay,
-            deleted_overlay,
-            visibility,
-            lazy_specs,
-            lazy,
-        )
+        self.run_and_validate_lazy_action(ctx, spec, key)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Filtered reuse checks share the same visibility and transaction state"
-    )]
     fn check_filtered_reuse(
         &mut self,
-        workspace: &Workspace,
+        ctx: &mut DemandCtx<'_>,
         spec: &BuildSpec,
         key: &str,
-        overlay: &mut BTreeMap<String, Arc<[u8]>>,
-        deleted_overlay: &mut BTreeSet<String>,
-        visibility: &AssetVisibility,
-        lazy_specs: &BTreeMap<String, BuildSpec>,
-        lazy: &mut LazyBuildState,
     ) -> io::Result<bool> {
         let (previous, mut needs_build, keep_modified_outputs) = {
-            let filtered = lazy
+            let filtered = ctx
+                .lazy
                 .filtered_state()
                 .expect("filtered reuse check requires filtered LazyBuildState");
             let previous = filtered.previous.actions.get(key).cloned();
@@ -771,7 +614,7 @@ impl FilteredExecution<'_> {
                         "skipped_missing_input" | "undemanded"
                     )
                 });
-            if let Some(producer) = lazy_specs.get(&spec.input) {
+            if let Some(producer) = ctx.lazy_specs.get(&spec.input) {
                 let previously_output = filtered
                     .previous
                     .actions
@@ -791,7 +634,7 @@ impl FilteredExecution<'_> {
         if let Some(previous) = &previous {
             for output in &previous.outputs {
                 let current = crate::plan::output_digest(&crate::plan::output_path(
-                    workspace,
+                    ctx.workspace,
                     &spec.instance.builder,
                     output,
                 )?)?;
@@ -804,26 +647,21 @@ impl FilteredExecution<'_> {
             }
             if !needs_build {
                 // Like stock _computeStepAction, inspect old dependencies only
-                // until a change requires running the step. New reads are then
-                // demanded by the actual BuildStep, never by an old closure.
-                let dependencies = lazy
+                // until a change requires running the step.
+                let dependencies = ctx
+                    .lazy
                     .filtered_state()
                     .and_then(|filtered| filtered.previous.stock_input_order.get(key))
                     .ok_or_else(|| io::Error::other("ordered stock inputs are unavailable"))?
                     .clone();
                 for dependency in dependencies {
                     self.ensure_optional_output(
-                        workspace,
+                        ctx,
                         &dependency,
-                        overlay,
-                        deleted_overlay,
-                        visibility,
                         spec.instance.phase,
                         BuilderKind::Normal,
-                        lazy_specs,
-                        lazy,
                     )?;
-                    if lazy.asset_changed(&dependency) {
+                    if ctx.lazy.asset_changed(&dependency) {
                         needs_build = true;
                         break;
                     }
@@ -831,33 +669,21 @@ impl FilteredExecution<'_> {
             }
             if !needs_build {
                 for glob in &previous.glob_reads {
-                    let candidates: Vec<String> = lazy_specs
+                    let candidates: Vec<String> = ctx
+                        .lazy_specs
                         .keys()
                         .filter(|asset| asset_matches_glob(asset, &glob.package, &glob.pattern))
                         .cloned()
                         .collect();
                     for asset in candidates {
                         self.ensure_optional_output(
-                            workspace,
+                            ctx,
                             &asset,
-                            overlay,
-                            deleted_overlay,
-                            visibility,
                             spec.instance.phase,
                             BuilderKind::Normal,
-                            lazy_specs,
-                            lazy,
                         )?;
-                        // A producer reached only to classify glob
-                        // membership may itself need to run. The probe
-                        // cannot seed this consumer as reused until that
-                        // producer's actual output set is known.
                         if matches!(self, FilteredExecution::Probe)
-                            && lazy_specs.get(&asset).is_some_and(|producer| {
-                                lazy.filtered_state().is_some_and(|filtered| {
-                                    filtered.dirty_keys.contains(&producer.action_key())
-                                })
-                            })
+                            && ctx.producer_is_filtered_dirty(&asset)
                         {
                             needs_build = true;
                             break;
@@ -866,19 +692,15 @@ impl FilteredExecution<'_> {
                     if needs_build {
                         break;
                     }
-                    let matched = filtered_glob_members(
-                        workspace,
+                    let matched = ctx.filtered_glob_members(
                         &glob.package,
                         &glob.pattern,
-                        overlay,
-                        deleted_overlay,
-                        visibility,
                         spec.instance.phase,
                         BuilderKind::Normal,
-                        lazy_specs,
                     )?;
                     let glob_key = format!("{}|{}", glob.package, glob.pattern);
-                    let old = lazy
+                    let old = ctx
+                        .lazy
                         .filtered_state()
                         .and_then(|filtered| filtered.previous.stock_glob_members.get(key))
                         .and_then(|globs| globs.get(&glob_key))
@@ -905,7 +727,7 @@ impl FilteredExecution<'_> {
                                 continue;
                             }
                             stack.push((dependency.clone(), true));
-                            if let Some(edges) = lazy.filtered_state().and_then(|filtered| {
+                            if let Some(edges) = ctx.lazy.filtered_state().and_then(|filtered| {
                                 filtered.previous.resolver_dep_graph.get(&dependency)
                             }) {
                                 stack
@@ -914,17 +736,12 @@ impl FilteredExecution<'_> {
                             continue;
                         }
                         self.ensure_optional_output(
-                            workspace,
+                            ctx,
                             &dependency,
-                            overlay,
-                            deleted_overlay,
-                            visibility,
                             spec.instance.phase,
                             BuilderKind::Normal,
-                            lazy_specs,
-                            lazy,
                         )?;
-                        changed |= lazy.asset_changed(&dependency);
+                        changed |= ctx.lazy.asset_changed(&dependency);
                     }
                     if changed {
                         needs_build = true;
@@ -934,65 +751,39 @@ impl FilteredExecution<'_> {
             }
         }
         if !needs_build {
-            // A reused producer still determines which declared siblings
-            // exist. A stray on-disk file cannot turn an omitted output
-            // into a readable generated input for its consumers.
+            // A reused producer still determines which declared siblings exist.
             if let Some(previous) = &previous {
                 for output in &spec.outputs {
                     if !previous.outputs.contains(output) {
-                        deleted_overlay.insert(output.clone());
-                        overlay.remove(output);
+                        ctx.deleted_overlay.insert(output.clone());
+                        ctx.overlay.remove(output);
                     }
                 }
-                lazy.update_outputs(spec, overlay, deleted_overlay);
+                ctx.lazy
+                    .update_outputs(spec, ctx.overlay, ctx.deleted_overlay);
             }
-            lazy.built_keys.insert(key.to_owned());
+            ctx.lazy.built_keys.insert(key.to_owned());
             return Ok(true);
         }
         Ok(false)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Demand execution passes its shared transaction context explicitly"
-    )]
     fn run_and_validate_lazy_action(
         &mut self,
-        workspace: &Workspace,
+        ctx: &mut DemandCtx<'_>,
         spec: BuildSpec,
         key: String,
-        overlay: &mut BTreeMap<String, Arc<[u8]>>,
-        deleted_overlay: &mut BTreeSet<String>,
-        visibility: &AssetVisibility,
-        lazy_specs: &BTreeMap<String, BuildSpec>,
-        lazy: &mut LazyBuildState,
     ) -> io::Result<()> {
         for output in &spec.outputs {
-            deleted_overlay.insert(output.clone());
-            overlay.remove(output);
+            ctx.deleted_overlay.insert(output.clone());
+            ctx.overlay.remove(output);
         }
-        let request = BuildRequest {
-            part_phase_index: None,
-            builder: spec.instance.builder.id.clone(),
-            input: spec.input.clone(),
-            outputs: spec.outputs.clone(),
-            options: spec.instance.options.clone(),
-            phase: spec.instance.phase,
-            instance_key: spec.instance.instance_key.clone(),
-            is_root: spec.instance.is_root,
-            api_cutoff: spec.instance.api_cutoff,
-            post_process: false,
-            triggers: spec.instance.builder.triggers.clone(),
+        let mut request = BuildRequest::from_spec(&spec, None, spec.outputs.clone());
+        request.post_process = false;
+        let result = match self {
+            Self::Worker(worker) => worker.build_lazy(ctx, &request)?,
+            Self::Probe => return Err(io::Error::other("filtered probe cannot execute a builder")),
         };
-        let result = self.build_lazy(
-            workspace,
-            &request,
-            overlay,
-            deleted_overlay,
-            visibility,
-            lazy_specs,
-            lazy,
-        )?;
         if result.status != "success" && result.status != "not_triggered" {
             return Err(io::Error::other(
                 result
@@ -1015,8 +806,9 @@ impl FilteredExecution<'_> {
                     spec.instance.builder.id, generated.asset
                 )));
             }
-            overlay.insert(generated.asset.clone(), Arc::clone(&generated.bytes));
-            deleted_overlay.remove(&generated.asset);
+            ctx.overlay
+                .insert(generated.asset.clone(), Arc::clone(&generated.bytes));
+            ctx.deleted_overlay.remove(&generated.asset);
         }
         let actual_outputs = result
             .outputs
@@ -1025,42 +817,15 @@ impl FilteredExecution<'_> {
             .collect::<BTreeSet<_>>();
         for expected in &spec.outputs {
             if !actual_outputs.contains(expected.as_str()) {
-                deleted_overlay.insert(expected.clone());
-                overlay.remove(expected);
+                ctx.deleted_overlay.insert(expected.clone());
+                ctx.overlay.remove(expected);
             }
         }
-        lazy.built_keys.insert(key);
-        lazy.update_outputs(&spec, overlay, deleted_overlay);
-        lazy.results.push(LazyBuildResult { spec, result });
+        ctx.lazy.built_keys.insert(key);
+        ctx.lazy
+            .update_outputs(&spec, ctx.overlay, ctx.deleted_overlay);
+        ctx.lazy.results.push(LazyBuildResult { spec, result });
         Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Demand execution passes its shared transaction context explicitly"
-    )]
-    fn build_lazy(
-        &mut self,
-        workspace: &Workspace,
-        request: &BuildRequest,
-        overlay: &mut BTreeMap<String, Arc<[u8]>>,
-        deleted_overlay: &mut BTreeSet<String>,
-        visibility: &AssetVisibility,
-        lazy_specs: &BTreeMap<String, BuildSpec>,
-        lazy: &mut LazyBuildState,
-    ) -> io::Result<BuildResult> {
-        match self {
-            Self::Worker(worker) => worker.build_lazy(
-                workspace,
-                request,
-                overlay,
-                deleted_overlay,
-                visibility,
-                lazy_specs,
-                lazy,
-            ),
-            Self::Probe => Err(io::Error::other("filtered probe cannot execute a builder")),
-        }
     }
 }
 
@@ -1082,9 +847,7 @@ mod tests {
                     kind,
                     extensions: vec![BuilderExtension {
                         input_suffix: ".txt".to_owned(),
-                        input_is_exact: false,
-                        input_is_capture: false,
-                        input_is_all: false,
+                        input_match: crate::builder::InputMatch::Suffix,
                         input_is_anchored: false,
                         output_suffixes: vec![".out".to_owned()],
                     }],

@@ -220,6 +220,49 @@ impl WorkerPool {
         self.preflight_initialization = self.initialized.clone();
     }
 
+    fn signature(
+        &self,
+        workspace: &Workspace,
+        package: &str,
+        config_digest: &str,
+        phase_count: usize,
+        api_cutoff: &BTreeSet<String>,
+    ) -> PoolSignature {
+        PoolSignature {
+            root: workspace.root.clone(),
+            package: package.to_owned(),
+            config_digest: config_digest.to_owned(),
+            phase_count,
+            api_cutoff: api_cutoff.to_owned(),
+            retained_output_guard: self.retained_output_guard,
+        }
+    }
+
+    fn ensure_shared_parts_capable(&self, count: usize) -> io::Result<()> {
+        if self.native_overlay
+            && self
+                .workers
+                .iter()
+                .take(count)
+                .any(|worker| !worker.shared_parts_capable)
+        {
+            return Err(io::Error::other("worker lacks shared-library-parts-v1"));
+        }
+        Ok(())
+    }
+
+    fn initialized_context(&self) -> io::Result<(PathBuf, String, usize)> {
+        let signature = self
+            .initialized
+            .as_ref()
+            .ok_or_else(|| io::Error::other("worker pool must be initialized before building"))?;
+        Ok((
+            signature.root.clone(),
+            signature.package.clone(),
+            signature.phase_count,
+        ))
+    }
+
     /// Consumes the preflight mark, returning true exactly when the
     /// pool is still initialized with the signature execution is
     /// about to request and only read-only queries ran since that
@@ -236,14 +279,7 @@ impl WorkerPool {
         let Some(marked) = self.preflight_initialization.take() else {
             return false;
         };
-        let signature = PoolSignature {
-            root: workspace.root.clone(),
-            package: package.to_owned(),
-            config_digest: config_digest.to_owned(),
-            phase_count,
-            api_cutoff: api_cutoff.to_owned(),
-            retained_output_guard: self.retained_output_guard,
-        };
+        let signature = self.signature(workspace, package, config_digest, phase_count, api_cutoff);
         marked == signature && self.initialized.as_ref() == Some(&signature)
     }
 
@@ -313,24 +349,9 @@ impl WorkerPool {
         if self.workers.is_empty() {
             self.prepare_for_requests(workspace, 1)?;
         }
-        let signature = PoolSignature {
-            root: root.to_path_buf(),
-            package: package.to_owned(),
-            config_digest: config_digest.to_owned(),
-            phase_count,
-            api_cutoff: api_cutoff.to_owned(),
-            retained_output_guard: self.retained_output_guard,
-        };
+        let signature = self.signature(workspace, package, config_digest, phase_count, api_cutoff);
         if self.initialized.as_ref() == Some(&signature) {
-            if self.native_overlay
-                && self
-                    .workers
-                    .iter()
-                    .take(self.initialized_workers)
-                    .any(|worker| !worker.shared_parts_capable)
-            {
-                return Err(io::Error::other("worker lacks shared-library-parts-v1"));
-            }
+            self.ensure_shared_parts_capable(self.initialized_workers)?;
             if self.auto_worker_artifact && self.allow_worker_artifact_upgrade {
                 match background_worker_aot_if_ready(
                     workspace,
@@ -364,15 +385,7 @@ impl WorkerPool {
             self.resolver_usage.clear();
             let switch_count = self.initialized_workers.min(self.workers.len());
             if previous.differs_only_in_package(&signature) && switch_count > 0 {
-                if self.native_overlay
-                    && self
-                        .workers
-                        .iter()
-                        .take(switch_count)
-                        .any(|worker| !worker.shared_parts_capable)
-                {
-                    return Err(io::Error::other("worker lacks shared-library-parts-v1"));
-                }
+                self.ensure_shared_parts_capable(switch_count)?;
                 for worker in self.workers.iter_mut().take(switch_count) {
                     if let Err(error) = worker.set_package(package, false) {
                         self.initialized = None;
@@ -505,10 +518,6 @@ impl WorkerPool {
         workspace: &Workspace,
         root_count: usize,
     ) -> io::Result<()> {
-        // When the shared analyzer byte store is disabled, a resolver may
-        // retain process-local state. Unknown filtered roots therefore stay
-        // on one worker; with the shared store, each worker can resolve from
-        // the transaction's reset overlay and on-demand producer RPCs.
         let request_count = if shared_analysis_cache_enabled() {
             root_count
         } else {
@@ -586,55 +595,27 @@ impl WorkerPool {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        let (root, package) = match &self.initialized {
-            Some(signature) => (signature.root.clone(), signature.package.clone()),
-            None => {
-                return Err(io::Error::other(
-                    "worker pool must be initialized before building",
-                ));
-            }
-        };
-        let phase_count = self
-            .initialized
-            .as_ref()
-            .map(|signature| signature.phase_count)
-            .unwrap_or(1);
+        let (root, package, phase_count) = self.initialized_context()?;
 
         // Serializing resolver-backed batches on one resident worker only pays
-        // off while each worker's analysis state is process-local. With the
-        // shared on-disk byte store, an independent AnalysisDriver reuses the
-        // same cache, so homogeneous batches fan out like any other.
+        // off while each worker's analysis state is process-local.
         if !shared_analysis_cache_enabled()
             && let Some(key) = homogeneous_resolver_usage_key(requests)
+            && matches!(
+                self.resolver_usage.get(&key).copied(),
+                Some(true) | None if self.resolver_usage.get(&key) == Some(&true) || (requests.len() > 1 && self.max_jobs > 1)
+            )
         {
-            match self.resolver_usage.get(&key).copied() {
-                Some(true) => {
-                    self.initialize_pending_workers(&root, &package, phase_count)?;
-                    let results = self.workers[0].build_batch(
-                        workspace,
-                        requests,
-                        overlay,
-                        deleted_overlay,
-                        visibility,
-                    )?;
-                    self.record_resolver_usage(requests, &results);
-                    return Ok(results);
-                }
-                Some(false) => {}
-                None if requests.len() > 1 && self.max_jobs > 1 => {
-                    self.initialize_pending_workers(&root, &package, phase_count)?;
-                    let results = self.workers[0].build_batch(
-                        workspace,
-                        requests,
-                        overlay,
-                        deleted_overlay,
-                        visibility,
-                    )?;
-                    self.record_resolver_usage(requests, &results);
-                    return Ok(results);
-                }
-                None => {}
-            }
+            self.initialize_pending_workers(&root, &package, phase_count)?;
+            let results = self.workers[0].build_batch(
+                workspace,
+                requests,
+                overlay,
+                deleted_overlay,
+                visibility,
+            )?;
+            self.record_resolver_usage(requests, &results);
+            return Ok(results);
         }
 
         self.prepare_for_requests(workspace, requests.len())?;
@@ -1001,19 +982,7 @@ impl WorkerPool {
             return Ok(Vec::new());
         }
         self.prepare_for_requests(workspace, 1)?;
-        let (root, package) = match &self.initialized {
-            Some(signature) => (signature.root.clone(), signature.package.clone()),
-            None => {
-                return Err(io::Error::other(
-                    "worker pool must be initialized before building",
-                ));
-            }
-        };
-        let phase_count = self
-            .initialized
-            .as_ref()
-            .map(|signature| signature.phase_count)
-            .unwrap_or(1);
+        let (root, package, phase_count) = self.initialized_context()?;
         self.initialize_pending_workers(&root, &package, phase_count)?;
         self.workers[0].build_batch_lazy(
             workspace,
@@ -1080,12 +1049,7 @@ impl WorkerPool {
             return Ok(());
         }
         self.prepare_for_filtered_roots(workspace, roots.len())?;
-        let signature = self
-            .initialized
-            .clone()
-            .ok_or_else(|| io::Error::other("worker pool must be initialized"))?;
-        let (root, package, phase_count) =
-            (signature.root, signature.package, signature.phase_count);
+        let (root, package, phase_count) = self.initialized_context()?;
         self.initialize_pending_workers(&root, &package, phase_count)?;
         let worker_count = self.workers.len().min(if shared_analysis_cache_enabled() {
             roots.len()

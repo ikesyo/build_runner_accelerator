@@ -1071,9 +1071,7 @@ mod batch_response_tests {
             kind: BuilderKind::Normal,
             extensions: vec![crate::builder::BuilderExtension {
                 input_suffix: ".in".to_owned(),
-                input_is_exact: false,
-                input_is_capture: false,
-                input_is_all: false,
+                input_match: crate::builder::InputMatch::Suffix,
                 input_is_anchored: false,
                 output_suffixes: vec![".txt".to_owned()],
             }],

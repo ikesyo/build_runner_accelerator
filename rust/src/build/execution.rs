@@ -141,7 +141,53 @@ pub(super) struct ExecutionResult {
     pub(super) part_filtered_actions: usize,
 }
 
-type BuilderSlot = (String, String, u32);
+pub(super) type BuilderSlot<'a> = (&'a str, &'a str, u32);
+
+pub(super) fn builder_slot(builder: &ConfiguredBuilder) -> BuilderSlot<'_> {
+    (
+        builder.target.as_str(),
+        builder.definition.id.as_str(),
+        builder.phase,
+    )
+}
+
+pub(super) fn spec_slot(spec: &BuildSpec) -> BuilderSlot<'_> {
+    (
+        spec.instance.target.as_str(),
+        spec.instance.builder.id.as_str(),
+        spec.instance.phase,
+    )
+}
+
+pub(super) fn init_boundary_metrics(
+    metrics_enabled: bool,
+    other_dirty: Vec<String>,
+) -> BTreeMap<String, BoundaryCounts> {
+    let mut boundary_metrics = BTreeMap::<String, BoundaryCounts>::new();
+    if metrics_enabled {
+        for builder in other_dirty {
+            boundary_metrics
+                .entry(builder)
+                .or_default()
+                .record(BoundaryOutcome::RanOtherDirty);
+        }
+    }
+    boundary_metrics
+}
+
+pub(super) fn print_execution_metrics(
+    boundary_metrics: &BTreeMap<String, BoundaryCounts>,
+    dispatch_metrics: &BTreeMap<String, (usize, usize)>,
+) {
+    for (builder, counts) in boundary_metrics {
+        counts.print(builder);
+    }
+    for (builder, (dispatched, replay_dispatched)) in dispatch_metrics {
+        eprintln!(
+            "Rust execution metrics: builder={builder} dispatched={dispatched} replay_dispatched={replay_dispatched}",
+        );
+    }
+}
 
 pub(super) fn require_settled<K, V>(pending: &BTreeMap<K, V>) -> io::Result<()> {
     if pending.is_empty() {
@@ -202,18 +248,11 @@ pub(super) fn run(
         .or_else(|| pending.values().next().map(|proof| &proof.spec))
         .map(|spec| spec.instance.package.clone());
     let metrics_enabled = crate::metrics::full_enabled();
-    let mut boundary_metrics = BTreeMap::<String, BoundaryCounts>::new();
+    let mut boundary_metrics = init_boundary_metrics(metrics_enabled, other_dirty);
     let mut dispatch_metrics = BTreeMap::<String, (usize, usize)>::new();
-    if metrics_enabled {
-        for builder in other_dirty {
-            boundary_metrics
-                .entry(builder)
-                .or_default()
-                .record(BoundaryOutcome::RanOtherDirty);
-        }
-    }
     if let Some(first_package) = first_package {
-        let mut pending_by_slot: BTreeMap<BuilderSlot, Vec<DeferredAction>> = BTreeMap::new();
+        let mut pending_by_slot: BTreeMap<(String, String, u32), Vec<DeferredAction>> =
+            BTreeMap::new();
         for proof in pending.into_values() {
             let instance = &proof.spec.instance;
             pending_by_slot
@@ -427,23 +466,16 @@ pub(super) fn run(
                 };
                 let requests = runnable_phase_specs
                     .iter()
-                    .map(|spec| BuildRequest {
-                        part_phase_index,
-                        builder: spec.instance.builder.id.to_owned(),
-                        input: spec.input.clone(),
-                        outputs: spec
-                            .outputs
-                            .iter()
-                            .filter(|asset| !super::shared_parts::owns_part(spec, asset))
-                            .cloned()
-                            .collect(),
-                        options: spec.instance.options.clone(),
-                        phase: spec.instance.phase,
-                        instance_key: spec.instance.instance_key.clone(),
-                        is_root: configured_builder.is_root,
-                        api_cutoff: spec.instance.api_cutoff,
-                        post_process: builder.kind == BuilderKind::PostProcess,
-                        triggers: spec.instance.builder.triggers.clone(),
+                    .map(|spec| {
+                        BuildRequest::from_spec(
+                            spec,
+                            part_phase_index,
+                            spec.outputs
+                                .iter()
+                                .filter(|asset| !super::shared_parts::owns_part(spec, asset))
+                                .cloned()
+                                .collect(),
+                        )
                     })
                     .collect::<Vec<_>>();
                 drop(assemble);
@@ -587,14 +619,7 @@ pub(super) fn run(
     if !pruned_optional {
         prune_undemanded_optional(workspace, state, specs, &lazy_state, &mut transaction)?;
     }
-    for (builder, counts) in &boundary_metrics {
-        counts.print(builder);
-    }
-    for (builder, (dispatched, replay_dispatched)) in &dispatch_metrics {
-        eprintln!(
-            "Rust execution metrics: builder={builder} dispatched={dispatched} replay_dispatched={replay_dispatched}",
-        );
-    }
+    print_execution_metrics(&boundary_metrics, &dispatch_metrics);
     Ok(ExecutionResult {
         transaction,
         expected_outputs,

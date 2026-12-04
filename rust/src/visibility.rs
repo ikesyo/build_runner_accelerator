@@ -229,9 +229,7 @@ mod tests {
                     kind: BuilderKind::Normal,
                     extensions: vec![BuilderExtension {
                         input_suffix: ".txt".to_owned(),
-                        input_is_exact: false,
-                        input_is_capture: false,
-                        input_is_all: false,
+                        input_match: crate::builder::InputMatch::Suffix,
                         input_is_anchored: false,
                         output_suffixes: vec![".out".to_owned()],
                     }],
