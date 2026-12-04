@@ -1162,6 +1162,8 @@ mod tests {
     use crate::test_support::TempDir;
     use std::collections::BTreeMap;
     use std::fs;
+    #[cfg(windows)]
+    use std::path::PathBuf;
 
     fn temp_dir() -> TempDir {
         TempDir::new("workspace-test")

@@ -5,6 +5,7 @@ use crate::builder::{BuildTo, BuilderDefinition, BuilderKind, ConfiguredBuilder,
 use crate::graph::{ActionState, GraphState};
 use crate::plan::{BuildAction, BuildSpec, BuilderInstance};
 use crate::workspace::Workspace;
+#[cfg(unix)]
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
