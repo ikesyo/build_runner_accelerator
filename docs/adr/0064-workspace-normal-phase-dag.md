@@ -57,8 +57,11 @@ markers. When a later-phase consumer captures its baseline while a strictly
 earlier normal phase is still unfinished, any successful observation (explicit
 read, transitive resolver read or entrypoint, or glob match) of a planned
 output from an unfinished earlier producer fails the gated build without
-publication. Complete target or package dependency evidence, or disabling the
-experimental gate, restores established ordering for such references.
+publication. The same workspace can succeed in one run and fail in another
+because worker timing determines whether the producer completes before the
+consumer captures its baseline. Complete target or package dependency evidence,
+or disabling the experimental gate, restores established ordering for such
+references.
 
 ## Validation and limits
 
