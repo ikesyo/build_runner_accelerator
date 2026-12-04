@@ -144,9 +144,9 @@ class WorkerRuntime {
   /// batch, including nested builds whose results do not join `results`.
   final Set<AssetId> batchResolverEntrypoints = <AssetId>{};
 
-  final Map<String, Builder> builders = <String, Builder>{};
-  final Map<String, PostProcessBuilder> postProcessBuilders =
-      <String, PostProcessBuilder>{};
+  final Map<(String, String), Builder> builders = <(String, String), Builder>{};
+  final Map<(String, String), PostProcessBuilder> postProcessBuilders =
+      <(String, String), PostProcessBuilder>{};
 
   String? currentPackage;
   Map<String, List<Glob>> inputRestrictions = const {};

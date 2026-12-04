@@ -393,14 +393,15 @@ class WorkerActionRunner {
   }
 
   T _cachedBuilder<T>(
-    Map<String, T> cache,
+    Map<(String, String), T> cache,
     Map<String, T Function(BuilderOptions)> catalog,
     WorkerBuildRequest request,
     Map<String, dynamic> options,
     _BuildProfile profile,
     String kindLabel,
   ) {
-    final existing = cache[request.instanceKey];
+    final key = (request.builder, request.instanceKey);
+    final existing = cache[key];
     if (existing != null) return existing;
     final factory = catalog[request.builder];
     if (factory == null) {
@@ -409,7 +410,7 @@ class WorkerActionRunner {
     final timer = Stopwatch()..start();
     final created = factory(BuilderOptions(options, isRoot: request.isRoot));
     profile.factoryUs = timer.elapsedMicroseconds;
-    return cache[request.instanceKey] = created;
+    return cache[key] = created;
   }
 
   Future<Set<AssetId>> _executePostProcessAction(

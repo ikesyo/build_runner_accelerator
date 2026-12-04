@@ -166,7 +166,7 @@ void main() {
     var disposed = 0;
     final res = Resource<String>(() => 'live', dispose: (_) => disposed++);
     expect(await runtime.resourceManager.fetch(res), 'live');
-    runtime.builders['test:builder'] = _NoopBuilder();
+    runtime.builders[('test:builder', 'test:builder')] = _NoopBuilder();
     const globKey = (
       package: 'build_runner_accelerator',
       phase: 0,
@@ -270,7 +270,7 @@ void main() {
     var disposed = 0;
     final res = Resource<String>(() => 'r', dispose: (_) => disposed++);
     await runtime.resourceManager.fetch(res);
-    runtime.builders['test:builder'] = _NoopBuilder();
+    runtime.builders[('test:builder', 'test:builder')] = _NoopBuilder();
     runtime.readCache[asset] = utf8.encode('cached');
     runtime.producedOutputs[asset] = AssetContent.bytes(utf8.encode('out'));
     runtime.resetState.pendingReset = PendingResolverReset();
