@@ -639,15 +639,20 @@ impl GeneratedOutputs {
             Some(config) => {
                 let mut patterns = BTreeSet::new();
                 let mut post_process = BTreeSet::new();
-                for builder in config.definitions.values() {
-                    if builder.build_to != BuildTo::Source {
+                for configured in &config.builders {
+                    let definition = &configured.definition;
+                    if definition.build_to != BuildTo::Source {
                         continue;
                     }
-                    for extension in &builder.extensions {
+                    let extensions = configured
+                        .runtime_extensions
+                        .as_deref()
+                        .unwrap_or(&definition.extensions);
+                    for extension in extensions {
                         patterns.extend(extension.output_suffixes.iter().cloned());
                     }
-                    if builder.kind == BuilderKind::PostProcess {
-                        post_process.insert(builder.id.clone());
+                    if definition.kind == BuilderKind::PostProcess {
+                        post_process.insert(definition.id.clone());
                     }
                 }
                 (patterns.into_iter().collect(), post_process)
@@ -1169,5 +1174,83 @@ mod manifest_tests {
         fs::write(&manifest_path, r#"{"version":8,"builders":[{"build_to":"source","output_suffix":".g.dart","output_suffixes":[".g.dart"]}]}"#).unwrap();
         assert!(!GeneratedOutputs::load(&root, None, None, false).matches(&root, &path, "app"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn watch_generated_outputs_ignores_disabled_definitions() {
+        use crate::builder::{
+            BuilderDefinition, BuilderExtension, ConfiguredBuilder, RustBuildConfig,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let enabled_def = Arc::new(BuilderDefinition {
+            id: "app:enabled".to_owned(),
+            kind: BuilderKind::Normal,
+            extensions: vec![BuilderExtension {
+                input_suffix: ".dart".to_owned(),
+                input_is_exact: false,
+                input_is_capture: false,
+                input_is_all: false,
+                input_is_anchored: false,
+                output_suffixes: vec![".g.dart".to_owned()],
+            }],
+            post_process_input_extensions: Vec::new(),
+            build_to: BuildTo::Source,
+            phase: 0,
+            is_optional: false,
+            output_is_optional: false,
+            adds_to_library: false,
+            required_input_suffixes: Vec::new(),
+            excluded_input_suffixes: Vec::new(),
+            applies_builder: None,
+            triggers: Vec::new(),
+        });
+        let disabled_def = Arc::new(BuilderDefinition {
+            id: "app:disabled".to_owned(),
+            extensions: vec![BuilderExtension {
+                input_suffix: ".txt".to_owned(),
+                input_is_exact: false,
+                input_is_capture: false,
+                input_is_all: false,
+                input_is_anchored: false,
+                output_suffixes: vec![".meta.txt".to_owned()],
+            }],
+            ..(*enabled_def).clone()
+        });
+        let config = RustBuildConfig {
+            asset_sources: None,
+            builders: vec![ConfiguredBuilder {
+                definition: enabled_def.clone(),
+                target: "app:app".to_owned(),
+                package: "app".to_owned(),
+                is_root: true,
+                target_order: 0,
+                target_dependencies: None,
+                package_dependencies: None,
+                phase: 0,
+                excluded_input_suffixes: Vec::new(),
+                generate_for: vec!["lib/**".to_owned()],
+                generate_for_exclude: Vec::new(),
+                target_sources: vec!["**".to_owned()],
+                target_sources_exclude: Vec::new(),
+                options: serde_json::Map::new(),
+                runtime_extensions: None,
+                runtime_post_process_input_extensions: None,
+                part_directive_suffix: None,
+            }],
+            worker_entrypoint: None,
+            manifest_signature: None,
+            trigger_digest: None,
+            definitions: BTreeMap::from([
+                (enabled_def.id.clone(), enabled_def),
+                (disabled_def.id.clone(), disabled_def),
+            ]),
+        };
+
+        let root = Path::new("/workspace");
+        let generated = GeneratedOutputs::load(root, Some(&config), None, false);
+        assert!(generated.matches(root, &root.join("lib/model.g.dart"), "app"));
+        assert!(!generated.matches(root, &root.join("lib/rules.meta.txt"), "app"));
     }
 }

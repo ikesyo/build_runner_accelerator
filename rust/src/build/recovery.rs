@@ -346,7 +346,7 @@ pub(crate) fn recover(graph: &Path) -> io::Result<bool> {
         }
         let old_graph = backup(&dir, "graph", &journal.graph, journal.version)?;
         if let Some(bytes) = &old_graph {
-            crate::graph::GraphState::decode_checked(bytes, false)?;
+            crate::graph::GraphState::validate_recovery_backup(bytes)?;
         }
         // Also reject a graph/parent link before restoring any output.
         read_optional(graph)?;
@@ -750,8 +750,8 @@ mod tests {
         let mut bytes = fs::read(fixture.graph()).unwrap();
         // Keep a valid binary envelope/checksum but break its payload layout.
         bytes.push(0);
-        let length = u32::try_from(bytes.len() - 9).unwrap();
-        bytes[5..9].copy_from_slice(&length.to_be_bytes());
+        let length = u32::try_from(bytes.len() - 13).unwrap();
+        bytes[9..13].copy_from_slice(&length.to_be_bytes());
         fs::write(fixture.graph(), &bytes).unwrap();
         fixture.prepare();
         fs::write(fixture.output(), b"new").unwrap();
@@ -759,6 +759,39 @@ mod tests {
         assert!(recover_and_load(&fixture.graph()).is_err());
         assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
         assert_eq!(fs::read(fixture.graph()).unwrap(), bytes);
+        assert!(pending(&fixture.graph()));
+    }
+
+    #[test]
+    fn legacy_brag_v3_graph_backup_recovers_and_invalidates_on_load() {
+        let fixture = Fixture::new();
+        fs::write(fixture.output(), b"old").unwrap();
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(b"BRAG");
+        legacy.push(3);
+        let payload = [0_u8, 0, 0, 10, 0, 0, 0, 0];
+        legacy.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        legacy.extend_from_slice(&payload);
+        fs::write(fixture.graph(), &legacy).unwrap();
+        fixture.prepare();
+        fs::write(fixture.output(), b"new").unwrap();
+        fs::write(fixture.graph(), b"partially published graph").unwrap();
+
+        let state = recover_and_load(&fixture.graph()).unwrap();
+        assert_eq!(fs::read(fixture.output()).unwrap(), b"old");
+        assert_eq!(fs::read(fixture.graph()).unwrap(), legacy);
+        assert!(!pending(&fixture.graph()));
+        assert_eq!(state.schema_version, crate::graph::GRAPH_SCHEMA_VERSION);
+        assert!(state.actions.is_empty());
+
+        // A length-mismatched BRAG v3 backup is still treated as damaged and blocks rollback.
+        let mut truncated = legacy;
+        truncated.pop();
+        fs::write(fixture.graph(), &truncated).unwrap();
+        fixture.prepare();
+        fs::write(fixture.output(), b"new").unwrap();
+        assert!(recover_and_load(&fixture.graph()).is_err());
+        assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
         assert!(pending(&fixture.graph()));
     }
 
