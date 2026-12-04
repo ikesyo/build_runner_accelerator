@@ -1,4 +1,86 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:build_runner_accelerator/src/protocol.dart';
+
+List<int> encodeTestFrame(List<int> payload) {
+  final header = ByteData(4)..setUint32(0, payload.length);
+  return [...header.buffer.asUint8List(), ...payload];
+}
+
+Future<Process> startTestWorkerProcess(
+  String scriptPath, {
+  Map<String, String>? environment,
+}) => Process.start(Platform.resolvedExecutable, [
+  '--packages=${File('.dart_tool/package_config.json').absolute.path}',
+  scriptPath,
+], environment: environment);
+
+/// Decodes binary `BRAR` build-result frames from worker stdout back into
+/// plain length-prefixed JSON frames with UTF-8 output `content` attached.
+Stream<List<int>> decodeWorkerResultFrames(Stream<List<int>> input) async* {
+  final pending = <int>[];
+  await for (final chunk in input) {
+    pending.addAll(chunk);
+    while (pending.length >= 4) {
+      final length = ByteData.sublistView(
+        Uint8List.fromList(pending.sublist(0, 4)),
+      ).getUint32(0);
+      if (pending.length < length + 4) break;
+      final payload = pending.sublist(4, length + 4);
+      pending.removeRange(0, length + 4);
+      if (payload.length >= 8 &&
+          utf8.decode(payload.sublist(0, 4), allowMalformed: true) == 'BRAR') {
+        final metadataLength = ByteData.sublistView(
+          Uint8List.fromList(payload.sublist(4, 8)),
+        ).getUint32(0);
+        final metadata =
+            jsonDecode(utf8.decode(payload.sublist(8, 8 + metadataLength)))
+                as Map<String, dynamic>;
+        var rawOffset = 8 + metadataLength;
+        void attachOutputs(List<dynamic>? outputs) {
+          if (outputs == null) return;
+          for (final raw in outputs) {
+            final output = raw as Map<String, dynamic>;
+            final outputLength = output['length'] as int;
+            output['content'] = utf8.decode(
+              payload.sublist(rawOffset, rawOffset + outputLength),
+            );
+            rawOffset += outputLength;
+          }
+        }
+
+        if (metadata['results'] case final List<dynamic> results) {
+          for (final result in results) {
+            attachOutputs((result as Map<String, dynamic>)['outputs'] as List?);
+          }
+        } else {
+          attachOutputs(metadata['outputs'] as List?);
+        }
+        yield encodeTestFrame(utf8.encode(jsonEncode(metadata)));
+      } else {
+        yield encodeTestFrame(payload);
+      }
+    }
+  }
+}
+
+Future<void> writeBinaryAssetResponse(
+  IOSink sink,
+  JsonMap metadata,
+  List<int> rawBytes,
+) async {
+  final encoded = utf8.encode(jsonEncode(metadata));
+  sink.add(
+    encodeTestFrame([
+      ...ascii.encode('BRAB'),
+      ...encodeTestFrame(encoded),
+      ...rawBytes,
+    ]),
+  );
+  await sink.flush();
+}
 
 /// Encodes plain-string test messages into the wire format required by the
 /// worker (`asset_dict_add` + integer asset indexes on `build_batch` and
