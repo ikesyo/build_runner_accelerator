@@ -28,31 +28,13 @@ rust_dir="$test_fixtures_dir/rust"
 stock_baseline_dir="$test_baselines_dir/stock"
 rust_baseline_dir="$test_baselines_dir/rust"
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  rm -rf "$path"
-}
-
 cleanup() {
   local cleanup_status=$?
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace(s) and logs\n' >&2
-    return 0
-  fi
-  if [[ "${KEEP_TEMP:-0}" == 1 ]]; then
-    printf 'freezed-correctness: keeping temp workspace %s\n' "$test_root" >&2
-    return 0
-  fi
-  remove_tree "$test_root"
-  remove_tree "$results_dir"
+  verification_cleanup_dirs "$cleanup_status" "$test_root" "$results_dir"
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'freezed-correctness: FAIL: %s\n' "$*" >&2
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=freezed-correctness verification_fail "$@"; }
 
 if [[ ! -x "$dart_bin" ]]; then
   fail "Dart executable not found: $dart_bin"
@@ -73,49 +55,13 @@ prepare_package() {
     "$dart_bin" "$pub_cache" "${pub_get_args[@]}"
 }
 
-run_stock() {
-  local directory=$1
-  local log=$2
-  verification_run_stock_build "$directory" "build/stock/$(basename "$directory")" "$log" \
-    "$dart_bin" "$pub_cache" build --delete-conflicting-outputs
-}
+run_stock() { verification_run_stock_default "$1" "$2"; }
 run_rust() {
   local directory=$1
   local log=$2
   VERIFY_COMMAND_LOG="$log" VERIFY_WORKSPACE="$directory" worker_run_frontend \
     build --root "$directory" --dart "$dart_bin" --jobs 1
 }
-assert_contains() {
-  local file=$1
-  local text=$2
-  grep -Fq -- "$text" "$file" || {
-    printf '%s\n' "--- $file ---" >&2
-    sed -n '1,180p' "$file" >&2
-    fail "${file##*/} does not contain: $text"
-  }
-}
-
-assert_different_status() {
-  local label=$1
-  shift
-  if "$@"; then
-    fail "$label unexpectedly succeeded"
-  fi
-}
-
-assert_same_file() {
-  local expected=$1
-  local actual=$2
-  [[ -f "$expected" ]] || fail "missing expected file: $expected"
-  [[ -f "$actual" ]] || fail "missing actual file: $actual"
-  cmp "$expected" "$actual" || fail "file mismatch: $expected vs $actual"
-}
-
-assert_no_file() {
-  local file=$1
-  [[ ! -e "$file" ]] || fail "unexpected file remains: $file"
-}
-
 assert_source_outputs() {
   local left=$1
   local right=$2
@@ -192,14 +138,6 @@ insert_after_first_match() {
     return 1
   fi
   rm -f "$temporary_file"
-}
-
-restore_baseline() {
-  local baseline_dir=$1
-  local active_dir=$2
-  # Keep the active path, mtimes, and Dart SDK symlinks from the snapshot.
-  rm -rf "$active_dir"
-  cp -Rp "$baseline_dir" "$active_dir"
 }
 
 prepare_baseline() {

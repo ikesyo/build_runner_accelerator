@@ -20,34 +20,14 @@ if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
   pub_get_args+=(--offline)
 fi
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" ]] || return 0
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   local cleanup_status=$?
   worker_stop_process_group "$watch_pid"
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace and logs: %s %s\n' \
-      "$test_root" "$results_dir" >&2
-    return 0
-  fi
-  remove_tree "$test_root"
-  remove_tree "$results_dir"
+  verification_cleanup_dirs "$cleanup_status" "$test_root" "$results_dir"
 }
 trap cleanup EXIT INT TERM
 
-fail() {
-  printf 'drift-not-shared-watch: FAIL: %s\n' "$*" >&2
-  verification_report_watch_timeout \
-    'drift-not-shared-watch' "$watch_dir" "$log_path" "$watch_pid"
-  [[ ! -f "$log_path" ]] || sed -n '1,320p' "$log_path" >&2
-  exit 1
-}
+fail() { verification_watch_fail 'drift-not-shared-watch' "$watch_dir" "$log_path" "$watch_pid" "$@"; }
 
 wait_for_success_count() {
   local expected=$1

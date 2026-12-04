@@ -12,6 +12,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
+source "$script_dir/verification_support.sh"
 fixture_dir="$repo_root/fixtures/current_json_app"
 dart_bin=$(resolve_toolchain_dart)
 pub_cache=$(resolve_toolchain_pub_cache)
@@ -27,18 +28,6 @@ cold_log="$temporary_dir/cold.log"
 recovery_log="$temporary_dir/recovery.log"
 prewarm_log="$temporary_dir/prewarm.log"
 build_log="$temporary_dir/build.log"
-
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
 
 cleanup() {
   if [[ -n "${watchcfg_pid:-}" ]]; then

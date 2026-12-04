@@ -21,25 +21,9 @@ if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
   pub_get_args+=(--offline)
 fi
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   local cleanup_status=$?
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace(s) and logs\n' >&2
-    return 0
-  fi
-  remove_tree "$temporary_dir"
+  verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
 }
 trap cleanup EXIT
 
@@ -51,24 +35,6 @@ fail() {
     sed -n "1,220p" "$log" >&2
   done
   exit 1
-}
-
-assert_same_file() {
-  local expected=$1
-  local actual=$2
-  [[ -f "$expected" ]] || fail "missing expected file: $expected"
-  [[ -f "$actual" ]] || fail "missing actual file: $actual"
-  cmp "$expected" "$actual" || fail "file mismatch: $expected vs $actual"
-}
-
-assert_no_file() {
-  [[ ! -e "$1" ]] || fail "unexpected file remains: $1"
-}
-
-assert_contains() {
-  local file=$1
-  local expected=$2
-  grep -Fq -- "$expected" "$file" || fail "${file##*/} does not contain: $expected"
 }
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
@@ -87,12 +53,7 @@ write_package() {
     "$dart_bin" "$pub_cache" "${pub_get_args[@]}" || fail "pub get failed for $directory"
 }
 
-run_stock() {
-  local directory=$1
-  local log=$2
-  verification_run_stock_build "$directory" "build/stock/$(basename "$directory")" "$log" \
-    "$dart_bin" "$pub_cache" build --delete-conflicting-outputs
-}
+run_stock() { verification_run_stock_default "$1" "$2"; }
 run_rust() {
   local directory=$1
   local log=$2

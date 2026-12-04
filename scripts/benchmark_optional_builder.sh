@@ -6,6 +6,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
+source "$script_dir/verification_support.sh"
 jobs=${JOBS:-1}
 dart_bin=$(resolve_toolchain_dart)
 pub_cache=$(resolve_toolchain_pub_cache)
@@ -16,27 +17,12 @@ workspace_root="$temporary_dir/workspace"
 stock_dir="$workspace_root/fixtures/stock"
 rust_dir="$workspace_root/fixtures/rust"
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   remove_tree "$temporary_dir"
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'optional-builder-benchmark: FAIL: %s\n' "$*" >&2
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=optional-builder-benchmark verification_fail "$@"; }
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
 
@@ -85,14 +71,6 @@ measure() {
     return 1
   }
   cat "$error"
-}
-
-assert_same_file() {
-  local expected=$1
-  local actual=$2
-  [[ -f "$expected" ]] || fail "missing expected file: $expected"
-  [[ -f "$actual" ]] || fail "missing actual file: $actual"
-  cmp "$expected" "$actual" || fail "file mismatch: $expected vs $actual"
 }
 
 assert_same_outputs() {

@@ -6,6 +6,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
+source "$script_dir/verification_support.sh"
 dart_bin=$(resolve_toolchain_dart)
 pub_cache=$(resolve_toolchain_pub_cache)
 fixture_dir="$repo_root/fixtures/riverpod_app"
@@ -17,12 +18,6 @@ worker_attach "$test_root"
 stock_dir="$test_root/fixtures/stock"
 rust_dir="$test_root/fixtures/rust"
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" ]] || return 0
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type d -empty -delete
-}
 cleanup() { remove_tree "$test_root"; remove_tree "$results_dir"; }
 trap cleanup EXIT
 
@@ -61,26 +56,7 @@ run_rust() {
     cat "$results_dir/frontend.log" >&2 || true
     exit "$status")
 }
-measure() {
-  local label=$1
-  shift
-  local status=0
-  if [[ -x /usr/bin/time ]]; then
-    /usr/bin/time -f "$label real=%e user=%U sys=%S maxrss_kb=%M" \
-      "$@" >"$results_dir/$label.stdout" 2>"$results_dir/$label.stderr" || status=$?
-  else
-    TIMEFORMAT="$label real=%3R user=%3U sys=%3S maxrss_kb=unavailable"
-    { time "$@"; } >"$results_dir/$label.stdout" 2>"$results_dir/$label.stderr" || status=$?
-  fi
-  if ((status != 0)); then
-    cat "$results_dir/$label.stdout" "$results_dir/$label.stderr" >&2 || true
-    return "$status"
-  fi
-  rg 'real=|maxrss_kb=' "$results_dir/$label.stderr" >>"$metrics_path" || \
-    fail "timing output missing for $label"
-  rg '^(Dart resolver metrics:|Dart metrics:|Rust (metrics|filesystem metrics|graph metrics|workspace metrics):)' \
-    "$results_dir/$label.stderr" >>"$metrics_path" || true
-}
+measure() { VERIFY_BENCH_FILTER_METRICS=1 verification_bench_measure "$@"; }
 
 assert_same_outputs() {
   cmp "$stock_dir/lib/model.freezed.dart" "$rust_dir/lib/model.freezed.dart" || \

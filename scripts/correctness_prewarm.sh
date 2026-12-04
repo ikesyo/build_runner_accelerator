@@ -9,6 +9,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
+source "$script_dir/verification_support.sh"
 fixture_dir="$repo_root/fixtures/current_json_app"
 dart_bin=$(resolve_toolchain_dart)
 pub_cache=$(resolve_toolchain_pub_cache)
@@ -19,33 +20,12 @@ export BUILD_RUNNER_ACCELERATOR_CACHE="$temporary_dir/shared-cache"
 workspace_parent="$temporary_dir/workspaces"
 workspace="$workspace_parent/a"
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   remove_tree "$temporary_dir"
 }
 trap cleanup EXIT INT TERM
 
-fail() {
-  printf 'prewarm: FAIL: %s\n' "$*" >&2
-  for log in "$temporary_dir"/*.log "$workspace/.dart_tool/build_runner_accelerator/prewarm.log"; do
-    if [[ -f "$log" ]]; then
-      printf '%s\n' "--- $log ---" >&2
-      sed -n '1,260p' "$log" >&2
-    fi
-  done
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=prewarm VERIFY_FAIL_LOG_DIR="$temporary_dir" verification_fail "$@"; }
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
 worker_ensure_frontend || fail 'Rust frontend build failed'

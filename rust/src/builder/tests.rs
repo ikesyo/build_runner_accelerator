@@ -1,292 +1,29 @@
 use super::{BuilderManifestFile, rust_build_config_from_manifest};
-use crate::builder::{BuildTo, BuilderKind};
-use serde_json::json;
+use crate::builder::{BuildTo, BuilderKind, InputMatch};
+use serde_json::{Value, json};
 
-#[test]
-fn dynamic_manifest_preserves_builder_phase_order() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "target_order": 0,
-                "id": "example:phase-two",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".two"]
-                }],
-                "build_to": "source",
-                "phase": 1,
-                "target": "example:example",
-                "package": "example",
-                "is_root": true,
-                "generate_for": ["lib/**/*.txt"]
-            },
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "target_order": 0,
-                "id": "example:phase-one",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".one"]
-                }],
-                "build_to": "source",
-                "phase": 0,
-                "target": "example:example",
-                "package": "example",
-                "is_root": true,
-                "generate_for": ["lib/**/*.txt"]
-            }
-        ],
-        "definitions": [
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "id": "example:phase-two",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".two"]
-                }],
-                "build_to": "source",
-                "phase": 1
-            },
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "id": "example:phase-one",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".one"]
-                }],
-                "build_to": "source",
-                "phase": 0
-            }
-        ]
-    }))
-    .unwrap();
-    let mut inconsistent = manifest.clone();
-    inconsistent.builders[0].adds_to_library = true;
-    assert!(
-        rust_build_config_from_manifest(inconsistent)
-            .unwrap_err()
-            .to_string()
-            .contains("metadata disagrees")
-    );
-    let config = rust_build_config_from_manifest(manifest).unwrap();
-    assert_eq!(
-        config
-            .builders
-            .iter()
-            .map(|builder| builder.definition.id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["example:phase-one", "example:phase-two"]
-    );
-    assert_eq!(
-        config
-            .builders
-            .iter()
-            .map(|builder| builder.definition.phase)
-            .collect::<Vec<_>>(),
-        vec![0, 1]
-    );
-}
-#[test]
-fn configured_phase_is_the_global_worker_phase() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "id": "example:phase-one",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".one"]
-                }],
-                "build_to": "cache",
-                "phase": 3,
-                "target_order": 0,
-                "target": "example:example",
-                "package": "example",
-                "is_root": true,
-                "generate_for": ["lib/**/*.txt"]
-            },
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "id": "example:phase-two",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".two"]
-                }],
-                "build_to": "cache",
-                "phase": 7,
-                "target_order": 0,
-                "target": "example:example",
-                "package": "example",
-                "is_root": true,
-                "generate_for": ["lib/**/*.txt"]
-            }
-        ],
-        "definitions": [
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "id": "example:phase-one",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".one"]
-                }],
-                "build_to": "cache",
-                "phase": 0
-            },
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "id": "example:phase-two",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".two"]
-                }],
-                "build_to": "cache",
-                "phase": 0
-            }
-        ]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
-    assert_eq!(config.global_phase(&config.builders[0]), 3);
-    assert_eq!(config.global_phase(&config.builders[1]), 7);
-    assert_eq!(config.phase_count(), 8);
+fn merge(mut base: Value, patch: Value) -> Value {
+    let dst = base.as_object_mut().expect("base object");
+    for (k, v) in patch.as_object().expect("patch object") {
+        dst.insert(k.clone(), v.clone());
+    }
+    base
 }
 
-#[test]
-fn dynamic_manifest_preserves_configured_input_exclusions() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
+fn suffix_ext(input_suffix: &str, outputs: &[&str]) -> Value {
+    json!({
+        "input_suffix": input_suffix,
+        "input_match": "suffix",
+        "input_anchored": false,
+        "output_suffixes": outputs,
+    })
+}
+
+fn def_entry(id: &str, patch: Value) -> Value {
+    merge(
+        json!({
             "required_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".gen.txt"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "excluded_input_suffixes": [".later.txt"],
-            "generate_for": ["lib/**/*.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
+            "excluded_input_suffixes": [],
             "generate_for": [],
             "generate_for_exclude": [],
             "target_sources": [],
@@ -295,21 +32,181 @@ fn dynamic_manifest_preserves_configured_input_exclusions() {
             "options": {},
             "is_optional": false,
             "output_is_optional": false,
-            "id": "example:builder",
+            "id": id,
             "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".gen.txt"]
-            }],
+            "extensions": [suffix_ext(".txt", &[".generated"])],
             "build_to": "source",
             "phase": 0,
-            "excluded_input_suffixes": [".all.txt"]
-        }]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+        }),
+        patch,
+    )
+}
+
+fn builder_entry(id: &str, patch: Value) -> Value {
+    merge(
+        def_entry(
+            id,
+            json!({
+                "target_order": 0,
+                "target": "example:example",
+                "package": "example",
+                "is_root": true,
+                "generate_for": ["lib/**/*.txt"],
+            }),
+        ),
+        patch,
+    )
+}
+
+fn post_def(id: &str, input_ext: &str, build_to: &str, patch: Value) -> Value {
+    let mut obj = def_entry(
+        id,
+        json!({"kind": "post_process", "input_extensions": [input_ext], "build_to": build_to}),
+    );
+    obj.as_object_mut().unwrap().remove("extensions");
+    merge(obj, patch)
+}
+
+fn post_builder(id: &str, input_ext: &str, build_to: &str, patch: Value) -> Value {
+    let mut obj = builder_entry(
+        id,
+        json!({
+            "kind": "post_process",
+            "input_extensions": [input_ext],
+            "build_to": build_to,
+            "generate_for": [format!("lib/**/*{input_ext}")],
+        }),
+    );
+    obj.as_object_mut().unwrap().remove("extensions");
+    merge(obj, patch)
+}
+
+fn manifest(builders: Vec<Value>, definitions: Vec<Value>) -> BuilderManifestFile {
+    manifest_with(builders, definitions, json!({}))
+}
+
+fn manifest_with(
+    builders: Vec<Value>,
+    definitions: Vec<Value>,
+    patch: Value,
+) -> BuilderManifestFile {
+    let value = merge(
+        json!({
+            "version": 11,
+            "asset_sources": {},
+            "fingerprint": "fingerprint",
+            "trigger_digest": "stock-trigger-digest",
+            "worker_entrypoint": "dynamic_worker.dart",
+            "builders": builders,
+            "definitions": definitions,
+        }),
+        patch,
+    );
+    serde_json::from_value(value).unwrap()
+}
+
+fn single_manifest(id: &str, common: Value, builder_patch: Value) -> BuilderManifestFile {
+    manifest(
+        vec![merge(builder_entry(id, common.clone()), builder_patch)],
+        vec![def_entry(id, common)],
+    )
+}
+
+#[test]
+fn dynamic_manifest_preserves_builder_phase_order() {
+    let m = manifest(
+        vec![
+            builder_entry(
+                "example:phase-two",
+                json!({"extensions": [suffix_ext(".txt", &[".two"])], "phase": 1}),
+            ),
+            builder_entry(
+                "example:phase-one",
+                json!({"extensions": [suffix_ext(".txt", &[".one"])], "phase": 0}),
+            ),
+        ],
+        vec![
+            def_entry(
+                "example:phase-two",
+                json!({"extensions": [suffix_ext(".txt", &[".two"])], "phase": 1}),
+            ),
+            def_entry(
+                "example:phase-one",
+                json!({"extensions": [suffix_ext(".txt", &[".one"])], "phase": 0}),
+            ),
+        ],
+    );
+    let mut inconsistent = m.clone();
+    inconsistent.builders[0].adds_to_library = true;
+    assert!(
+        rust_build_config_from_manifest(inconsistent)
+            .unwrap_err()
+            .to_string()
+            .contains("metadata disagrees")
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
+    assert_eq!(
+        config
+            .builders
+            .iter()
+            .map(|b| b.definition.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["example:phase-one", "example:phase-two"]
+    );
+    assert_eq!(
+        config
+            .builders
+            .iter()
+            .map(|b| b.definition.phase)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+}
+
+#[test]
+fn configured_phase_is_the_global_worker_phase() {
+    let m = manifest(
+        vec![
+            builder_entry(
+                "example:phase-one",
+                json!({"extensions": [suffix_ext(".txt", &[".one"])], "build_to": "cache", "phase": 3}),
+            ),
+            builder_entry(
+                "example:phase-two",
+                json!({"extensions": [suffix_ext(".txt", &[".two"])], "build_to": "cache", "phase": 7}),
+            ),
+        ],
+        vec![
+            def_entry(
+                "example:phase-one",
+                json!({"extensions": [suffix_ext(".txt", &[".one"])], "build_to": "cache", "phase": 0}),
+            ),
+            def_entry(
+                "example:phase-two",
+                json!({"extensions": [suffix_ext(".txt", &[".two"])], "build_to": "cache", "phase": 0}),
+            ),
+        ],
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
+    assert_eq!(config.global_phase(&config.builders[0]), 3);
+    assert_eq!(config.global_phase(&config.builders[1]), 7);
+    assert_eq!(config.phase_count(), 8);
+}
+
+#[test]
+fn dynamic_manifest_preserves_configured_input_exclusions() {
+    let ext = json!({"extensions": [suffix_ext(".txt", &[".gen.txt"])]});
+    let m = manifest(
+        vec![merge(
+            builder_entry("example:builder", ext.clone()),
+            json!({"excluded_input_suffixes": [".later.txt"]}),
+        )],
+        vec![merge(
+            def_entry("example:builder", ext),
+            json!({"excluded_input_suffixes": [".all.txt"]}),
+        )],
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert_eq!(config.builders[0].excluded_input_suffixes, [".later.txt"]);
     assert_eq!(
         config.builders[0].definition.excluded_input_suffixes,
@@ -320,62 +217,12 @@ fn dynamic_manifest_preserves_configured_input_exclusions() {
 #[test]
 fn dynamic_manifest_preserves_multiple_outputs() {
     for output_suffixes in [vec![".gen.txt"], vec![".gen.txt", ".meta.txt"]] {
-        let manifest: BuilderManifestFile = serde_json::from_value(json!({
-            "version": 11, "asset_sources": {},
-            "fingerprint": "fingerprint",
-            "trigger_digest": "stock-trigger-digest",
-            "worker_entrypoint": "dynamic_worker.dart",
-            "builders": [{
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "target_order": 0,
-                "id": "example:builder",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": output_suffixes
-                }],
-                "build_to": "source",
-                "phase": 0,
-                "target": "example:example",
-                "package": "example",
-                "is_root": true,
-                "generate_for": ["lib/**/*.txt"]
-            }],
-            "definitions": [{
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "id": "example:builder",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": output_suffixes
-                }],
-                "build_to": "source",
-                "phase": 0
-            }]
-        }))
-        .unwrap();
-        let config = rust_build_config_from_manifest(manifest).unwrap();
+        let m = single_manifest(
+            "example:builder",
+            json!({"extensions": [suffix_ext(".txt", &output_suffixes)]}),
+            json!({}),
+        );
+        let config = rust_build_config_from_manifest(m).unwrap();
         assert_eq!(
             config.builders[0].definition.extensions[0].output_suffixes,
             output_suffixes
@@ -385,62 +232,12 @@ fn dynamic_manifest_preserves_multiple_outputs() {
 
 #[test]
 fn dynamic_manifest_preserves_all_required_input_suffixes() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }],
-            "required_input_suffixes": [".first", ".second"],
-            "build_to": "cache",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.txt"]
-        }],
-        "definitions": [{
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }],
-            "required_input_suffixes": [".first", ".second"],
-            "build_to": "cache",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+    let m = single_manifest(
+        "example:builder",
+        json!({"required_input_suffixes": [".first", ".second"], "build_to": "cache"}),
+        json!({}),
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert_eq!(
         config.builders[0].definition.required_input_suffixes,
         [".first", ".second"]
@@ -449,130 +246,33 @@ fn dynamic_manifest_preserves_all_required_input_suffixes() {
 
 #[test]
 fn dynamic_manifest_preserves_optional_builder_flag() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:optional",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".optional.txt"]
-            }],
-            "is_optional": true,
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "output_is_optional": false,
-            "id": "example:optional",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".optional.txt"]
-            }],
-            "is_optional": true,
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+    let m = single_manifest(
+        "example:optional",
+        json!({"extensions": [suffix_ext(".txt", &[".optional.txt"])], "is_optional": true}),
+        json!({}),
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert!(config.builders[0].definition.is_optional);
 }
 
 #[test]
 fn dynamic_manifest_preserves_trigger_metadata_and_digest() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "trigger_digest": "trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:trigger",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated.dart"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.dart"],
-            "triggers": [
-                {"kind": "import", "value": "example/marker.dart"},
-                {"kind": "annotation", "value": "Marker"}
-            ]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:trigger",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated.dart"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "triggers": [
-                {"kind": "import", "value": "example/marker.dart"},
-                {"kind": "annotation", "value": "Marker"}
-            ]
-        }]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+    let common = json!({
+        "extensions": [suffix_ext(".dart", &[".generated.dart"])],
+        "triggers": [
+            {"kind": "import", "value": "example/marker.dart"},
+            {"kind": "annotation", "value": "Marker"}
+        ],
+    });
+    let m = manifest_with(
+        vec![merge(
+            builder_entry("example:trigger", common.clone()),
+            json!({"generate_for": ["lib/**/*.dart"]}),
+        )],
+        vec![def_entry("example:trigger", common)],
+        json!({"trigger_digest": "trigger-digest"}),
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert_eq!(config.trigger_digest.as_deref(), Some("trigger-digest"));
     assert_eq!(
         config.builders[0].definition.triggers,
@@ -591,139 +291,39 @@ fn dynamic_manifest_preserves_trigger_metadata_and_digest() {
 
 #[test]
 fn dynamic_manifest_rejects_unsupported_trigger_kind() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:trigger",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated.dart"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.dart"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:trigger",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated.dart"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "triggers": [{"kind": "library", "value": "example/marker.dart"}]
-        }]
-    }))
-    .unwrap();
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+    let ext = json!({"extensions": [suffix_ext(".dart", &[".generated.dart"])]});
+    let m = manifest(
+        vec![merge(
+            builder_entry("example:trigger", ext.clone()),
+            json!({"generate_for": ["lib/**/*.dart"]}),
+        )],
+        vec![merge(
+            def_entry("example:trigger", ext),
+            json!({"triggers": [{"kind": "library", "value": "example/marker.dart"}]}),
+        )],
+    );
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert!(error.to_string().contains("unsupported trigger"));
 }
 
 #[test]
 fn dynamic_manifest_accepts_multiple_extension_mappings() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:builder",
-            "kind": "normal",
+    let m = single_manifest(
+        "example:builder",
+        json!({
             "extensions": [
-                {
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".multi"]
-                },
+                suffix_ext(".txt", &[".multi"]),
                 {
                     "input_suffix": "lib/special.txt",
                     "input_match": "exact",
                     "input_anchored": true,
                     "output_suffixes": ["lib/special.generated.txt"]
                 }
-            ],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [
-                {
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".multi"]
-                },
-                {
-                    "input_suffix": "lib/special.txt",
-                    "input_match": "exact",
-                    "input_anchored": true,
-                    "output_suffixes": ["lib/special.generated.txt"]
-                }
-            ],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+            ]
+        }),
+        json!({}),
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert_eq!(config.builders[0].definition.extensions.len(), 2);
     assert_eq!(
         config.builders[0].definition.extensions[1].output_suffixes,
@@ -731,131 +331,45 @@ fn dynamic_manifest_accepts_multiple_extension_mappings() {
     );
     assert_eq!(
         config.builders[0].definition.extensions[1].input_match,
-        crate::builder::InputMatch::Exact
+        InputMatch::Exact
     );
 }
 
 #[test]
 fn dynamic_manifest_accepts_all_input_mapping() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:all",
-            "kind": "normal",
+    let m = single_manifest(
+        "example:all",
+        json!({
             "extensions": [{
                 "input_suffix": "",
                 "input_match": "all",
                 "input_anchored": false,
                 "output_suffixes": [".all"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["**"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:all",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": "",
-                "input_match": "all",
-                "input_anchored": false,
-                "output_suffixes": [".all"]
-            }],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+            }]
+        }),
+        json!({"generate_for": ["**"]}),
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     let extension = &config.builders[0].definition.extensions[0];
-    assert_eq!(extension.input_match, crate::builder::InputMatch::All);
+    assert_eq!(extension.input_match, InputMatch::All);
     assert_eq!(extension.input_suffix, "");
 }
 
 #[test]
 fn dynamic_manifest_rejects_non_empty_all_input_metadata() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:all",
-            "kind": "normal",
+    let m = single_manifest(
+        "example:all",
+        json!({
             "extensions": [{
                 "input_suffix": ".dart",
                 "input_match": "all",
                 "input_anchored": false,
                 "output_suffixes": [".all"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["**"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:all",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "all",
-                "input_anchored": false,
-                "output_suffixes": [".all"]
-            }],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+            }]
+        }),
+        json!({"generate_for": ["**"]}),
+    );
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert!(
         error
             .to_string()
@@ -865,52 +379,11 @@ fn dynamic_manifest_rejects_non_empty_all_input_metadata() {
 
 #[test]
 fn dynamic_manifest_accepts_post_process_definition() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:post",
-            "kind": "post_process",
-            "input_extensions": [".gen.txt"],
-            "build_to": "cache",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.gen.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:post",
-            "kind": "post_process",
-            "input_extensions": [".gen.txt"],
-            "build_to": "cache",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+    let m = manifest(
+        vec![post_builder("example:post", ".gen.txt", "cache", json!({}))],
+        vec![post_def("example:post", ".gen.txt", "cache", json!({}))],
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert_eq!(config.builders[0].definition.kind, BuilderKind::PostProcess);
     assert_eq!(config.builders[0].definition.build_to, BuildTo::Cache);
     assert_eq!(
@@ -923,187 +396,54 @@ fn dynamic_manifest_accepts_post_process_definition() {
 
 #[test]
 fn dynamic_manifest_accepts_source_post_process_definition() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:post",
-            "kind": "post_process",
-            "input_extensions": [".gen.txt"],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.gen.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:post",
-            "kind": "post_process",
-            "input_extensions": [".gen.txt"],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+    let m = manifest(
+        vec![post_builder(
+            "example:post",
+            ".gen.txt",
+            "source",
+            json!({}),
+        )],
+        vec![post_def("example:post", ".gen.txt", "source", json!({}))],
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert_eq!(config.builders[0].definition.kind, BuilderKind::PostProcess);
     assert_eq!(config.builders[0].definition.build_to, BuildTo::Source);
 }
 
 #[test]
 fn dynamic_manifest_accepts_capture_mapping() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:capture",
-            "kind": "normal",
+    let m = single_manifest(
+        "example:capture",
+        json!({
             "extensions": [{
                 "input_suffix": "lib/assets/{{dir}}/{{file}}.txt",
                 "input_match": "capture",
                 "input_anchored": true,
                 "output_suffixes": ["lib/generated/{{dir}}/{{file}}.dart"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/assets/**/*.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:capture",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": "lib/assets/{{dir}}/{{file}}.txt",
-                "input_match": "capture",
-                "input_anchored": true,
-                "output_suffixes": ["lib/generated/{{dir}}/{{file}}.dart"]
-            }],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+            }]
+        }),
+        json!({"generate_for": ["lib/assets/**/*.txt"]}),
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert_eq!(
         config.builders[0].definition.extensions[0].input_match,
-        crate::builder::InputMatch::Capture
+        InputMatch::Capture
     );
     assert!(config.builders[0].definition.extensions[0].input_is_anchored);
 }
+
 #[test]
 fn dynamic_manifest_preserves_per_application_runtime_mapping() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".static"]
-            }],
-            "build_to": "cache",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
+    let m = single_manifest(
+        "example:builder",
+        json!({"extensions": [suffix_ext(".dart", &[".static"])], "build_to": "cache"}),
+        json!({
             "is_root": false,
             "generate_for": ["**"],
-            "runtime_mapping": {
-                "extensions": [{
-                    "input_suffix": ".dart",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".runtime"]
-                }]
-            }
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".static"]
-            }],
-            "build_to": "cache",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+            "runtime_mapping": {"extensions": [suffix_ext(".dart", &[".runtime"])]},
+        }),
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert!(!config.builders[0].is_root);
     assert_eq!(
         config.builders[0].definition.extensions[0].output_suffixes,
@@ -1117,34 +457,15 @@ fn dynamic_manifest_preserves_per_application_runtime_mapping() {
 
 #[test]
 fn dynamic_manifest_rejects_unsupported_version() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "builders": [],
-        "definitions": [],
-        "version": 7,
-        "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart"
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+    let m = manifest_with(vec![], vec![], json!({"version": 7}));
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert_eq!(error.to_string(), "unsupported builder manifest version: 7");
 }
 
 #[test]
 fn dynamic_manifest_rejects_missing_worker_entrypoint() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "builders": [],
-        "definitions": [],
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": ""
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+    let m = manifest_with(vec![], vec![], json!({"worker_entrypoint": ""}));
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert_eq!(
         error.to_string(),
         "builder manifest has no worker entrypoint"
@@ -1153,62 +474,14 @@ fn dynamic_manifest_rejects_missing_worker_entrypoint() {
 
 #[test]
 fn dynamic_manifest_rejects_duplicate_definitions() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "builders": [],
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "definitions": [
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "id": "example:builder",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".generated"]
-                }],
-                "build_to": "source",
-                "phase": 0
-            },
-            {
-                "required_input_suffixes": [],
-                "excluded_input_suffixes": [],
-                "generate_for": [],
-                "generate_for_exclude": [],
-                "target_sources": [],
-                "target_sources_exclude": [],
-                "triggers": [],
-                "options": {},
-                "is_optional": false,
-                "output_is_optional": false,
-                "id": "example:builder",
-                "kind": "normal",
-                "extensions": [{
-                    "input_suffix": ".txt",
-                    "input_match": "suffix",
-                    "input_anchored": false,
-                    "output_suffixes": [".generated"]
-                }],
-                "build_to": "source",
-                "phase": 0
-            }
-        ]
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+    let m = manifest(
+        vec![],
+        vec![
+            def_entry("example:builder", json!({})),
+            def_entry("example:builder", json!({})),
+        ],
+    );
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert_eq!(
         error.to_string(),
         "builder manifest contains duplicate definitions"
@@ -1217,63 +490,11 @@ fn dynamic_manifest_rejects_duplicate_definitions() {
 
 #[test]
 fn dynamic_manifest_rejects_configured_builder_without_definition() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:configured",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:other",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+    let m = manifest(
+        vec![builder_entry("example:configured", json!({}))],
+        vec![def_entry("example:other", json!({}))],
+    );
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert_eq!(
         error.to_string(),
         "configured builder is missing from definitions: example:configured"
@@ -1282,62 +503,10 @@ fn dynamic_manifest_rejects_configured_builder_without_definition() {
 
 #[test]
 fn dynamic_manifest_rejects_configured_builder_without_generate_for() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example"
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+    let mut b = builder_entry("example:builder", json!({"generate_for": []}));
+    b.as_object_mut().unwrap().remove("is_root");
+    let m = manifest(vec![b], vec![def_entry("example:builder", json!({}))]);
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert_eq!(
         error.to_string(),
         "configured builder has no generate_for: example:builder"
@@ -1346,63 +515,8 @@ fn dynamic_manifest_rejects_configured_builder_without_generate_for() {
 
 #[test]
 fn dynamic_manifest_rejects_configured_builder_without_target_scope() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+    let m = single_manifest("example:builder", json!({}), json!({"target": ""}));
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert_eq!(
         error.to_string(),
         "configured builder has no target scope: example:builder"
@@ -1411,63 +525,19 @@ fn dynamic_manifest_rejects_configured_builder_without_target_scope() {
 
 #[test]
 fn dynamic_manifest_rejects_invalid_input_match() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:builder",
-            "kind": "normal",
+    let m = single_manifest(
+        "example:builder",
+        json!({
             "extensions": [{
                 "input_suffix": ".txt",
                 "input_match": "regex",
                 "input_anchored": false,
                 "output_suffixes": [".generated"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "regex",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+            }]
+        }),
+        json!({}),
+    );
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert_eq!(
         error.to_string(),
         "unsupported input match for example:builder: regex"
@@ -1476,63 +546,19 @@ fn dynamic_manifest_rejects_invalid_input_match() {
 
 #[test]
 fn dynamic_manifest_rejects_invalid_capture_output() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:capture",
-            "kind": "normal",
+    let m = single_manifest(
+        "example:capture",
+        json!({
             "extensions": [{
                 "input_suffix": "lib/assets/{{file}}.txt",
                 "input_match": "capture",
                 "input_anchored": false,
                 "output_suffixes": ["lib/generated/{{missing}}.dart"]
-            }],
-            "build_to": "source",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/assets/**/*.txt"]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:capture",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": "lib/assets/{{file}}.txt",
-                "input_match": "capture",
-                "input_anchored": false,
-                "output_suffixes": ["lib/generated/{{missing}}.dart"]
-            }],
-            "build_to": "source",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+            }]
+        }),
+        json!({"generate_for": ["lib/assets/**/*.txt"]}),
+    );
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert!(
         error
             .to_string()
@@ -1542,53 +568,17 @@ fn dynamic_manifest_rejects_invalid_capture_output() {
 
 #[test]
 fn dynamic_manifest_rejects_post_process_triggers() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:post",
-            "kind": "post_process",
-            "input_extensions": [".generated"],
-            "build_to": "cache",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.generated"],
-            "triggers": [{"kind": "import", "value": "example/marker.dart"}]
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:post",
-            "kind": "post_process",
-            "input_extensions": [".generated"],
-            "build_to": "cache",
-            "phase": 0,
-            "triggers": [{"kind": "import", "value": "example/marker.dart"}]
-        }]
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+    let triggers = json!({"triggers": [{"kind": "import", "value": "example/marker.dart"}]});
+    let m = manifest(
+        vec![post_builder(
+            "example:post",
+            ".generated",
+            "cache",
+            triggers.clone(),
+        )],
+        vec![post_def("example:post", ".generated", "cache", triggers)],
+    );
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert_eq!(
         error.to_string(),
         "unsupported triggers for post-process builder: example:post"
@@ -1597,64 +587,15 @@ fn dynamic_manifest_rejects_post_process_triggers() {
 
 #[test]
 fn dynamic_manifest_rejects_mismatched_normal_runtime_mapping() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated.dart"]
-            }],
-            "build_to": "cache",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
+    let m = single_manifest(
+        "example:builder",
+        json!({"extensions": [suffix_ext(".dart", &[".generated.dart"])], "build_to": "cache"}),
+        json!({
             "generate_for": ["lib/**/*.dart"],
-            "runtime_mapping": {"input_extensions": [".runtime.dart"]}
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:builder",
-            "kind": "normal",
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "suffix",
-                "input_anchored": false,
-                "output_suffixes": [".generated.dart"]
-            }],
-            "build_to": "cache",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+            "runtime_mapping": {"input_extensions": [".runtime.dart"]},
+        }),
+    );
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert_eq!(
         error.to_string(),
         "invalid runtime mapping for example:builder: normal builders cannot carry input_extensions"
@@ -1663,54 +604,16 @@ fn dynamic_manifest_rejects_mismatched_normal_runtime_mapping() {
 
 #[test]
 fn dynamic_manifest_preserves_post_process_runtime_mapping() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {},
-        "fingerprint": "fingerprint",
-        "trigger_digest": "stock-trigger-digest",
-        "worker_entrypoint": "dynamic_worker.dart",
-        "builders": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "target_order": 0,
-            "id": "example:post",
-            "kind": "post_process",
-            "input_extensions": [".static"],
-            "build_to": "cache",
-            "phase": 0,
-            "target": "example:example",
-            "package": "example",
-            "is_root": true,
-            "generate_for": ["lib/**/*.static"],
-            "runtime_mapping": {"input_extensions": [".runtime"]}
-        }],
-        "definitions": [{
-            "required_input_suffixes": [],
-            "excluded_input_suffixes": [],
-            "generate_for": [],
-            "generate_for_exclude": [],
-            "target_sources": [],
-            "target_sources_exclude": [],
-            "triggers": [],
-            "options": {},
-            "is_optional": false,
-            "output_is_optional": false,
-            "id": "example:post",
-            "kind": "post_process",
-            "input_extensions": [".static"],
-            "build_to": "cache",
-            "phase": 0
-        }]
-    }))
-    .unwrap();
-
-    let config = rust_build_config_from_manifest(manifest).unwrap();
+    let m = manifest(
+        vec![post_builder(
+            "example:post",
+            ".static",
+            "cache",
+            json!({"runtime_mapping": {"input_extensions": [".runtime"]}}),
+        )],
+        vec![post_def("example:post", ".static", "cache", json!({}))],
+    );
+    let config = rust_build_config_from_manifest(m).unwrap();
     assert_eq!(
         config.builders[0].definition.post_process_input_extensions,
         [".static"]
@@ -1726,52 +629,36 @@ fn dynamic_manifest_preserves_post_process_runtime_mapping() {
 
 #[test]
 fn flattened_manifest_is_rejected_without_guessing_extensions() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "builders": [],
-        "version": 11, "asset_sources": {}, "fingerprint": "x", "trigger_digest": "digest", "worker_entrypoint": "worker.dart",
-        "trigger_digest": "stock-trigger-digest",
-        "definitions": [{
-        "required_input_suffixes": [],
-        "excluded_input_suffixes": [],
-        "generate_for": [],
-        "generate_for_exclude": [],
-        "target_sources": [],
-        "target_sources_exclude": [],
-        "triggers": [],
-        "options": {},
-        "is_optional": false,
-        "output_is_optional": false,"id": "app:copy", "kind": "normal", "input_suffix": ".txt", "output_suffix": ".out", "phase": 0, "build_to": "source"}]
-    })).unwrap();
-    assert!(rust_build_config_from_manifest(manifest).is_err());
+    let mut def = def_entry(
+        "app:copy",
+        json!({"input_suffix": ".txt", "output_suffix": ".out"}),
+    );
+    def.as_object_mut().unwrap().remove("extensions");
+    let m = manifest_with(
+        vec![],
+        vec![def],
+        json!({"fingerprint": "x", "worker_entrypoint": "worker.dart"}),
+    );
+    assert!(rust_build_config_from_manifest(m).is_err());
 }
+
 #[test]
 fn configured_manifest_requires_root_bit() {
-    let manifest: BuilderManifestFile = serde_json::from_value(json!({
-        "version": 11, "asset_sources": {}, "fingerprint": "x", "trigger_digest": "digest", "worker_entrypoint": "worker.dart",
-        "trigger_digest": "stock-trigger-digest",
-        "definitions": [{
-        "required_input_suffixes": [],
-        "excluded_input_suffixes": [],
-        "generate_for": [],
-        "generate_for_exclude": [],
-        "target_sources": [],
-        "target_sources_exclude": [],
-        "triggers": [],
-        "options": {},
-        "is_optional": false,
-        "output_is_optional": false,"id": "app:copy", "kind": "normal", "extensions": [{"input_suffix": ".txt", "input_match": "suffix", "input_anchored": false, "output_suffixes": [".out"]}], "phase": 0, "build_to": "source"}],
-        "builders": [{
-        "required_input_suffixes": [],
-        "excluded_input_suffixes": [],
-        "generate_for_exclude": [],
-        "target_sources": [],
-        "target_sources_exclude": [],
-        "triggers": [],
-        "options": {},
-        "is_optional": false,
-        "output_is_optional": false,
-        "target_order": 0,"id": "app:copy", "kind": "normal", "phase": 0, "build_to": "source", "target": "app:app", "package": "app", "generate_for": ["**"]}]
-    })).unwrap();
-    let error = rust_build_config_from_manifest(manifest).unwrap_err();
+    let mut b = builder_entry(
+        "app:copy",
+        json!({"target": "app:app", "package": "app", "generate_for": ["**"]}),
+    );
+    let map = b.as_object_mut().unwrap();
+    map.remove("is_root");
+    map.remove("extensions");
+    let m = manifest_with(
+        vec![b],
+        vec![def_entry(
+            "app:copy",
+            json!({"extensions": [suffix_ext(".txt", &[".out"])]}),
+        )],
+        json!({"fingerprint": "x", "worker_entrypoint": "worker.dart"}),
+    );
+    let error = rust_build_config_from_manifest(m).unwrap_err();
     assert!(error.to_string().contains("is_root"));
 }

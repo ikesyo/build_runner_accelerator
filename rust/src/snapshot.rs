@@ -287,28 +287,15 @@ fn scan_packages_with_parallelism(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
     use crate::workspace::Workspace;
     use std::fs;
     use std::hint::black_box;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
-    static TEMP_WORKSPACE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDirGuard(PathBuf);
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn build_temp_workspace(label: &str, lib_files: &[(&str, &[u8])]) -> (TempDirGuard, Workspace) {
-        let id = TEMP_WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("bra-snapshot-{label}-{}-{id}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+    fn build_temp_workspace(label: &str, lib_files: &[(&str, &[u8])]) -> (TempDir, Workspace) {
+        let guard = TempDir::new(&format!("snapshot-{label}"));
+        let dir = guard.path();
         fs::create_dir_all(dir.join(".dart_tool")).unwrap();
         fs::create_dir_all(dir.join("lib")).unwrap();
         fs::write(dir.join("pubspec.yaml"), "name: app\n").unwrap();
@@ -324,8 +311,7 @@ mod tests {
             }
             fs::write(path, contents).unwrap();
         }
-        let guard = TempDirGuard(dir.clone());
-        let workspace = Workspace::load(dir).unwrap();
+        let workspace = Workspace::load(guard.0.clone()).unwrap();
         (guard, workspace)
     }
 

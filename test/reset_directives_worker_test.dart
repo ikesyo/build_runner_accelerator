@@ -11,61 +11,6 @@ import 'package:test/test.dart';
 
 import 'support/worker_test_harness.dart';
 
-List<int> _frame(List<int> payload) {
-  final header = ByteData(4)..setUint32(0, payload.length);
-  return [...header.buffer.asUint8List(), ...payload];
-}
-
-Stream<List<int>> _resultMetadata(Stream<List<int>> input) async* {
-  final pending = <int>[];
-  await for (final chunk in input) {
-    pending.addAll(chunk);
-    while (pending.length >= 4) {
-      final length = ByteData.sublistView(
-        Uint8List.fromList(pending.sublist(0, 4)),
-      ).getUint32(0);
-      if (pending.length < length + 4) break;
-      final payload = pending.sublist(4, length + 4);
-      pending.removeRange(0, length + 4);
-      if (payload.length >= 8 &&
-          utf8.decode(payload.sublist(0, 4), allowMalformed: true) == 'BRAR') {
-        final metadataLength = ByteData.sublistView(
-          Uint8List.fromList(payload.sublist(4, 8)),
-        ).getUint32(0);
-        final metadata =
-            jsonDecode(utf8.decode(payload.sublist(8, 8 + metadataLength)))
-                as Map<String, dynamic>;
-        var rawOffset = 8 + metadataLength;
-        void attachOutputs(List<dynamic>? outputs) {
-          if (outputs == null) return;
-          for (final raw in outputs) {
-            final output = raw as Map<String, dynamic>;
-            final outputLength = output['length'] as int;
-            output['content'] = utf8.decode(
-              payload.sublist(rawOffset, rawOffset + outputLength),
-            );
-            rawOffset += outputLength;
-          }
-        }
-
-        if (metadata['results'] case final List<dynamic> results) {
-          for (final result in results) {
-            attachOutputs((result as Map<String, dynamic>)['outputs'] as List?);
-          }
-        } else {
-          attachOutputs(metadata['outputs'] as List?);
-        }
-        final encoded = utf8.encode(jsonEncode(metadata));
-        final header = ByteData(4)..setUint32(0, encoded.length);
-        yield [...header.buffer.asUint8List(), ...encoded];
-      } else {
-        final header = ByteData(4)..setUint32(0, payload.length);
-        yield [...header.buffer.asUint8List(), ...payload];
-      }
-    }
-  }
-}
-
 void main() {
   final kernelDirectory =
       Platform.environment['BUILD_RUNNER_ACCELERATOR_TEST_KERNEL_DIR'];
@@ -88,19 +33,15 @@ void main() {
         'build_runner|$relDir/trigger.dart': triggerFile.absolute.path,
       };
       final overlay = <String, List<int>>{};
-      final child = await Process.start(
-        Platform.resolvedExecutable,
-        [
-          '--packages=${File('.dart_tool/package_config.json').absolute.path}',
-          helper,
-        ],
+      final child = await startTestWorkerProcess(
+        helper,
         environment: {
           'BUILD_RUNNER_ACCELERATOR_WALL_TRACE': '1',
           'BUILD_RUNNER_ACCELERATOR_METRICS': '1',
           'BUILD_RUNNER_ACCELERATOR_CACHE': '${dir.absolute.path}/cache',
         },
       );
-      final reader = FrameReader(_resultMetadata(child.stdout));
+      final reader = FrameReader(decodeWorkerResultFrames(child.stdout));
       final writer = FrameWriter(child.stdin);
       final diagnostics = StreamQueue(
         child.stderr
@@ -167,24 +108,14 @@ void main() {
               });
             } else if (op == 'read' && overlay.containsKey(response['asset'])) {
               final bytes = overlay[response['asset']]!;
-              final metadata = utf8.encode(
-                jsonEncode({
-                  'v': 1,
-                  'type': 'asset_response',
-                  'id': reqId,
-                  'ok': true,
-                  'encoding': 'raw',
-                  'length': bytes.length,
-                }),
-              );
-              child.stdin.add(
-                _frame([
-                  ...ascii.encode('BRAB'),
-                  ..._frame(metadata),
-                  ...bytes,
-                ]),
-              );
-              await child.stdin.flush();
+              await writeBinaryAssetResponse(child.stdin, {
+                'v': 1,
+                'type': 'asset_response',
+                'id': reqId,
+                'ok': true,
+                'encoding': 'raw',
+                'length': bytes.length,
+              }, bytes);
             } else {
               fail('Unexpected asset RPC op: $response');
             }
@@ -1393,7 +1324,7 @@ class _WorkerSession {
   }) : _process = process,
        _diskFiles = diskFiles,
        _overlay = overlay,
-       _reader = FrameReader(_resultMetadata(process.stdout)),
+       _reader = FrameReader(decodeWorkerResultFrames(process.stdout)),
        _writer = FrameWriter(process.stdin) {
     _resetTraces = StreamQueue(_resetTraceController.stream);
     _actionMetrics = StreamQueue(_actionMetricsController.stream);
@@ -1431,12 +1362,8 @@ class _WorkerSession {
     String metricsMode = '1',
     bool syncShadow = false,
   }) async {
-    final child = await Process.start(
-      Platform.resolvedExecutable,
-      [
-        '--packages=${File('.dart_tool/package_config.json').absolute.path}',
-        helper,
-      ],
+    final child = await startTestWorkerProcess(
+      helper,
       environment: {
         'BUILD_RUNNER_ACCELERATOR_WALL_TRACE': '1',
         'BUILD_RUNNER_ACCELERATOR_METRICS': metricsMode,
@@ -1520,20 +1447,14 @@ class _WorkerSession {
       final asset = response['asset'] as String;
       if (_overlay.containsKey(asset)) {
         final bytes = utf8.encode(_overlay[asset]!);
-        final metadata = utf8.encode(
-          jsonEncode({
-            'v': 1,
-            'type': 'asset_response',
-            'id': reqId,
-            'ok': true,
-            'encoding': 'raw',
-            'length': bytes.length,
-          }),
-        );
-        _process.stdin.add(
-          _frame([...ascii.encode('BRAB'), ..._frame(metadata), ...bytes]),
-        );
-        await _process.stdin.flush();
+        await writeBinaryAssetResponse(_process.stdin, {
+          'v': 1,
+          'type': 'asset_response',
+          'id': reqId,
+          'ok': true,
+          'encoding': 'raw',
+          'length': bytes.length,
+        }, bytes);
       } else {
         final filePath = _diskFiles[asset];
         await _writer.send({
@@ -1567,23 +1488,13 @@ class _WorkerSession {
         }
       }
       if (hasOverlayBytes) {
-        final metadata = utf8.encode(
-          jsonEncode({
-            'v': 1,
-            'type': 'asset_response',
-            'id': reqId,
-            'ok': true,
-            'assets': entries,
-          }),
-        );
-        _process.stdin.add(
-          _frame([
-            ...ascii.encode('BRAB'),
-            ..._frame(metadata),
-            ...rawBytes.takeBytes(),
-          ]),
-        );
-        await _process.stdin.flush();
+        await writeBinaryAssetResponse(_process.stdin, {
+          'v': 1,
+          'type': 'asset_response',
+          'id': reqId,
+          'ok': true,
+          'assets': entries,
+        }, rawBytes.takeBytes());
       } else {
         await _writer.send({
           'v': 1,

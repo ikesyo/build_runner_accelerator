@@ -1406,27 +1406,8 @@ mod tests {
     fn failed_dispatch_discards_all_resident_dependency_edges(
         worker_limit: usize,
     ) -> io::Result<()> {
-        struct TemporaryRoot(PathBuf);
-        impl Drop for TemporaryRoot {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = TemporaryRoot(std::env::temp_dir().join(format!(
-            "scheduler-failed-dependencies-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
-        std::fs::create_dir_all(root.0.join(".dart_tool"))?;
-        std::fs::write(root.0.join("pubspec.yaml"), "name: app\n")?;
-        std::fs::write(
-            root.0.join(".dart_tool/package_config.json"),
-            r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../"}]}"#,
-        )?;
-        let workspace = Workspace::load(root.0.clone())?;
+        let (_root, workspace) =
+            crate::test_support::TempDir::workspace("scheduler-failed-dependencies", "app")?;
         let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
         for index in 0..2 {
             // Echoing a request is a deterministic protocol failure. Seed edges
@@ -1480,26 +1461,8 @@ mod tests {
         use crate::protocol::write_frame;
         use std::os::unix::fs::PermissionsExt;
 
-        struct TemporaryRoot(PathBuf);
-        impl Drop for TemporaryRoot {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = TemporaryRoot(std::env::temp_dir().join(format!(
-            "pool-package-switch-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
-        std::fs::create_dir_all(root.0.join(".dart_tool"))?;
-        std::fs::write(root.0.join("pubspec.yaml"), "name: app\n")?;
-        std::fs::write(
-            root.0.join(".dart_tool/package_config.json"),
-            r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../"}]}"#,
-        )?;
+        let (root, _workspace) =
+            crate::test_support::TempDir::workspace("pool-package-switch", "app")?;
         let executable = root.0.join("worker.sh");
         std::fs::write(
             &executable,
@@ -1608,26 +1571,8 @@ done
         use crate::protocol::write_frame;
         use std::os::unix::fs::PermissionsExt;
 
-        struct TemporaryRoot(PathBuf);
-        impl Drop for TemporaryRoot {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let root = TemporaryRoot(std::env::temp_dir().join(format!(
-            "pool-partial-package-switch-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
-        std::fs::create_dir_all(root.0.join(".dart_tool"))?;
-        std::fs::write(root.0.join("pubspec.yaml"), "name: app\n")?;
-        std::fs::write(
-            root.0.join(".dart_tool/package_config.json"),
-            r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../"}]}"#,
-        )?;
+        let (root, _workspace) =
+            crate::test_support::TempDir::workspace("pool-partial-package-switch", "app")?;
         let executable = root.0.join("worker.sh");
         std::fs::write(
             &executable,

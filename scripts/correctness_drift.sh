@@ -20,53 +20,13 @@ if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
   pub_get_args+=(--offline)
 fi
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   local cleanup_status=$?
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace(s) and logs\n' >&2
-    return 0
-  fi
-  remove_tree "$temporary_dir"
+  verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'drift-compatibility: FAIL: %s\n' "$*" >&2
-  for log in "$temporary_dir"/*.log; do
-    [[ -f "$log" ]] || continue
-    printf '%s\n' "--- $log ---" >&2
-    sed -n '1,260p' "$log" >&2
-  done
-  exit 1
-}
-
-assert_same_file() {
-  local expected=$1
-  local actual=$2
-  [[ -f "$expected" ]] || fail "missing expected file: $expected"
-  [[ -f "$actual" ]] || fail "missing actual file: $actual"
-  if ! cmp -s "$expected" "$actual"; then
-    printf 'expected prefix: ' >&2
-    head -c 256 "$expected" >&2
-    printf '\nactual prefix: ' >&2
-    head -c 256 "$actual" >&2
-    printf '\nfirst differing bytes:\n' >&2
-    cmp -l "$expected" "$actual" | head -n 8 >&2 || true
-    fail "file mismatch: $expected vs $actual"
-  fi
-}
+fail() { VERIFY_SCRIPT_LABEL=drift-compatibility VERIFY_FAIL_LOG_DIR="$temporary_dir" verification_fail "$@"; }
 
 assert_same_tree() {
   local expected_root=$1
@@ -103,12 +63,7 @@ for directory in "$stock_dir" "$rust_dir"; do
     fail "pub get failed in $directory"
 done
 
-run_stock() {
-  local directory=$1
-  local log=$2
-  verification_run_stock_build "$directory" "build/stock/$(basename "$directory")" "$log" \
-    "$dart_bin" "$pub_cache" build --delete-conflicting-outputs
-}
+run_stock() { verification_run_stock_default "$1" "$2"; }
 run_rust() {
   local directory=$1
   local log=$2

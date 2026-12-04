@@ -22,37 +22,13 @@ rust_baseline_dir="$test_baselines_dir/rust"
 baseline_ready=0
 case_filter=${CASE_FILTER:-all}
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   local cleanup_status=$?
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace(s) and logs\n' >&2
-    return 0
-  fi
-  remove_tree "$temporary_dir"
+  verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'optional-builder: FAIL: %s\n' "$*" >&2
-  for log in "$temporary_dir"/*.log; do
-    [[ -f "$log" ]] || continue
-    printf '%s\n' "--- $log ---" >&2
-    sed -n '1,220p' "$log" >&2
-  done
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=optional-builder VERIFY_FAIL_LOG_DIR="$temporary_dir" verification_fail "$@"; }
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
 [[ -f "$fixture_dir/build.yaml" ]] || fail "fixture not found: $fixture_dir"
@@ -62,18 +38,8 @@ worker_ensure_frontend || fail 'Rust frontend build failed'
 mkdir -p "$test_fixtures_dir"
 worker_attach "$test_root"
 
-run_stock() {
-  local directory=$1
-  local log=$2
-  verification_run_stock_build "$directory" "build/stock/$(basename "$directory")" "$log" \
-    "$dart_bin" "$pub_cache" build --delete-conflicting-outputs
-}
-run_rust() {
-  local directory=$1
-  local log=$2
-  VERIFY_COMMAND_LOG="$log" VERIFY_WORKSPACE="$directory" worker_run_frontend build --root "$directory" --dart "$dart_bin" \
-
-}
+run_stock() { verification_run_stock_default "$1" "$2"; }
+run_rust() { verification_run_rust_default "$1" "$2"; }
 prepare_package() {
   local directory=$1
   local config=$2
@@ -126,22 +92,6 @@ setup_pair() {
   fi
 }
 
-restore_baseline() {
-  local baseline_dir=$1
-  local active_dir=$2
-  # Keep the active path stable and preserve cache mtimes and symlinks.
-  rm -rf "$active_dir"
-  cp -Rp "$baseline_dir" "$active_dir"
-}
-
-assert_same_file() {
-  local expected=$1
-  local actual=$2
-  [[ -f "$expected" ]] || fail "missing expected file: $expected"
-  [[ -f "$actual" ]] || fail "missing actual file: $actual"
-  cmp "$expected" "$actual" || fail "file mismatch: $expected vs $actual"
-}
-
 assert_same_outputs() {
   local relative
   for relative in "$@"; do
@@ -157,16 +107,6 @@ assert_no_outputs() {
     [[ ! -e "$directory/$relative" ]] || \
       fail "unexpected output remains: $directory/$relative"
   done
-}
-
-assert_contains() {
-  local file=$1
-  local expected=$2
-  grep -Fq -- "$expected" "$file" || {
-    printf '%s\n' "--- $file ---" >&2
-    sed -n '1,220p' "$file" >&2
-    fail "${file##*/} does not contain: $expected"
-  }
 }
 
 should_run() {

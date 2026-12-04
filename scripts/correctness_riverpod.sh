@@ -28,31 +28,13 @@ rust_dir="$test_fixtures_dir/rust"
 stock_baseline_dir="$test_baselines_dir/stock"
 rust_baseline_dir="$test_baselines_dir/rust"
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  rm -rf "$path"
-}
-
 cleanup() {
   local cleanup_status=$?
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace(s) and logs\n' >&2
-    return 0
-  fi
-  if [[ "${KEEP_TEMP:-0}" == 1 ]]; then
-    printf 'riverpod-correctness: keeping temp workspace %s\n' "$test_root" >&2
-    return 0
-  fi
-  remove_tree "$test_root"
-  remove_tree "$results_dir"
+  verification_cleanup_dirs "$cleanup_status" "$test_root" "$results_dir"
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'riverpod-correctness: FAIL: %s\n' "$*" >&2
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=riverpod-correctness verification_fail "$@"; }
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
 worker_ensure_frontend || fail 'Rust frontend build failed'
@@ -71,32 +53,13 @@ prepare_package() {
     "$dart_bin" "$pub_cache" "${pub_get_args[@]}"
 }
 
-run_stock() {
-  local directory=$1
-  local log=$2
-  verification_run_stock_build "$directory" "build/stock/$(basename "$directory")" "$log" \
-    "$dart_bin" "$pub_cache" build --delete-conflicting-outputs
-}
+run_stock() { verification_run_stock_default "$1" "$2"; }
 run_rust() {
   local directory=$1
   local log=$2
   VERIFY_COMMAND_LOG="$log" VERIFY_WORKSPACE="$directory" worker_run_frontend \
     build --root "$directory" --dart "$dart_bin" --jobs 1
 }
-assert_contains() {
-  local file=$1
-  local expected=$2
-  grep -Fq -- "$expected" "$file" || fail "${file##*/} does not contain: $expected"
-}
-
-assert_same_file() {
-  local expected=$1
-  local actual=$2
-  [[ -f "$expected" ]] || fail "missing expected file: $expected"
-  [[ -f "$actual" ]] || fail "missing actual file: $actual"
-  cmp "$expected" "$actual" || fail "file mismatch: $expected vs $actual"
-}
-
 assert_outputs() {
   assert_same_file "$1/lib/model.freezed.dart" "$2/lib/model.freezed.dart"
   assert_same_file "$1/lib/model.g.dart" "$2/lib/model.g.dart"
@@ -121,14 +84,6 @@ assert_actions() {
   fi
   actual=$(grep -F 'Rust frontend:' "$file" | tail -n 1 || true)
   fail "${file##*/} does not contain: Rust frontend: $expected build action(s); observed: ${actual:-<none>}"
-}
-
-restore_baseline() {
-  local baseline_dir=$1
-  local active_dir=$2
-  # Keep the active path stable and preserve cache mtimes and symlinks.
-  rm -rf "$active_dir"
-  cp -Rp "$baseline_dir" "$active_dir"
 }
 
 setup_case() {

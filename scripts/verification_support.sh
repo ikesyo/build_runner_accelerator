@@ -279,3 +279,192 @@ verification_watch_poll_iterations() {
   timeout_seconds=$(verification_timeout_seconds VERIFY_WATCH_TIMEOUT_SECONDS 300) || return 2
   printf '%s\n' "$(((timeout_seconds * 1000) / interval_ms + 3))"
 }
+
+remove_tree() {
+  local path=$1
+  [[ -e "$path" || -L "$path" ]] || return 0
+  rm -rf -- "$path"
+}
+
+restore_baseline() {
+  local baseline_dir=$1
+  local active_dir=$2
+  remove_tree "$active_dir"
+  cp -Rp "$baseline_dir" "$active_dir"
+}
+
+assert_same_file() {
+  local expected=$1
+  local actual=$2
+  [[ -f "$expected" ]] || fail "missing expected file: $expected"
+  [[ -f "$actual" ]] || fail "missing actual file: $actual"
+  cmp "$expected" "$actual" || fail "file mismatch: $expected vs $actual"
+}
+
+assert_no_file() {
+  local file=$1
+  [[ ! -e "$file" ]] || fail "unexpected file remains: $file"
+}
+
+assert_contains() {
+  local file=$1
+  local text=$2
+  grep -Fq -- "$text" "$file" || {
+    printf '%s\n' "--- $file ---" >&2
+    sed -n '1,180p' "$file" >&2
+    fail "${file##*/} does not contain: $text"
+  }
+}
+
+assert_different_status() {
+  local label=$1
+  shift
+  if "$@"; then
+    fail "$label unexpectedly succeeded"
+  fi
+}
+
+verification_cleanup_dirs() {
+  local cleanup_status=$1
+  shift
+  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
+    printf 'verification: retaining failure workspace(s) and logs\n' >&2
+    return 0
+  fi
+  if [[ "${KEEP_TEMP:-0}" == 1 ]]; then
+    printf '%s: keeping temp workspace %s\n' "${VERIFY_SCRIPT_LABEL:-verification}" "${1:-}" >&2
+    return 0
+  fi
+  local dir
+  for dir in "$@"; do
+    [[ -n "$dir" ]] && remove_tree "$dir"
+  done
+}
+
+verification_fail() {
+  local label=${VERIFY_SCRIPT_LABEL:-verification}
+  printf '%s: FAIL: %s\n' "$label" "$*" >&2
+  if [[ -n "${VERIFY_FAIL_LOG_DIR:-}" && -d "$VERIFY_FAIL_LOG_DIR" ]]; then
+    local log
+    for log in "$VERIFY_FAIL_LOG_DIR"/*.log; do
+      [[ -f "$log" ]] || continue
+      printf '%s\n' "--- $log ---" >&2
+      sed -n '1,220p' "$log" >&2
+    done
+  fi
+  exit 1
+}
+
+verification_watch_fail() {
+  local label=$1 workspace=$2 log_path=$3 watch_pid=$4
+  shift 4
+  printf '%s: FAIL: %s\n' "$label" "$*" >&2
+  verification_report_watch_timeout "$label" "$workspace" "$log_path" "$watch_pid"
+  if [[ -f "$log_path" ]]; then
+    sed -n '1,240p' "$log_path" >&2
+  fi
+  exit 1
+}
+
+verification_paired_watch_fail() {
+  local label=$1 workspace=$2 stock_log=$3 stock_pid=$4 rust_log=$5 rust_pid=$6
+  shift 6
+  printf '%s: FAIL: %s\n' "$label" "$*" >&2
+  verification_report_watch_timeout "$label" "$workspace" "$stock_log" "$stock_pid" "$rust_log" "$rust_pid"
+  local log
+  for log in "$stock_log" "$rust_log"; do
+    if [[ -f "$log" ]]; then
+      printf '%s\n' "--- $log ---" >&2
+      sed -n '1,260p' "$log" >&2
+    fi
+  done
+  exit 1
+}
+
+wait_for_path() {
+  local path=$1 pid=$2
+  for _ in $(seq 1 "$(verification_watch_poll_iterations 250)"); do
+    [[ -f "$path" ]] && return 0
+    kill -0 "$pid" 2>/dev/null || fail "watch exited before creating $path"
+    sleep 0.25
+  done
+  fail "timed out waiting for $path"
+}
+
+wait_for_absent() {
+  local path=$1 pid=$2
+  for _ in $(seq 1 "$(verification_watch_poll_iterations 250)"); do
+    [[ ! -e "$path" ]] && return 0
+    kill -0 "$pid" 2>/dev/null || fail "watch exited before removing $path"
+    sleep 0.25
+  done
+  fail "timed out waiting for removal of $path"
+}
+
+wait_for_text() {
+  local path=$1 expected=$2 pid=$3
+  for _ in $(seq 1 "$(verification_watch_poll_iterations 250)"); do
+    if [[ -f "$path" ]] && grep -Fq -- "$expected" "$path"; then
+      return 0
+    fi
+    kill -0 "$pid" 2>/dev/null || fail "watch exited before writing $expected"
+    sleep 0.25
+  done
+  fail "timed out waiting for $expected in $path"
+}
+
+wait_for_rebuild() {
+  local expected_count=$1 rebuild_count completed_count
+  for _ in $(seq 1 "$(verification_watch_poll_iterations 200)"); do
+    rebuild_count=$(grep -Fc 'Change detected; rebuilding' "$log_path" || true)
+    completed_count=$(grep -Fc 'Build completed (Rust frontend)' "$log_path" || true)
+    if ((rebuild_count >= expected_count && completed_count >= expected_count + 1)); then
+      return 0
+    fi
+    kill -0 "$watch_pid" 2>/dev/null || fail 'watch process exited during rebuild'
+    sleep 0.2
+  done
+  fail "watch rebuild timed out at event count $expected_count"
+}
+
+verification_run_stock_default() {
+  local directory=$1
+  local log=$2
+  shift 2
+  verification_run_stock_build "$directory" "build/stock/$(basename "$directory")" "$log" \
+    "$dart_bin" "$pub_cache" build --delete-conflicting-outputs "$@"
+}
+
+verification_run_rust_default() {
+  local directory=$1
+  local log=$2
+  shift 2
+  VERIFY_COMMAND_LOG="$log" VERIFY_WORKSPACE="$directory" worker_run_frontend \
+    build --root "$directory" --dart "$dart_bin" "$@"
+}
+
+verification_bench_measure() {
+  local label=$1
+  shift
+  local status=0
+  if [[ -x /usr/bin/time && "$(type -t "$1" || true)" == file ]] && \
+    /usr/bin/time -f '' true >/dev/null 2>&1; then
+    /usr/bin/time -f "$label real=%e user=%U sys=%S maxrss_kb=%M" \
+      "$@" >"$results_dir/$label.stdout" 2>"$results_dir/$label.stderr" || status=$?
+  else
+    TIMEFORMAT="$label real=%3R user=%3U sys=%3S maxrss_kb=unavailable"
+    { time "$@"; } >"$results_dir/$label.stdout" 2>"$results_dir/$label.stderr" || status=$?
+  fi
+  if ((status != 0)); then
+    cat "$results_dir/$label.stdout" "$results_dir/$label.stderr" >&2 || true
+    return "$status"
+  fi
+  if [[ "${VERIFY_BENCH_FILTER_METRICS:-0}" == 1 ]]; then
+    rg 'real=|maxrss_kb=' "$results_dir/$label.stderr" >>"$metrics_path" || \
+      fail "timing output missing for $label"
+    rg '^(Dart resolver metrics:|Dart metrics:|Rust (metrics|filesystem metrics|graph metrics|workspace metrics):)' \
+      "$results_dir/$label.stderr" >>"$metrics_path" || true
+  else
+    cat "$results_dir/$label.stderr" >>"$metrics_path"
+  fi
+}

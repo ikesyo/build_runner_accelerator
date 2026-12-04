@@ -38,37 +38,13 @@ if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
   pub_get_args+=(--offline)
 fi
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   local cleanup_status=$?
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace(s) and logs\n' >&2
-    return 0
-  fi
-  remove_tree "$temporary_dir"
+  verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'api-cutoff-diff: FAIL: %s\n' "$*" >&2
-  for log in "$temporary_dir"/*.log; do
-    [[ -f "$log" ]] || continue
-    printf '%s\n' "--- $log ---" >&2
-    sed -n '1,240p' "$log" >&2
-  done
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=api-cutoff-diff VERIFY_FAIL_LOG_DIR="$temporary_dir" verification_fail "$@"; }
 
 stock_dir="$fixture_root/app-stock"
 cutoff_dir="$fixture_root/app-cutoff"
@@ -85,12 +61,7 @@ write_package() {
     "$dart_bin" "$pub_cache" "${pub_get_args[@]}" || fail "pub get failed for $directory"
 }
 
-run_stock() {
-  local directory=$1
-  local log=$2
-  verification_run_stock_build "$directory" "build/stock/$(basename "$directory")" "$log" \
-    "$dart_bin" "$pub_cache" build --delete-conflicting-outputs
-}
+run_stock() { verification_run_stock_default "$1" "$2"; }
 
 run_native() {
   local directory=$1

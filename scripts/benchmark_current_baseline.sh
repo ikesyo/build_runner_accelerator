@@ -10,6 +10,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
+source "$script_dir/verification_support.sh"
 workload=${WORKLOAD:-application}
 case "$workload" in
   application) fixture_dir="$repo_root/fixtures/riverpod_app"; default_count=500 ;;
@@ -44,10 +45,7 @@ export BUILD_RUNNER_ACCELERATOR_ANALYSIS_TRACE=0
 accelerator_bin=${BUILD_RUNNER_ACCELERATOR_BIN:-}
 accelerator_launcher=${ACCELERATOR_LAUNCHER:-1}
 
-fail() {
-  printf 'current-baseline: FAIL: %s\n' "$*" >&2
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=current-baseline verification_fail "$@"; }
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
 command -v "$python_bin" >/dev/null || fail "Python executable not found: $python_bin"
@@ -75,18 +73,6 @@ work_root=$(mktemp -d "${TMPDIR:-/tmp}/build-runner-accelerator-current-baseline
 # cases cannot contaminate a later clean repeat.
 results_jsonl="$results_dir/results.jsonl"
 metadata_file="$results_dir/metadata.txt"
-
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
 
 cleanup() {
   local status=$?

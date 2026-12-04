@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:build_runner_accelerator/src/frontend_binary_resolver.dart'
     show buildRunnerAcceleratorVersion;
@@ -8,56 +7,6 @@ import 'package:build_runner_accelerator/src/protocol.dart';
 import 'package:test/test.dart';
 
 import 'support/worker_test_harness.dart';
-
-Stream<List<int>> _resultMetadata(Stream<List<int>> input) async* {
-  final pending = <int>[];
-  await for (final chunk in input) {
-    pending.addAll(chunk);
-    while (pending.length >= 4) {
-      final length = ByteData.sublistView(
-        Uint8List.fromList(pending.sublist(0, 4)),
-      ).getUint32(0);
-      if (pending.length < length + 4) break;
-      final payload = pending.sublist(4, length + 4);
-      pending.removeRange(0, length + 4);
-      if (payload.length >= 8 &&
-          utf8.decode(payload.sublist(0, 4), allowMalformed: true) == 'BRAR') {
-        final metadataLength = ByteData.sublistView(
-          Uint8List.fromList(payload.sublist(4, 8)),
-        ).getUint32(0);
-        final metadata =
-            jsonDecode(utf8.decode(payload.sublist(8, 8 + metadataLength)))
-                as Map<String, dynamic>;
-        var rawOffset = 8 + metadataLength;
-        void attachOutputs(List<dynamic>? outputs) {
-          if (outputs == null) return;
-          for (final raw in outputs) {
-            final output = raw as Map<String, dynamic>;
-            final outputLength = output['length'] as int;
-            output['content'] = utf8.decode(
-              payload.sublist(rawOffset, rawOffset + outputLength),
-            );
-            rawOffset += outputLength;
-          }
-        }
-
-        if (metadata['results'] case final List<dynamic> results) {
-          for (final result in results) {
-            attachOutputs((result as Map<String, dynamic>)['outputs'] as List?);
-          }
-        } else {
-          attachOutputs(metadata['outputs'] as List?);
-        }
-        final encoded = utf8.encode(jsonEncode(metadata));
-        final header = ByteData(4)..setUint32(0, encoded.length);
-        yield [...header.buffer.asUint8List(), ...encoded];
-      } else {
-        final header = ByteData(4)..setUint32(0, payload.length);
-        yield [...header.buffer.asUint8List(), ...payload];
-      }
-    }
-  }
-}
 
 void main() {
   test(
@@ -76,10 +25,9 @@ void main() {
         assetB: fileB.absolute.path,
       };
 
-      final child = await Process.start(Platform.resolvedExecutable, [
-        '--packages=${File('.dart_tool/package_config.json').absolute.path}',
+      final child = await startTestWorkerProcess(
         File('test/glob_cache_worker.dart').absolute.path,
-      ]);
+      );
       final diagnostics = StringBuffer();
       final stderrDone = child.stderr
           .transform(utf8.decoder)
@@ -91,7 +39,7 @@ void main() {
         dir.deleteSync(recursive: true);
       });
 
-      final reader = FrameReader(_resultMetadata(child.stdout));
+      final reader = FrameReader(decodeWorkerResultFrames(child.stdout));
       final writer = FrameWriter(child.stdin);
       final interner = TestAssetInterner();
       var sequence = 0;

@@ -20,33 +20,14 @@ fi
 log_path="$results_dir/watch.log"
 watch_pid=
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" ]] || return 0
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   local cleanup_status=$?
   worker_stop_process_group "$watch_pid"
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace(s) and logs\n' >&2
-    return 0
-  fi
-  remove_tree "$test_root"
-  remove_tree "$results_dir"
+  verification_cleanup_dirs "$cleanup_status" "$test_root" "$results_dir"
 }
 trap cleanup EXIT INT TERM
 
-fail() {
-  printf 'drift-analyzer-watch: FAIL: %s\n' "$*" >&2
-  verification_report_watch_timeout "drift-analyzer-watch" "$watch_dir" "$log_path" "$watch_pid"
-  if [[ -f "$log_path" ]]; then
-    sed -n '1,260p' "$log_path" >&2
-  fi
-  exit 1
-}
+fail() { verification_watch_fail "drift-analyzer-watch" "$watch_dir" "$log_path" "$watch_pid" "$@"; }
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
 worker_ensure_frontend || fail 'Rust frontend build failed'
@@ -79,22 +60,6 @@ wait_for_initial_build() {
     sleep 0.2
   done
   fail 'watch startup timed out'
-}
-
-wait_for_rebuild() {
-  local expected_count=$1
-  for _ in $(seq 1 "$(verification_watch_poll_iterations 200)"); do
-    local rebuild_count
-    local completed_count
-    rebuild_count=$(grep -Fc 'Change detected; rebuilding' "$log_path" || true)
-    completed_count=$(grep -Fc 'Build completed (Rust frontend)' "$log_path" || true)
-    if ((rebuild_count >= expected_count && completed_count >= expected_count + 1)); then
-      return 0
-    fi
-    kill -0 "$watch_pid" 2>/dev/null || fail 'watch process exited during rebuild'
-    sleep 0.2
-  done
-  fail "watch rebuild timed out at event count $expected_count"
 }
 
 wait_for_initial_build

@@ -6,6 +6,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
+source "$script_dir/verification_support.sh"
 dart_bin=$(resolve_toolchain_dart)
 pub_cache=$(resolve_toolchain_pub_cache)
 fixture_dir="$repo_root/fixtures/freezed_app"
@@ -17,23 +18,13 @@ worker_attach "$test_root"
 stock_dir="$test_root/fixtures/stock"
 rust_dir="$test_root/fixtures/rust"
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" ]] || return 0
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   remove_tree "$test_root"
   remove_tree "$results_dir"
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'freezed-benchmark: FAIL: %s\n' "$*" >&2
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=freezed-benchmark verification_fail "$@"; }
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
 worker_ensure_frontend || fail 'Rust frontend build failed'
@@ -73,23 +64,7 @@ run_rust() {
     exit "$status")
 }
 
-measure() {
-  local label=$1
-  shift
-  local status=0
-  if [[ -x /usr/bin/time ]]; then
-    /usr/bin/time -f "$label real=%e user=%U sys=%S maxrss_kb=%M" \
-      "$@" >"$results_dir/$label.stdout" 2>"$results_dir/$label.stderr" || status=$?
-  else
-    TIMEFORMAT="$label real=%3R user=%3U sys=%3S maxrss_kb=unavailable"
-    { time "$@"; } >"$results_dir/$label.stdout" 2>"$results_dir/$label.stderr" || status=$?
-  fi
-  if ((status != 0)); then
-    cat "$results_dir/$label.stdout" "$results_dir/$label.stderr" >&2 || true
-    return "$status"
-  fi
-  cat "$results_dir/$label.stderr" >>"$metrics_path"
-}
+measure() { verification_bench_measure "$@"; }
 
 assert_same_outputs() {
   for output in model.freezed.dart serializable.freezed.dart serializable.g.dart; do

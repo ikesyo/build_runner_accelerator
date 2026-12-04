@@ -2,6 +2,7 @@
 """Compare build-filter bytes, deletion, status and real builder invocation history."""
 from correctness_groups import PreparedFixture, run_groups
 from collections import Counter
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -895,181 +896,117 @@ def watch_resolver_failure_graph_comparison(tmp):
 
 
 
-def watch_midbuild_source_edit_comparison(tmp):
-    stock, native = tmp / 'watch-midbuild-stock', tmp / 'watch-midbuild-native'
-    prepare(stock); prepare(native)
-    flags = ['--build-filter=lib/a.final']
-    check(stock, native, flags)
-
-    handles = []
-    barrier_paths = {}
+@contextmanager
+def _barrier_watch_pair(tmp, stock, native, flags, suffix='barrier', arm_before=False, extra_env=None, wait_ready=True):
+    handles, barriers = [], {}
     try:
         for root, mode in ((stock, 'stock'), (native, 'rust')):
-            arm = tmp / (root.name + '-barrier-arm')
-            reached = tmp / (root.name + '-barrier-reached')
-            release = tmp / (root.name + '-barrier-release')
-            barrier_paths[root] = (arm, reached, release)
+            arm = tmp / f'{root.name}-{suffix}-arm'
+            reached = tmp / f'{root.name}-{suffix}-reached'
+            release = tmp / f'{root.name}-{suffix}-release'
+            barriers[root] = (arm, reached, release)
+            if arm_before:
+                arm.write_text('armed\n')
             extras = {
                 'BUILD_FILTER_READ_BARRIER_ARM': str(arm),
                 'BUILD_FILTER_READ_BARRIER_REACHED': str(reached),
                 'BUILD_FILTER_READ_BARRIER_RELEASE': str(release),
+                **(extra_env or {}),
             }
-            handles.append(watch(root, mode, flags, extra_env=extras))
+            handles.append(watch(root, mode, flags, extra_env=extras, wait_ready=wait_ready))
+        yield handles, barriers
+    finally:
+        for _, _, release in barriers.values():
+            release.write_text('release cleanup\n')
+        stop_all(handles)
+
+
+def _run_midbuild_source_edit(tmp, prefix, flags, trigger_text, edit_value, native_label,
+                              check_no_work=False, expected_history=None):
+    stock, native = tmp / f'{prefix}-stock', tmp / f'{prefix}-native'
+    prepare(stock); prepare(native)
+    check(stock, native, flags)
+    markers = ('Built with build_runner', 'Build completed (Rust frontend)')
+    with _barrier_watch_pair(tmp, stock, native, flags) as (handles, barriers):
         assert outputs(stock) == outputs(native), (outputs(stock), outputs(native))
         for root in (stock, native): history_path(root).unlink(missing_ok=True)
-
         positions = [handle[1].stat().st_size for handle in handles]
-        for arm, _, _ in barrier_paths.values(): arm.write_text('armed\n')
-        for root in (stock, native):
-            (root / 'lib/a.txt').write_text('watch build trigger edit\n')
-        for root, (_, reached, _), handle in zip((stock, native), barrier_paths.values(), handles):
+        for arm, _, _ in barriers.values(): arm.write_text('armed\n')
+        for root in (stock, native): (root / 'lib/a.txt').write_text(trigger_text)
+        for (_, reached, _), handle in zip(barriers.values(), handles):
             wait(lambda reached=reached: reached.exists(), handle[0], handle[1])
-
-        value = 'watch source edited during active build\n'
-        for root in (stock, native): (root / 'lib/common.txt').write_text(value)
-        for _, _, release in barrier_paths.values(): release.write_text('release\n')
-
-        markers = ('Built with build_runner', 'Build completed (Rust frontend)')
+        for root in (stock, native): (root / 'lib/common.txt').write_text(edit_value)
+        for _, _, release in barriers.values(): release.write_text('release\n')
         for index, handle in enumerate(handles):
             marker = markers[index]
             wait(lambda handle=handle, index=index, marker=marker:
-                 handle[1].read_text()[positions[index]:].count(marker) >= 2,
-                 handle[0], handle[1])
-
-        stock_output = outputs(stock).get('lib/a.final', b'')
-        native_output = outputs(native).get('lib/a.final', b'')
-        assert value.encode() in stock_output, (
-            'stock watch must process a source edit that arrives after its builder read',
-            stock_output, history(stock), handles[0][1].read_text()[positions[0]:])
-        assert value.encode() in native_output, (
-            'filtered native watch must process a source edit that arrives after its builder read',
-            native_output, history(native), handles[1][1].read_text()[positions[1]:])
+                 handle[1].read_text()[positions[index]:].count(marker) >= 2
+                 or (check_no_work and index == 1 and 'No work to do (Rust frontend)' in
+                     handle[1].read_text()[positions[index]:]),
+                 handle[0], handle[1], timeout=30 if check_no_work else 180)
+        for label, root, handle, pos in (
+            ('stock watch', stock, handles[0], positions[0]),
+            (native_label, native, handles[1], positions[1]),
+        ):
+            output = outputs(root).get('lib/a.final', b'')
+            assert edit_value.encode() in output, (
+                f'{label} must process a source edit that arrives after its builder read',
+                output, history(root), handle[1].read_text()[pos:])
         assert outputs(stock) == outputs(native), (outputs(stock), outputs(native))
-        assert history(stock) == history(native) == Counter({
-            'lib/a.txt': 1, 'lib/a.mid': 2, 'lib/common.txt': 1,
-        }), (history(stock), history(native))
-    finally:
-        for _, _, release in barrier_paths.values(): release.write_text('release\n')
-        stop_all(handles)
+        if expected_history is not None:
+            assert history(stock) == history(native) == expected_history, (history(stock), history(native))
+        else:
+            assert history(stock) == history(native), (history(stock), history(native))
+
+
+def watch_midbuild_source_edit_comparison(tmp):
+    _run_midbuild_source_edit(
+        tmp, 'watch-midbuild', ['--build-filter=lib/a.final'],
+        'watch build trigger edit\n', 'watch source edited during active build\n',
+        'filtered native watch',
+        expected_history=Counter({'lib/a.txt': 1, 'lib/a.mid': 2, 'lib/common.txt': 1}),
+    )
 
 
 def watch_unfiltered_midbuild_source_edit_comparison(tmp):
-    stock, native = tmp / 'watch-unfiltered-postscan-stock', tmp / 'watch-unfiltered-postscan-native'
-    prepare(stock); prepare(native)
-    check(stock, native)
-
-    handles = []
-    barrier_paths = {}
-    markers = ('Built with build_runner', 'Build completed (Rust frontend)')
-    try:
-        for root, mode in ((stock, 'stock'), (native, 'rust')):
-            arm = tmp / (root.name + '-barrier-arm')
-            reached = tmp / (root.name + '-barrier-reached')
-            release = tmp / (root.name + '-barrier-release')
-            barrier_paths[root] = (arm, reached, release)
-            extras = {
-                'BUILD_FILTER_READ_BARRIER_ARM': str(arm),
-                'BUILD_FILTER_READ_BARRIER_REACHED': str(reached),
-                'BUILD_FILTER_READ_BARRIER_RELEASE': str(release),
-            }
-            # Exercise the ordinary native watch path, where the post-scan
-            # snapshot previously replaced source evidence from build start.
-            handles.append(watch(root, mode, [], extra_env=extras))
-        assert outputs(stock) == outputs(native), (outputs(stock), outputs(native))
-        for root in (stock, native): history_path(root).unlink(missing_ok=True)
-
-        positions = [handle[1].stat().st_size for handle in handles]
-        for arm, _, _ in barrier_paths.values(): arm.write_text('armed\n')
-        for root in (stock, native):
-            (root / 'lib/a.txt').write_text('unfiltered watch trigger edit\n')
-        for root, (_, reached, _), handle in zip((stock, native), barrier_paths.values(), handles):
-            wait(lambda reached=reached: reached.exists(), handle[0], handle[1])
-
-        value = 'unfiltered source changed after builder read\n'
-        for root in (stock, native): (root / 'lib/common.txt').write_text(value)
-        for _, _, release in barrier_paths.values(): release.write_text('release\n')
-
-        for index, handle in enumerate(handles):
-            marker = markers[index]
-            # The unfiltered bug produced a no-work cycle instead of a second
-            # successful build. Stop polling as soon as that failure is visible.
-            wait(lambda handle=handle, index=index, marker=marker:
-                 handle[1].read_text()[positions[index]:].count(marker) >= 2
-                 or (index == 1 and 'No work to do (Rust frontend)' in
-                     handle[1].read_text()[positions[index]:]),
-                 handle[0], handle[1], timeout=30)
-
-        stock_output = outputs(stock).get('lib/a.final', b'')
-        native_output = outputs(native).get('lib/a.final', b'')
-        assert value.encode() in stock_output, (
-            'stock watch must process a source edit that arrives after its builder read',
-            stock_output, history(stock), handles[0][1].read_text()[positions[0]:])
-        assert value.encode() in native_output, (
-            'unfiltered native watch must process a source edit that arrives after its builder read',
-            native_output, history(native), handles[1][1].read_text()[positions[1]:])
-        assert outputs(stock) == outputs(native), (outputs(stock), outputs(native))
-        assert history(stock) == history(native), (history(stock), history(native))
-    finally:
-        for _, _, release in barrier_paths.values(): release.write_text('release cleanup\n')
-        stop_all(handles)
+    # Exercise the ordinary native watch path, where the post-scan snapshot
+    # previously replaced source evidence from build start.
+    _run_midbuild_source_edit(
+        tmp, 'watch-unfiltered-postscan', [],
+        'unfiltered watch trigger edit\n', 'unfiltered source changed after builder read\n',
+        'unfiltered native watch', check_no_work=True,
+    )
 
 
 def watch_initial_build_source_edit_comparison(tmp):
     stock, native = tmp / 'watch-initial-stock', tmp / 'watch-initial-native'
     prepare(stock); prepare(native)
-    flags = ['--build-filter=lib/a.final']
-    handles = []
-    barriers = {}
     marker_tokens = ('Built with build_runner', 'Build completed (Rust frontend)')
-    try:
-        for root, mode in ((stock, 'stock'), (native, 'rust')):
-            arm = tmp / (root.name + '-initial-arm')
-            reached = tmp / (root.name + '-initial-reached')
-            release = tmp / (root.name + '-initial-release')
-            barriers[root] = (arm, reached, release)
-            arm.write_text('armed\n')
-            extras = {
-                'BUILD_FILTER_READ_BARRIER_ARM': str(arm),
-                'BUILD_FILTER_READ_BARRIER_REACHED': str(reached),
-                'BUILD_FILTER_READ_BARRIER_RELEASE': str(release),
-                'BUILD_FILTER_READ_BARRIER_TIMEOUT_SECONDS': '120',
-            }
-            # Observe both initial builds while they are held after reading the
-            # common source, before either consumer writes its first output.
-            handles.append(watch(
-                root, mode, flags, extra_env=extras, wait_ready=False))
-
+    # Observe both initial builds while they are held after reading the
+    # common source, before either consumer writes its first output.
+    with _barrier_watch_pair(
+        tmp, stock, native, ['--build-filter=lib/a.final'], suffix='initial',
+        arm_before=True, extra_env={'BUILD_FILTER_READ_BARRIER_TIMEOUT_SECONDS': '120'},
+        wait_ready=False,
+    ) as (handles, barriers):
         for root, handle in zip((stock, native), handles):
             reached = barriers[root][1]
             wait(lambda reached=reached: reached.exists(), handle[0], handle[1], timeout=150)
-
         value = 'startup edit during initial build\n'
-        for root in (stock, native):
-            (root / 'lib/common.txt').write_text(value)
-        for _, _, release in barriers.values():
-            release.write_text('release\n')
-
+        for root in (stock, native): (root / 'lib/common.txt').write_text(value)
+        for _, _, release in barriers.values(): release.write_text('release\n')
         for index, handle in enumerate(handles):
             marker = marker_tokens[index]
             wait(lambda handle=handle, marker=marker:
                  handle[1].read_text().count(marker) >= 2,
                  handle[0], handle[1], timeout=240)
-
         assert outputs(stock) == outputs(native), (outputs(stock), outputs(native))
         assert value.encode() in outputs(stock)['lib/a.final'], outputs(stock)
         assert value.encode() in outputs(native)['lib/a.final'], outputs(native)
-        expected_history = Counter({
-            'lib/a.txt': 1,
-            'lib/common.txt': 2,
-            'lib/a.mid': 2,
-        })
+        expected_history = Counter({'lib/a.txt': 1, 'lib/common.txt': 2, 'lib/a.mid': 2})
         assert history(stock) == history(native) == expected_history, (
             history(stock), history(native), expected_history,
             handles[0][1].read_text(), handles[1][1].read_text())
-    finally:
-        for _, _, release in barriers.values():
-            release.write_text('release cleanup\n')
-        stop_all(handles)
 
 
 def writer_lock_watch_comparison(tmp):
