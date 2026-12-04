@@ -13,20 +13,26 @@ use super::part_directive::{
 use super::planning::PlannedActions;
 use super::results::{record_build_result, record_missing_primary_input};
 use super::transaction::PendingTransaction;
-use super::workspace_ready::ReadyApplications;
+use super::workspace_ready::{ReadyApplications, ReadyPriority};
 use crate::builder::{BuilderKind, ConfiguredBuilder};
 use crate::frontend::worker_executable;
 use crate::graph::GraphState;
 use crate::metrics::{SchedulerMetrics, summary_enabled};
 use crate::plan::BuildSpec;
+use crate::protocol::BuildResult;
 use crate::worker::{
     BuildRequest, InputQueue, WorkerPool, WorkspaceBaseline, WorkspaceDispatch, WorkspaceLease,
     shared_analysis_cache_enabled,
 };
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
+
+fn normal_phase_dag_enabled() -> bool {
+    std::env::var("BUILD_RUNNER_ACCELERATOR_EXPERIMENTAL_WORKSPACE_NORMAL_DAG")
+        .is_ok_and(|value| value == "1")
+}
 
 /// SCC peers, package dependencies and same-package applications retain their
 /// established order. Missing reachability evidence also serializes execution.
@@ -55,7 +61,24 @@ fn same_phase(left: &ConfiguredBuilder, right: &ConfiguredBuilder) -> bool {
     left.definition.kind == right.definition.kind && left.phase == right.phase
 }
 
-fn execution_dependencies(builders: &[ConfiguredBuilder]) -> Vec<Vec<usize>> {
+fn same_execution_group(
+    left: &ConfiguredBuilder,
+    right: &ConfiguredBuilder,
+    normal_phase_dag: bool,
+) -> bool {
+    if normal_phase_dag
+        && left.definition.kind == BuilderKind::Normal
+        && right.definition.kind == BuilderKind::Normal
+    {
+        return true;
+    }
+    same_phase(left, right)
+}
+
+fn execution_dependencies(
+    builders: &[ConfiguredBuilder],
+    normal_phase_dag: bool,
+) -> Vec<Vec<usize>> {
     let order = execution_order(builders);
     let mut dependencies = vec![Vec::new(); builders.len()];
     for (position, &index) in order.iter().enumerate() {
@@ -63,7 +86,7 @@ fn execution_dependencies(builders: &[ConfiguredBuilder]) -> Vec<Vec<usize>> {
             .iter()
             .copied()
             .filter(|&earlier| {
-                same_phase(&builders[earlier], &builders[index])
+                same_execution_group(&builders[earlier], &builders[index], normal_phase_dag)
                     && !independent(&builders[earlier], &builders[index])
             })
             .collect();
@@ -71,24 +94,316 @@ fn execution_dependencies(builders: &[ConfiguredBuilder]) -> Vec<Vec<usize>> {
     dependencies
 }
 
-fn execution_phases(builders: &[ConfiguredBuilder]) -> Vec<Vec<usize>> {
-    let mut phases: Vec<Vec<usize>> = Vec::new();
+fn execution_groups(builders: &[ConfiguredBuilder], normal_phase_dag: bool) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
     for index in execution_order(builders) {
-        if let Some(phase) = phases.last_mut()
-            && same_phase(&builders[phase[0]], &builders[index])
+        if let Some(group) = groups.last_mut()
+            && same_execution_group(&builders[group[0]], &builders[index], normal_phase_dag)
         {
-            phase.push(index);
+            group.push(index);
         } else {
-            phases.push(vec![index]);
+            groups.push(vec![index]);
         }
     }
-    phases
+    groups
+}
+
+fn add_deferred_obligation_dependencies(
+    builders: &[ConfiguredBuilder],
+    dirty: &[BuildSpec],
+    pending: &DeferredActions,
+    dependencies: &mut [Vec<usize>],
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let normal_slots: BTreeMap<BuilderSlot<'_>, usize> = builders
+        .iter()
+        .enumerate()
+        .filter(|(_, builder)| builder.definition.kind == BuilderKind::Normal)
+        .map(|(index, builder)| (builder_slot(builder), index))
+        .collect();
+    let producer_applications: BTreeMap<String, usize> = dirty
+        .iter()
+        .chain(pending.values().map(|proof| &proof.spec))
+        .filter(|spec| spec.instance.builder.kind == BuilderKind::Normal)
+        .filter_map(|spec| {
+            normal_slots
+                .get(&spec_slot(spec))
+                .map(|&index| (spec.action_key(), index))
+        })
+        .collect();
+    let mut extra: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for proof in pending.values() {
+        if proof.spec.instance.builder.kind != BuilderKind::Normal {
+            continue;
+        }
+        let Some(&consumer) = normal_slots.get(&spec_slot(&proof.spec)) else {
+            continue;
+        };
+        for obligation in &proof.obligations {
+            if let Some(&producer) = producer_applications.get(&obligation.producer)
+                && builders[producer].phase < builders[consumer].phase
+            {
+                extra.entry(consumer).or_default().insert(producer);
+            }
+        }
+    }
+    if extra.is_empty() {
+        return;
+    }
+    let mut rank = vec![0; builders.len()];
+    for (position, index) in execution_order(builders).into_iter().enumerate() {
+        rank[index] = position;
+    }
+    for (consumer, producers) in extra {
+        let existing: BTreeSet<usize> = dependencies[consumer].iter().copied().collect();
+        let mut added = false;
+        for producer in producers {
+            if !existing.contains(&producer) {
+                dependencies[consumer].push(producer);
+                added = true;
+            }
+        }
+        if added {
+            dependencies[consumer].sort_unstable_by_key(|&dep| rank[dep]);
+        }
+    }
+}
+
+fn ready_priorities(
+    builders: &[ConfiguredBuilder],
+    dependencies: &[Vec<usize>],
+    group: &[usize],
+) -> Vec<ReadyPriority> {
+    let mut successors = vec![0; builders.len()];
+    for &index in group {
+        for &dependency in &dependencies[index] {
+            successors[dependency] += 1;
+        }
+    }
+    builders
+        .iter()
+        .enumerate()
+        .map(|(index, builder)| ReadyPriority {
+            successors: successors[index],
+            phase: builder.phase,
+        })
+        .collect()
+}
+
+struct PhaseBaselineCache {
+    hidden: BTreeSet<String>,
+    baseline: Option<Arc<WorkspaceBaseline>>,
+}
+
+fn finish_phase(
+    phase: u32,
+    phase_remaining: &mut BTreeMap<u32, usize>,
+    phase_baselines: &mut BTreeMap<u32, PhaseBaselineCache>,
+) {
+    if let Some(count) = phase_remaining.get_mut(&phase) {
+        *count -= 1;
+        if *count == 0 {
+            phase_remaining.remove(&phase);
+            phase_baselines.remove(&phase);
+        }
+    }
+}
+
+fn dep_graph_phase_rank(builder: &ConfiguredBuilder) -> (u8, u32) {
+    let kind_rank = match builder.definition.kind {
+        BuilderKind::Normal => 0,
+        BuilderKind::PostProcess => 1,
+    };
+    (kind_rank, builder.phase)
+}
+
+fn merge_dep_graph(
+    resolver_dep_graph: &mut BTreeMap<String, Vec<String>>,
+    reported_phases: &mut BTreeMap<String, (u8, u32)>,
+    phase_rank: (u8, u32),
+    dep_graph: BTreeMap<String, Vec<String>>,
+) {
+    for (asset, deps) in dep_graph {
+        if reported_phases
+            .get(&asset)
+            .is_some_and(|&recorded| phase_rank < recorded)
+        {
+            continue;
+        }
+        reported_phases.insert(asset.clone(), phase_rank);
+        resolver_dep_graph.insert(asset, deps);
+    }
+}
+
+/// Tracks planned outputs of active normal specs and monotonic application
+/// completion markers so a speculative later-phase lease cannot publish after
+/// observing an earlier generated asset whose producer had not completed at
+/// baseline capture.
+struct SpeculativeGuard {
+    planned_outputs: BTreeMap<String, usize>,
+    completed_at: Vec<Option<u64>>,
+    completion_seq: u64,
+}
+
+impl SpeculativeGuard {
+    fn new(builders: &[ConfiguredBuilder], dirty: &[BuildSpec], pending: &DeferredActions) -> Self {
+        let normal_slots: BTreeMap<BuilderSlot<'_>, usize> = builders
+            .iter()
+            .enumerate()
+            .filter(|(_, builder)| builder.definition.kind == BuilderKind::Normal)
+            .map(|(index, builder)| (builder_slot(builder), index))
+            .collect();
+        let mut planned_outputs = BTreeMap::new();
+        for spec in dirty
+            .iter()
+            .chain(pending.values().map(|proof| &proof.spec))
+            .filter(|spec| spec.instance.builder.kind == BuilderKind::Normal)
+        {
+            if let Some(&producer) = normal_slots.get(&spec_slot(spec)) {
+                for output in &spec.outputs {
+                    planned_outputs.insert(output.clone(), producer);
+                }
+            }
+        }
+        Self {
+            planned_outputs,
+            completed_at: vec![None; builders.len()],
+            completion_seq: 0,
+        }
+    }
+
+    fn mark_completed(&mut self, application: usize) {
+        self.completion_seq += 1;
+        self.completed_at[application] = Some(self.completion_seq);
+    }
+
+    fn capture_marker(&self) -> u64 {
+        self.completion_seq
+    }
+
+    fn at_risk_producer(
+        &self,
+        builders: &[ConfiguredBuilder],
+        consumer: usize,
+        captured_at: u64,
+        asset: &str,
+    ) -> Option<usize> {
+        let &producer = self.planned_outputs.get(asset)?;
+        let earlier_unfinished = builders[producer].phase < builders[consumer].phase
+            && !self.completed_at[producer].is_some_and(|done_at| done_at <= captured_at);
+        earlier_unfinished.then_some(producer)
+    }
+
+    fn check_asset(
+        &self,
+        builders: &[ConfiguredBuilder],
+        consumer: usize,
+        captured_at: u64,
+        asset: &str,
+    ) -> io::Result<()> {
+        if let Some(producer) = self.at_risk_producer(builders, consumer, captured_at, asset) {
+            return Err(unsafe_speculative_observation(
+                &builders[consumer],
+                asset,
+                &builders[producer],
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_lease(
+        &self,
+        builders: &[ConfiguredBuilder],
+        consumer: usize,
+        captured_at: u64,
+        results: &[BuildResult],
+        lease_dep_graph: &BTreeMap<String, Vec<String>>,
+        existing_dep_graph: &BTreeMap<String, Vec<String>>,
+    ) -> io::Result<()> {
+        if self.planned_outputs.is_empty() {
+            return Ok(());
+        }
+        let mut any_success = false;
+        let mut resolver_stack: Vec<&str> = Vec::new();
+        for result in results {
+            if result.status != "success" && result.status != "not_triggered" {
+                continue;
+            }
+            any_success = true;
+            for asset in &result.reads {
+                self.check_asset(builders, consumer, captured_at, asset)?;
+            }
+            for asset in result
+                .resolver_reads
+                .iter()
+                .chain(&result.resolver_content_reads)
+                .chain(&result.resolver_entrypoints)
+            {
+                resolver_stack.push(asset.as_str());
+            }
+            for glob in &result.glob_reads {
+                for asset in glob_candidates(&self.planned_outputs, &glob.package, &glob.pattern) {
+                    if let Some(producer) =
+                        self.at_risk_producer(builders, consumer, captured_at, asset)
+                        && asset_matches_glob(asset, &glob.package, &glob.pattern)
+                    {
+                        return Err(unsafe_speculative_observation(
+                            &builders[consumer],
+                            asset,
+                            &builders[producer],
+                        ));
+                    }
+                }
+            }
+        }
+        if !any_success {
+            return Ok(());
+        }
+        for (asset, deps) in lease_dep_graph {
+            resolver_stack.push(asset.as_str());
+            for dep in deps {
+                resolver_stack.push(dep.as_str());
+            }
+        }
+        if !resolver_stack.is_empty() {
+            let mut visited = BTreeSet::new();
+            while let Some(asset) = resolver_stack.pop() {
+                if !visited.insert(asset) {
+                    continue;
+                }
+                self.check_asset(builders, consumer, captured_at, asset)?;
+                if let Some(deps) = lease_dep_graph
+                    .get(asset)
+                    .or_else(|| existing_dep_graph.get(asset))
+                {
+                    for dep in deps {
+                        resolver_stack.push(dep.as_str());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unsafe_speculative_observation(
+    consumer: &ConfiguredBuilder,
+    asset: &str,
+    producer: &ConfiguredBuilder,
+) -> io::Error {
+    io::Error::other(format!(
+        "experimental workspace normal DAG rejected speculative observation of `{asset}` by {} (phase {}) before earlier producer {} (phase {}) completed; add a package or target dependency or unset BUILD_RUNNER_ACCELERATOR_EXPERIMENTAL_WORKSPACE_NORMAL_DAG",
+        consumer.target, consumer.phase, producer.target, producer.phase
+    ))
 }
 
 struct PreparedApplication {
     specs: Vec<BuildSpec>,
     requests: Arc<Vec<BuildRequest>>,
     baseline: Option<Arc<WorkspaceBaseline>>,
+    baseline_capture: Option<u64>,
 }
 
 #[derive(Default)]
@@ -177,12 +492,22 @@ impl Schedule<'_> {
             specs,
             requests,
             baseline: None,
+            baseline_capture: None,
         })
     }
 
     fn run(&mut self, dispatch: &WorkspaceDispatch) -> io::Result<SchedulerMetrics> {
         let builders = self.builders;
-        let dependencies = execution_dependencies(builders);
+        let normal_phase_dag = normal_phase_dag_enabled();
+        let mut dependencies = execution_dependencies(builders, normal_phase_dag);
+        if normal_phase_dag {
+            add_deferred_obligation_dependencies(
+                builders,
+                self.dirty,
+                self.pending,
+                &mut dependencies,
+            );
+        }
         let mut applications = (0..builders.len())
             .map(|_| Application::default())
             .collect::<Vec<_>>();
@@ -205,10 +530,11 @@ impl Schedule<'_> {
                 .push(proof);
         }
         let mut metrics = SchedulerMetrics::default();
-        let phases = execution_phases(builders);
-        let last_dirty_normal = if summary_enabled() {
-            phases.iter().rposition(|phase| {
-                phase.iter().any(|&index| {
+        let groups = execution_groups(builders, normal_phase_dag);
+        let summary_metrics = summary_enabled();
+        let last_dirty_normal = if summary_metrics && !normal_phase_dag {
+            groups.iter().rposition(|group| {
+                group.iter().any(|&index| {
                     let builder = &builders[index];
                     let slot = builder_slot(builder);
                     builder.definition.kind != BuilderKind::PostProcess
@@ -219,18 +545,26 @@ impl Schedule<'_> {
         } else {
             None
         };
-        for (phase_index, phase) in phases.into_iter().enumerate() {
-            let measure_idle = last_dirty_normal.is_some_and(|last| phase_index < last);
-            let mut ready = ReadyApplications::new(&dependencies, &phase);
-            let first = &builders[phase[0]];
-            let hidden = self
-                .plan
-                .visibility
-                .blocked_assets(first.phase, first.definition.kind, &BTreeSet::new())
-                .into_iter()
-                .collect::<BTreeSet<_>>();
-            let mut baseline: Option<Arc<WorkspaceBaseline>> = None;
-            let mut remaining = phase.len();
+        let mut dep_graph_phases: BTreeMap<String, (u8, u32)> = BTreeMap::new();
+        let mut guard =
+            normal_phase_dag.then(|| SpeculativeGuard::new(builders, self.dirty, self.pending));
+        for (group_index, group) in groups.into_iter().enumerate() {
+            let is_normal_group = builders[group[0]].definition.kind == BuilderKind::Normal;
+            let mut ready = if normal_phase_dag && is_normal_group {
+                ReadyApplications::with_priorities(
+                    &dependencies,
+                    &group,
+                    Some(ready_priorities(builders, &dependencies, &group)),
+                )
+            } else {
+                ReadyApplications::new(&dependencies, &group)
+            };
+            let mut phase_baselines: BTreeMap<u32, PhaseBaselineCache> = BTreeMap::new();
+            let mut phase_remaining: BTreeMap<u32, usize> = BTreeMap::new();
+            for &index in &group {
+                *phase_remaining.entry(builders[index].phase).or_default() += 1;
+            }
+            let mut remaining = group.len();
             while remaining > 0 {
                 while let Some(index) = ready.newly_ready.pop_front() {
                     let builder = &builders[index];
@@ -244,6 +578,10 @@ impl Schedule<'_> {
                         self.prepare(builder, dirty, pending.as_deref().unwrap_or(&[]))?;
                     if prepared.requests.is_empty() {
                         remaining -= 1;
+                        finish_phase(builder.phase, &mut phase_remaining, &mut phase_baselines);
+                        if is_normal_group && let Some(guard) = guard.as_mut() {
+                            guard.mark_completed(index);
+                        }
                         ready.finish(index);
                     } else {
                         applications[index].inputs = InputQueue::new(prepared.requests.len());
@@ -278,23 +616,50 @@ impl Schedule<'_> {
                         let app = &mut applications[index];
                         let prepared = app.prepared.as_mut().unwrap();
                         if prepared.baseline.is_none() {
-                            if !baseline.as_ref().is_some_and(|baseline| {
+                            let builder = &self.builders[index];
+                            let cache = phase_baselines.entry(builder.phase).or_insert_with(|| {
+                                PhaseBaselineCache {
+                                    hidden: self
+                                        .plan
+                                        .visibility
+                                        .blocked_assets(
+                                            builder.phase,
+                                            builder.definition.kind,
+                                            &BTreeSet::new(),
+                                        )
+                                        .into_iter()
+                                        .collect(),
+                                    baseline: None,
+                                }
+                            });
+                            if !cache.baseline.as_ref().is_some_and(|baseline| {
                                 baseline.matches(
                                     &self.transaction.overlay,
                                     &self.transaction.deleted_overlay,
                                     &self.transaction.deleted_notify,
-                                    &hidden,
+                                    &cache.hidden,
                                 )
                             }) {
-                                baseline = Some(WorkspaceBaseline::new(
+                                cache.baseline = Some(WorkspaceBaseline::new(
                                     &self.transaction.overlay,
                                     &self.transaction.deleted_overlay,
                                     &self.transaction.deleted_notify,
                                     &self.plan.visibility,
-                                    &hidden,
+                                    &cache.hidden,
                                 ));
                             }
-                            prepared.baseline = baseline.clone();
+                            prepared.baseline = cache.baseline.clone();
+                            prepared.baseline_capture = if is_normal_group
+                                && let Some(guard) = guard.as_ref()
+                                && phase_remaining
+                                    .keys()
+                                    .next()
+                                    .is_some_and(|&min_phase| min_phase < builder.phase)
+                            {
+                                Some(guard.capture_marker())
+                            } else {
+                                None
+                            };
                         }
                         let width = if shared_analysis { running.len() } else { 1 };
                         let range = app.inputs.take(width).expect("ready input queue");
@@ -310,6 +675,7 @@ impl Schedule<'_> {
                                 baseline: prepared.baseline.as_ref().unwrap().clone(),
                             },
                         )?;
+                        ready.inputs.mark_started(index);
                         app.owner.get_or_insert(worker);
                         app.in_flight += 1;
                         ready.inputs.insert(
@@ -328,7 +694,14 @@ impl Schedule<'_> {
                         "workspace scheduler has pending work without a runnable action",
                     ));
                 }
-                let wait = measure_idle.then(|| {
+                let measure_wait_idle = if !summary_metrics {
+                    false
+                } else if normal_phase_dag {
+                    is_normal_group && phase_remaining.len() > 1
+                } else {
+                    last_dirty_normal.is_some_and(|last| group_index < last)
+                };
+                let wait = measure_wait_idle.then(|| {
                     let idle_slots = running.iter().filter(|slot| slot.is_none()).count() as u64;
                     (idle_slots, std::time::Instant::now())
                 });
@@ -350,7 +723,32 @@ impl Schedule<'_> {
                 if results.len() != completed.range.len() {
                     return Err(io::Error::other("workspace lease result count mismatch"));
                 }
-                self.state.resolver_dep_graph.extend(completed.dep_graph);
+                if is_normal_group
+                    && let Some(guard) = guard.as_ref()
+                    && let Some(captured_at) = applications[completed.application]
+                        .prepared
+                        .as_ref()
+                        .and_then(|prepared| prepared.baseline_capture)
+                {
+                    guard.validate_lease(
+                        builders,
+                        completed.application,
+                        captured_at,
+                        &results,
+                        &completed.dep_graph,
+                        &self.state.resolver_dep_graph,
+                    )?;
+                }
+                if normal_phase_dag {
+                    merge_dep_graph(
+                        &mut self.state.resolver_dep_graph,
+                        &mut dep_graph_phases,
+                        dep_graph_phase_rank(&builders[completed.application]),
+                        completed.dep_graph,
+                    );
+                } else {
+                    self.state.resolver_dep_graph.extend(completed.dep_graph);
+                }
                 self.state
                     .merge_api_fingerprints(completed.api_fingerprints);
                 ready.inputs.remove(completed.application);
@@ -378,6 +776,14 @@ impl Schedule<'_> {
                 if app.completed == prepared.requests.len() {
                     app.prepared = None;
                     remaining -= 1;
+                    finish_phase(
+                        builders[completed.application].phase,
+                        &mut phase_remaining,
+                        &mut phase_baselines,
+                    );
+                    if is_normal_group && let Some(guard) = guard.as_mut() {
+                        guard.mark_completed(completed.application);
+                    }
                     ready.finish(completed.application);
                 }
             }
@@ -503,7 +909,9 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build::cutoff::Obligation;
     use crate::build::tests::configured_builder;
+    use crate::plan::{BuildAction, BuilderInstance};
     use std::collections::BTreeSet;
 
     fn builder(package: &str, target_order: u32, phase: u32) -> ConfiguredBuilder {
@@ -512,6 +920,31 @@ mod tests {
         builder.package = package.into();
         builder.target_dependencies = Some(BTreeSet::new());
         builder
+    }
+
+    fn spec(builder: &ConfiguredBuilder, input: &str) -> BuildSpec {
+        spec_with_outputs(builder, input, &[])
+    }
+
+    fn spec_with_outputs(builder: &ConfiguredBuilder, input: &str, outputs: &[&str]) -> BuildSpec {
+        Arc::new(BuildAction {
+            instance: Arc::new(BuilderInstance {
+                builder: builder.definition.clone(),
+                target: builder.target.clone(),
+                package: builder.package.clone(),
+                is_root: builder.is_root,
+                phase: builder.phase,
+                instance_key: format!(
+                    "{}|{}|{}|{}",
+                    builder.target, builder.definition.id, builder.phase, builder.package
+                ),
+                options: builder.options.clone(),
+                part_directive_suffix: None,
+                api_cutoff: false,
+            }),
+            input: input.to_owned(),
+            outputs: outputs.iter().map(|output| (*output).to_owned()).collect(),
+        })
     }
 
     #[test]
@@ -524,14 +957,17 @@ mod tests {
         ];
         builders[2].package_dependencies = Some(BTreeSet::from(["a".into()]));
         assert_eq!(
-            execution_dependencies(&builders),
+            execution_dependencies(&builders, false),
             vec![vec![], vec![], vec![0], vec![]]
         );
-        assert_eq!(execution_phases(&builders), vec![vec![0, 1, 2], vec![3]]);
+        assert_eq!(
+            execution_groups(&builders, false),
+            vec![vec![0, 1, 2], vec![3]]
+        );
         // C can run after A even while B is still active. Missing evidence
         // restores a predecessor rather than assuming independence.
         builders[1].target_dependencies = None;
-        assert_eq!(execution_dependencies(&builders)[2], vec![0, 1]);
+        assert_eq!(execution_dependencies(&builders, false)[2], vec![0, 1]);
     }
 
     #[test]
@@ -552,16 +988,429 @@ mod tests {
         let left = builder("a", 0, 0);
         let mut right = builder("b", 0, 0);
         assert_eq!(
-            execution_dependencies(&[left.clone(), right.clone()]),
+            execution_dependencies(&[left.clone(), right.clone()], false),
             vec![vec![], vec![0]]
         );
         right.target_order = 1;
         right.package = "a".into();
         assert_eq!(
-            execution_dependencies(&[left.clone(), right.clone()]),
+            execution_dependencies(&[left.clone(), right.clone()], false),
             vec![vec![], vec![0]]
         );
         Arc::make_mut(&mut right.definition).kind = BuilderKind::PostProcess;
-        assert_eq!(execution_phases(&[left, right]), vec![vec![0], vec![1]]);
+        assert_eq!(
+            execution_groups(&[left, right], false),
+            vec![vec![0], vec![1]]
+        );
+    }
+
+    #[test]
+    fn normal_phase_dag_allows_cross_phase_independent_advance_and_keeps_dependents() {
+        let mut builders = vec![
+            builder("a", 0, 0),
+            builder("b", 1, 1),
+            builder("c", 2, 1),
+            builder("d", 3, 1),
+            builder("e", 0, 1),
+            builder("a", 4, 1),
+            builder("f", 5, 1),
+        ];
+        builders[2].package_dependencies = Some(BTreeSet::from(["a".into()]));
+        builders[3].target_dependencies = Some(BTreeSet::from(["a:a".into()]));
+        builders[6].target_dependencies = None;
+
+        let deps = execution_dependencies(&builders, true);
+        // Independent later-phase application has no predecessor.
+        assert_eq!(deps[1], Vec::<usize>::new());
+        // Cross-phase package dependency, target dependency, same SCC/target_order,
+        // and same package (plus bidirectional reach from c/d) retain earlier predecessors.
+        assert_eq!(deps[2], vec![0]);
+        assert_eq!(deps[3], vec![0]);
+        assert_eq!(deps[4], vec![0]);
+        assert_eq!(deps[5], vec![0, 2, 3]);
+        // Missing reachability metadata serializes after all earlier normal apps.
+        assert_eq!(deps[6], vec![0, 4, 1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn normal_phase_dag_groups_all_normal_phases_before_serial_post_groups() {
+        let mut post_a = builder("a", 0, 0);
+        Arc::make_mut(&mut post_a.definition).kind = BuilderKind::PostProcess;
+        let mut post_b = builder("b", 1, 0);
+        Arc::make_mut(&mut post_b.definition).kind = BuilderKind::PostProcess;
+        let mut post_c = builder("c", 2, 1);
+        Arc::make_mut(&mut post_c.definition).kind = BuilderKind::PostProcess;
+        let builders = vec![
+            builder("a", 0, 0),
+            builder("b", 1, 1),
+            builder("c", 2, 2),
+            post_a,
+            post_b,
+            post_c,
+        ];
+
+        assert_eq!(
+            execution_groups(&builders, false),
+            vec![vec![0], vec![1], vec![2], vec![3, 4], vec![5]]
+        );
+        assert_eq!(
+            execution_groups(&builders, true),
+            vec![vec![0, 1, 2], vec![3, 4], vec![5]]
+        );
+        // Post-process applications rely on the group barrier after all normal apps,
+        // not cross-group dependency edges.
+        let deps = execution_dependencies(&builders, true);
+        assert!(deps[3].is_empty());
+        assert!(deps[4].is_empty());
+        assert!(deps[5].is_empty());
+    }
+
+    #[test]
+    fn deferred_obligation_edges_link_earlier_normal_producers_and_deduplicate() {
+        let mut builders = vec![
+            builder("a", 0, 0),
+            builder("b", 1, 0),
+            builder("c", 2, 1),
+            builder("d", 3, 1),
+        ];
+        builders[3].package_dependencies = Some(BTreeSet::from(["a".into()]));
+
+        let dirty_a = spec(&builders[0], "a|lib/a.dart");
+        let pending_b = spec(&builders[1], "b|lib/b.dart");
+        let pending_c = spec(&builders[2], "c|lib/c.dart");
+        let pending_d = spec(&builders[3], "d|lib/d.dart");
+
+        let dirty = vec![dirty_a.clone()];
+        let pending = DeferredActions::from([
+            (
+                pending_b.action_key(),
+                DeferredAction {
+                    spec: pending_b.clone(),
+                    obligations: Vec::new(),
+                },
+            ),
+            (
+                pending_c.action_key(),
+                DeferredAction {
+                    spec: pending_c.clone(),
+                    obligations: vec![
+                        Obligation {
+                            producer: pending_b.action_key(),
+                            asset: "b|lib/b.g.dart".into(),
+                            digest: "d1".into(),
+                        },
+                        Obligation {
+                            producer: dirty_a.action_key(),
+                            asset: "a|lib/a.g.dart".into(),
+                            digest: "d2".into(),
+                        },
+                        Obligation {
+                            producer: "missing|producer|key".into(),
+                            asset: "x|lib/x.g.dart".into(),
+                            digest: "d3".into(),
+                        },
+                        Obligation {
+                            producer: pending_d.action_key(),
+                            asset: "d|lib/d.g.dart".into(),
+                            digest: "d4".into(),
+                        },
+                    ],
+                },
+            ),
+            (
+                pending_d.action_key(),
+                DeferredAction {
+                    spec: pending_d.clone(),
+                    obligations: vec![Obligation {
+                        producer: dirty_a.action_key(),
+                        asset: "a|lib/a.g.dart".into(),
+                        digest: "d2".into(),
+                    }],
+                },
+            ),
+        ]);
+
+        let mut deps = execution_dependencies(&builders, true);
+        assert!(deps[2].is_empty());
+        assert_eq!(deps[3], vec![0]);
+
+        add_deferred_obligation_dependencies(&builders, &dirty, &pending, &mut deps);
+        assert_eq!(deps[2], vec![0, 1]);
+        assert_eq!(deps[3], vec![0]);
+
+        let priorities = ready_priorities(&builders, &deps, &[0, 1, 2, 3]);
+        assert_eq!(
+            priorities,
+            vec![
+                ReadyPriority {
+                    successors: 2,
+                    phase: 0,
+                },
+                ReadyPriority {
+                    successors: 1,
+                    phase: 0,
+                },
+                ReadyPriority {
+                    successors: 0,
+                    phase: 1,
+                },
+                ReadyPriority {
+                    successors: 0,
+                    phase: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_dep_graph_keeps_highest_phase_and_preserves_within_phase_and_post_order() {
+        let normal_p0 = builder("a", 0, 0);
+        let normal_p2 = builder("b", 1, 2);
+        let mut post_p0 = builder("c", 2, 0);
+        Arc::make_mut(&mut post_p0.definition).kind = BuilderKind::PostProcess;
+
+        let mut graph = BTreeMap::from([("a|lib/a.dart".into(), vec!["stale".into()])]);
+        let mut reported = BTreeMap::new();
+
+        // Later normal phase lands first.
+        merge_dep_graph(
+            &mut graph,
+            &mut reported,
+            dep_graph_phase_rank(&normal_p2),
+            BTreeMap::from([("a|lib/a.dart".into(), vec!["p2_first".into()])]),
+        );
+        // Earlier normal phase completing afterward must not overwrite newer evidence.
+        merge_dep_graph(
+            &mut graph,
+            &mut reported,
+            dep_graph_phase_rank(&normal_p0),
+            BTreeMap::from([
+                ("a|lib/a.dart".into(), vec!["p0_late".into()]),
+                ("b|lib/b.dart".into(), vec!["p0_only".into()]),
+            ]),
+        );
+        assert_eq!(graph["a|lib/a.dart"], vec!["p2_first"]);
+        assert_eq!(graph["b|lib/b.dart"], vec!["p0_only"]);
+
+        // Another completion in the same phase preserves existing within-phase overwrite order.
+        merge_dep_graph(
+            &mut graph,
+            &mut reported,
+            dep_graph_phase_rank(&normal_p2),
+            BTreeMap::from([("a|lib/a.dart".into(), vec!["p2_second".into()])]),
+        );
+        assert_eq!(graph["a|lib/a.dart"], vec!["p2_second"]);
+
+        // Post-process phase ranks above all normal phases even with a smaller phase number.
+        merge_dep_graph(
+            &mut graph,
+            &mut reported,
+            dep_graph_phase_rank(&post_p0),
+            BTreeMap::from([("a|lib/a.dart".into(), vec!["post_p0".into()])]),
+        );
+        assert_eq!(graph["a|lib/a.dart"], vec!["post_p0"]);
+    }
+
+    fn build_result(status: &str) -> BuildResult {
+        BuildResult {
+            execution_us: None,
+            shared_part: None,
+            stock_inputs: Some(Vec::new()),
+            stock_globs: Some(BTreeMap::new()),
+            message_type: "build_result".to_owned(),
+            id: 0,
+            status: status.to_owned(),
+            outputs: Vec::new(),
+            deleted: Vec::new(),
+            reads: Vec::new(),
+            resolver_reads: Vec::new(),
+            resolver_content_reads: Vec::new(),
+            resolver_entrypoints: Vec::new(),
+            resolver_used: false,
+            glob_reads: Vec::new(),
+            diagnostics: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn speculative_guard_enforces_immutable_capture_and_ignores_finished_or_future_producers() {
+        use crate::protocol::GlobRead;
+
+        let builders = vec![
+            builder("a", 0, 0),
+            builder("b", 1, 0),
+            builder("c", 2, 1),
+            builder("d", 3, 2),
+        ];
+        let dirty = vec![
+            spec_with_outputs(&builders[0], "a|lib/a.dart", &["a|lib/a.g.dart"]),
+            spec_with_outputs(&builders[3], "d|lib/d.dart", &["d|lib/d.g.dart"]),
+        ];
+        let pending_b = spec_with_outputs(&builders[1], "b|lib/b.dart", &["b|lib/b.g.dart"]);
+        let pending = DeferredActions::from([(
+            pending_b.action_key(),
+            DeferredAction {
+                spec: pending_b,
+                obligations: Vec::new(),
+            },
+        )]);
+
+        let mut guard = SpeculativeGuard::new(&builders, &dirty, &pending);
+        let empty_graph = BTreeMap::new();
+
+        // Producer 1 finishes before consumer 2 captures its immutable baseline.
+        guard.mark_completed(1);
+        let captured_at = guard.capture_marker();
+
+        // Producer 0 finishes after consumer 2's capture; consumer 2's baseline
+        // remains unsafe for producer 0's planned output.
+        guard.mark_completed(0);
+
+        // Observations of finished producer 1 and future-phase producer 3 are safe.
+        let mut safe = build_result("success");
+        safe.reads = vec!["b|lib/b.g.dart".into(), "d|lib/d.g.dart".into()];
+        safe.resolver_entrypoints = vec!["c|lib/c.dart".into()];
+        safe.glob_reads = vec![
+            GlobRead {
+                package: "b".into(),
+                pattern: "lib/*.g.dart".into(),
+            },
+            GlobRead {
+                package: "d".into(),
+                pattern: "lib/*.g.dart".into(),
+            },
+            GlobRead {
+                package: "a".into(),
+                pattern: "lib/sub/*.g.dart".into(),
+            },
+        ];
+        let safe_dep_graph = BTreeMap::from([(
+            "c|lib/c.dart".into(),
+            vec!["b|lib/b.g.dart".into(), "d|lib/d.g.dart".into()],
+        )]);
+        assert!(
+            guard
+                .validate_lease(
+                    &builders,
+                    2,
+                    captured_at,
+                    &[safe],
+                    &safe_dep_graph,
+                    &empty_graph,
+                )
+                .is_ok()
+        );
+
+        // Direct read / existence probe of producer 0's output fails explicitly.
+        let mut direct = build_result("success");
+        direct.reads = vec!["a|lib/a.g.dart".into()];
+        let err = guard
+            .validate_lease(
+                &builders,
+                2,
+                captured_at,
+                &[direct],
+                &empty_graph,
+                &empty_graph,
+            )
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("a|lib/a.g.dart"), "{message}");
+        assert!(message.contains("dependency"), "{message}");
+        assert!(
+            message.contains("BUILD_RUNNER_ACCELERATOR_EXPERIMENTAL_WORKSPACE_NORMAL_DAG"),
+            "{message}"
+        );
+
+        // Fresh lease dep_graph reference to producer 0's output fails.
+        let mut fresh_resolver = build_result("success");
+        fresh_resolver.resolver_entrypoints = vec!["c|lib/c.dart".into()];
+        let fresh_dep_graph =
+            BTreeMap::from([("c|lib/c.dart".into(), vec!["a|lib/a.g.dart".into()])]);
+        assert!(
+            guard
+                .validate_lease(
+                    &builders,
+                    2,
+                    captured_at,
+                    &[fresh_resolver],
+                    &fresh_dep_graph,
+                    &empty_graph,
+                )
+                .is_err()
+        );
+
+        // Cached resolver path via existing dep_graph fails even with an empty lease dep_graph.
+        let mut cached_resolver = build_result("success");
+        cached_resolver.resolver_entrypoints = vec!["c|lib/c.dart".into()];
+        let existing_dep_graph = BTreeMap::from([
+            ("c|lib/c.dart".into(), vec!["x|lib/x.dart".into()]),
+            ("x|lib/x.dart".into(), vec!["a|lib/a.g.dart".into()]),
+        ]);
+        assert!(
+            guard
+                .validate_lease(
+                    &builders,
+                    2,
+                    captured_at,
+                    &[cached_resolver],
+                    &empty_graph,
+                    &existing_dep_graph,
+                )
+                .is_err()
+        );
+
+        // Glob matching producer 0's output fails.
+        let mut glob_hit = build_result("success");
+        glob_hit.glob_reads = vec![GlobRead {
+            package: "a".into(),
+            pattern: "lib/*.g.dart".into(),
+        }];
+        assert!(
+            guard
+                .validate_lease(
+                    &builders,
+                    2,
+                    captured_at,
+                    &[glob_hit],
+                    &empty_graph,
+                    &empty_graph,
+                )
+                .is_err()
+        );
+
+        // A genuinely failing action is left to the normal failure/rollback path.
+        let mut failed = build_result("error");
+        failed.reads = vec!["a|lib/a.g.dart".into()];
+        assert!(
+            guard
+                .validate_lease(
+                    &builders,
+                    2,
+                    captured_at,
+                    &[failed],
+                    &empty_graph,
+                    &empty_graph,
+                )
+                .is_ok()
+        );
+
+        // A baseline captured after producer 0 finished sees producer 0 as safe.
+        let later_capture = guard.capture_marker();
+        let mut later_read = build_result("success");
+        later_read.reads = vec!["a|lib/a.g.dart".into()];
+        assert!(
+            guard
+                .validate_lease(
+                    &builders,
+                    2,
+                    later_capture,
+                    &[later_read],
+                    &empty_graph,
+                    &empty_graph,
+                )
+                .is_ok()
+        );
     }
 }

@@ -1,5 +1,8 @@
 targets:
   $default:
+    sources:
+      include: [lib/**]
+      exclude: [lib/late.seed]
     builders:
       schedule_gen:seed:
         options:
@@ -7,3 +10,13 @@ targets:
       schedule_gen:summary:
         options:
           tag: b-summary
+  late:
+    sources: [lib/late.seed]
+    dependencies: [":$default"]
+    builders:
+      schedule_gen:seed:
+        enabled: true
+        options:
+          tag: b-late-seed
+      schedule_gen:summary:
+        enabled: false

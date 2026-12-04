@@ -37,17 +37,18 @@ run_stock() {
   verification_run_stock_build "$stock" "workspace-scheduler/stock/$1" "$temporary/stock-$1.log" "$dart_bin" "$pub_cache" build --workspace
 }
 run_native() {
-  local label=$1 jobs=$2 rendezvous=${3:-0}
+  local label=$1 jobs=$2 rendezvous=${3:-0} dag=${4:-0}
   local history="$temporary/history-$label"
   mkdir -p "$history"
   VERIFY_COMMAND_LOG="$temporary/native-$label.log" VERIFY_WORKSPACE="$native" \
     SCHEDULER_HISTORY="$history" SCHEDULER_RENDEZVOUS="$rendezvous" \
     SCHEDULER_INPUT_RENDEZVOUS="$(( rendezvous == 1 && jobs == 3 ))" \
+    BUILD_RUNNER_ACCELERATOR_EXPERIMENTAL_WORKSPACE_NORMAL_DAG="$dag" \
     BUILD_RUNNER_ACCELERATOR_METRICS=1 BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \
     build --root "$native" --dart "$dart_bin" --workspace --force-jit --jobs "$jobs"
 }
 check_history() {
-  python3 "$script_dir/check_workspace_scheduler_history.py" "$temporary/history-$1" "$2" "${3:-0}" "${4:-0}" "${5:-0}" | tee -a "$temporary/intervals.txt"
+  python3 "$script_dir/check_workspace_scheduler_history.py" "$temporary/history-$1" "$2" "${3:-0}" "${4:-0}" "${5:-0}" "${6:-0}" | tee -a "$temporary/intervals.txt"
 }
 compare() {
   local package
@@ -77,14 +78,37 @@ clean_native_state() {
 for jobs in 1 2 3; do
   # Fresh native state and outputs for each bounded-concurrency observation.
   clean_native_state
-  run_native "clean-$jobs" "$jobs" "$(( jobs > 1 ))"
+  if [[ "$jobs" == 1 ]]; then
+    SCHEDULER_PHASE_VISIBILITY_PROBE='schedule_c|lib/input.seed' run_native "clean-$jobs" "$jobs" "$(( jobs > 1 ))"
+  else
+    run_native "clean-$jobs" "$jobs" "$(( jobs > 1 ))"
+  fi
   compare "clean-$jobs"
   check_history "clean-$jobs" "$jobs" "$(( jobs > 1 ))" "$(( jobs == 3 ))"
+  if [[ "$jobs" == 1 ]]; then
+    python3 - "$temporary/history-clean-1/schedule_c-seed-input.seed-end.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+record = json.loads(Path(sys.argv[1]).read_text())
+assert record.get('later_phase_summary_readable') is False, record
+PY
+  fi
 done
 clean_native_state
 SCHEDULER_DELAYS='{"schedule_a":200,"schedule_b":2000,"schedule_c":1800}' run_native ready-release 2
 compare ready-release
 check_history ready-release 2 1 0 1
+for base in "$stock" "$native"; do printf 'b late\n' > "$base/b/lib/late.seed"; done
+run_stock dag-clean
+clean_native_state
+SCHEDULER_PHASE_VISIBILITY_PROBE='schedule_b|lib/late.seed' \
+  SCHEDULER_DELAYS='{"schedule_a|seed":50,"schedule_a|summary":50,"schedule_b|seed|lib/input.seed":5000,"schedule_b|seed|lib/late.seed":50,"schedule_b|summary":50,"schedule_c|seed":50,"schedule_c|summary":50}' \
+  run_native dag-clean 2 1 1
+compare dag-clean
+check_history dag-clean 2 1 0 0 1
+rm -f "$stock/b/lib/late.seed" "$native/b/lib/late.seed"
+run_stock dag-clean-restore
 clean_native_state
 BUILD_RUNNER_ACCELERATOR_BYTE_STORE=0 run_native no-shared-store 2 1
 compare no-shared-store
@@ -176,8 +200,28 @@ done
 for package in a b; do cp "$stock/$package/lib/"*.seed "$native/$package/lib/"; done
 run_native worker-recovery 2
 compare worker-recovery
+# Under the workspace normal-phase DAG, independent later-phase work that
+# completes before another package fails must still roll back cleanly.
+cp "$native/.dart_tool/build_runner_accelerator/graph-v3.bin" "$temporary/dag-rollback.graph"
+cp -R "$native/.dart_tool/build_runner_accelerator/cache" "$temporary/dag-rollback-cache"
+for package in a b c; do cp -R "$native/$package/lib" "$temporary/dag-rollback-$package"; done
+printf 'dag staged success\n' > "$native/a/lib/input.seed"
+printf 'FAIL\n' > "$native/b/lib/renamed.seed"
+if SCHEDULER_DELAYS='{"schedule_a|seed":50,"schedule_a|summary":50,"schedule_b|seed":4000,"schedule_c|seed":50,"schedule_c|summary":50}' \
+  run_native dag-rollback 2 0 1; then
+  fail 'dag failure succeeded'
+fi
+cmp "$temporary/dag-rollback.graph" "$native/.dart_tool/build_runner_accelerator/graph-v3.bin" || fail 'dag failure changed graph'
+diff -r "$temporary/dag-rollback-cache" "$native/.dart_tool/build_runner_accelerator/cache" || fail 'dag failure changed cache'
+for package in a b c; do
+  diff -r --exclude='*.seed' "$temporary/dag-rollback-$package" "$native/$package/lib" || fail 'dag failure changed outputs'
+done
+check_history dag-rollback 2 0 0 0 2
+for package in a b; do cp "$stock/$package/lib/"*.seed "$native/$package/lib/"; done
+run_native dag-recovery 2 0 1
+compare dag-recovery
 if [[ "$subprobes" == 1 ]]; then
   SINGLE_SCHEDULER_RESULTS_DIR="$temporary/single-package" bash "$script_dir/correctness_single_package_scheduler.sh"
   SCHEDULER_REUSE_RESULTS_DIR="$temporary/reuse" bash "$script_dir/correctness_workspace_scheduler_reuse.sh"
 fi
-printf 'workspace-scheduler: PASS stock/native=yes jobs=1,2,3 overlap=yes dependency=yes resolver=yes options=yes rollback=yes lifecycle=yes subprobes=%s\n' "$subprobes"
+printf 'workspace-scheduler: PASS stock/native=yes jobs=1,2,3 overlap=yes dependency=yes resolver=yes options=yes rollback=yes lifecycle=yes dag=yes subprobes=%s\n' "$subprobes"

@@ -75,6 +75,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0061](0061-two-stage-api-cutoff-for-generated-parts.md) | Builder-boundary API cutoff for generated parts |
 | [0062](0062-workspace-package-switch-state.md) | Same-build workspace worker state preservation on package switches |
 | [0063](0063-workspace-two-stage-api-cutoff.md) | Two-stage API cutoff in unfiltered native Pub workspace builds |
+| [0064](0064-workspace-normal-phase-dag.md) | Experimental cross-phase DAG scheduling for workspace normal phases |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in
