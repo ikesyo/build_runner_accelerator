@@ -347,14 +347,12 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
           _fingerprintLedger,
         );
         buildStep.inputTracker.addResolverEntrypoint(entrypoint);
-        final walkTimer = resolverActionMetrics.enabled
-            ? (Stopwatch()..start())
-            : null;
+        final walkTimer = resolverActionMetrics.startTimer();
         await _workerGraphLoader.libraryCycleGraphOf(nodeLoader, entrypoint);
-        if (walkTimer != null) {
-          resolverActionMetrics.cycleGraphWalkUs +=
-              walkTimer.elapsedMicroseconds;
-        }
+        resolverActionMetrics.stopTimer(
+          ActionMetric.cycleGraphWalkUs,
+          walkTimer,
+        );
       });
     } else {
       buildStep.inputTracker.add(entrypoint);
@@ -363,14 +361,12 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
 
     await withDriver((driver) async {
       await TimedActivity.resolve.runAsync(() async {
-        final phaseTimer = resolverActionMetrics.enabled
-            ? (Stopwatch()..start())
-            : null;
+        final phaseTimer = resolverActionMetrics.startTimer();
         filesystem.phase = buildStep.phase;
-        if (phaseTimer != null) {
-          resolverActionMetrics.filesystemPhaseSyncUs +=
-              phaseTimer.elapsedMicroseconds;
-        }
+        resolverActionMetrics.stopTimer(
+          ActionMetric.filesystemPhaseSyncUs,
+          phaseTimer,
+        );
       });
 
       if (filesystem.changedPaths.isNotEmpty) {
@@ -378,14 +374,12 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
           driver.changeFile(path);
         }
         filesystem.clearChangedPaths();
-        final pendingTimer = resolverActionMetrics.enabled
-            ? (Stopwatch()..start())
-            : null;
+        final pendingTimer = resolverActionMetrics.startTimer();
         await TimedActivity.analyze.runAsync(driver.applyPendingFileChanges);
-        if (pendingTimer != null) {
-          resolverActionMetrics.applyPendingChangesUs +=
-              pendingTimer.elapsedMicroseconds;
-        }
+        resolverActionMetrics.stopTimer(
+          ActionMetric.applyPendingChangesUs,
+          pendingTimer,
+        );
       }
     });
   }
@@ -452,7 +446,7 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
 
   @override
   Future<PhasedValue<AssetDeps>> load(AssetId id) async {
-    resolverActionMetrics.cycleGraphFileLoads++;
+    resolverActionMetrics.add(ActionMetric.cycleGraphFileLoads);
     // With a frontend-supplied digest (`asset-digests-v1`, ADR 0054) the
     // content-keyed deps cache can answer for the snapshot content
     // without parsing or hashing it here. `readPhased` below still runs:
@@ -467,24 +461,23 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       if (frontendDigest != null) {
         digestHit = cache.lookup(cache.keyForDigest(id, frontendDigest));
         if (digestHit != null) {
-          resolverActionMetrics.depParseCacheHits++;
-          resolverActionMetrics.depDigestLoads++;
+          resolverActionMetrics
+            ..add(ActionMetric.depParseCacheHits)
+            ..add(ActionMetric.depDigestLoads);
         }
       }
     }
     final traceLoads =
         resolverActionMetrics.enabled && resolverActionMetrics.traceEnabled;
     final readCacheHits = traceLoads
-        ? resolverActionMetrics.ipcReadCacheHits
+        ? resolverActionMetrics[ActionMetric.ipcReadCacheHits]
         : 0;
-    final readRpcCalls = traceLoads ? resolverActionMetrics.ipcReadCalls : 0;
-    final readTimer = resolverActionMetrics.enabled
-        ? (Stopwatch()..start())
-        : null;
+    final readRpcCalls = traceLoads
+        ? resolverActionMetrics[ActionMetric.ipcReadCalls]
+        : 0;
+    final readTimer = resolverActionMetrics.startTimer();
     final content = await _filesystem.readPhased(phase, id);
-    if (readTimer != null) {
-      resolverActionMetrics.depReadPhasedUs += readTimer.elapsedMicroseconds;
-    }
+    resolverActionMetrics.stopTimer(ActionMetric.depReadPhasedUs, readTimer);
     if (traceLoads) {
       final fc = _contentCache?.get(id.asPath);
       resolverActionMetrics.depLoads.add({
@@ -498,8 +491,10 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
             : md5.convert(utf8.encode(content.values.last.value)).toString(),
         'expires_after': content.expiresAfter,
         'read_cache_hits':
-            resolverActionMetrics.ipcReadCacheHits - readCacheHits,
-        'read_rpc_calls': resolverActionMetrics.ipcReadCalls - readRpcCalls,
+            resolverActionMetrics[ActionMetric.ipcReadCacheHits] -
+            readCacheHits,
+        'read_rpc_calls':
+            resolverActionMetrics[ActionMetric.ipcReadCalls] - readRpcCalls,
       });
     }
     if (digestHit != null && content.isComplete) {
@@ -582,7 +577,7 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       );
       return deps;
     }
-    final timer = resolverActionMetrics.enabled ? (Stopwatch()..start()) : null;
+    final timer = resolverActionMetrics.startTimer();
     // `readPhased` just stored this exact `content` string instance in the
     // driver filesystem's `_data` along with its md5 `contentHash`; when the
     // FileContent lookup provably returns that same instance, the digest key
@@ -593,21 +588,16 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
         : cache.keyFor(id, content);
     final hit = cache.lookup(key);
     if (hit != null) {
-      resolverActionMetrics.depParseCacheHits++;
-      if (timer != null) {
-        resolverActionMetrics.depParseCacheUs += timer.elapsedMicroseconds;
-      }
+      resolverActionMetrics
+        ..add(ActionMetric.depParseCacheHits)
+        ..stopTimer(ActionMetric.depParseCacheUs, timer);
       _learnApiFingerprint(id, content, frontendDigest: frontendDigest);
       return hit;
     }
-    resolverActionMetrics.depParseCacheMisses++;
-    final parseTimer = resolverActionMetrics.enabled
-        ? (Stopwatch()..start())
-        : null;
+    resolverActionMetrics.add(ActionMetric.depParseCacheMisses);
+    final parseTimer = resolverActionMetrics.startTimer();
     final (deps, parsed) = _parseWithResult(id, content);
-    if (parseTimer != null) {
-      resolverActionMetrics.depParseUs += parseTimer.elapsedMicroseconds;
-    }
+    resolverActionMetrics.stopTimer(ActionMetric.depParseUs, parseTimer);
     cache.store(key, deps);
     _learnApiFingerprint(
       id,
@@ -615,9 +605,7 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       parsed: parsed,
       frontendDigest: frontendDigest,
     );
-    if (timer != null) {
-      resolverActionMetrics.depParseCacheUs += timer.elapsedMicroseconds;
-    }
+    resolverActionMetrics.stopTimer(ActionMetric.depParseCacheUs, timer);
     return deps;
   }
 

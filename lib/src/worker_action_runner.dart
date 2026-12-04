@@ -213,8 +213,8 @@ class WorkerActionRunner {
     // builders the build opted in to the API cutoff. A lazy asset read
     // can suspend this action and run a producer action on the same
     // worker, so the caller's setting is restored afterwards.
-    final previousLearning = runtime.resolver.fingerprintLearningEnabled;
-    runtime.resolver.setFingerprintLearningEnabled(request.apiCutoff);
+    final previousLearning = runtime.resolver.model.fingerprintLearningEnabled;
+    runtime.resolver.model.setFingerprintLearningEnabled(request.apiCutoff);
     try {
       return await _runBuildAction(
         request,
@@ -222,7 +222,7 @@ class WorkerActionRunner {
         preferGlobCache: preferGlobCache,
       );
     } finally {
-      runtime.resolver.setFingerprintLearningEnabled(previousLearning);
+      runtime.resolver.model.setFingerprintLearningEnabled(previousLearning);
     }
   }
 
@@ -235,34 +235,26 @@ class WorkerActionRunner {
         request.traceparent == null || request.otelReportId == null
         ? null
         : DateTime.now().microsecondsSinceEpoch;
-    final builderId = request.builder;
-    final inputName = request.input;
     final isPostProcess = request.isPostProcess;
-    final isRoot = request.isRoot;
     final profile = _BuildProfile(
-      builder: builderId,
-      input: inputName,
+      builder: request.builder,
+      input: request.input,
       resolverProfile: runtime.resolverProfile,
       traceEnabled: traceStart != null,
     );
     var actionStarted = false;
     var resolverUsed = false;
     try {
-      final input = AssetId.parse(inputName);
-      final actionLog = buildLog.loggerForOther(builderId, contextId: input);
+      final input = AssetId.parse(request.input);
+      final actionLog = buildLog.loggerForOther(
+        request.builder,
+        contextId: input,
+      );
       final blockedAssets =
           inheritedBlockedAssets ??
           request.blockedAssets.map(AssetId.parse).toSet();
       final options = Map<String, dynamic>.from(request.options);
-      final triggers = request.triggers
-          .map(
-            (trigger) => NormalizedBuildTrigger(
-              kind: trigger.kind,
-              value: trigger.value,
-            ),
-          )
-          .toList(growable: false);
-      if (isPostProcess && triggers.isNotEmpty) {
+      if (isPostProcess && request.triggers.isNotEmpty) {
         throw StateError('triggers are unsupported for post-process builders');
       }
       if (isPostProcess) {
@@ -293,16 +285,7 @@ class WorkerActionRunner {
       final drained = isPostProcess
           ? (reads: const <AssetId>{}, resolverReads: const <AssetId>{})
           : await runtime.drainPendingDepLoadsForPhase(request.phase);
-      final drainReads = drained.reads;
-      final drainResolverReads = drained.resolverReads;
-      final triggerResult = await _evaluateTriggers(
-        isPostProcess: isPostProcess,
-        options: options,
-        triggers: triggers,
-        input: input,
-        builderId: builderId,
-        phase: request.phase,
-      );
+      final triggerResult = await _evaluateTriggers(request, options, input);
       final triggered = triggerResult.triggered;
       var deleted = const <AssetId>{};
       BuildStepImpl? step;
@@ -316,23 +299,19 @@ class WorkerActionRunner {
           profile.status = 'not_triggered';
         } else if (isPostProcess) {
           deleted = await _executePostProcessAction(
-            request: request,
-            input: input,
-            builderId: builderId,
-            options: options,
-            isRoot: isRoot,
-            actionLog: actionLog,
-            profile: profile,
+            request,
+            input,
+            options,
+            actionLog,
+            profile,
           );
         } else {
           final result = await _executeNormalAction(
-            request: request,
-            input: input,
-            builderId: builderId,
-            options: options,
-            isRoot: isRoot,
-            actionLog: actionLog,
-            profile: profile,
+            request,
+            input,
+            options,
+            actionLog,
+            profile,
             traceEnabled: traceStart != null,
           );
           step = result.step;
@@ -341,7 +320,7 @@ class WorkerActionRunner {
         }
         if (actionLog.errors.isNotEmpty) {
           throw StateError(
-            'Builder $builderId logged errors: ${actionLog.errors.join('\n')}',
+            'Builder ${request.builder} logged errors: ${actionLog.errors.join('\n')}',
           );
         }
       } finally {
@@ -354,7 +333,7 @@ class WorkerActionRunner {
           runtime.io,
           runtime.packageConfig,
           runtime.resolverDependencyCache,
-          excludeReads: {...drainReads, ...drainResolverReads},
+          excludeReads: {...drained.reads, ...drained.resolverReads},
           // The staged map holds no declared outputs and this build's own
           // produced outputs are excluded here, so a digest only ever names
           // snapshot content (ADR 0054, Snapshot semantics).
@@ -369,15 +348,14 @@ class WorkerActionRunner {
       return _assembleActionResult(
         request: request,
         input: input,
-        isPostProcess: isPostProcess,
         triggered: triggered,
         step: step,
         sharedPart: sharedPart,
         deleted: deleted,
         resolverUsed: resolverUsed,
         triggerInputTracker: triggerResult.tracker,
-        drainReads: drainReads,
-        drainResolverReads: drainResolverReads,
+        drainReads: drained.reads,
+        drainResolverReads: drained.resolverReads,
         activitySnapshot: activitySnapshot,
         profile: profile,
       );
@@ -390,54 +368,65 @@ class WorkerActionRunner {
     }
   }
 
-  Future<({bool triggered, InputTracker? tracker})> _evaluateTriggers({
-    required bool isPostProcess,
-    required Map<String, dynamic> options,
-    required List<NormalizedBuildTrigger> triggers,
-    required AssetId input,
-    required String builderId,
-    required int phase,
-  }) async {
-    if (isPostProcess || options['run_only_if_triggered'] != true) {
+  Future<({bool triggered, InputTracker? tracker})> _evaluateTriggers(
+    WorkerBuildRequest request,
+    Map<String, dynamic> options,
+    AssetId input,
+  ) async {
+    if (request.isPostProcess || options['run_only_if_triggered'] != true) {
       return (triggered: true, tracker: null);
     }
     final tracker = InputTracker(
       runtime.io.filesystem,
       primaryInput: input,
-      builderLabel: builderId,
+      builderLabel: request.builder,
     );
-    if (triggers.isNotEmpty) runtime.io.shadow?.record('trigger');
+    if (request.triggers.isNotEmpty) runtime.io.shadow?.record('trigger');
     final triggered = await evaluateBuildTriggers(
-      triggers: triggers,
+      triggers: request.triggers,
       primaryInput: input,
-      phase: phase,
+      phase: request.phase,
       filesystem: runtime.buildFilesystem,
       inputTracker: tracker,
     );
     return (triggered: triggered, tracker: tracker);
   }
 
-  Future<Set<AssetId>> _executePostProcessAction({
-    required WorkerBuildRequest request,
-    required AssetId input,
-    required String builderId,
-    required Map<String, dynamic> options,
-    required bool isRoot,
-    required BuildLogLogger actionLog,
-    required _BuildProfile profile,
-  }) async {
-    final factory = postProcessCatalog[builderId];
+  T _cachedBuilder<T>(
+    Map<String, T> cache,
+    Map<String, T Function(BuilderOptions)> catalog,
+    WorkerBuildRequest request,
+    Map<String, dynamic> options,
+    _BuildProfile profile,
+    String kindLabel,
+  ) {
+    final existing = cache[request.instanceKey];
+    if (existing != null) return existing;
+    final factory = catalog[request.builder];
     if (factory == null) {
-      throw StateError('Unknown post-process builder: $builderId');
+      throw StateError('Unknown $kindLabel: ${request.builder}');
     }
-    final instanceKey = _instanceKey(request);
-    var postProcessBuilder = runtime.postProcessBuilders[instanceKey];
-    if (postProcessBuilder == null) {
-      final factoryTimer = Stopwatch()..start();
-      postProcessBuilder = factory(BuilderOptions(options, isRoot: isRoot));
-      profile.factoryUs = factoryTimer.elapsedMicroseconds;
-      runtime.postProcessBuilders[instanceKey] = postProcessBuilder;
-    }
+    final timer = Stopwatch()..start();
+    final created = factory(BuilderOptions(options, isRoot: request.isRoot));
+    profile.factoryUs = timer.elapsedMicroseconds;
+    return cache[request.instanceKey] = created;
+  }
+
+  Future<Set<AssetId>> _executePostProcessAction(
+    WorkerBuildRequest request,
+    AssetId input,
+    Map<String, dynamic> options,
+    BuildLogLogger actionLog,
+    _BuildProfile profile,
+  ) async {
+    final postProcessBuilder = _cachedBuilder(
+      runtime.postProcessBuilders,
+      postProcessCatalog,
+      request,
+      options,
+      profile,
+      'post-process builder',
+    );
     final deleted = <AssetId>{};
     final postProcessStep = RemotePostProcessBuildStep(
       inputId: input,
@@ -446,7 +435,7 @@ class WorkerActionRunner {
     );
     await BuildLogLogger.scopeLogAsync(() async {
       try {
-        await postProcessBuilder!.build(postProcessStep);
+        await postProcessBuilder.build(postProcessStep);
       } finally {
         await postProcessStep.complete();
       }
@@ -455,43 +444,34 @@ class WorkerActionRunner {
   }
 
   Future<({BuildStepImpl step, JsonMap? sharedPart, bool resolverUsed})>
-  _executeNormalAction({
-    required WorkerBuildRequest request,
-    required AssetId input,
-    required String builderId,
-    required Map<String, dynamic> options,
-    required bool isRoot,
-    required BuildLogLogger actionLog,
-    required _BuildProfile profile,
+  _executeNormalAction(
+    WorkerBuildRequest request,
+    AssetId input,
+    Map<String, dynamic> options,
+    BuildLogLogger actionLog,
+    _BuildProfile profile, {
     required bool traceEnabled,
   }) async {
-    final trackedResolver = _TrackingResolvers(
+    final resolver = _ActionResolvers(
       runtime.resolver,
+      runtime,
+      profile,
       retainedOutputGuard: runtime.retainedOutputGuard,
+      profileEnabled: runtime.resolverProfile.enabled || traceEnabled,
     );
-    final resolver = (runtime.resolverProfile.enabled || traceEnabled)
-        ? _ProfilingResolvers(trackedResolver, runtime, profile)
-        : trackedResolver;
-    final factory = builderCatalog[builderId];
-    if (factory == null) {
-      throw StateError('Unknown builder: $builderId');
-    }
-    final instanceKey = _instanceKey(request);
-    var builder = runtime.builders[instanceKey];
-    if (builder == null) {
-      final factoryTimer = Stopwatch()..start();
-      builder = factory(BuilderOptions(options, isRoot: isRoot));
-      profile.factoryUs = factoryTimer.elapsedMicroseconds;
-      runtime.builders[instanceKey] = builder;
-    }
+    final builder = _cachedBuilder(
+      runtime.builders,
+      builderCatalog,
+      request,
+      options,
+      profile,
+      'builder',
+    );
     final inputTracker = InputTracker(
       runtime.io.filesystem,
       primaryInput: input,
-      builderLabel: builderId,
+      builderLabel: request.builder,
     );
-    final createStep = runtime.retainedOutputGuard
-        ? _RetainedOutputBuildStep.new
-        : BuildStepImpl.new;
     if (request.partPhaseIndex != null && runtime.retainedOutputGuard) {
       throw UnsupportedError(_retainedApiUnsupported);
     }
@@ -500,6 +480,9 @@ class WorkerActionRunner {
     ];
     final BuildStepImpl activeStep;
     if (request.partPhaseIndex == null) {
+      final createStep = runtime.retainedOutputGuard
+          ? _RetainedOutputBuildStep.new
+          : BuildStepImpl.new;
       activeStep = createStep(
         inputId: input,
         expectedOutputs: expectedOutputs,
@@ -528,13 +511,13 @@ class WorkerActionRunner {
     JsonMap? sharedPart;
     await BuildLogLogger.scopeLogAsync(() async {
       try {
-        await builder!.build(activeStep);
+        await builder.build(activeStep);
         if (request.partPhaseIndex != null) {
           final encode = runtime.sharedPartEncoder;
           if (encode == null) {
             throw StateError('Shared-part worker codec is missing');
           }
-          sharedPart = await encode(activeStep, builderId);
+          sharedPart = await encode(activeStep, request.builder);
         }
       } finally {
         try {
@@ -544,8 +527,7 @@ class WorkerActionRunner {
           // or fails later. Never publish the builder's catch-path output.
           if ((activeStep is _RetainedOutputBuildStep &&
                   activeStep.unsupportedDigestUsed) ||
-              (trackedResolver.retainedOutputGuard &&
-                  trackedResolver.wasUsed)) {
+              (resolver.retainedOutputGuard && resolver.wasUsed)) {
             throw UnsupportedError(_retainedApiUnsupported);
           }
         }
@@ -554,14 +536,13 @@ class WorkerActionRunner {
     return (
       step: activeStep,
       sharedPart: sharedPart,
-      resolverUsed: trackedResolver.wasUsed,
+      resolverUsed: resolver.wasUsed,
     );
   }
 
   JsonMap _assembleActionResult({
     required WorkerBuildRequest request,
     required AssetId input,
-    required bool isPostProcess,
     required bool triggered,
     required BuildStepImpl? step,
     required JsonMap? sharedPart,
@@ -574,6 +555,7 @@ class WorkerActionRunner {
     required _BuildProfile profile,
   }) {
     final resultAssemblyTimer = Stopwatch()..start();
+    final isPostProcess = request.isPostProcess;
     final outputs = <Map<String, dynamic>>[
       if (isPostProcess)
         for (final entry in runtime.io.outputs.entries)
@@ -724,8 +706,6 @@ class WorkerActionRunner {
       'resolver_reads': profile.resolverReadCount,
     });
   }
-
-  String _instanceKey(WorkerBuildRequest request) => request.instanceKey;
 }
 
 class _BuildProfile {
@@ -786,13 +766,10 @@ class _BuildProfile {
 }
 
 /// Snapshot of build_runner `TimedActivity` buckets in microseconds.
-Map<String, int> _activityDurations() {
-  final result = <String, int>{};
-  for (final entry in buildLog.activities.durations(phaseName: null).entries) {
-    result[entry.key.name] = entry.value.inMicroseconds;
-  }
-  return result;
-}
+Map<String, int> _activityDurations() => <String, int>{
+  for (final entry in buildLog.activities.durations(phaseName: null).entries)
+    entry.key.name: entry.value.inMicroseconds,
+};
 
 const _retainedApiUnsupported =
     'digest/resolver APIs with retained modified outputs are unsupported; run dart run build_runner directly if needed';
@@ -818,11 +795,20 @@ class _RetainedOutputBuildStep extends BuildStepImpl {
   }
 }
 
-class _TrackingResolvers extends Resolvers {
-  _TrackingResolvers(this._delegate, {this.retainedOutputGuard = false});
+class _ActionResolvers extends Resolvers {
+  _ActionResolvers(
+    this._delegate,
+    this._runtime,
+    this._profile, {
+    required this.retainedOutputGuard,
+    required this.profileEnabled,
+  });
 
   final Resolvers _delegate;
+  final WorkerRuntime _runtime;
+  final _BuildProfile _profile;
   final bool retainedOutputGuard;
+  final bool profileEnabled;
   bool wasUsed = false;
 
   @override
@@ -831,22 +817,11 @@ class _TrackingResolvers extends Resolvers {
     if (retainedOutputGuard) {
       throw UnsupportedError(_retainedApiUnsupported);
     }
-    return _delegate.get(buildStep);
+    if (!profileEnabled) return _delegate.get(buildStep);
+    return _profiledGet(buildStep);
   }
 
-  @override
-  void reset() => _delegate.reset();
-}
-
-class _ProfilingResolvers extends Resolvers {
-  _ProfilingResolvers(this._delegate, this._runtime, this._profile);
-
-  final Resolvers _delegate;
-  final WorkerRuntime _runtime;
-  final _BuildProfile _profile;
-
-  @override
-  Future<ReleasableResolver> get(BuildStep buildStep) async {
+  Future<ReleasableResolver> _profiledGet(BuildStep buildStep) async {
     final first = !_runtime.resolverInitialized;
     final timer = Stopwatch()..start();
     try {

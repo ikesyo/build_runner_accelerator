@@ -123,14 +123,14 @@ class VisiblePackageAssetsCache {
 /// [BuilderFilesystem] remain attached to the resolver's analysis model.
 class _RemoteActionState {
   _RemoteActionState({
-    required this.rpc,
-    required this.package,
-    required this.primaryInput,
-    required this.blockedAssets,
-    required this.preferGlobCache,
-  });
+    this.rpc,
+    this.package = '',
+    this.primaryInput,
+    Set<AssetId>? blockedAssets,
+    this.preferGlobCache = false,
+  }) : blockedAssets = blockedAssets ?? <AssetId>{};
 
-  final RpcSession rpc;
+  final RpcSession? rpc;
   final String package;
   final AssetId? primaryInput;
   final Set<AssetId> blockedAssets;
@@ -159,14 +159,7 @@ class _RemoteIoState {
   final Set<AssetId> readableCache;
   final VisiblePackageAssetsCache visibleAssetsCache;
   final List<_RemoteActionState> _actions = <_RemoteActionState>[];
-  final Map<AssetId, Uint8List> _idleOutputs = <AssetId, Uint8List>{};
-  final Set<AssetId> _idleObservedReads = <AssetId>{};
-  final Set<AssetId> _idleResolverObservedReads = <AssetId>{};
-  final Object _idleAttributionToken = Object();
-  final Set<AssetId> _idleObservedGlobResults = <AssetId>{};
-  final Map<ObservedGlob, List<AssetId>> _idleObservedGlobMembers = {};
-  final Set<ObservedGlob> _idleObservedGlobs = <ObservedGlob>{};
-  final Set<AssetId> _idleBlockedAssets = <AssetId>{};
+  final _RemoteActionState _idle = _RemoteActionState();
 
   void beginAction({
     required RpcSession rpc,
@@ -193,41 +186,34 @@ class _RemoteIoState {
 
   bool get hasActiveAction => _actions.isNotEmpty;
 
-  _RemoteActionState get _active {
+  _RemoteActionState get _current => _actions.isEmpty ? _idle : _actions.last;
+
+  RpcSession get activeRpc {
     if (_actions.isEmpty) throw StateError('Remote IO is idle');
-    return _actions.last;
+    return _actions.last.rpc!;
   }
 
-  RpcSession get activeRpc => _active.rpc;
-  String get package => _actions.isEmpty ? '' : _active.package;
-  AssetId? get primaryInput => _actions.isEmpty ? null : _active.primaryInput;
-  bool get preferGlobCache => _actions.isNotEmpty && _active.preferGlobCache;
-  Set<AssetId> get blockedAssets =>
-      _actions.isEmpty ? _idleBlockedAssets : _active.blockedAssets;
-  Map<AssetId, Uint8List> get outputs =>
-      _actions.isEmpty ? _idleOutputs : _active.outputs;
-  Set<AssetId> get observedReads =>
-      _actions.isEmpty ? _idleObservedReads : _active.observedReads;
-  Set<AssetId> get resolverObservedReads => _actions.isEmpty
-      ? _idleResolverObservedReads
-      : _active.resolverObservedReads;
+  String get package => _current.package;
+  AssetId? get primaryInput => _current.primaryInput;
+  bool get preferGlobCache => _current.preferGlobCache;
+  Set<AssetId> get blockedAssets => _current.blockedAssets;
+  Map<AssetId, Uint8List> get outputs => _current.outputs;
+  Set<AssetId> get observedReads => _current.observedReads;
+  Set<AssetId> get resolverObservedReads => _current.resolverObservedReads;
+  Set<AssetId> get observedGlobResults => _current.observedGlobResults;
+  Map<ObservedGlob, List<AssetId>> get observedGlobMembers =>
+      _current.observedGlobMembers;
+  Set<ObservedGlob> get observedGlobs => _current.observedGlobs;
 
   /// Identifies the action a resolver read scope belongs to: the
-  /// active action state, or a dedicated token while idle.
-  Object get attributionToken =>
-      _actions.isEmpty ? _idleAttributionToken : _active;
+  /// active action state, or the idle sentinel while idle.
+  Object get attributionToken => _current;
 
   /// Records a read of [id] with the current attribution: resolver
   /// loads land in [resolverObservedReads], direct builder reads in
-  /// [observedReads]. An asset read both ways appears in both sets,
-  /// and result assembly keeps it a direct read. Attribution follows
-  /// the asynchronous call chain (a zone value carrying the scope
-  /// opener's [attributionToken]), not an action-wide flag: a
-  /// builder that runs a resolver call and a direct read
-  /// concurrently must not have the direct read attributed to the
-  /// resolver just because the resolver call is still in flight,
-  /// and a nested action triggered from inside a resolver call has
-  /// a different token, so its reads start unattributed.
+  /// [observedReads]. Attribution follows the asynchronous call chain
+  /// via zone value so concurrent builder reads and nested actions
+  /// stay properly isolated (ADR 0056).
   void recordRead(AssetId id) {
     if (Zone.current[_resolverReadZoneKey] == attributionToken) {
       resolverObservedReads.add(id);
@@ -235,13 +221,6 @@ class _RemoteIoState {
       observedReads.add(id);
     }
   }
-
-  Set<AssetId> get observedGlobResults =>
-      _actions.isEmpty ? _idleObservedGlobResults : _active.observedGlobResults;
-  Map<ObservedGlob, List<AssetId>> get observedGlobMembers =>
-      _actions.isEmpty ? _idleObservedGlobMembers : _active.observedGlobMembers;
-  Set<ObservedGlob> get observedGlobs =>
-      _actions.isEmpty ? _idleObservedGlobs : _active.observedGlobs;
 }
 
 /// Batch dep-read resolution over the `resolve_assets` RPC. Disable with
@@ -263,16 +242,15 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     Map<AssetId, String>? pathCache,
     VisiblePackageAssetsCache? visibleAssetsCache,
     SyncShadowSession? syncShadow,
-  }) {
-    final state = _RemoteIoState(
+  }) => RemoteAssetReaderWriter._(
+    _RemoteIoState(
       readCache: readCache,
       readableCache: readableCache,
       pathCache: pathCache ?? <AssetId, String>{},
       visibleAssetsCache: visibleAssetsCache ?? VisiblePackageAssetsCache(),
       syncShadow: syncShadow,
-    );
-    return RemoteAssetReaderWriter._(state);
-  }
+    ),
+  );
 
   RemoteAssetReaderWriter._(this._state)
     : super.using(
@@ -290,33 +268,15 @@ class RemoteAssetReaderWriter extends ReaderWriter {
   Set<AssetId> get observedReads => _state.observedReads;
   Set<AssetId> get resolverObservedReads => _state.resolverObservedReads;
 
-  /// Enters [read] with resolver read attribution (ADR 0056) and
-  /// returns its result. The attribution is a zone value, so it
-  /// covers the read's whole asynchronous chain, however long it
-  /// runs, and only that chain: a direct read the builder runs
-  /// concurrently alongside keeps its own attribution. The build
-  /// filesystem wraps the reads it performs for the resolver
-  /// machinery in this.
-  T readAsResolver<T>(T Function() read) {
-    return runZoned(
-      read,
-      zoneValues: {_resolverReadZoneKey: _state.attributionToken},
-    );
-  }
+  /// Enters [read] with resolver read attribution (ADR 0056) via a zone value
+  /// covering its asynchronous call chain.
+  T readAsResolver<T>(T Function() read) => runZoned(
+    read,
+    zoneValues: {_resolverReadZoneKey: _state.attributionToken},
+  );
 
-  /// Runs [body] with reads attributed to the resolver channel,
-  /// for call chains that record reads only after an await: the
-  /// resolver entry points probe the target's readability through
-  /// the build step before delegating, and that probe's content
-  /// preload records only after an await, so the scope has to span
-  /// the delegated call. Builder reads are unaffected: they enter
-  /// through the step outside resolver calls, in their own chain.
-  Future<T> runAsResolver<T>(Future<T> Function() body) {
-    return runZoned(
-      body,
-      zoneValues: {_resolverReadZoneKey: _state.attributionToken},
-    );
-  }
+  /// Asynchronous alias for [readAsResolver].
+  Future<T> runAsResolver<T>(Future<T> Function() body) => readAsResolver(body);
 
   Set<AssetId> get observedGlobResults => _state.observedGlobResults;
   Map<ObservedGlob, List<AssetId>> get observedGlobMembers =>
@@ -344,13 +304,8 @@ class RemoteAssetReaderWriter extends ReaderWriter {
   /// subsequent [canRead]/[readAsBytes] calls hit cache instead of paying a
   /// `can_read` + `read` round-trip plus a sequential file read per asset.
   ///
-  /// Only assets the frontend resolves positively are cached, and only under
-  /// the same conditions the sequential path caches them: `path` and `bytes`
-  /// entries imply `can_read == true` and hold exactly what `read` would
-  /// return. `not_found` and malformed entries stay uncached, so every
-  /// negative or failed resolution replays the sequential path — including
-  /// its exceptions — unchanged. `observedReads` is untouched: it is filled
-  /// by the real calls during the walk, exactly as without prefetching.
+  /// Only assets the frontend resolves positively are cached; negative or
+  /// malformed entries stay uncached so every failure replays sequentially.
   Future<void> prefetchAssets(
     Iterable<AssetId> ids, {
     SyncShadowAction? batchShadow,
@@ -362,7 +317,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
         _state.primaryInput != null) {
       return;
     }
-    final timer = resolverActionMetrics.enabled ? (Stopwatch()..start()) : null;
+    final timer = resolverActionMetrics.startTimer();
     final requestIds = <String>[];
     final idsByKey = <String, AssetId>{};
     for (final id in ids) {
@@ -393,8 +348,8 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     }
     if (timer != null) {
       resolverActionMetrics
-        ..ipcResolveAssetsCalls += 1
-        ..ipcResolveAssetsUs += timer.elapsedMicroseconds;
+        ..add(ActionMetric.ipcResolveAssetsCalls)
+        ..stopTimer(ActionMetric.ipcResolveAssetsUs, timer);
     }
     final entries = response['assets'];
     if (entries is! List || entries.length != requestIds.length) return;
@@ -412,7 +367,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
         // unread batch inputs pay neither file reads nor extra memory.
         _state.pathCache[id] = path;
         _state.readableCache.add(id);
-        resolverActionMetrics.depPrefetchAssets += 1;
+        resolverActionMetrics.add(ActionMetric.depPrefetchAssets);
       } else if (status == 'bytes') {
         final offset = entry['offset'];
         final length = entry['length'];
@@ -433,12 +388,10 @@ class RemoteAssetReaderWriter extends ReaderWriter {
         );
         _state.pathCache.remove(id);
         _state.readableCache.add(id);
-        resolverActionMetrics.depPrefetchAssets += 1;
+        resolverActionMetrics.add(ActionMetric.depPrefetchAssets);
       }
     }
-    if (timer != null) {
-      resolverActionMetrics.depPrefetchUs += timer.elapsedMicroseconds;
-    }
+    resolverActionMetrics.stopTimer(ActionMetric.depPrefetchUs, timer);
   }
 
   @override
@@ -456,7 +409,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
         _state.pathCache.containsKey(id) ||
         _state.readableCache.contains(id)) {
       if (primaryInput == null) _state.shadow?.record('cached_read');
-      resolverActionMetrics.ipcCanReadCacheHits++;
+      resolverActionMetrics.add(ActionMetric.ipcCanReadCacheHits);
       return true;
     }
     if (primaryInput == null &&
@@ -464,7 +417,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
         (_state.syncShadow?.evictedIds.contains(id) ?? false)) {
       _state.shadow!.record('cached_read');
     }
-    final timer = resolverActionMetrics.enabled ? (Stopwatch()..start()) : null;
+    final timer = resolverActionMetrics.startTimer();
     if (resolverActionMetrics.enabled && resolverActionMetrics.traceEnabled) {
       resolverActionMetrics.canReadAssets.add(id.toString());
     }
@@ -473,8 +426,8 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     });
     if (timer != null) {
       resolverActionMetrics
-        ..ipcCanReadCalls += 1
-        ..ipcCanReadUs += timer.elapsedMicroseconds;
+        ..add(ActionMetric.ipcCanReadCalls)
+        ..stopTimer(ActionMetric.ipcCanReadUs, timer);
     }
     final value = response['value'] == true;
     if (value) {
@@ -492,9 +445,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     AssetId id, {
     bool inArtifactTree = false,
     bool hidden = false,
-  }) async {
-    return (await readContent(id)).digestFor(id);
-  }
+  }) async => (await readContent(id)).digestFor(id);
 
   @override
   Stream<AssetId> findAssets(Glob glob) =>
@@ -521,7 +472,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     final cached = _state.readCache.contentFor(id);
     if (cached != null) {
       if (primaryInput == null) _state.shadow?.record('cached_read');
-      resolverActionMetrics.ipcReadCacheHits++;
+      resolverActionMetrics.add(ActionMetric.ipcReadCacheHits);
       return cached;
     }
     final cachedPath = _state.pathCache[id];
@@ -530,7 +481,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
       try {
         final bytes = File(cachedPath).readAsBytesSync();
         _state.pathCache.remove(id);
-        resolverActionMetrics.ipcReadCacheHits++;
+        resolverActionMetrics.add(ActionMetric.ipcReadCacheHits);
         return _state.readCache.putOwned(id, bytes);
       } on FileSystemException {
         _state.pathCache.remove(id);
@@ -544,16 +495,14 @@ class RemoteAssetReaderWriter extends ReaderWriter {
       _state.shadow!.record('cached_read');
     }
     try {
-      final timer = resolverActionMetrics.enabled
-          ? (Stopwatch()..start())
-          : null;
+      final timer = resolverActionMetrics.startTimer();
       final response = await _state.activeRpc.call('read', <String, dynamic>{
         'asset': id.toString(),
       });
       if (timer != null) {
         resolverActionMetrics
-          ..ipcReadCalls += 1
-          ..ipcReadUs += timer.elapsedMicroseconds;
+          ..add(ActionMetric.ipcReadCalls)
+          ..stopTimer(ActionMetric.ipcReadUs, timer);
       }
       // The frontend answers disk-backed assets with their absolute path so
       // the worker reads them directly; only in-memory overlay values arrive
@@ -571,7 +520,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
       final bytes = rawBytes is Uint8List
           ? rawBytes
           : Uint8List.fromList(List<int>.from(rawBytes));
-      resolverActionMetrics.ipcReadBytes += bytes.length;
+      resolverActionMetrics.add(ActionMetric.ipcReadBytes, bytes.length);
       _state.pathCache.remove(id);
       return _state.readCache.putOwned(id, bytes);
     } on StateError catch (error) {
@@ -625,18 +574,12 @@ class _RemoteAssetFinder implements AssetFinder {
 
   @override
   Stream<AssetId> find(Glob glob, {required String package}) async* {
-    final requestedPackage = package;
-    _state.observedGlobs.add(
-      ObservedGlob(package: requestedPackage, pattern: glob.pattern),
-    );
+    final observed = ObservedGlob(package: package, pattern: glob.pattern);
+    _state.observedGlobs.add(observed);
     final members =
-        await _tryFindLocally(glob, requestedPackage) ??
-        await _findViaRpc(glob, requestedPackage);
-    _state.observedGlobMembers[ObservedGlob(
-          package: requestedPackage,
-          pattern: glob.pattern,
-        )] =
-        members;
+        await _tryFindLocally(glob, package) ??
+        await _findViaRpc(glob, package);
+    _state.observedGlobMembers[observed] = members;
     for (final id in members) {
       // Rust applies phase visibility and existence checks before returning
       // glob results. Reuse that positive answer just like a successful
@@ -665,7 +608,7 @@ class _RemoteAssetFinder implements AssetFinder {
     var entry = cache.lookup(key, blockedAssets);
     if (entry != null) {
       _state.shadow?.record('glob');
-      resolverActionMetrics.ipcFindAssetsCacheHits++;
+      resolverActionMetrics.add(ActionMetric.ipcFindAssetsCacheHits);
       return _matchVisiblePackagePaths(entry, package, glob);
     }
     if (_state.shadow != null &&
@@ -676,7 +619,7 @@ class _RemoteAssetFinder implements AssetFinder {
     final calls = cache.recordFindCall(key);
     if (!_state.preferGlobCache && calls < 2) return null;
 
-    final timer = resolverActionMetrics.enabled ? (Stopwatch()..start()) : null;
+    final timer = resolverActionMetrics.startTimer();
     JsonMap response;
     try {
       response = await _state.activeRpc.call(
@@ -692,30 +635,24 @@ class _RemoteAssetFinder implements AssetFinder {
     }
     if (timer != null) {
       resolverActionMetrics
-        ..ipcListVisibleAssetsCalls += 1
-        ..ipcListVisibleAssetsUs += timer.elapsedMicroseconds;
+        ..add(ActionMetric.ipcListVisibleAssetsCalls)
+        ..stopTimer(ActionMetric.ipcListVisibleAssetsUs, timer);
     }
-    final rawSources = response['sources'];
-    final rawGenerated = response['generated'];
-    if (rawSources is! List || rawGenerated is! List) {
+    List<String>? parseStrings(Object? raw) {
+      if (raw is! List) return null;
+      final out = <String>[];
+      for (final item in raw) {
+        if (item is! String) return null;
+        out.add(item);
+      }
+      return out;
+    }
+
+    final sources = parseStrings(response['sources']);
+    final generated = parseStrings(response['generated']);
+    if (sources == null || generated == null) {
       cache.markDeclined(key);
       return null;
-    }
-    final sources = <String>[];
-    for (final item in rawSources) {
-      if (item is! String) {
-        cache.markDeclined(key);
-        return null;
-      }
-      sources.add(item);
-    }
-    final generated = <String>[];
-    for (final item in rawGenerated) {
-      if (item is! String) {
-        cache.markDeclined(key);
-        return null;
-      }
-      generated.add(item);
     }
     entry = VisiblePackageAssetsEntry(
       blockedAssets: blockedAssets,
@@ -727,15 +664,15 @@ class _RemoteAssetFinder implements AssetFinder {
   }
 
   Future<List<AssetId>> _findViaRpc(Glob glob, String package) async {
-    final timer = resolverActionMetrics.enabled ? (Stopwatch()..start()) : null;
+    final timer = resolverActionMetrics.startTimer();
     final response = await _state.activeRpc.call(
       'find_assets',
       <String, dynamic>{'package': package, 'pattern': glob.pattern},
     );
     if (timer != null) {
       resolverActionMetrics
-        ..ipcFindAssetsCalls += 1
-        ..ipcFindAssetsUs += timer.elapsedMicroseconds;
+        ..add(ActionMetric.ipcFindAssetsCalls)
+        ..stopTimer(ActionMetric.ipcFindAssetsUs, timer);
     }
     final assets = response['assets'];
     if (assets is! List) {
@@ -756,17 +693,10 @@ class _RemoteAssetFinder implements AssetFinder {
     final prefix = _simpleGlobLiteralPrefix(glob.pattern);
     final members = <AssetId>[];
     void collect(List<String> sortedPaths) {
-      if (prefix.isEmpty) {
-        for (final path in sortedPaths) {
-          if (!matcher.matches(path)) continue;
-          final id = AssetId(package, path);
-          if (!_isBlocked(id)) members.add(id);
-        }
-        return;
-      }
       for (
-        var index = _lowerBound(sortedPaths, prefix);
-        index < sortedPaths.length && sortedPaths[index].startsWith(prefix);
+        var index = prefix.isEmpty ? 0 : _lowerBound(sortedPaths, prefix);
+        index < sortedPaths.length &&
+            (prefix.isEmpty || sortedPaths[index].startsWith(prefix));
         index++
       ) {
         final path = sortedPaths[index];

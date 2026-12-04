@@ -69,9 +69,7 @@ class WorkerStepResolver implements ReleasableResolver {
   Future<void> _ensureAnalysisStarted() => _analysisStarted ??= () async {
     final timer = timingEnabled ? (Stopwatch()..start()) : null;
     _lease = await startupGate?.acquire();
-    if (timer != null) {
-      resolverActionMetrics.analysisStartupWaitUs += timer.elapsedMicroseconds;
-    }
+    resolverActionMetrics.stopTimer(ActionMetric.analysisStartupWaitUs, timer);
   }();
 
   void _finishLinking() {
@@ -117,7 +115,7 @@ class WorkerStepResolver implements ReleasableResolver {
 
   @override
   Stream<LibraryElement> get libraries async* {
-    final timer = Stopwatch()..start();
+    final timer = timingEnabled ? (Stopwatch()..start()) : null;
     StreamIterator<LibraryElement>? iterator;
     try {
       while (true) {
@@ -133,15 +131,15 @@ class WorkerStepResolver implements ReleasableResolver {
           _finishLinking();
         }
         if (!hasNext) break;
-        if (timingEnabled) resolverActionMetrics.librariesCount++;
+        if (timingEnabled) {
+          resolverActionMetrics.add(ActionMetric.librariesCount);
+        }
         // Consumer work between events does not own the startup lock.
         yield iterator.current;
       }
     } finally {
       await iterator?.cancel();
-      if (timingEnabled) {
-        resolverActionMetrics.librariesStreamUs += timer.elapsedMicroseconds;
-      }
+      resolverActionMetrics.stopTimer(ActionMetric.librariesStreamUs, timer);
     }
   }
 

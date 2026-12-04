@@ -134,517 +134,105 @@ void _compress(
   final m14 = words[wordOffset + 14];
   final m15 = words[wordOffset + 15];
 
-  // Seven rounds with the BLAKE3 message schedule pre-permuted per round.
-  // Round 0: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-  v0 = (v0 + v4 + m0) & _mask32;
-  v12 = _rotr16(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr12(v4 ^ v8);
-  v0 = (v0 + v4 + m1) & _mask32;
-  v12 = _rotr8(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr7(v4 ^ v8);
+  @pragma('vm:prefer-inline')
+  void round(
+    int s0,
+    int s1,
+    int s2,
+    int s3,
+    int s4,
+    int s5,
+    int s6,
+    int s7,
+    int s8,
+    int s9,
+    int s10,
+    int s11,
+    int s12,
+    int s13,
+    int s14,
+    int s15,
+  ) {
+    v0 = (v0 + v4 + s0) & _mask32;
+    v12 = _rotr16(v12 ^ v0);
+    v8 = (v8 + v12) & _mask32;
+    v4 = _rotr12(v4 ^ v8);
+    v0 = (v0 + v4 + s1) & _mask32;
+    v12 = _rotr8(v12 ^ v0);
+    v8 = (v8 + v12) & _mask32;
+    v4 = _rotr7(v4 ^ v8);
 
-  v1 = (v1 + v5 + m2) & _mask32;
-  v13 = _rotr16(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr12(v5 ^ v9);
-  v1 = (v1 + v5 + m3) & _mask32;
-  v13 = _rotr8(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr7(v5 ^ v9);
+    v1 = (v1 + v5 + s2) & _mask32;
+    v13 = _rotr16(v13 ^ v1);
+    v9 = (v9 + v13) & _mask32;
+    v5 = _rotr12(v5 ^ v9);
+    v1 = (v1 + v5 + s3) & _mask32;
+    v13 = _rotr8(v13 ^ v1);
+    v9 = (v9 + v13) & _mask32;
+    v5 = _rotr7(v5 ^ v9);
 
-  v2 = (v2 + v6 + m4) & _mask32;
-  v14 = _rotr16(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr12(v6 ^ v10);
-  v2 = (v2 + v6 + m5) & _mask32;
-  v14 = _rotr8(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr7(v6 ^ v10);
+    v2 = (v2 + v6 + s4) & _mask32;
+    v14 = _rotr16(v14 ^ v2);
+    v10 = (v10 + v14) & _mask32;
+    v6 = _rotr12(v6 ^ v10);
+    v2 = (v2 + v6 + s5) & _mask32;
+    v14 = _rotr8(v14 ^ v2);
+    v10 = (v10 + v14) & _mask32;
+    v6 = _rotr7(v6 ^ v10);
 
-  v3 = (v3 + v7 + m6) & _mask32;
-  v15 = _rotr16(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr12(v7 ^ v11);
-  v3 = (v3 + v7 + m7) & _mask32;
-  v15 = _rotr8(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr7(v7 ^ v11);
+    v3 = (v3 + v7 + s6) & _mask32;
+    v15 = _rotr16(v15 ^ v3);
+    v11 = (v11 + v15) & _mask32;
+    v7 = _rotr12(v7 ^ v11);
+    v3 = (v3 + v7 + s7) & _mask32;
+    v15 = _rotr8(v15 ^ v3);
+    v11 = (v11 + v15) & _mask32;
+    v7 = _rotr7(v7 ^ v11);
 
-  v0 = (v0 + v5 + m8) & _mask32;
-  v15 = _rotr16(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr12(v5 ^ v10);
-  v0 = (v0 + v5 + m9) & _mask32;
-  v15 = _rotr8(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr7(v5 ^ v10);
+    v0 = (v0 + v5 + s8) & _mask32;
+    v15 = _rotr16(v15 ^ v0);
+    v10 = (v10 + v15) & _mask32;
+    v5 = _rotr12(v5 ^ v10);
+    v0 = (v0 + v5 + s9) & _mask32;
+    v15 = _rotr8(v15 ^ v0);
+    v10 = (v10 + v15) & _mask32;
+    v5 = _rotr7(v5 ^ v10);
 
-  v1 = (v1 + v6 + m10) & _mask32;
-  v12 = _rotr16(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr12(v6 ^ v11);
-  v1 = (v1 + v6 + m11) & _mask32;
-  v12 = _rotr8(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr7(v6 ^ v11);
+    v1 = (v1 + v6 + s10) & _mask32;
+    v12 = _rotr16(v12 ^ v1);
+    v11 = (v11 + v12) & _mask32;
+    v6 = _rotr12(v6 ^ v11);
+    v1 = (v1 + v6 + s11) & _mask32;
+    v12 = _rotr8(v12 ^ v1);
+    v11 = (v11 + v12) & _mask32;
+    v6 = _rotr7(v6 ^ v11);
 
-  v2 = (v2 + v7 + m12) & _mask32;
-  v13 = _rotr16(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr12(v7 ^ v8);
-  v2 = (v2 + v7 + m13) & _mask32;
-  v13 = _rotr8(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr7(v7 ^ v8);
+    v2 = (v2 + v7 + s12) & _mask32;
+    v13 = _rotr16(v13 ^ v2);
+    v8 = (v8 + v13) & _mask32;
+    v7 = _rotr12(v7 ^ v8);
+    v2 = (v2 + v7 + s13) & _mask32;
+    v13 = _rotr8(v13 ^ v2);
+    v8 = (v8 + v13) & _mask32;
+    v7 = _rotr7(v7 ^ v8);
 
-  v3 = (v3 + v4 + m14) & _mask32;
-  v14 = _rotr16(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr12(v4 ^ v9);
-  v3 = (v3 + v4 + m15) & _mask32;
-  v14 = _rotr8(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr7(v4 ^ v9);
+    v3 = (v3 + v4 + s14) & _mask32;
+    v14 = _rotr16(v14 ^ v3);
+    v9 = (v9 + v14) & _mask32;
+    v4 = _rotr12(v4 ^ v9);
+    v3 = (v3 + v4 + s15) & _mask32;
+    v14 = _rotr8(v14 ^ v3);
+    v9 = (v9 + v14) & _mask32;
+    v4 = _rotr7(v4 ^ v9);
+  }
 
-  // Round 1: [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
-  v0 = (v0 + v4 + m2) & _mask32;
-  v12 = _rotr16(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr12(v4 ^ v8);
-  v0 = (v0 + v4 + m6) & _mask32;
-  v12 = _rotr8(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr7(v4 ^ v8);
-
-  v1 = (v1 + v5 + m3) & _mask32;
-  v13 = _rotr16(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr12(v5 ^ v9);
-  v1 = (v1 + v5 + m10) & _mask32;
-  v13 = _rotr8(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr7(v5 ^ v9);
-
-  v2 = (v2 + v6 + m7) & _mask32;
-  v14 = _rotr16(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr12(v6 ^ v10);
-  v2 = (v2 + v6 + m0) & _mask32;
-  v14 = _rotr8(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr7(v6 ^ v10);
-
-  v3 = (v3 + v7 + m4) & _mask32;
-  v15 = _rotr16(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr12(v7 ^ v11);
-  v3 = (v3 + v7 + m13) & _mask32;
-  v15 = _rotr8(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr7(v7 ^ v11);
-
-  v0 = (v0 + v5 + m1) & _mask32;
-  v15 = _rotr16(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr12(v5 ^ v10);
-  v0 = (v0 + v5 + m11) & _mask32;
-  v15 = _rotr8(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr7(v5 ^ v10);
-
-  v1 = (v1 + v6 + m12) & _mask32;
-  v12 = _rotr16(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr12(v6 ^ v11);
-  v1 = (v1 + v6 + m5) & _mask32;
-  v12 = _rotr8(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr7(v6 ^ v11);
-
-  v2 = (v2 + v7 + m9) & _mask32;
-  v13 = _rotr16(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr12(v7 ^ v8);
-  v2 = (v2 + v7 + m14) & _mask32;
-  v13 = _rotr8(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr7(v7 ^ v8);
-
-  v3 = (v3 + v4 + m15) & _mask32;
-  v14 = _rotr16(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr12(v4 ^ v9);
-  v3 = (v3 + v4 + m8) & _mask32;
-  v14 = _rotr8(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr7(v4 ^ v9);
-
-  // Round 2: [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1]
-  v0 = (v0 + v4 + m3) & _mask32;
-  v12 = _rotr16(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr12(v4 ^ v8);
-  v0 = (v0 + v4 + m4) & _mask32;
-  v12 = _rotr8(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr7(v4 ^ v8);
-
-  v1 = (v1 + v5 + m10) & _mask32;
-  v13 = _rotr16(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr12(v5 ^ v9);
-  v1 = (v1 + v5 + m12) & _mask32;
-  v13 = _rotr8(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr7(v5 ^ v9);
-
-  v2 = (v2 + v6 + m13) & _mask32;
-  v14 = _rotr16(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr12(v6 ^ v10);
-  v2 = (v2 + v6 + m2) & _mask32;
-  v14 = _rotr8(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr7(v6 ^ v10);
-
-  v3 = (v3 + v7 + m7) & _mask32;
-  v15 = _rotr16(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr12(v7 ^ v11);
-  v3 = (v3 + v7 + m14) & _mask32;
-  v15 = _rotr8(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr7(v7 ^ v11);
-
-  v0 = (v0 + v5 + m6) & _mask32;
-  v15 = _rotr16(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr12(v5 ^ v10);
-  v0 = (v0 + v5 + m5) & _mask32;
-  v15 = _rotr8(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr7(v5 ^ v10);
-
-  v1 = (v1 + v6 + m9) & _mask32;
-  v12 = _rotr16(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr12(v6 ^ v11);
-  v1 = (v1 + v6 + m0) & _mask32;
-  v12 = _rotr8(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr7(v6 ^ v11);
-
-  v2 = (v2 + v7 + m11) & _mask32;
-  v13 = _rotr16(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr12(v7 ^ v8);
-  v2 = (v2 + v7 + m15) & _mask32;
-  v13 = _rotr8(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr7(v7 ^ v8);
-
-  v3 = (v3 + v4 + m8) & _mask32;
-  v14 = _rotr16(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr12(v4 ^ v9);
-  v3 = (v3 + v4 + m1) & _mask32;
-  v14 = _rotr8(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr7(v4 ^ v9);
-
-  // Round 3: [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6]
-  v0 = (v0 + v4 + m10) & _mask32;
-  v12 = _rotr16(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr12(v4 ^ v8);
-  v0 = (v0 + v4 + m7) & _mask32;
-  v12 = _rotr8(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr7(v4 ^ v8);
-
-  v1 = (v1 + v5 + m12) & _mask32;
-  v13 = _rotr16(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr12(v5 ^ v9);
-  v1 = (v1 + v5 + m9) & _mask32;
-  v13 = _rotr8(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr7(v5 ^ v9);
-
-  v2 = (v2 + v6 + m14) & _mask32;
-  v14 = _rotr16(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr12(v6 ^ v10);
-  v2 = (v2 + v6 + m3) & _mask32;
-  v14 = _rotr8(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr7(v6 ^ v10);
-
-  v3 = (v3 + v7 + m13) & _mask32;
-  v15 = _rotr16(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr12(v7 ^ v11);
-  v3 = (v3 + v7 + m15) & _mask32;
-  v15 = _rotr8(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr7(v7 ^ v11);
-
-  v0 = (v0 + v5 + m4) & _mask32;
-  v15 = _rotr16(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr12(v5 ^ v10);
-  v0 = (v0 + v5 + m0) & _mask32;
-  v15 = _rotr8(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr7(v5 ^ v10);
-
-  v1 = (v1 + v6 + m11) & _mask32;
-  v12 = _rotr16(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr12(v6 ^ v11);
-  v1 = (v1 + v6 + m2) & _mask32;
-  v12 = _rotr8(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr7(v6 ^ v11);
-
-  v2 = (v2 + v7 + m5) & _mask32;
-  v13 = _rotr16(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr12(v7 ^ v8);
-  v2 = (v2 + v7 + m8) & _mask32;
-  v13 = _rotr8(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr7(v7 ^ v8);
-
-  v3 = (v3 + v4 + m1) & _mask32;
-  v14 = _rotr16(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr12(v4 ^ v9);
-  v3 = (v3 + v4 + m6) & _mask32;
-  v14 = _rotr8(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr7(v4 ^ v9);
-
-  // Round 4: [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4]
-  v0 = (v0 + v4 + m12) & _mask32;
-  v12 = _rotr16(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr12(v4 ^ v8);
-  v0 = (v0 + v4 + m13) & _mask32;
-  v12 = _rotr8(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr7(v4 ^ v8);
-
-  v1 = (v1 + v5 + m9) & _mask32;
-  v13 = _rotr16(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr12(v5 ^ v9);
-  v1 = (v1 + v5 + m11) & _mask32;
-  v13 = _rotr8(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr7(v5 ^ v9);
-
-  v2 = (v2 + v6 + m15) & _mask32;
-  v14 = _rotr16(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr12(v6 ^ v10);
-  v2 = (v2 + v6 + m10) & _mask32;
-  v14 = _rotr8(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr7(v6 ^ v10);
-
-  v3 = (v3 + v7 + m14) & _mask32;
-  v15 = _rotr16(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr12(v7 ^ v11);
-  v3 = (v3 + v7 + m8) & _mask32;
-  v15 = _rotr8(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr7(v7 ^ v11);
-
-  v0 = (v0 + v5 + m7) & _mask32;
-  v15 = _rotr16(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr12(v5 ^ v10);
-  v0 = (v0 + v5 + m2) & _mask32;
-  v15 = _rotr8(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr7(v5 ^ v10);
-
-  v1 = (v1 + v6 + m5) & _mask32;
-  v12 = _rotr16(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr12(v6 ^ v11);
-  v1 = (v1 + v6 + m3) & _mask32;
-  v12 = _rotr8(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr7(v6 ^ v11);
-
-  v2 = (v2 + v7 + m0) & _mask32;
-  v13 = _rotr16(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr12(v7 ^ v8);
-  v2 = (v2 + v7 + m1) & _mask32;
-  v13 = _rotr8(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr7(v7 ^ v8);
-
-  v3 = (v3 + v4 + m6) & _mask32;
-  v14 = _rotr16(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr12(v4 ^ v9);
-  v3 = (v3 + v4 + m4) & _mask32;
-  v14 = _rotr8(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr7(v4 ^ v9);
-
-  // Round 5: [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7]
-  v0 = (v0 + v4 + m9) & _mask32;
-  v12 = _rotr16(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr12(v4 ^ v8);
-  v0 = (v0 + v4 + m14) & _mask32;
-  v12 = _rotr8(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr7(v4 ^ v8);
-
-  v1 = (v1 + v5 + m11) & _mask32;
-  v13 = _rotr16(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr12(v5 ^ v9);
-  v1 = (v1 + v5 + m5) & _mask32;
-  v13 = _rotr8(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr7(v5 ^ v9);
-
-  v2 = (v2 + v6 + m8) & _mask32;
-  v14 = _rotr16(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr12(v6 ^ v10);
-  v2 = (v2 + v6 + m12) & _mask32;
-  v14 = _rotr8(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr7(v6 ^ v10);
-
-  v3 = (v3 + v7 + m15) & _mask32;
-  v15 = _rotr16(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr12(v7 ^ v11);
-  v3 = (v3 + v7 + m1) & _mask32;
-  v15 = _rotr8(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr7(v7 ^ v11);
-
-  v0 = (v0 + v5 + m13) & _mask32;
-  v15 = _rotr16(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr12(v5 ^ v10);
-  v0 = (v0 + v5 + m3) & _mask32;
-  v15 = _rotr8(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr7(v5 ^ v10);
-
-  v1 = (v1 + v6 + m0) & _mask32;
-  v12 = _rotr16(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr12(v6 ^ v11);
-  v1 = (v1 + v6 + m10) & _mask32;
-  v12 = _rotr8(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr7(v6 ^ v11);
-
-  v2 = (v2 + v7 + m2) & _mask32;
-  v13 = _rotr16(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr12(v7 ^ v8);
-  v2 = (v2 + v7 + m6) & _mask32;
-  v13 = _rotr8(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr7(v7 ^ v8);
-
-  v3 = (v3 + v4 + m4) & _mask32;
-  v14 = _rotr16(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr12(v4 ^ v9);
-  v3 = (v3 + v4 + m7) & _mask32;
-  v14 = _rotr8(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr7(v4 ^ v9);
-
-  // Round 6: [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13]
-  v0 = (v0 + v4 + m11) & _mask32;
-  v12 = _rotr16(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr12(v4 ^ v8);
-  v0 = (v0 + v4 + m15) & _mask32;
-  v12 = _rotr8(v12 ^ v0);
-  v8 = (v8 + v12) & _mask32;
-  v4 = _rotr7(v4 ^ v8);
-
-  v1 = (v1 + v5 + m5) & _mask32;
-  v13 = _rotr16(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr12(v5 ^ v9);
-  v1 = (v1 + v5 + m0) & _mask32;
-  v13 = _rotr8(v13 ^ v1);
-  v9 = (v9 + v13) & _mask32;
-  v5 = _rotr7(v5 ^ v9);
-
-  v2 = (v2 + v6 + m1) & _mask32;
-  v14 = _rotr16(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr12(v6 ^ v10);
-  v2 = (v2 + v6 + m9) & _mask32;
-  v14 = _rotr8(v14 ^ v2);
-  v10 = (v10 + v14) & _mask32;
-  v6 = _rotr7(v6 ^ v10);
-
-  v3 = (v3 + v7 + m8) & _mask32;
-  v15 = _rotr16(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr12(v7 ^ v11);
-  v3 = (v3 + v7 + m6) & _mask32;
-  v15 = _rotr8(v15 ^ v3);
-  v11 = (v11 + v15) & _mask32;
-  v7 = _rotr7(v7 ^ v11);
-
-  v0 = (v0 + v5 + m14) & _mask32;
-  v15 = _rotr16(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr12(v5 ^ v10);
-  v0 = (v0 + v5 + m10) & _mask32;
-  v15 = _rotr8(v15 ^ v0);
-  v10 = (v10 + v15) & _mask32;
-  v5 = _rotr7(v5 ^ v10);
-
-  v1 = (v1 + v6 + m2) & _mask32;
-  v12 = _rotr16(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr12(v6 ^ v11);
-  v1 = (v1 + v6 + m12) & _mask32;
-  v12 = _rotr8(v12 ^ v1);
-  v11 = (v11 + v12) & _mask32;
-  v6 = _rotr7(v6 ^ v11);
-
-  v2 = (v2 + v7 + m3) & _mask32;
-  v13 = _rotr16(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr12(v7 ^ v8);
-  v2 = (v2 + v7 + m4) & _mask32;
-  v13 = _rotr8(v13 ^ v2);
-  v8 = (v8 + v13) & _mask32;
-  v7 = _rotr7(v7 ^ v8);
-
-  v3 = (v3 + v4 + m7) & _mask32;
-  v14 = _rotr16(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr12(v4 ^ v9);
-  v3 = (v3 + v4 + m13) & _mask32;
-  v14 = _rotr8(v14 ^ v3);
-  v9 = (v9 + v14) & _mask32;
-  v4 = _rotr7(v4 ^ v9);
+  round(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+  round(m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8);
+  round(m3, m4, m10, m12, m13, m2, m7, m14, m6, m5, m9, m0, m11, m15, m8, m1);
+  round(m10, m7, m12, m9, m14, m3, m13, m15, m4, m0, m11, m2, m5, m8, m1, m6);
+  round(m12, m13, m9, m11, m15, m10, m14, m8, m7, m2, m5, m3, m0, m1, m6, m4);
+  round(m9, m14, m11, m5, m8, m12, m15, m1, m13, m3, m0, m10, m2, m6, m4, m7);
+  round(m11, m15, m5, m0, m1, m9, m8, m6, m14, m10, m2, m12, m3, m4, m7, m13);
 
   out[0] = v0 ^ v8;
   out[1] = v1 ^ v9;

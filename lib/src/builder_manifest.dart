@@ -2,18 +2,25 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:build_config/build_config.dart';
-
 import 'metrics_mode.dart';
+import 'manifest/catalog.dart';
 import 'manifest/emitter.dart';
 import 'manifest/mapping.dart';
 import 'manifest/model.dart';
 import 'manifest/ordering.dart';
-import 'manifest/catalog.dart';
-import 'manifest/package_graph.dart';
 import 'manifest/probe.dart';
-import 'manifest/selection.dart';
 import 'manifest/settings.dart';
+
+typedef _RuntimeMappings = ({
+  Map<String, List<FactoryMapping>> probedMappings,
+  Map<String, List<ManifestDefinition>> compatibleDefinitions,
+});
+
+typedef _NormalizedManifest = ({
+  List<Map<String, dynamic>> builders,
+  List<Map<String, dynamic>> definitions,
+  List<CatalogEntry> catalogEntries,
+});
 
 Future<void> generateBuilderManifest(
   List<String> arguments, {
@@ -34,195 +41,76 @@ Future<void> generateBuilderManifest(
 
   final options = _Arguments.parse(arguments);
   final packageRoot = Directory(options.root).absolute.path;
-  final paths =
-      buildWorkspace || options.buildWorkspace || options.settings.workspace
-      ? manifestBuildPaths(packageRoot, buildWorkspace: true)
-      : null;
-  final root = paths?.root ?? packageRoot;
-  final inputs = await _loadInputs(
-    root,
-    options.settings,
-    paths?.buildWorkspace ?? false,
+  final loaded = await loadManifestCatalog(
+    packageRoot,
+    settings: options.settings,
+    buildWorkspace: buildWorkspace || options.buildWorkspace,
+    onStage: reportStage,
   );
-  if (paths?.buildWorkspace == true) {
-    validateWorkspaceCurrentPackage(
-      inputs.packageGraph,
-      paths!.currentPackage,
-      packageRoot,
-    );
-  }
-  reportStage('load-inputs');
-  final resolved = _resolveTargetsAndDefinitions(inputs);
-  final selection = _ApplicationSelection(
-    selectApplications(
-      rootPackageName: resolved.rootPackageName,
-      rootConfig: resolved.rootConfig,
-      orderedTargets: resolved.orderedTargets,
-      definitions: resolved.definitions,
-      workspaceOutputPackages: paths?.buildWorkspace == true
-          ? inputs.packageGraph.allPackages.values.where(
-              (package) => package.isRoot,
-            )
-          : null,
-      release: options.settings.release,
-      overrides: options.settings.overrides(
-        paths?.currentPackage ?? inputs.packageGraph.root.name,
-      ),
-    ),
-  );
-  reportStage('select-builders');
   // Emit the worker entrypoint before probing: the Rust frontend overlaps
   // the synchronous worker AOT compile with the probe window. The catalog is
-  // a superset of the final one (a builder that later fails conversion keeps
-  // its unused factory in the script); when the manifest succeeds the early
-  // and final contents are identical.
-  if (selection.selected.isNotEmpty) {
+  // a superset of the final one; when the manifest succeeds the early and
+  // final contents are identical.
+  if (loaded.selected.isNotEmpty) {
     await emitWorkerEntrypoint(
       options.workerEntrypoint,
-      earlyCatalogEntries(selection.selected),
+      earlyCatalogEntries(loaded.selected),
       experiments: options.settings.experiments,
     );
   }
   reportStage('entrypoint');
   final triggers = await loadManifestTriggers(
-    root,
+    loaded.root,
     options.workerEntrypoint,
     configKey: options.settings.config,
-    buildWorkspace: paths?.buildWorkspace ?? false,
+    buildWorkspace: loaded.buildWorkspace,
   );
   reportStage('triggers');
   final runtimeMappings = await _probeRuntimeMappings(
-    root,
-    resolved,
-    selection,
+    loaded.root,
+    loaded.resolved,
+    loaded.selected,
     options.fingerprint,
     options.workerEntrypoint,
     triggers.triggers,
   );
   reportStage('probe');
-  final normalized = _normalizeManifest(resolved, selection, runtimeMappings);
-  await _emitArtifacts(
-    options,
-    triggers.digest,
-    normalized,
-    assetSources(resolved.orderedTargets, inputs.configs),
+  final normalized = _normalizeManifest(
+    loaded.resolved,
+    loaded.selected,
+    runtimeMappings,
+  );
+  await emitManifestArtifacts(
+    manifestPath: options.manifest,
+    workerEntrypoint: options.workerEntrypoint,
+    fingerprint: options.fingerprint,
+    builders: normalized.builders,
+    definitions: normalized.definitions,
+    catalogEntries: normalized.catalogEntries,
+    triggerDigest: triggers.digest,
+    assetSources: assetSources(loaded.resolved.orderedTargets, loaded.configs),
+    experiments: options.settings.experiments,
   );
   reportStage('emit');
 }
 
-class _LoadedInputs {
-  const _LoadedInputs({
-    required this.packageGraph,
-    required this.configs,
-    required this.definitionConfigs,
-  });
-
-  final PackageGraph packageGraph;
-  final Map<String, BuildConfig> configs;
-  final Map<String, BuildConfig> definitionConfigs;
-}
-
-class _ResolvedInputs {
-  const _ResolvedInputs({
-    required this.rootPackageName,
-    required this.rootConfig,
-    required this.orderedTargets,
-    required this.targetOrder,
-    required this.definitions,
-  });
-
-  final String rootPackageName;
-  final BuildConfig rootConfig;
-  final List<TargetInfo> orderedTargets;
-  final TargetOrder<TargetInfo> targetOrder;
-  final Map<String, DefinitionInfo> definitions;
-}
-
-class _ApplicationSelection {
-  const _ApplicationSelection(this.selected);
-
-  final Map<String, SelectedBuilder> selected;
-}
-
-class _RuntimeMappings {
-  const _RuntimeMappings({
-    required this.probedMappings,
-    required this.compatibleDefinitions,
-  });
-
-  final Map<String, List<FactoryMapping>> probedMappings;
-  final Map<String, List<ManifestDefinition>> compatibleDefinitions;
-}
-
-class _NormalizedManifest {
-  const _NormalizedManifest({
-    required this.builders,
-    required this.definitions,
-    required this.catalogEntries,
-  });
-
-  final List<Map<String, dynamic>> builders;
-  final List<Map<String, dynamic>> definitions;
-  final List<CatalogEntry> catalogEntries;
-}
-
-Future<_LoadedInputs> _loadInputs(
-  String root,
-  BuildSettings settings,
-  bool buildWorkspace,
-) async {
-  final packageGraph = await loadPackageGraph(
-    root,
-    buildWorkspace: buildWorkspace,
-  );
-  final configs = await loadBuildConfigs(packageGraph);
-
-  return _LoadedInputs(
-    packageGraph: packageGraph,
-    configs: settings.config == null
-        ? configs
-        : await loadBuildConfigs(packageGraph, configKey: settings.config),
-    definitionConfigs: configs,
-  );
-}
-
-_ResolvedInputs _resolveTargetsAndDefinitions(_LoadedInputs inputs) {
-  final catalog = resolveBuilderCatalog(
-    inputs.packageGraph,
-    inputs.configs,
-    definitionConfigs: inputs.definitionConfigs,
-  );
-  return _ResolvedInputs(
-    rootPackageName: catalog.rootPackageName,
-    rootConfig: catalog.rootConfig,
-    orderedTargets: catalog.orderedTargets,
-    targetOrder: catalog.targetOrder,
-    definitions: catalog.definitions,
-  );
-}
-
 Future<_RuntimeMappings> _probeRuntimeMappings(
   String root,
-  _ResolvedInputs resolved,
-  _ApplicationSelection selection,
+  ResolvedCatalog resolved,
+  Map<String, SelectedBuilder> selected,
   String probeCacheKey,
   String workerEntrypoint,
   Map<String, List<ManifestTrigger>> triggers,
 ) async {
   // build.yaml remains the ordering source, while the instantiated Builder is
   // the expected-output source. Probe selected multi-factory and
-  // option-dependent applications so target-local mapping overrides remain
-  // lossless and package-specific Rust branches are unnecessary. Normal
-  // builders are also probed for their runtime type — the manifest flags
-  // part-family builders for the frontend's part-directive pre-filter — but
-  // only when their declared outputs could carry a `part` file at all: a
-  // builder that emits no `.dart`/`.part` output can never be gated by a
-  // `part` directive, so leaving its type unknown is strictly conservative.
+  // option-dependent applications, plus normal builders declaring `.dart`/`.part`
+  // outputs for part-directive pre-filter classification.
   final probeRequiredKeys = <String>{
-    for (final entry in selection.selected.entries)
+    for (final entry in selected.entries)
       if (requiresRuntimeProbe(entry.value)) entry.key,
   };
-  final probeRequests = selection.selected.entries
+  final probeRequests = selected.entries
       .where(
         (entry) =>
             probeRequiredKeys.contains(entry.key) ||
@@ -259,7 +147,7 @@ Future<_RuntimeMappings> _probeRuntimeMappings(
   }
   final compatibleDefinitions = <String, List<ManifestDefinition>>{};
   final selectedDefinitionKeys = {
-    for (final selected in selection.selected.values) selected.definition.key,
+    for (final item in selected.values) item.definition.key,
   };
   for (final info in resolved.definitions.values) {
     // Inactive multi-factory builders still need one definition per factory
@@ -301,7 +189,7 @@ Future<_RuntimeMappings> _probeRuntimeMappings(
     }
   }
 
-  for (final entry in selection.selected.entries) {
+  for (final entry in selected.entries) {
     final selectedBuilder = entry.value;
     final definition = selectedBuilder.definition;
     final requiresProbe = requiresRuntimeProbe(selectedBuilder);
@@ -315,28 +203,25 @@ Future<_RuntimeMappings> _probeRuntimeMappings(
                 null,
           )) {
         throw StateError(
-          'Builder runtime mapping is outside the supported subset: ' +
-              definition.key,
+          'Builder runtime mapping is outside the supported subset: '
+          '${definition.key}',
         );
       }
     }
     if (!compatibleDefinitions.containsKey(definition.key)) {
       throw StateError(
-        'Builder is outside the dynamic worker subset: ' + definition.key,
+        'Builder is outside the dynamic worker subset: ${definition.key}',
       );
     }
   }
-  return _RuntimeMappings(
+  return (
     probedMappings: probedMappings,
     compatibleDefinitions: compatibleDefinitions,
   );
 }
 
 /// Whether a normal builder's declared build.yaml outputs could be a `part`
-/// file at all — i.e. any output ending in `.dart` or `.part`. Builders
-/// outside this shape never produce a `part`-gated output, so skipping their
-/// runtime-type probe only loses the pre-filter eligibility, never
-/// correctness.
+/// file at all — i.e. any output ending in `.dart` or `.part`.
 bool _declaresPartFamilyOutputs(DefinitionInfo info) =>
     info.normal!.buildExtensions.values.any(
       (outputs) => outputs.any(
@@ -348,8 +233,8 @@ bool _declaresPartFamilyOutputs(DefinitionInfo info) =>
 /// Configured phases and raw target filters remain authoritative for every
 /// normal, optional and post-process application.
 _NormalizedManifest _normalizeManifest(
-  _ResolvedInputs resolved,
-  _ApplicationSelection selection,
+  ResolvedCatalog resolved,
+  Map<String, SelectedBuilder> selected,
   _RuntimeMappings runtime,
 ) {
   final activeEntries = <Map<String, dynamic>>[];
@@ -389,8 +274,8 @@ _NormalizedManifest _normalizeManifest(
   ];
   // Definitions also locate outputs owned by previous actions. An empty
   // application list must still let Rust delete those obsolete outputs.
-  if (selection.selected.isEmpty) {
-    return _NormalizedManifest(
+  if (selected.isEmpty) {
+    return (
       builders: const [],
       definitions: definitionEntries,
       catalogEntries: const [],
@@ -420,10 +305,7 @@ _NormalizedManifest _normalizeManifest(
   // Part-family builders validate that the input declares their output as a
   // `part` directive before writing anything; when the directive is absent
   // the action provably emits nothing, so the frontend can skip it after a
-  // cheap source scan instead of dispatching it to a worker. The suffix the
-  // input must declare is the combining builder's output extension for
-  // shared-part builders, and the builder's own output extension for direct
-  // part builders. Only resolve it when it is unambiguous.
+  // cheap source scan instead of dispatching it to a worker.
   final combiningSuffixes = <String>{
     for (final definitions in runtime.compatibleDefinitions.values)
       for (final definition in definitions)
@@ -431,9 +313,7 @@ _NormalizedManifest _normalizeManifest(
           ...definition.outputSuffixes,
   };
   // A shared part's intermediates are only safe to skip when the combining
-  // builder (plus the part_cleanup post-processor) are their sole consumers:
-  // another builder or post-processor declaring `.part` inputs could read
-  // them.
+  // builder (plus the part_cleanup post-processor) are their sole consumers.
   final sharedPartConsumedElsewhere = runtime.compatibleDefinitions.values
       .expand((definitions) => definitions)
       .any(
@@ -469,7 +349,7 @@ _NormalizedManifest _normalizeManifest(
     final componentIndex =
         resolved.targetOrder.componentIndex[target.target.key]!;
     final memberIndex = resolved.targetOrder.memberIndex[target.target.key]!;
-    final targetBuilders = selection.selected.values
+    final targetBuilders = selected.values
         .where((builder) => builder.target.target.key == target.target.key)
         .toList();
     if (targetBuilders.isEmpty) continue;
@@ -563,29 +443,12 @@ _NormalizedManifest _normalizeManifest(
       if (selectedDefinitions.contains(definition.id))
         _catalogEntry(definition),
   ];
-  return _NormalizedManifest(
+  return (
     builders: activeEntries,
     definitions: definitionEntries,
     catalogEntries: catalogEntries,
   );
 }
-
-Future<void> _emitArtifacts(
-  _Arguments options,
-  String triggerDigest,
-  _NormalizedManifest normalized,
-  Map<String, dynamic> sources,
-) => emitManifestArtifacts(
-  manifestPath: options.manifest,
-  workerEntrypoint: options.workerEntrypoint,
-  fingerprint: options.fingerprint,
-  builders: normalized.builders,
-  definitions: normalized.definitions,
-  catalogEntries: normalized.catalogEntries,
-  triggerDigest: triggerDigest,
-  assetSources: sources,
-  experiments: options.settings.experiments,
-);
 
 /// Resolves the `part` directive suffix an input must declare before a
 /// part-family builder can emit anything, or null when the builder is not a

@@ -12,12 +12,11 @@ class FactoryProbeFailure implements Exception {
     Iterable<FactoryProbeRequest> requests, {
     this.stderrTail = '',
   }) : context = requests
-           .map((request) {
-             final factories = request.definition.isPostProcess
-                 ? [request.definition.postProcess!.builderFactory]
-                 : request.definition.normal!.builderFactories;
-             return '${request.id} (${request.definition.key}: ${factories.join(', ')})';
-           })
+           .map(
+             (request) =>
+                 '${request.id} (${request.definition.key}: '
+                 '${request.definition.factories.join(', ')})',
+           )
            .join('; ');
 
   final String kind;

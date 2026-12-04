@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'sdk_summary_lock.dart' show isSdkSummaryLockContention;
+import 'file_lock.dart';
 
 /// Cold linking calls own the cache until their analysis completes.
 ///
@@ -41,25 +41,11 @@ class AnalysisStartupGate {
 
   Future<RandomAccessFile?> _acquire(Duration timeout) async {
     RandomAccessFile? handle;
-    final timer = Stopwatch()..start();
     try {
-      final file = File(lockPath);
-      await file.parent.create(recursive: true);
-      handle = await file.open(mode: FileMode.append);
-      while (true) {
-        try {
-          await handle.lock(FileLock.exclusive);
-          break;
-        } on FileSystemException catch (error) {
-          if (!isSdkSummaryLockContention(
-                error,
-                operatingSystem: Platform.operatingSystem,
-              ) ||
-              timer.elapsed >= timeout) {
-            rethrow;
-          }
-          await Future<void>.delayed(const Duration(milliseconds: 25));
-        }
+      handle = await acquireExclusiveFileLock(File(lockPath), timeout: timeout);
+      if (handle == null) {
+        _ready = true;
+        return null;
       }
       // Check only after taking ownership: the previous owner may still be
       // writing its first library even if some linked entries already exist.
@@ -68,16 +54,22 @@ class AnalysisStartupGate {
         _ready = true;
         return null;
       }
-      _handle = handle;
-      return handle;
+      return _handle = handle;
     } on FileSystemException {
-      await _close(handle);
-      // Cache locking is best-effort, like cache reads and writes. Avoid
-      // repeatedly timing out on subsequent actions if locking is unavailable.
+      try {
+        await handle?.close();
+      } on FileSystemException {
+        // Best-effort close.
+      }
+      // Cache locking is best-effort; avoid repeatedly timing out if unavailable.
       _ready = true;
       return null;
     } catch (_) {
-      await _close(handle);
+      try {
+        await handle?.close();
+      } on FileSystemException {
+        // Best-effort close.
+      }
       rethrow;
     }
   }
@@ -96,14 +88,6 @@ class AnalysisStartupGate {
       }
       _handle = null;
       _acquiring = null;
-    }
-  }
-
-  static Future<void> _close(RandomAccessFile? handle) async {
-    try {
-      await handle?.close();
-    } on FileSystemException {
-      // A failed lock/open may already have closed the descriptor.
     }
   }
 }

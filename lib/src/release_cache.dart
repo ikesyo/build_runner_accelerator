@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,6 +6,7 @@ import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:path/path.dart' as p;
 
+import 'file_lock.dart';
 import 'release_manifest.dart';
 import 'release_cache_metadata.dart';
 
@@ -13,18 +15,6 @@ export 'release_cache_metadata.dart'
 
 const defaultReleaseCacheLockTimeout = Duration(minutes: 2);
 const _cacheLockRetryDelay = Duration(milliseconds: 100);
-
-// Match isSdkSummaryLockContention without importing the worker's build_runner
-// dependencies into the launcher. Unknown errors must fail the installation.
-bool _isCacheLockContention(FileSystemException error) {
-  final code = error.osError?.errorCode;
-  return switch (Platform.operatingSystem) {
-    'linux' => code == 11 || code == 13, // EAGAIN, EACCES
-    'macos' => code == 35 || code == 13, // EAGAIN, EACCES
-    'windows' => code == 33, // ERROR_LOCK_VIOLATION
-    _ => false,
-  };
-}
 
 /// Owns the versioned release cache, including validation, extraction, and
 /// the per-target lock used to serialize installations.
@@ -215,36 +205,19 @@ class _CacheLock {
     File file, {
     required Duration timeout,
   }) async {
-    await file.parent.create(recursive: true);
-    final elapsed = Stopwatch()..start();
-    while (true) {
-      final handle = await file.open(mode: FileMode.append);
-      try {
-        // The non-blocking lock keeps a hung process from making every later
-        // installation wait forever. A successful handle remains open for the
-        // entire download and installation, and the OS releases it if the
-        // owning process exits.
-        await handle.lock(FileLock.exclusive);
-        return _CacheLock(handle);
-      } on Object catch (error, stack) {
-        // Close every failed attempt, preserving the lock failure even if
-        // cleanup also fails. Successful handles stay open until release().
-        try {
-          await handle.close();
-        } on Object {
-          Error.throwWithStackTrace(error, stack);
-        }
-        if (error is! FileSystemException || !_isCacheLockContention(error)) {
-          rethrow;
-        }
-      }
-
-      if (elapsed.elapsed.compareTo(timeout) >= 0) {
-        throw ReleaseDownloadException(
-          'timed out waiting for release cache lock: ${file.path}',
-        );
-      }
-      await Future<void>.delayed(_cacheLockRetryDelay);
+    try {
+      final handle = await acquireExclusiveFileLock(
+        file,
+        timeout: timeout,
+        retryDelay: (_) => _cacheLockRetryDelay,
+        reopenPerAttempt: true,
+        throwOnTimeout: true,
+      );
+      return _CacheLock(handle!);
+    } on TimeoutException {
+      throw ReleaseDownloadException(
+        'timed out waiting for release cache lock: ${file.path}',
+      );
     }
   }
 

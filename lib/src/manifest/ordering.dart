@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'model.dart';
 
 /// Includes paths through targets with no selected builders, and terminates
@@ -39,24 +41,22 @@ TargetOrder<T> orderTargets<T>(
     if (indexes.containsKey(key)) return;
     final target = byKey[key];
     if (target == null) {
-      throw StateError('Target dependency is unavailable: ' + key);
+      throw StateError('Target dependency is unavailable: $key');
     }
 
-    indexes[key] = nextIndex;
-    lowLinks[key] = nextIndex;
-    nextIndex++;
+    indexes[key] = lowLinks[key] = nextIndex++;
     stack.add(key);
     onStack.add(key);
 
     for (final dependency in dependenciesOf(target)) {
       if (!byKey.containsKey(dependency)) {
-        throw StateError('Target dependency is unavailable: ' + dependency);
+        throw StateError('Target dependency is unavailable: $dependency');
       }
       if (!indexes.containsKey(dependency)) {
         visit(dependency);
-        lowLinks[key] = _min(lowLinks[key]!, lowLinks[dependency]!);
+        lowLinks[key] = min(lowLinks[key]!, lowLinks[dependency]!);
       } else if (onStack.contains(dependency)) {
-        lowLinks[key] = _min(lowLinks[key]!, indexes[dependency]!);
+        lowLinks[key] = min(lowLinks[key]!, indexes[dependency]!);
       }
     }
 
@@ -86,7 +86,7 @@ TargetOrder<T> orderTargets<T>(
   var maxComponentSize = 1;
   for (var component = 0; component < components.length; component++) {
     final members = components[component];
-    maxComponentSize = _max(maxComponentSize, members.length);
+    maxComponentSize = max(maxComponentSize, members.length);
     for (var member = 0; member < members.length; member++) {
       final key = keyOf(members[member]);
       componentIndex[key] = component;
@@ -144,14 +144,9 @@ List<String> orderBuilders(
       final childProvidesRequiredInput = parent.requiredInputs.any(
         (required) => childOutputs.any((output) => output.endsWith(required)),
       );
-      if (childProvidesRequiredInput) {
-        addEdge(parentKey, childKey);
-      }
-      if (child.runsBefore.contains(parentKey)) {
-        addEdge(parentKey, childKey);
-      }
-      final childGlobal = globalRunsBefore[childKey];
-      if (childGlobal != null && childGlobal.contains(parentKey)) {
+      if (childProvidesRequiredInput ||
+          child.runsBefore.contains(parentKey) ||
+          (globalRunsBefore[childKey]?.contains(parentKey) ?? false)) {
         addEdge(parentKey, childKey);
       }
     }
@@ -163,8 +158,7 @@ List<String> orderBuilders(
       if (indegree[key] == 0) key,
   };
   while (remaining.isNotEmpty) {
-    final key = remaining.toList()..sort();
-    final next = key.first;
+    final next = (remaining.toList()..sort()).first;
     remaining.remove(next);
     result.add(next);
     for (final child in outgoing[next]!) {
@@ -177,7 +171,3 @@ List<String> orderBuilders(
   }
   return result.reversed.toList(growable: false);
 }
-
-int _min(int left, int right) => left < right ? left : right;
-
-int _max(int left, int right) => left > right ? left : right;
