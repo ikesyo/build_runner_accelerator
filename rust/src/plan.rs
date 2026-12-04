@@ -75,62 +75,95 @@ pub(crate) fn input_candidates_with_primary_inputs(
     let definition = builder.effective_definition();
     snapshot
         .keys()
-        .filter_map(|asset| {
-            let path = asset.strip_prefix(&prefix)?;
-            if definition.adds_to_library && crate::build::shared_parts::part_id(asset).is_none() {
-                return None;
-            }
-            if !snapshot.get(asset).is_some_and(|entry| entry.exists) {
-                return None;
-            }
-            let matches_extension = if definition.kind == BuilderKind::PostProcess {
-                definition
-                    .post_process_input_extensions
-                    .iter()
-                    .any(|extension| path.ends_with(extension))
-            } else {
-                definition
-                    .extensions
-                    .iter()
-                    .any(|extension| extension_matches(extension, path))
-            };
-            let excluded = builder.excluded_input_suffixes.iter().any(|suffix| {
-                if suffix.contains("{{") {
-                    match_capture_pattern(path, suffix, false).is_some()
-                } else {
-                    path.ends_with(suffix.as_str())
-                }
-            });
-            let matches_generate_for = builder
-                .generate_for
-                .iter()
-                .any(|pattern| matches_glob(pattern, path));
-            let excluded_by_generate_for = builder
-                .generate_for_exclude
-                .iter()
-                .any(|pattern| matches_glob(pattern, path));
-            let primary_input = primary_input_for(asset, primary_inputs);
-            let primary_path = primary_input
-                .split_once('|')
-                .map(|(_, path)| path)
-                .unwrap_or(primary_input);
-            let matches_target_sources = builder
-                .target_sources
-                .iter()
-                .any(|pattern| matches_glob(pattern, primary_path));
-            let excluded_by_target_sources = builder
-                .target_sources_exclude
-                .iter()
-                .any(|pattern| matches_glob(pattern, primary_path));
-            (matches_extension
-                && !excluded
-                && matches_generate_for
-                && !excluded_by_generate_for
-                && matches_target_sources
-                && !excluded_by_target_sources)
-                .then_some(asset.clone())
+        .filter(|asset| {
+            is_input_candidate(
+                snapshot,
+                builder,
+                &definition,
+                &prefix,
+                asset,
+                primary_inputs,
+            )
         })
+        .cloned()
         .collect()
+}
+
+/// Whether one snapshot asset can feed `builder`: it belongs to the
+/// builder's package, exists, matches an input extension, survives the
+/// excluded-suffix list, and its primary input is in scope for both
+/// `generate_for` and the target's sources.
+fn is_input_candidate(
+    snapshot: &Snapshot,
+    builder: &ConfiguredBuilder,
+    definition: &BuilderDefinition,
+    prefix: &str,
+    asset: &str,
+    primary_inputs: &BTreeMap<String, String>,
+) -> bool {
+    let Some(path) = asset.strip_prefix(prefix) else {
+        return false;
+    };
+    if definition.adds_to_library && crate::build::shared_parts::part_id(asset).is_none() {
+        return false;
+    }
+    if !snapshot.get(asset).is_some_and(|entry| entry.exists) {
+        return false;
+    }
+    matches_input_extension(definition, path)
+        && !is_excluded_input(builder, path)
+        && matches_patterns(&builder.generate_for, &builder.generate_for_exclude, path)
+        && matches_primary_scope(builder, asset, primary_inputs)
+}
+
+fn matches_input_extension(definition: &BuilderDefinition, path: &str) -> bool {
+    if definition.kind == BuilderKind::PostProcess {
+        definition
+            .post_process_input_extensions
+            .iter()
+            .any(|extension| path.ends_with(extension))
+    } else {
+        definition
+            .extensions
+            .iter()
+            .any(|extension| extension_matches(extension, path))
+    }
+}
+
+fn is_excluded_input(builder: &ConfiguredBuilder, path: &str) -> bool {
+    builder.excluded_input_suffixes.iter().any(|suffix| {
+        if suffix.contains("{{") {
+            match_capture_pattern(path, suffix, false).is_some()
+        } else {
+            path.ends_with(suffix.as_str())
+        }
+    })
+}
+
+/// Whether `path` matches at least one include pattern and no exclude
+/// pattern. An empty include list matches nothing.
+fn matches_patterns(includes: &[String], excludes: &[String], path: &str) -> bool {
+    includes.iter().any(|pattern| matches_glob(pattern, path))
+        && !excludes.iter().any(|pattern| matches_glob(pattern, path))
+}
+
+/// Whether the asset's primary input (following the declared-output
+/// chain) is in scope for the target's sources.
+fn matches_primary_scope(
+    builder: &ConfiguredBuilder,
+    asset: &str,
+    primary_inputs: &BTreeMap<String, String>,
+) -> bool {
+    let primary_input = primary_input_for(asset, primary_inputs);
+    let primary_path = primary_input
+        .split_once('|')
+        .map(|(_, path)| path)
+        .unwrap_or(primary_input);
+    matches_patterns(
+        &builder.target_sources,
+        &builder.target_sources_exclude,
+        primary_path,
+    )
 }
 
 pub(crate) fn build_specs_for_kind_with_primary_inputs(

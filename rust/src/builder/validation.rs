@@ -38,128 +38,29 @@ pub(super) fn dynamic_builder_definition(
 ) -> io::Result<BuilderDefinition> {
     validate_triggers(&entry.id, entry.kind, &entry.triggers)?;
     if entry.kind == BuilderKind::PostProcess {
-        if entry.input_extensions.is_empty()
-            || entry
-                .input_extensions
-                .iter()
-                .any(|ext| !ext.starts_with('.') || invalid_suffix(ext))
-            || !entry.extensions.is_empty()
-        {
-            return Err(invalid_data(format!(
-                "unsupported post-process metadata for {}",
-                entry.id
-            )));
-        }
-        return Ok(BuilderDefinition {
-            adds_to_library: entry.adds_to_library,
-            id: entry.id,
-            kind: entry.kind,
-            extensions: Vec::new(),
-            post_process_input_extensions: entry.input_extensions,
-            build_to: entry.build_to,
-            phase: entry.phase,
-            is_optional: false,
-            output_is_optional: true,
-            required_input_suffixes: Vec::new(),
-            excluded_input_suffixes: Vec::new(),
-            applies_builder: None,
-            triggers: entry.triggers,
-        });
+        return post_process_definition(entry);
     }
-
     if entry.extensions.is_empty() {
         return Err(invalid_data(format!(
             "unsupported build extension metadata for {}",
             entry.id
         )));
     }
-
     let mut extensions = Vec::with_capacity(entry.extensions.len());
     for ext in entry.extensions {
-        let input_match = match ext.input_match.as_str() {
-            "suffix" => InputMatch::Suffix,
-            "exact" => InputMatch::Exact,
-            "capture" => InputMatch::Capture,
-            "all" => InputMatch::All,
-            value => {
-                return Err(invalid_data(format!(
-                    "unsupported input match for {}: {value}",
-                    entry.id
-                )));
-            }
-        };
-        let capture_group_names = if input_match == InputMatch::Capture {
-            Some(capture_names(&ext.input_suffix).map_err(|error| {
-                invalid_data(format!(
-                    "unsupported build extension metadata for {}: {error}",
-                    entry.id
-                ))
-            })?)
-        } else {
-            None
-        };
-        let invalid_input = match input_match {
-            InputMatch::All => !ext.input_suffix.is_empty() || ext.input_anchored,
-            InputMatch::Capture => invalid_capture_path(&ext.input_suffix),
-            InputMatch::Exact => invalid_path(&ext.input_suffix),
-            InputMatch::Suffix => invalid_suffix(&ext.input_suffix),
-        };
-        let invalid_output = ext.output_suffixes.iter().any(|suffix| match input_match {
-            InputMatch::All | InputMatch::Suffix => invalid_suffix(suffix),
-            InputMatch::Exact => invalid_path(suffix),
-            InputMatch::Capture => {
-                invalid_capture_path(suffix)
-                    || validate_capture_output(
-                        capture_group_names.as_deref().unwrap_or_default(),
-                        suffix,
-                    )
-                    .is_err()
-            }
-        });
-        if invalid_input || invalid_output {
-            return Err(invalid_data(format!(
-                "unsupported build extension metadata for {}",
-                entry.id
-            )));
-        }
-        extensions.push(BuilderExtension {
-            input_suffix: ext.input_suffix,
-            input_match,
-            input_is_anchored: ext.input_anchored,
-            output_suffixes: ext.output_suffixes,
-        });
+        extensions.push(extension_definition(&entry.id, ext)?);
     }
-
-    if entry.adds_to_library
-        && (entry.build_to != BuildTo::Source
-            || entry.is_optional
-            || extensions
-                .iter()
-                .any(|ext| !ext.input_suffix.ends_with(".dart")))
-    {
-        return Err(invalid_data(
-            "shared-part builders require non-optional Dart inputs and build_to: source",
-        ));
-    }
-    if entry.id.is_empty()
-        || entry
-            .required_input_suffixes
-            .iter()
-            .any(|s| invalid_suffix(s) || !s.starts_with('.'))
-        || entry.excluded_input_suffixes.iter().any(|s| {
-            if s.contains("{{") {
-                invalid_capture_path(s) || capture_names(s).is_err()
-            } else {
-                invalid_suffix(s)
-            }
-        })
-    {
-        return Err(invalid_data(format!(
-            "unsupported build extension metadata for {}",
-            entry.id
-        )));
-    }
-
+    validate_shared_part_constraints(
+        entry.adds_to_library,
+        entry.build_to,
+        entry.is_optional,
+        &extensions,
+    )?;
+    validate_suffix_lists(
+        &entry.id,
+        &entry.required_input_suffixes,
+        &entry.excluded_input_suffixes,
+    )?;
     Ok(BuilderDefinition {
         adds_to_library: entry.adds_to_library,
         id: entry.id,
@@ -175,6 +76,138 @@ pub(super) fn dynamic_builder_definition(
         applies_builder: entry.applies_builder,
         triggers: entry.triggers,
     })
+}
+
+fn post_process_definition(entry: BuilderManifestDefinition) -> io::Result<BuilderDefinition> {
+    if entry.input_extensions.is_empty()
+        || entry
+            .input_extensions
+            .iter()
+            .any(|ext| !ext.starts_with('.') || invalid_suffix(ext))
+        || !entry.extensions.is_empty()
+    {
+        return Err(invalid_data(format!(
+            "unsupported post-process metadata for {}",
+            entry.id
+        )));
+    }
+    Ok(BuilderDefinition {
+        adds_to_library: entry.adds_to_library,
+        id: entry.id,
+        kind: entry.kind,
+        extensions: Vec::new(),
+        post_process_input_extensions: entry.input_extensions,
+        build_to: entry.build_to,
+        phase: entry.phase,
+        is_optional: false,
+        output_is_optional: true,
+        required_input_suffixes: Vec::new(),
+        excluded_input_suffixes: Vec::new(),
+        applies_builder: None,
+        triggers: entry.triggers,
+    })
+}
+
+/// Converts and validates one manifest extension entry: the input
+/// match kind, the input path shape for that kind, and every output
+/// suffix (including capture-template references).
+fn extension_definition(
+    builder_id: &str,
+    ext: super::manifest::BuilderManifestExtension,
+) -> io::Result<BuilderExtension> {
+    let input_match = match ext.input_match.as_str() {
+        "suffix" => InputMatch::Suffix,
+        "exact" => InputMatch::Exact,
+        "capture" => InputMatch::Capture,
+        "all" => InputMatch::All,
+        value => {
+            return Err(invalid_data(format!(
+                "unsupported input match for {builder_id}: {value}"
+            )));
+        }
+    };
+    let capture_group_names = if input_match == InputMatch::Capture {
+        Some(capture_names(&ext.input_suffix).map_err(|error| {
+            invalid_data(format!(
+                "unsupported build extension metadata for {builder_id}: {error}"
+            ))
+        })?)
+    } else {
+        None
+    };
+    let invalid_input = match input_match {
+        InputMatch::All => !ext.input_suffix.is_empty() || ext.input_anchored,
+        InputMatch::Capture => invalid_capture_path(&ext.input_suffix),
+        InputMatch::Exact => invalid_path(&ext.input_suffix),
+        InputMatch::Suffix => invalid_suffix(&ext.input_suffix),
+    };
+    let invalid_output = ext.output_suffixes.iter().any(|suffix| match input_match {
+        InputMatch::All | InputMatch::Suffix => invalid_suffix(suffix),
+        InputMatch::Exact => invalid_path(suffix),
+        InputMatch::Capture => {
+            invalid_capture_path(suffix)
+                || validate_capture_output(
+                    capture_group_names.as_deref().unwrap_or_default(),
+                    suffix,
+                )
+                .is_err()
+        }
+    });
+    if invalid_input || invalid_output {
+        return Err(invalid_data(format!(
+            "unsupported build extension metadata for {builder_id}"
+        )));
+    }
+    Ok(BuilderExtension {
+        input_suffix: ext.input_suffix,
+        input_match,
+        input_is_anchored: ext.input_anchored,
+        output_suffixes: ext.output_suffixes,
+    })
+}
+
+fn validate_shared_part_constraints(
+    adds_to_library: bool,
+    build_to: BuildTo,
+    is_optional: bool,
+    extensions: &[BuilderExtension],
+) -> io::Result<()> {
+    if adds_to_library
+        && (build_to != BuildTo::Source
+            || is_optional
+            || extensions
+                .iter()
+                .any(|ext| !ext.input_suffix.ends_with(".dart")))
+    {
+        return Err(invalid_data(
+            "shared-part builders require non-optional Dart inputs and build_to: source",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_suffix_lists(
+    builder_id: &str,
+    required_input_suffixes: &[String],
+    excluded_input_suffixes: &[String],
+) -> io::Result<()> {
+    if builder_id.is_empty()
+        || required_input_suffixes
+            .iter()
+            .any(|s| invalid_suffix(s) || !s.starts_with('.'))
+        || excluded_input_suffixes.iter().any(|s| {
+            if s.contains("{{") {
+                invalid_capture_path(s) || capture_names(s).is_err()
+            } else {
+                invalid_suffix(s)
+            }
+        })
+    {
+        return Err(invalid_data(format!(
+            "unsupported build extension metadata for {builder_id}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_triggers(
