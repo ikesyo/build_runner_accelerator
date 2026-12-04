@@ -7,6 +7,8 @@ import 'package:build_runner_accelerator/src/frontend_binary_resolver.dart'
 import 'package:build_runner_accelerator/src/protocol.dart';
 import 'package:test/test.dart';
 
+import 'support/worker_test_harness.dart';
+
 Stream<List<int>> _resultMetadata(Stream<List<int>> input) async* {
   final pending = <int>[];
   await for (final chunk in input) {
@@ -91,6 +93,7 @@ void main() {
 
       final reader = FrameReader(_resultMetadata(child.stdout));
       final writer = FrameWriter(child.stdin);
+      final interner = TestAssetInterner();
       var sequence = 0;
 
       Future<(JsonMap, List<JsonMap>)> exchange(
@@ -102,7 +105,7 @@ void main() {
             const <String, List<String>>{},
       }) async {
         final id = ++sequence;
-        await writer.send({'v': 1, 'id': id, ...message});
+        await writer.send({'v': 1, 'id': id, ...interner.encode(message)});
         final assetRequests = <JsonMap>[];
         while (true) {
           final reply = await reader.next().timeout(

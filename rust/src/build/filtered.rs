@@ -176,7 +176,6 @@ pub(super) fn run(
             &workspace.root_package,
             config_digest,
             config.phase_count(),
-            true,
             &options.api_cutoff,
         )?;
         // A watch worker must not expose an overlay retained from the preceding

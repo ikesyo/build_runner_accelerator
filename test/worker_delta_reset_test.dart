@@ -1070,7 +1070,7 @@ void main() {
   );
 
   test(
-    'worker process advertises workspace-reset-delta-v1 and echoes epoch/target',
+    'worker process echoes delta epoch/target and set_package preserve_state',
     () async {
       final helper = File('test/reset_directives_worker.dart').absolute.path;
       final child = await Process.start(Platform.resolvedExecutable, [
@@ -1104,14 +1104,6 @@ void main() {
         'accelerator_version': buildRunnerAcceleratorVersion,
       });
       expect(init['type'], 'initialized');
-      expect(
-        (init['capabilities'] as List).cast<String>(),
-        containsAll([
-          'workspace-reset-delta-v1',
-          'set-package-v1',
-          'package-switch-preserve-state-v1',
-        ]),
-      );
 
       final asset = 'build_runner_accelerator|lib/delta_ipc_probe.dart';
       final blob1 = _writeBlob(tempDir, 'ipc1', {
@@ -1149,12 +1141,13 @@ void main() {
         'epoch': epoch,
         'base': base,
         'target': target,
-        'updated_sources': <String>[],
-        'deleted_sources': <String>[],
-        'updated_cache': <String>[],
-        'deleted_cache': <String>[],
-        'released_sources': <String>[],
-        'released_cache': <String>[],
+        'asset_dict_add': <String>[],
+        'updated_sources': <int>[],
+        'deleted_sources': <int>[],
+        'updated_cache': <int>[],
+        'deleted_cache': <int>[],
+        'released_sources': <int>[],
+        'released_cache': <int>[],
         'incremental': true,
         'overlay_blob': {
           'path': null,
@@ -1190,7 +1183,7 @@ void main() {
         'target': 12,
       });
 
-      // Malformed preserve_state fails without mutating epoch/baseline.
+      // Malformed or omitted preserve_state fails without mutating epoch/baseline.
       expect(
         (await send({
           'type': 'set_package',
@@ -1199,8 +1192,12 @@ void main() {
         }))['type'],
         'error',
       );
+      expect(
+        (await send({'type': 'set_package', 'package': 'build'}))['type'],
+        'error',
+      );
 
-      // preserve_state: false and omitted omit the flag and bump epoch.
+      // preserve_state: false echoes false and bumps epoch.
       expect(
         await send({
           'type': 'set_package',
@@ -1210,30 +1207,17 @@ void main() {
         {
           'v': 1,
           'type': 'package_set',
-          'id': 7,
+          'id': 8,
           'package': 'build_runner_accelerator',
+          'preserve_state': false,
         },
       );
       expect(await sendEmptyDelta(2, 0, 3), {
         'v': 1,
         'type': 'reset_resolver',
-        'id': 8,
+        'id': 9,
         'epoch': 2,
         'target': 3,
-      });
-
-      expect(await send({'type': 'set_package', 'package': 'build'}), {
-        'v': 1,
-        'type': 'package_set',
-        'id': 9,
-        'package': 'build',
-      });
-      expect(await sendEmptyDelta(3, 0, 4), {
-        'v': 1,
-        'type': 'reset_resolver',
-        'id': 10,
-        'epoch': 3,
-        'target': 4,
       });
     },
     timeout: const Timeout(Duration(minutes: 2)),

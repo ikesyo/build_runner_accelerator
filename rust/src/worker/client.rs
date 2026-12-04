@@ -5,16 +5,15 @@ use super::request::{
     BuildRequest, json_build_batch_result_frame_size, json_build_result_frame_size,
 };
 use super::wire::{
-    ApiUnitEvidence, AssetInterner, BlockedAssetsCache, PlainAssetIds, ResetDeltaFields,
-    batch_shared_fields, compute_asset_digest_delta, decode_api_unit_evidence,
-    encode_batch_frame_into_buffer, rollback_asset_dictionary, write_batch_frame,
-    write_reset_frame,
+    ApiUnitEvidence, AssetInterner, BlockedAssetsCache, ResetDeltaFields,
+    compute_asset_digest_delta, decode_api_unit_evidence, emit_batch_frame,
+    rollback_asset_dictionary, write_reset_frame,
 };
 use crate::protocol::{
     BINARY_BUILD_RESULT_MAGIC, BinaryFrame, BuildBatchResultCollector, BuildResult,
-    IPC_BUFFER_CAPACITY, IncomingFrame, IncomingRawFrame, decode_build_batch_result_frame,
-    read_message_with_size_buffered, read_raw_message_with_size_buffered, reset_retained_buffer,
-    write_binary_frame_buffered, write_frame_buffered,
+    IPC_BUFFER_CAPACITY, IncomingRawFrame, decode_build_batch_result_frame,
+    read_raw_message_with_size_buffered, reset_retained_buffer, write_binary_frame_buffered,
+    write_frame_buffered,
 };
 use crate::visibility::AssetVisibility;
 use crate::worker_kernel::WorkerArtifact;
@@ -27,18 +26,6 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
-const BINARY_READ_CAPABILITY: &str = "asset-rpc-binary-read-v1";
-const BINARY_BUILD_RESULT_CAPABILITY: &str = "build-result-binary-v1";
-const OPTIONAL_BUILD_CAPABILITY: &str = "optional-builder-demand-v1";
-const OVERLAY_BLOB_CAPABILITY: &str = "reset-overlay-blob-v1";
-const SHARED_BLOCKED_ASSETS_CAPABILITY: &str = "shared-blocked-assets-v1";
-const BATCH_SHARED_FIELDS_CAPABILITY: &str = "batch-shared-fields-v1";
-const ASSET_ID_INTERNING_CAPABILITY: &str = "asset-id-interning-v1";
-const ASSET_DIGESTS_CAPABILITY: &str = "asset-digests-v1";
-const API_FINGERPRINTS_CAPABILITY: &str = "api-fingerprints-v1";
-const SET_PACKAGE_CAPABILITY: &str = "set-package-v1";
-const PACKAGE_SWITCH_PRESERVE_STATE_CAPABILITY: &str = "package-switch-preserve-state-v1";
-pub(super) const WORKSPACE_RESET_DELTA_CAPABILITY: &str = "workspace-reset-delta-v1";
 const ASSET_REQUEST_PREFIX: &[u8] = br#"{"v":1,"type":"asset_request","#;
 
 pub(super) struct WorkspaceResetDeltaRequest<'a> {
@@ -99,21 +86,13 @@ pub(super) fn is_worker_script(worker_executable: &str) -> bool {
 /// reserves stdout for IPC; worker diagnostics are inherited from stderr.
 pub struct WorkerClient {
     pub(super) shared_parts_capable: bool,
-    pub(super) batch_shared_fields_capable: bool,
-    pub(super) asset_interning_capable: bool,
-    /// Per-connection asset-id dictionary for `asset-id-interning-v1`; the
-    /// worker mirrors it by appending each message's `asset_dict_add` list.
-    /// Initialization starts a fresh dictionary on both sides.
+    /// Per-connection asset-id dictionary (ADR 0053); the worker mirrors it by
+    /// appending each message's `asset_dict_add` list. Initialization clears it.
     pub(super) asset_dictionary: Vec<String>,
     pub(super) asset_dictionary_index: HashMap<String, u32>,
-    pub(super) asset_digests_capable: bool,
-    /// Digests the worker on this connection has been sent, asset id to bare
-    /// SHA-256 hex (`asset-digests-v1`, ADR 0054). Batch messages carry only
-    /// the delta against this map; initialization clears it.
+    /// Digests the worker on this connection has been sent (ADR 0054).
     pub(super) sent_asset_digests: HashMap<String, String>,
-    /// The current build's full digest map, staged by the pool. The next
-    /// batch computes its delta from this map; staging a newer build's map
-    /// replaces it wholesale.
+    /// The current build's full digest map, staged by the pool.
     pub(super) staged_asset_digests: Option<std::sync::Arc<BTreeMap<String, String>>>,
     pub(super) blocked_assets_cache: BlockedAssetsCache,
     /// Reusable serialization buffer for outgoing IPC frames.
@@ -127,19 +106,12 @@ pub struct WorkerClient {
     pub(super) metrics: WorkerClientMetrics,
     /// Resolver dependency edges reported with this client's batch or single results.
     pub(super) dep_graph: BTreeMap<String, Vec<String>>,
-    pub(super) api_fingerprints_capable: bool,
     // Acknowledged package shared by ordinary, prepared, and demand batch spans.
     trace_package: Option<String>,
-    pub(super) set_package_capable: bool,
-    pub(super) package_switch_preserve_state_capable: bool,
-    pub(super) workspace_reset_delta_capable: bool,
     /// Per-connection workspace reset epoch; incremented on initialize and
-    /// non-preserved set_package so every fresh package context starts from
-    /// base id 0.
+    /// non-preserved set_package so every fresh package context starts from base 0.
     pub(super) reset_epoch: u64,
-    /// Unit API fingerprints reported with this client's results
-    /// (ADR 0056); a `None` value marks a unit whose fingerprint is
-    /// unavailable.
+    /// Unit API fingerprints reported with this client's results (ADR 0056).
     pub(super) api_fingerprints: BTreeMap<String, Option<crate::protocol::ApiFingerprintRecord>>,
 }
 
@@ -275,19 +247,12 @@ impl WorkerClient {
                 ..WorkerClientMetrics::default()
             },
             dep_graph: BTreeMap::new(),
-            api_fingerprints_capable: false,
             trace_package: None,
-            set_package_capable: false,
-            package_switch_preserve_state_capable: false,
-            workspace_reset_delta_capable: false,
             reset_epoch: 0,
             api_fingerprints: BTreeMap::new(),
             shared_parts_capable: false,
-            batch_shared_fields_capable: false,
-            asset_interning_capable: false,
             asset_dictionary: Vec::new(),
             asset_dictionary_index: HashMap::new(),
-            asset_digests_capable: false,
             sent_asset_digests: HashMap::new(),
             staged_asset_digests: None,
             blocked_assets_cache: BlockedAssetsCache::default(),
@@ -296,15 +261,12 @@ impl WorkerClient {
         })
     }
 
-    /// Performs the versioned handshake and enforces the capabilities required
-    /// by this execution path. A stale or partial worker is rejected before
-    /// build requests can rely on binary results, asset RPC, or reset blobs.
+    /// Performs the versioned handshake (`accelerator_version` must match).
     pub fn initialize(
         &mut self,
         root: &Path,
         package: &str,
         phase_count: usize,
-        requires_optional_builder: bool,
         input_restrictions: &BTreeMap<String, Vec<String>>,
         retained_output_guard: bool,
     ) -> io::Result<()> {
@@ -328,49 +290,11 @@ impl WorkerClient {
             return Err(protocol_error("worker initialization failed", &response));
         }
         validate_initialized(&response, id)?;
-        self.blocked_assets_cache =
-            BlockedAssetsCache::new(has_capability(&response, "blocked-assets-reuse-v1"));
+        self.blocked_assets_cache = BlockedAssetsCache::default();
         self.shared_parts_capable = has_capability(&response, "shared-library-parts-v1");
-        self.batch_shared_fields_capable =
-            has_capability(&response, BATCH_SHARED_FIELDS_CAPABILITY);
-        self.asset_interning_capable = has_capability(&response, ASSET_ID_INTERNING_CAPABILITY);
         self.asset_dictionary.clear();
         self.asset_dictionary_index.clear();
-        self.asset_digests_capable = has_capability(&response, ASSET_DIGESTS_CAPABILITY);
-        self.api_fingerprints_capable = has_capability(&response, API_FINGERPRINTS_CAPABILITY);
-        self.set_package_capable = false;
-        self.package_switch_preserve_state_capable = false;
-        self.workspace_reset_delta_capable = false;
         self.sent_asset_digests.clear();
-        if retained_output_guard && !has_capability(&response, "retained-output-guard-v1") {
-            return Err(io::Error::other("worker lacks retained-output-guard-v1"));
-        }
-        if !has_capability(&response, BINARY_READ_CAPABILITY) {
-            return Err(io::Error::other(format!(
-                "worker does not support required capability: {BINARY_READ_CAPABILITY}"
-            )));
-        }
-        if !has_capability(&response, BINARY_BUILD_RESULT_CAPABILITY) {
-            return Err(io::Error::other(format!(
-                "worker does not support required capability: {BINARY_BUILD_RESULT_CAPABILITY}"
-            )));
-        }
-        if requires_optional_builder && !has_capability(&response, OPTIONAL_BUILD_CAPABILITY) {
-            return Err(io::Error::other(format!(
-                "worker does not support required capability: {OPTIONAL_BUILD_CAPABILITY}"
-            )));
-        }
-        if !has_capability(&response, SHARED_BLOCKED_ASSETS_CAPABILITY) {
-            return Err(io::Error::other(format!(
-                "worker does not support required capability: {SHARED_BLOCKED_ASSETS_CAPABILITY}"
-            )));
-        }
-        require_overlay_blob_capability(&response)?;
-        self.set_package_capable = has_capability(&response, SET_PACKAGE_CAPABILITY);
-        self.package_switch_preserve_state_capable =
-            has_capability(&response, PACKAGE_SWITCH_PRESERVE_STATE_CAPABILITY);
-        self.workspace_reset_delta_capable =
-            has_capability(&response, WORKSPACE_RESET_DELTA_CAPABILITY);
         self.reset_epoch += 1;
         self.trace_package = crate::wall::tracing_enabled().then(|| package.to_owned());
         self.metrics.worker_initialize_us += started.elapsed().as_micros() as u64;
@@ -379,10 +303,6 @@ impl WorkerClient {
 
     /// Switches the active root package without discarding connection-scoped
     /// transport state (asset dictionary, digests, and cached blocked assets).
-    /// When `preserve_state` is true, requests that the worker retain its
-    /// per-build reset/resolver baseline and returns whether the worker
-    /// acknowledged preservation; otherwise omits the field and performs a
-    /// legacy full per-build reset.
     pub fn set_package(&mut self, package: &str, preserve_state: bool) -> io::Result<bool> {
         let _wall = self.wall_span("worker_package_switch", None);
         let started = Instant::now();
@@ -393,10 +313,8 @@ impl WorkerClient {
             "type": "set_package",
             "id": id,
             "package": package,
+            "preserve_state": preserve_state,
         });
-        if preserve_state {
-            message["preserve_state"] = json!(true);
-        }
         if !delta.is_empty() {
             let asset_digests = delta
                 .iter()
@@ -412,27 +330,20 @@ impl WorkerClient {
         {
             return Err(protocol_error("worker package switch failed", &response));
         }
-        let preserved = if preserve_state {
-            match response.get("preserve_state").and_then(Value::as_bool) {
-                Some(preserved) => preserved,
-                None => {
-                    return Err(protocol_error(
-                        "worker package switch missing or invalid preserve_state",
-                        &response,
-                    ));
-                }
+        let preserved = match response.get("preserve_state").and_then(Value::as_bool) {
+            Some(preserved) if preserve_state || !preserved => preserved,
+            _ => {
+                return Err(protocol_error(
+                    "worker package switch missing or invalid preserve_state",
+                    &response,
+                ));
             }
-        } else {
-            false
         };
         self.trace_package = crate::wall::tracing_enabled().then(|| package.to_owned());
         self.apply_asset_digest_delta(&delta);
         if !preserved {
             self.reset_epoch += 1;
         }
-        // Keep asset_dictionary, sent_asset_digests, blocked_assets_cache, and
-        // capability flags intact; when Dart did not preserve build state, the
-        // reset epoch advances so the next delta starts from base 0.
         self.metrics.worker_package_switch_us += started.elapsed().as_micros() as u64;
         Ok(preserved)
     }
@@ -943,7 +854,6 @@ impl WorkerClient {
     /// staged, or the worker is already current.
     fn asset_digest_delta(&self) -> Vec<(String, Option<String>)> {
         compute_asset_digest_delta(
-            self.asset_digests_capable,
             &self.sent_asset_digests,
             self.staged_asset_digests.as_deref(),
         )
@@ -978,46 +888,29 @@ impl WorkerClient {
         incremental: bool,
         overlay_blob: Option<&OverlayBlobMetadata>,
     ) -> io::Result<()> {
-        let result = if self.asset_interning_capable {
-            let checkpoint = self.asset_dictionary.len();
-            let mut interner =
-                AssetInterner::new(&mut self.asset_dictionary, &mut self.asset_dictionary_index);
-            let result = write_reset_frame(
-                &mut self.input,
-                &mut self.send_buffer,
-                id,
-                updated_sources,
-                deleted_sources,
-                updated_cache,
-                deleted_cache,
-                delta,
-                incremental,
-                overlay_blob,
-                &mut interner,
+        let checkpoint = self.asset_dictionary.len();
+        let mut interner =
+            AssetInterner::new(&mut self.asset_dictionary, &mut self.asset_dictionary_index);
+        let result = write_reset_frame(
+            &mut self.input,
+            &mut self.send_buffer,
+            id,
+            updated_sources,
+            deleted_sources,
+            updated_cache,
+            deleted_cache,
+            delta,
+            incremental,
+            overlay_blob,
+            &mut interner,
+        );
+        if result.is_err() {
+            rollback_asset_dictionary(
+                &mut self.asset_dictionary,
+                &mut self.asset_dictionary_index,
+                checkpoint,
             );
-            if result.is_err() {
-                rollback_asset_dictionary(
-                    &mut self.asset_dictionary,
-                    &mut self.asset_dictionary_index,
-                    checkpoint,
-                );
-            }
-            result
-        } else {
-            write_reset_frame(
-                &mut self.input,
-                &mut self.send_buffer,
-                id,
-                updated_sources,
-                deleted_sources,
-                updated_cache,
-                deleted_cache,
-                delta,
-                incremental,
-                overlay_blob,
-                &mut PlainAssetIds,
-            )
-        };
+        }
         let frame_size = result?;
         self.metrics.ipc_frames_sent += 1;
         self.metrics.ipc_bytes_sent += frame_size as u64;
@@ -1025,11 +918,7 @@ impl WorkerClient {
     }
 
     /// Serializes a `build_batch` frame into a held byte buffer without
-    /// writing it to the worker or committing connection digest state. Callers
-    /// must either deliver the returned frame via
-    /// [`Self::send_prepared_batch_frame`] / [`Self::build_batch_prepared`] or
-    /// undo its dictionary/visibility-cache effects via
-    /// [`Self::discard_prepared_batch_frame`].
+    /// writing it to the worker or committing connection digest state.
     pub(super) fn prepare_batch_frame(
         &mut self,
         requests: &[BuildRequest],
@@ -1060,8 +949,6 @@ impl WorkerClient {
         let frame_size = match encode_batch_frame(
             None::<&mut io::Sink>,
             &mut self.send_buffer,
-            self.batch_shared_fields_capable,
-            self.asset_interning_capable,
             &mut self.asset_dictionary,
             &mut self.asset_dictionary_index,
             id,
@@ -1072,7 +959,6 @@ impl WorkerClient {
         ) {
             Ok(frame_size) => frame_size,
             Err(error) => {
-                // `encode_batch_frame` already rolled back any dictionary additions.
                 self.blocked_assets_cache.forget_last();
                 return Err(error);
             }
@@ -1093,9 +979,7 @@ impl WorkerClient {
     }
 
     /// Writes a previously prepared `build_batch` frame to the worker,
-    /// flushes it, updates IPC counters, and commits its digest delta. On
-    /// write/flush failure, rolls the asset dictionary back to the stored
-    /// checkpoint once before returning the error.
+    /// flushes it, updates IPC counters, and commits its digest delta.
     pub(super) fn send_prepared_batch_frame(
         &mut self,
         prepared: PreparedBatchFrame,
@@ -1111,13 +995,11 @@ impl WorkerClient {
             .write_all(&bytes)
             .and_then(|()| self.input.flush());
         if let Err(error) = write_result {
-            if self.asset_interning_capable {
-                rollback_asset_dictionary(
-                    &mut self.asset_dictionary,
-                    &mut self.asset_dictionary_index,
-                    dictionary_checkpoint,
-                );
-            }
+            rollback_asset_dictionary(
+                &mut self.asset_dictionary,
+                &mut self.asset_dictionary_index,
+                dictionary_checkpoint,
+            );
             return Err(error);
         }
         self.metrics.ipc_frames_sent += 1;
@@ -1136,13 +1018,11 @@ impl WorkerClient {
             dictionary_checkpoint,
             ..
         } = prepared;
-        if self.asset_interning_capable {
-            rollback_asset_dictionary(
-                &mut self.asset_dictionary,
-                &mut self.asset_dictionary_index,
-                dictionary_checkpoint,
-            );
-        }
+        rollback_asset_dictionary(
+            &mut self.asset_dictionary,
+            &mut self.asset_dictionary_index,
+            dictionary_checkpoint,
+        );
         if self.next_id == id + 1 {
             self.next_id = id;
         }
@@ -1157,9 +1037,6 @@ impl WorkerClient {
         }
     }
 
-    /// Sends one `build_batch` envelope, using the shared-fields form when
-    /// this connection's worker advertised the capability and the batch is
-    /// uniform in the lifted fields.
     pub(super) fn send_batch(
         &mut self,
         id: u64,
@@ -1171,8 +1048,6 @@ impl WorkerClient {
         let frame_size = encode_batch_frame(
             Some(&mut self.input),
             &mut self.send_buffer,
-            self.batch_shared_fields_capable,
-            self.asset_interning_capable,
             &mut self.asset_dictionary,
             &mut self.asset_dictionary_index,
             id,
@@ -1199,57 +1074,25 @@ impl WorkerClient {
         Ok(())
     }
 
-    /// Reads one complete frame and rejects EOF or any protocol version other
-    /// than v1 before dispatching the message to a build/reset handler.
-    pub(super) fn receive(&mut self) -> io::Result<IncomingFrame> {
-        let _receive = self.wall_span("receive_frame", None);
-        loop {
-            let (message, frame_size) =
-                read_message_with_size_buffered(&mut self.output, &mut self.recv_buffer)?
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::UnexpectedEof, "Dart worker exited")
-                    })?;
-            let metadata = match &message {
-                IncomingFrame::Json(value) => value,
-                IncomingFrame::Binary(frame) => &frame.metadata,
-            };
-            if metadata.get("v").and_then(Value::as_u64) != Some(1) {
-                return Err(protocol_error(
-                    "unsupported or missing IPC protocol version",
-                    metadata,
-                ));
-            }
-            if metadata.get("type").and_then(Value::as_str) == Some("otel_action") {
-                crate::telemetry::worker_report(metadata);
-                continue;
-            }
-            self.metrics.ipc_frames_received += 1;
-            self.metrics.ipc_bytes_received += frame_size as u64;
-            if matches!(
-                &message,
-                IncomingFrame::Binary(frame) if frame.magic == *BINARY_BUILD_RESULT_MAGIC
-            ) {
-                self.metrics.build_result_frames += 1;
-                self.metrics.build_result_bytes += frame_size as u64;
-            }
-            return Ok(message);
-        }
-    }
-
     /// Requires a JSON control frame; binary input is invalid at handshake and
     /// reset boundaries.
     pub(super) fn receive_json(&mut self) -> io::Result<Value> {
-        match self.receive()? {
-            IncomingFrame::Json(message) => Ok(message),
-            IncomingFrame::Binary(_) => Err(io::Error::new(
+        match self.receive_frame(false)? {
+            AssetRpcFrame::Json(message) => Ok(message),
+            AssetRpcFrame::Binary(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected binary IPC frame",
             )),
+            AssetRpcFrame::AssetRequest(_) => unreachable!(),
         }
     }
 
     /// Receives a frame during a build or fingerprint query that can issue asset RPCs.
     pub(super) fn receive_asset_rpc_frame(&mut self) -> io::Result<AssetRpcFrame> {
+        self.receive_frame(true)
+    }
+
+    fn receive_frame(&mut self, decode_asset_request: bool) -> io::Result<AssetRpcFrame> {
         let _receive = self.wall_span("receive_frame", None);
         loop {
             let (raw, frame_size) =
@@ -1260,7 +1103,8 @@ impl WorkerClient {
             let message = match raw {
                 IncomingRawFrame::Binary(frame) => AssetRpcFrame::Binary(frame),
                 IncomingRawFrame::Json(payload) => {
-                    let result = if payload.starts_with(ASSET_REQUEST_PREFIX)
+                    let result = if decode_asset_request
+                        && payload.starts_with(ASSET_REQUEST_PREFIX)
                         && let Ok(request) = AssetRequest::from_slice(payload)
                         && request.v == Some(1)
                     {
@@ -1300,7 +1144,8 @@ impl WorkerClient {
             }
             return Ok(match message {
                 AssetRpcFrame::Json(value)
-                    if value.get("type").and_then(Value::as_str) == Some("asset_request") =>
+                    if decode_asset_request
+                        && value.get("type").and_then(Value::as_str) == Some("asset_request") =>
                 {
                     AssetRpcFrame::AssetRequest(AssetRequest::from_value(&value))
                 }
@@ -1352,6 +1197,7 @@ impl WorkerClient {
         use std::io::Read;
         let mut scratch = [0u8; 64];
         while self.output.read(&mut scratch)? > 0 {}
+        let _ = self.child.wait();
         Ok(())
     }
 }
@@ -1360,8 +1206,6 @@ impl WorkerClient {
 fn encode_batch_frame<W: io::Write>(
     writer: Option<&mut W>,
     send_buffer: &mut Vec<u8>,
-    batch_shared_fields_capable: bool,
-    asset_interning_capable: bool,
     asset_dictionary: &mut Vec<String>,
     asset_dictionary_index: &mut HashMap<String, u32>,
     id: u64,
@@ -1370,64 +1214,22 @@ fn encode_batch_frame<W: io::Write>(
     blocked_assets_reuse: bool,
     digest_delta: &[(String, Option<String>)],
 ) -> io::Result<usize> {
-    let shared = batch_shared_fields_capable
-        .then(|| batch_shared_fields(requests))
-        .flatten();
-    if asset_interning_capable {
-        let checkpoint = asset_dictionary.len();
-        let mut interner = AssetInterner::new(asset_dictionary, asset_dictionary_index);
-        let result = match writer {
-            Some(writer) => write_batch_frame(
-                writer,
-                send_buffer,
-                id,
-                requests,
-                blocked_assets,
-                blocked_assets_reuse,
-                digest_delta,
-                shared,
-                &mut interner,
-            ),
-            None => encode_batch_frame_into_buffer(
-                send_buffer,
-                id,
-                requests,
-                blocked_assets,
-                blocked_assets_reuse,
-                digest_delta,
-                shared,
-                &mut interner,
-            ),
-        };
-        if result.is_err() {
-            rollback_asset_dictionary(asset_dictionary, asset_dictionary_index, checkpoint);
-        }
-        result
-    } else {
-        match writer {
-            Some(writer) => write_batch_frame(
-                writer,
-                send_buffer,
-                id,
-                requests,
-                blocked_assets,
-                blocked_assets_reuse,
-                digest_delta,
-                shared,
-                &mut PlainAssetIds,
-            ),
-            None => encode_batch_frame_into_buffer(
-                send_buffer,
-                id,
-                requests,
-                blocked_assets,
-                blocked_assets_reuse,
-                digest_delta,
-                shared,
-                &mut PlainAssetIds,
-            ),
-        }
+    let checkpoint = asset_dictionary.len();
+    let mut interner = AssetInterner::new(asset_dictionary, asset_dictionary_index);
+    let result = emit_batch_frame(
+        writer,
+        send_buffer,
+        id,
+        requests,
+        blocked_assets,
+        blocked_assets_reuse,
+        digest_delta,
+        &mut interner,
+    );
+    if result.is_err() {
+        rollback_asset_dictionary(asset_dictionary, asset_dictionary_index, checkpoint);
     }
+    result
 }
 
 impl Drop for WorkerClient {
@@ -1465,17 +1267,6 @@ pub(super) fn has_capability(response: &Value, required: &str) -> bool {
                 .iter()
                 .any(|capability| capability.as_str() == Some(required))
         })
-}
-
-/// Reject old workers before they can silently ignore the reset transport.
-pub(super) fn require_overlay_blob_capability(response: &Value) -> io::Result<()> {
-    if has_capability(response, OVERLAY_BLOB_CAPABILITY) {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "worker does not support required capability: {OVERLAY_BLOB_CAPABILITY}"
-        )))
-    }
 }
 
 /// Requires the handshake reply to match both the request ID and this exact

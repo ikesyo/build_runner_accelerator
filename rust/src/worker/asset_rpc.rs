@@ -27,70 +27,6 @@ const OVERSIZED_RESOLVE_ASSETS_ERROR: &str = "resolve_assets response exceeds fr
 const OVERSIZED_LIST_VISIBLE_ASSETS_ERROR: &str =
     "list_visible_assets response exceeds frame limit";
 
-#[derive(Serialize)]
-struct BinaryReadResponse {
-    v: u32,
-    #[serde(rename = "type")]
-    message_type: &'static str,
-    id: u64,
-    ok: bool,
-    encoding: &'static str,
-    length: usize,
-}
-
-#[derive(Serialize)]
-struct PathReadResponse<'a> {
-    v: u32,
-    #[serde(rename = "type")]
-    message_type: &'static str,
-    id: u64,
-    ok: bool,
-    path: Cow<'a, str>,
-}
-
-#[derive(Serialize)]
-struct CanReadResponse<'a> {
-    v: u32,
-    #[serde(rename = "type")]
-    message_type: &'static str,
-    id: u64,
-    ok: bool,
-    value: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    path: Option<Cow<'a, str>>,
-}
-
-#[derive(Serialize)]
-struct FindAssetsResponse<'a> {
-    v: u32,
-    #[serde(rename = "type")]
-    message_type: &'static str,
-    id: u64,
-    ok: bool,
-    assets: &'a [String],
-}
-
-#[derive(Serialize)]
-struct ListVisibleAssetsResponse<'a> {
-    v: u32,
-    #[serde(rename = "type")]
-    message_type: &'static str,
-    id: u64,
-    ok: bool,
-    sources: &'a [String],
-    generated: &'a [String],
-}
-
-#[derive(Serialize)]
-struct AssetErrorResponse<'a> {
-    v: u32,
-    #[serde(rename = "type")]
-    message_type: &'static str,
-    id: u64,
-    ok: bool,
-    error: &'a str,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum ResolvedAssetEntry {
@@ -100,53 +36,103 @@ enum ResolvedAssetEntry {
 }
 
 #[derive(Serialize)]
-struct ResolveAssetsResponse<'a> {
+struct AssetResponse<'a> {
     v: u32,
     #[serde(rename = "type")]
     message_type: &'static str,
     id: u64,
     ok: bool,
-    assets: &'a [ResolvedAssetEntry],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assets: Option<&'a [String]>,
+    #[serde(rename = "assets", skip_serializing_if = "Option::is_none")]
+    resolved: Option<&'a [ResolvedAssetEntry]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sources: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generated: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     encoding: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     length: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
 }
 
-fn binary_read_response(id: u64, length: usize) -> BinaryReadResponse {
-    BinaryReadResponse {
-        v: 1,
-        message_type: ASSET_RESPONSE_TYPE,
-        id,
-        ok: true,
-        encoding: "raw",
-        length,
+impl<'a> AssetResponse<'a> {
+    fn base(id: u64, ok: bool) -> Self {
+        Self {
+            v: 1,
+            message_type: ASSET_RESPONSE_TYPE,
+            id,
+            ok,
+            value: None,
+            path: None,
+            assets: None,
+            resolved: None,
+            sources: None,
+            generated: None,
+            encoding: None,
+            length: None,
+            error: None,
+        }
     }
-}
 
-fn asset_error_response(id: u64, error: &str) -> AssetErrorResponse<'_> {
-    AssetErrorResponse {
-        v: 1,
-        message_type: ASSET_RESPONSE_TYPE,
-        id,
-        ok: false,
-        error,
+    fn binary_read(id: u64, length: usize) -> Self {
+        Self {
+            encoding: Some("raw"),
+            length: Some(length),
+            ..Self::base(id, true)
+        }
     }
-}
 
-fn resolve_assets_response(
-    id: u64,
-    assets: &[ResolvedAssetEntry],
-    payload_length: usize,
-) -> ResolveAssetsResponse<'_> {
-    ResolveAssetsResponse {
-        v: 1,
-        message_type: ASSET_RESPONSE_TYPE,
-        id,
-        ok: true,
-        assets,
-        encoding: (payload_length > 0).then_some("raw"),
-        length: (payload_length > 0).then_some(payload_length),
+    fn path_read(id: u64, path: Cow<'a, str>) -> Self {
+        Self {
+            path: Some(path),
+            ..Self::base(id, true)
+        }
+    }
+
+    fn can_read(id: u64, value: bool, path: Option<Cow<'a, str>>) -> Self {
+        Self {
+            value: Some(value),
+            path,
+            ..Self::base(id, true)
+        }
+    }
+
+    fn find_assets(id: u64, assets: &'a [String]) -> Self {
+        Self {
+            assets: Some(assets),
+            ..Self::base(id, true)
+        }
+    }
+
+    fn list_visible(id: u64, sources: &'a [String], generated: &'a [String]) -> Self {
+        Self {
+            sources: Some(sources),
+            generated: Some(generated),
+            ..Self::base(id, true)
+        }
+    }
+
+    fn resolve_assets(id: u64, resolved: &'a [ResolvedAssetEntry], payload_length: usize) -> Self {
+        Self {
+            resolved: Some(resolved),
+            encoding: (payload_length > 0).then_some("raw"),
+            length: (payload_length > 0).then_some(payload_length),
+            ..Self::base(id, true)
+        }
+    }
+
+    fn error(id: u64, error: &'a str) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::base(id, false)
+        }
     }
 }
 
@@ -251,23 +237,16 @@ impl WorkerClient {
                     Ok(ReadResult::Bytes(bytes)) => {
                         self.metrics.read_bytes += bytes.len() as u64;
                         self.metrics.binary_read_responses += 1;
-                        let metadata = binary_read_response(id, bytes.len());
+                        let metadata = AssetResponse::binary_read(id, bytes.len());
                         self.send_binary(&metadata, bytes.as_ref())
                     }
                     Ok(ReadResult::Path(path)) => {
                         self.metrics.path_read_responses += 1;
-                        let response = PathReadResponse {
-                            v: 1,
-                            message_type: ASSET_RESPONSE_TYPE,
-                            id,
-                            ok: true,
-                            path: path.to_string_lossy(),
-                        };
-                        self.send_serialized(&response)
+                        self.send_serialized(&AssetResponse::path_read(id, path.to_string_lossy()))
                     }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         let message = format!("asset not found: {asset}");
-                        self.send_serialized(&asset_error_response(id, &message))
+                        self.send_serialized(&AssetResponse::error(id, &message))
                     }
                     Err(error) => return Err(error),
                 }
@@ -313,12 +292,12 @@ impl WorkerClient {
                     }
                 }
                 if oversized {
-                    self.send_serialized(&asset_error_response(id, OVERSIZED_RESOLVE_ASSETS_ERROR))
+                    self.send_serialized(&AssetResponse::error(id, OVERSIZED_RESOLVE_ASSETS_ERROR))
                 } else {
                     self.metrics.resolve_assets_results += resolved.len() as u64;
-                    let response = resolve_assets_response(id, &resolved, payload.len());
+                    let response = AssetResponse::resolve_assets(id, &resolved, payload.len());
                     if !resolve_assets_response_fits(&response, payload.len(), MAX_FRAME_LENGTH)? {
-                        self.send_serialized(&asset_error_response(
+                        self.send_serialized(&AssetResponse::error(
                             id,
                             OVERSIZED_RESOLVE_ASSETS_ERROR,
                         ))
@@ -359,28 +338,15 @@ impl WorkerClient {
                     },
                 )?;
                 self.metrics.find_assets_results += assets.len() as u64;
-                self.send_serialized(&FindAssetsResponse {
-                    v: 1,
-                    message_type: ASSET_RESPONSE_TYPE,
-                    id,
-                    ok: true,
-                    assets: &assets,
-                })
+                self.send_serialized(&AssetResponse::find_assets(id, &assets))
             }
             AssetOp::ListVisibleAssets(package) => {
                 self.metrics.list_visible_assets_requests += 1;
                 let package = package.unwrap_or(&context.workspace.root_package);
                 let (sources, generated) = collect_visible_package_paths(context, package)?;
-                let response = ListVisibleAssetsResponse {
-                    v: 1,
-                    message_type: ASSET_RESPONSE_TYPE,
-                    id,
-                    ok: true,
-                    sources: &sources,
-                    generated: &generated,
-                };
+                let response = AssetResponse::list_visible(id, &sources, &generated);
                 if !list_visible_assets_response_fits(&response, MAX_FRAME_LENGTH)? {
-                    self.send_serialized(&asset_error_response(
+                    self.send_serialized(&AssetResponse::error(
                         id,
                         OVERSIZED_LIST_VISIBLE_ASSETS_ERROR,
                     ))
@@ -392,7 +358,7 @@ impl WorkerClient {
             }
             AssetOp::Unknown(operation) => {
                 let message = format!("unsupported asset operation: {operation}");
-                self.send_serialized(&asset_error_response(id, &message))
+                self.send_serialized(&AssetResponse::error(id, &message))
             }
         };
         self.metrics.asset_rpc_us += started.elapsed().as_micros() as u64;
@@ -474,7 +440,7 @@ fn asset_response_fits(byte_length: usize) -> io::Result<bool> {
     // The first observation is shared across workers and RPC ids. Budget
     // for the largest serialized id so its transport remains valid for
     // every request using this publication.
-    let metadata_length = serialized_json_len(&binary_read_response(u64::MAX, byte_length))?;
+    let metadata_length = serialized_json_len(&AssetResponse::binary_read(u64::MAX, byte_length))?;
     Ok(BINARY_ASSET_RESPONSE_MAGIC
         .len()
         .checked_add(4)
@@ -808,32 +774,13 @@ fn resolve_can_read(
     }
 }
 
-fn can_read_response(id: u64, result: &CanReadResult) -> CanReadResponse<'_> {
+fn can_read_response(id: u64, result: &CanReadResult) -> AssetResponse<'_> {
     match result {
-        CanReadResult::Missing => CanReadResponse {
-            v: 1,
-            message_type: ASSET_RESPONSE_TYPE,
-            id,
-            ok: true,
-            value: false,
-            path: None,
-        },
-        CanReadResult::MemoryOnly => CanReadResponse {
-            v: 1,
-            message_type: ASSET_RESPONSE_TYPE,
-            id,
-            ok: true,
-            value: true,
-            path: None,
-        },
-        CanReadResult::Path(path) => CanReadResponse {
-            v: 1,
-            message_type: ASSET_RESPONSE_TYPE,
-            id,
-            ok: true,
-            value: true,
-            path: Some(path.to_string_lossy()),
-        },
+        CanReadResult::Missing => AssetResponse::can_read(id, false, None),
+        CanReadResult::MemoryOnly => AssetResponse::can_read(id, true, None),
+        CanReadResult::Path(path) => {
+            AssetResponse::can_read(id, true, Some(path.to_string_lossy()))
+        }
     }
 }
 
@@ -861,7 +808,7 @@ fn asset_disk_path(
 #[cfg(test)]
 pub(super) fn missing_asset_response(id: u64, asset: &str) -> Value {
     let message = format!("asset not found: {asset}");
-    serde_json::to_value(asset_error_response(id, &message)).expect("serialize missing response")
+    serde_json::to_value(AssetResponse::error(id, &message)).expect("serialize missing response")
 }
 
 #[cfg(test)]
@@ -892,14 +839,14 @@ mod batch_response_tests {
             path: "/app/lib/a.dart".to_string(),
         }];
         for payload_length in [0, 32] {
-            let response = resolve_assets_response(7, &entries, payload_length);
+            let response = AssetResponse::resolve_assets(7, &entries, payload_length);
             let metadata_length = serde_json::to_vec(&response).unwrap().len();
             let length = metadata_length + payload_length + if payload_length == 0 { 0 } else { 8 };
             assert!(resolve_assets_response_fits(&response, payload_length, length).unwrap());
             assert!(!resolve_assets_response_fits(&response, payload_length, length - 1).unwrap());
         }
         let declined =
-            serde_json::to_value(asset_error_response(7, OVERSIZED_RESOLVE_ASSETS_ERROR)).unwrap();
+            serde_json::to_value(AssetResponse::error(7, OVERSIZED_RESOLVE_ASSETS_ERROR)).unwrap();
         assert_eq!(declined["ok"], false);
         assert_eq!(declined["id"], 7);
         assert_eq!(declined["type"], "asset_response");
@@ -913,7 +860,7 @@ mod batch_response_tests {
             length: MAX_FRAME_LENGTH,
         }];
         for payload_length in [MAX_FRAME_LENGTH, usize::MAX] {
-            let response = resolve_assets_response(9, &entries, payload_length);
+            let response = AssetResponse::resolve_assets(9, &entries, payload_length);
             assert!(
                 !resolve_assets_response_fits(&response, payload_length, MAX_FRAME_LENGTH).unwrap()
             );
@@ -923,7 +870,7 @@ mod batch_response_tests {
     #[test]
     fn typed_asset_responses_match_protocol_wire_schema() {
         assert_eq!(
-            serde_json::to_value(binary_read_response(10, 123)).unwrap(),
+            serde_json::to_value(AssetResponse::binary_read(10, 123)).unwrap(),
             json!({
                 "v": 1,
                 "type": "asset_response",
@@ -934,13 +881,10 @@ mod batch_response_tests {
             })
         );
         assert_eq!(
-            serde_json::to_value(PathReadResponse {
-                v: 1,
-                message_type: ASSET_RESPONSE_TYPE,
-                id: 11,
-                ok: true,
-                path: Cow::Borrowed("/app/lib/a.dart"),
-            })
+            serde_json::to_value(AssetResponse::path_read(
+                11,
+                Cow::Borrowed("/app/lib/a.dart")
+            ))
             .unwrap(),
             json!({
                 "v": 1,
@@ -951,15 +895,7 @@ mod batch_response_tests {
             })
         );
         assert_eq!(
-            serde_json::to_value(CanReadResponse {
-                v: 1,
-                message_type: ASSET_RESPONSE_TYPE,
-                id: 12,
-                ok: true,
-                value: true,
-                path: None,
-            })
-            .unwrap(),
+            serde_json::to_value(AssetResponse::can_read(12, true, None)).unwrap(),
             json!({
                 "v": 1,
                 "type": "asset_response",
@@ -969,14 +905,11 @@ mod batch_response_tests {
             })
         );
         assert_eq!(
-            serde_json::to_value(CanReadResponse {
-                v: 1,
-                message_type: ASSET_RESPONSE_TYPE,
-                id: 120,
-                ok: true,
-                value: true,
-                path: Some(Cow::Borrowed("/app/lib/a.dart")),
-            })
+            serde_json::to_value(AssetResponse::can_read(
+                120,
+                true,
+                Some(Cow::Borrowed("/app/lib/a.dart")),
+            ))
             .unwrap(),
             json!({
                 "v": 1,
@@ -989,14 +922,7 @@ mod batch_response_tests {
         );
         let found = vec!["app|lib/a.dart".to_string()];
         assert_eq!(
-            serde_json::to_value(FindAssetsResponse {
-                v: 1,
-                message_type: ASSET_RESPONSE_TYPE,
-                id: 13,
-                ok: true,
-                assets: &found,
-            })
-            .unwrap(),
+            serde_json::to_value(AssetResponse::find_assets(13, &found)).unwrap(),
             json!({
                 "v": 1,
                 "type": "asset_response",
@@ -1016,7 +942,7 @@ mod batch_response_tests {
             ResolvedAssetEntry::NotFound,
         ];
         assert_eq!(
-            serde_json::to_value(resolve_assets_response(14, &entries[..1], 0)).unwrap(),
+            serde_json::to_value(AssetResponse::resolve_assets(14, &entries[..1], 0)).unwrap(),
             json!({
                 "v": 1,
                 "type": "asset_response",
@@ -1026,7 +952,7 @@ mod batch_response_tests {
             })
         );
         assert_eq!(
-            serde_json::to_value(resolve_assets_response(15, &entries, 4)).unwrap(),
+            serde_json::to_value(AssetResponse::resolve_assets(15, &entries, 4)).unwrap(),
             json!({
                 "v": 1,
                 "type": "asset_response",
@@ -1042,7 +968,7 @@ mod batch_response_tests {
             })
         );
         assert_eq!(
-            serde_json::to_value(asset_error_response(16, "asset not found: app|lib/x.dart"))
+            serde_json::to_value(AssetResponse::error(16, "asset not found: app|lib/x.dart"))
                 .unwrap(),
             json!({
                 "v": 1,
@@ -1414,14 +1340,7 @@ mod batch_response_tests {
     fn list_visible_assets_response_schema_and_frame_limit_guard() {
         let sources = vec!["lib/a.dart".to_string()];
         let generated = vec!["lib/a.g.part".to_string()];
-        let response = ListVisibleAssetsResponse {
-            v: 1,
-            message_type: ASSET_RESPONSE_TYPE,
-            id: 16,
-            ok: true,
-            sources: &sources,
-            generated: &generated,
-        };
+        let response = AssetResponse::list_visible(16, &sources, &generated);
         assert_eq!(
             serde_json::to_value(&response).unwrap(),
             json!({

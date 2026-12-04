@@ -155,7 +155,7 @@ compare
 # Inject invalid test workers via the internal override; do not commit state.
 cp "$state/graph-v3.bin" "$temporary_dir/graph.before"
 printf '\n// force worker validation\n' >> "$native/lib/model.dart"
-for problem in wrong-version missing-version wrong-protocol missing-capability; do
+for problem in wrong-version missing-version wrong-protocol; do
   python3 - "$temporary_dir/test-worker.dart" "$problem" <<'PY_WORKER'
 from pathlib import Path
 import sys
@@ -164,15 +164,13 @@ version = "'accelerator_version': buildRunnerAcceleratorVersion,"
 if problem == 'wrong-version': version = "'accelerator_version': '0.0.0',"
 if problem == 'missing-version': version = ''
 wire = 2 if problem == 'wrong-protocol' else 1
-capabilities = ['asset-rpc-binary-read-v1', 'build-result-binary-v1', 'shared-blocked-assets-v1', 'reset-overlay-blob-v1']
-if problem == 'missing-capability': capabilities.remove('reset-overlay-blob-v1')
 Path(path).write_text("""import 'dart:io';
 import 'package:build_runner_accelerator/src/protocol.dart';
 import 'package:build_runner_accelerator/src/frontend_binary_resolver.dart' show buildRunnerAcceleratorVersion;
 Future<void> main() async {
   final request = await FrameReader(stdin).next();
   await FrameWriter(stdout).send({
-""" + f"'v': {wire}, 'type': 'initialized', 'id': request!['id'], {version} 'capabilities': {capabilities}" + """});
+""" + f"'v': {wire}, 'type': 'initialized', 'id': request!['id'], {version} 'capabilities': []" + """});
 }
 """)
 PY_WORKER
@@ -182,7 +180,6 @@ PY_WORKER
   case "$problem" in
     wrong-version|missing-version) grep -Fq 'accelerator_version mismatch' "$temporary_dir/$problem.log" ;;
     wrong-protocol) grep -Fq 'unsupported or missing IPC protocol version' "$temporary_dir/$problem.log" ;;
-    missing-capability) grep -Fq 'reset-overlay-blob-v1' "$temporary_dir/$problem.log" ;;
   esac
   compare
   cmp "$temporary_dir/graph.before" "$state/graph-v3.bin"

@@ -4200,19 +4200,12 @@ done
     assert_eq!(pool.metrics().worker_starts, 1);
     assert!(pool.metrics().worker_resets >= 4);
 
-    let requests: Vec<serde_json::Value> = (1..=step)
-        .map(|step| {
-            serde_json::from_reader(
-                fs::File::open(root.join(format!("request-{step}.json"))).unwrap(),
-            )
-            .unwrap()
-        })
-        .collect();
+    let requests = read_resolved_worker_requests(root, step);
     let consumer_batches: Vec<_> = requests
         .iter()
         .filter(|request| {
             request["type"] == "build_batch"
-                && request["requests"][0]["builder"] == consumer.instance.builder.id
+                && request["shared"]["builder"] == consumer.instance.builder.id
         })
         .collect();
     assert_eq!(consumer_batches.len(), 3);
@@ -4240,10 +4233,52 @@ done
             .contains(&json!(CUTOFF_PART))
     );
     assert_eq!(
-        requests[step - 2]["requests"][0]["builder"],
+        requests[step - 2]["shared"]["builder"],
         observer.instance.builder.id
     );
     Ok(())
+}
+
+#[cfg(unix)]
+fn read_resolved_worker_requests(root: &std::path::Path, count: usize) -> Vec<serde_json::Value> {
+    let mut dict = Vec::<String>::new();
+    (1..=count)
+        .map(|step| {
+            let mut req: serde_json::Value = serde_json::from_reader(
+                fs::File::open(root.join(format!("request-{step}.json"))).unwrap(),
+            )
+            .unwrap();
+            if req["type"] == "initialize" {
+                dict.clear();
+            } else {
+                if let Some(additions) = req
+                    .get("asset_dict_add")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for item in additions {
+                        dict.push(item.as_str().unwrap().to_owned());
+                    }
+                }
+                for field in [
+                    "updated_sources",
+                    "deleted_sources",
+                    "updated_cache",
+                    "deleted_cache",
+                    "blocked_assets",
+                ] {
+                    if let Some(list) = req.get_mut(field).and_then(serde_json::Value::as_array_mut)
+                    {
+                        for item in list.iter_mut() {
+                            if let Some(idx) = item.as_u64() {
+                                *item = serde_json::Value::String(dict[idx as usize].clone());
+                            }
+                        }
+                    }
+                }
+            }
+            req
+        })
+        .collect()
 }
 
 #[cfg(unix)]
@@ -4540,19 +4575,12 @@ done
         owner2_with_part.as_bytes()
     );
 
-    let requests: Vec<serde_json::Value> = (1..=step.get())
-        .map(|index| {
-            serde_json::from_reader(
-                fs::File::open(root.join(format!("request-{index}.json"))).unwrap(),
-            )
-            .unwrap()
-        })
-        .collect();
+    let requests = read_resolved_worker_requests(root, step.get());
     let consumer_batches: Vec<_> = requests
         .iter()
         .filter(|request| {
             request["type"] == "build_batch"
-                && request["requests"][0]["builder"] == consumer.instance.builder.id
+                && request["shared"]["builder"] == consumer.instance.builder.id
         })
         .collect();
     // Waived on pass 1; ran once on replay 1 and once on replay 2.

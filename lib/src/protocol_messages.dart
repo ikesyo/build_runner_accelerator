@@ -31,7 +31,7 @@ sealed class WorkerMessage {
       case 'reset_resolver':
         return WorkerResetResolverMessage.fromJson(
           message,
-          dictionary: _messageDictionary(message, assetDictionary),
+          dictionary: _requireMessageDictionary(message, assetDictionary),
         );
       case 'build':
         return WorkerBuildMessage(decodeBuildRequest(message));
@@ -39,7 +39,7 @@ sealed class WorkerMessage {
         return WorkerBuildBatchMessage.fromJson(
           message,
           previousBlockedAssets: previousBatchBlockedAssets,
-          dictionary: _messageDictionary(message, assetDictionary),
+          dictionary: _requireMessageDictionary(message, assetDictionary),
         );
       default:
         return UnsupportedWorkerMessage(
@@ -85,7 +85,7 @@ class WorkerInitializeMessage extends WorkerMessage {
       root: root,
       phaseCount: phaseCount,
       inputRestrictions: {
-        for (final entry in _stringKeyedMap(
+        for (final entry in _jsonMap(
           message['input_restrictions'],
           'initialize input_restrictions',
         ).entries)
@@ -125,9 +125,7 @@ class WorkerSetPackageMessage extends WorkerMessage {
         null,
         request: 'set_package',
       ),
-      preserveState: message.containsKey('preserve_state')
-          ? _requiredBool(message, 'preserve_state', 'set_package')
-          : false,
+      preserveState: _requiredBool(message, 'preserve_state', 'set_package'),
     );
   }
 
@@ -248,34 +246,34 @@ class WorkerResetResolverMessage extends WorkerMessage {
   /// Required reset-scoped transport descriptor; null uses single-worker memory.
   final Map<String, Object?>? overlayBlob;
 
-  /// Non-null on workspace delta resets (`workspace-reset-delta-v1`).
+  /// Non-null on workspace delta resets.
   final WorkspaceResetDelta? workspaceDelta;
 
   /// Validates required reset fields and normalizes the nullable descriptor.
   factory WorkerResetResolverMessage.fromJson(
     JsonMap message, {
-    List<String>? dictionary,
+    required List<String> dictionary,
   }) {
     if (!message.containsKey('overlay_blob')) {
       throw const FormatException('reset_resolver requires overlay_blob');
     }
     final rawOverlayBlob = message['overlay_blob'];
-    final updatedSources = _assetList(
+    final updatedSources = _internedAssetList(
       message['updated_sources'],
       dictionary,
       'reset_resolver updated_sources',
     );
-    final deletedSources = _assetList(
+    final deletedSources = _internedAssetList(
       message['deleted_sources'],
       dictionary,
       'reset_resolver deleted_sources',
     );
-    final updatedCache = _assetList(
+    final updatedCache = _internedAssetList(
       message['updated_cache'],
       dictionary,
       'reset_resolver updated_cache',
     );
-    final deletedCache = _assetList(
+    final deletedCache = _internedAssetList(
       message['deleted_cache'],
       dictionary,
       'reset_resolver deleted_cache',
@@ -287,9 +285,8 @@ class WorkerResetResolverMessage extends WorkerMessage {
       'released_sources',
       'released_cache',
     ];
-    final hasAnyDelta = deltaKeys.any(message.containsKey);
     WorkspaceResetDelta? workspaceDelta;
-    if (hasAnyDelta) {
+    if (deltaKeys.any(message.containsKey)) {
       if (rawOverlayBlob == null) {
         throw const FormatException(
           'workspace reset_resolver requires an explicit overlay_blob descriptor',
@@ -303,16 +300,6 @@ class WorkerResetResolverMessage extends WorkerMessage {
           'reset_resolver requires positive epoch and nonnegative base/target',
         );
       }
-      final releasedSources = _assetList(
-        message['released_sources'],
-        dictionary,
-        'reset_resolver released_sources',
-      );
-      final releasedCache = _assetList(
-        message['released_cache'],
-        dictionary,
-        'reset_resolver released_cache',
-      );
       workspaceDelta = WorkspaceResetDelta(
         epoch: epoch,
         base: base,
@@ -321,8 +308,16 @@ class WorkerResetResolverMessage extends WorkerMessage {
         deletedSources: deletedSources,
         updatedCache: updatedCache,
         deletedCache: deletedCache,
-        releasedSources: releasedSources,
-        releasedCache: releasedCache,
+        releasedSources: _internedAssetList(
+          message['released_sources'],
+          dictionary,
+          'reset_resolver released_sources',
+        ),
+        releasedCache: _internedAssetList(
+          message['released_cache'],
+          dictionary,
+          'reset_resolver released_cache',
+        ),
       );
     }
     return WorkerResetResolverMessage(
@@ -361,12 +356,10 @@ class WorkerBuildBatchMessage extends WorkerMessage {
   factory WorkerBuildBatchMessage.fromJson(
     JsonMap message, {
     List<String>? previousBlockedAssets,
-    List<String>? dictionary,
+    required List<String> dictionary,
   }) {
-    final reuse = message.containsKey('blocked_assets_reuse')
-        ? _requiredBool(message, 'blocked_assets_reuse', 'build_batch')
-        : false;
-    final suppliedAssets = _assetList(
+    final reuse = _requiredBool(message, 'blocked_assets_reuse', 'build_batch');
+    final suppliedAssets = _internedAssetList(
       message['blocked_assets'],
       dictionary,
       'build_batch blocked_assets',
@@ -424,9 +417,7 @@ class WorkerBuildBatchMessage extends WorkerMessage {
   final List<String> blockedAssets;
   final List<WorkerBuildRequest> requests;
 
-  /// The `asset-digests-v1` delta carried by this batch, keyed by asset
-  /// id: a digest string updates the worker's digest map, a null removes
-  /// the id. Empty when the message carries no delta. See ADR 0054.
+  /// Digest delta carried by this batch (ADR 0054).
   final Map<String, String?> assetDigestUpdates;
 }
 
@@ -486,12 +477,14 @@ class WorkerBuildRequest {
           ? _requiredString(message, 'input', 'build')
           : _resolveAssetRef(message['input'], dictionary, 'build input'),
       kind: kind,
-      allowedOutputs: _assetList(
-        message['allowed_outputs'],
-        dictionary,
-        'build allowed_outputs',
-      ),
-      options: _stringKeyedMap(message['options'], 'build options'),
+      allowedOutputs: dictionary == null
+          ? _stringList(message['allowed_outputs'], 'build allowed_outputs')
+          : _internedAssetList(
+              message['allowed_outputs'],
+              dictionary,
+              'build allowed_outputs',
+            ),
+      options: _jsonMap(message['options'], 'build options'),
       phase: phase,
       partPhaseIndex: partPhaseIndex as int?,
       instanceKey: instanceKey,
@@ -528,8 +521,6 @@ class WorkerBuildRequest {
   final int? otelReportId;
 
   /// Whether the builder opted into API-signature early cutoff (ADR 0056).
-  /// Enables per-unit API fingerprint learning during the action's
-  /// dependency walks.
   final bool apiCutoff;
 
   bool get isPostProcess => kind == 'post_process';
@@ -593,21 +584,18 @@ String _requiredStringValue(Object? value, String label) {
 }
 
 JsonMap _jsonMap(Object? value, String label) {
+  if (value is Map<String, dynamic>) return value;
   if (value is! Map) {
     throw FormatException('$label must be an object');
   }
-  final result = <String, dynamic>{};
-  for (final entry in value.entries) {
-    if (entry.key is! String) {
-      throw FormatException('$label keys must be strings');
-    }
-    result[entry.key as String] = entry.value;
-  }
-  return result;
+  return <String, dynamic>{
+    for (final entry in value.entries)
+      (entry.key is String
+              ? entry.key as String
+              : throw FormatException('$label keys must be strings')):
+          entry.value,
+  };
 }
-
-Map<String, dynamic> _stringKeyedMap(Object? value, String label) =>
-    _jsonMap(value, label);
 
 List<String> _stringList(Object? value, String label) {
   if (value is! List) {
@@ -616,13 +604,15 @@ List<String> _stringList(Object? value, String label) {
   return [for (final item in value) _requiredStringValue(item, '$label item')];
 }
 
-/// Applies a message's `asset_dict_add` list to the connection dictionary
-/// and returns the dictionary to resolve this message's id references
-/// with, or null when the message uses the plain string form. The
-/// additions are appended before any other field is interpreted, matching
-/// the sender's encoding order. See ADR 0053.
-List<String>? _messageDictionary(JsonMap message, List<String>? dictionary) {
-  if (!message.containsKey('asset_dict_add')) return null;
+/// Applies a message's required `asset_dict_add` list to the connection
+/// dictionary before resolving any id references (ADR 0053).
+List<String> _requireMessageDictionary(
+  JsonMap message,
+  List<String>? dictionary,
+) {
+  if (!message.containsKey('asset_dict_add')) {
+    throw const FormatException('message requires asset_dict_add');
+  }
   if (dictionary == null) {
     throw const FormatException(
       'asset_dict_add requires a worker asset dictionary',
@@ -639,9 +629,6 @@ String _resolveAssetRef(Object? value, List<String> dictionary, String label) {
   return dictionary[value];
 }
 
-/// Decodes an `asset_digests` delta in either form: keyed by asset id, or
-/// by decimal dictionary index when [dictionary] is the message's active
-/// dictionary. Values are digest strings, or null for a removal.
 Map<String, String?> _assetDigestUpdates(
   Object? value,
   List<String>? dictionary, {
@@ -675,10 +662,11 @@ Map<String, String?> _assetDigestUpdates(
   return updates;
 }
 
-/// Decodes an asset id list in either form: plain strings, or dictionary
-/// indexes when [dictionary] is the message's active dictionary.
-List<String> _assetList(Object? value, List<String>? dictionary, String label) {
-  if (dictionary == null) return _stringList(value, label);
+List<String> _internedAssetList(
+  Object? value,
+  List<String> dictionary,
+  String label,
+) {
   if (value is! List) {
     throw FormatException('$label must be a list');
   }
@@ -687,14 +675,11 @@ List<String> _assetList(Object? value, List<String>? dictionary, String label) {
   ];
 }
 
-/// Rewrites an interned overlay blob descriptor's `index` keys, which are
-/// decimal dictionary indexes, back to asset ids. Other descriptors and
-/// fields pass through unchanged.
+/// Rewrites an interned overlay blob descriptor's `index` keys back to asset ids.
 Map<String, Object?> _resolveOverlayBlob(
   Map<String, Object?> blob,
-  List<String>? dictionary,
+  List<String> dictionary,
 ) {
-  if (dictionary == null) return blob;
   final index = blob['index'];
   if (index is! Map) return blob;
   final resolved = <String, dynamic>{};

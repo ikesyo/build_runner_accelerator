@@ -1,5 +1,5 @@
 //! Bounded workspace leases with one package context per resident process.
-use super::client::{WORKSPACE_RESET_DELTA_CAPABILITY, WorkerClient, WorkspaceResetDeltaRequest};
+use super::client::{WorkerClient, WorkspaceResetDeltaRequest};
 use super::overlay_blob::{OverlayBlob, empty_overlay_blob_metadata};
 use super::request::BuildRequest;
 use crate::builder::BuildTo;
@@ -595,9 +595,8 @@ pub(super) fn run_worker(
             let package_changed = package.as_ref() != Some(&lease.package);
             let mut reset_to_empty_context = false;
             if package_changed {
-                let preserved = if package.is_some() && worker.set_package_capable {
-                    let preserve_state = worker.package_switch_preserve_state_capable;
-                    let preserved = match worker.set_package(&lease.package, preserve_state) {
+                let preserved = if package.is_some() {
+                    let preserved = match worker.set_package(&lease.package, true) {
                         Ok(preserved) => preserved,
                         Err(error) => {
                             // A failed switch leaves the worker's package state
@@ -613,18 +612,11 @@ pub(super) fn run_worker(
                         &factory.workspace.root,
                         &lease.package,
                         factory.phase_count,
-                        false,
                         &factory.restrictions,
                         factory.retained_output_guard,
                     ) {
                         retire_worker = true;
                         return Err(error);
-                    }
-                    if !worker.workspace_reset_delta_capable {
-                        retire_worker = true;
-                        return Err(io::Error::other(format!(
-                            "worker does not support required capability: {WORKSPACE_RESET_DELTA_CAPABILITY}"
-                        )));
                     }
                     outcome.initializes += 1;
                     false

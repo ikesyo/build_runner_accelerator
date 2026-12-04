@@ -665,7 +665,6 @@ fn prepare_cutoff(
             package: &assessment.first_package,
             config_digest,
             phase_count: build_config.phase_count(),
-            requires_optional_builder: plan.has_optional_normal_outputs(),
             api_cutoff: &options.api_cutoff,
             retained_output_guard,
             native_overlay: has_shared_parts,

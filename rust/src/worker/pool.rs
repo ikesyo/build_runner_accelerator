@@ -32,7 +32,6 @@ struct PoolSignature {
     package: String,
     config_digest: String,
     phase_count: usize,
-    requires_optional_builder: bool,
     api_cutoff: BTreeSet<String>,
     retained_output_guard: bool,
 }
@@ -43,7 +42,6 @@ impl PoolSignature {
             && self.root == other.root
             && self.config_digest == other.config_digest
             && self.phase_count == other.phase_count
-            && self.requires_optional_builder == other.requires_optional_builder
             && self.api_cutoff == other.api_cutoff
             && self.retained_output_guard == other.retained_output_guard
     }
@@ -204,7 +202,7 @@ impl WorkerPool {
         entries: &[(String, String)],
         visibility: &AssetVisibility,
     ) -> io::Result<BTreeMap<String, ApiUnitEvidence>> {
-        if self.initialized_workers == 0 || !self.workers[0].api_fingerprints_capable {
+        if self.initialized_workers == 0 {
             return Ok(BTreeMap::new());
         }
         let phase_count = self
@@ -233,7 +231,6 @@ impl WorkerPool {
         package: &str,
         config_digest: &str,
         phase_count: usize,
-        requires_optional_builder: bool,
         api_cutoff: &BTreeSet<String>,
     ) -> bool {
         let Some(marked) = self.preflight_initialization.take() else {
@@ -244,7 +241,6 @@ impl WorkerPool {
             package: package.to_owned(),
             config_digest: config_digest.to_owned(),
             phase_count,
-            requires_optional_builder,
             api_cutoff: api_cutoff.to_owned(),
             retained_output_guard: self.retained_output_guard,
         };
@@ -289,10 +285,8 @@ impl WorkerPool {
         self.native_overlay = enabled;
     }
 
-    /// Stages a build's `asset-digests-v1` map (ADR 0054) into every
-    /// current worker; workers started later are staged by
-    /// `prepare_for_requests`. Each client's next batch carries the delta
-    /// against what that connection has already received.
+    /// Stages a build's digest map (ADR 0054) into every current worker;
+    /// workers started later are staged by `prepare_for_requests`.
     pub fn set_asset_digests(&mut self, digests: BTreeMap<String, String>) {
         let digests = Arc::new(digests);
         self.asset_digests = Some(digests.clone());
@@ -310,7 +304,6 @@ impl WorkerPool {
         package: &str,
         config_digest: &str,
         phase_count: usize,
-        requires_optional_builder: bool,
         api_cutoff: &BTreeSet<String>,
     ) -> io::Result<()> {
         self.preflight_initialization = None;
@@ -325,7 +318,6 @@ impl WorkerPool {
             package: package.to_owned(),
             config_digest: config_digest.to_owned(),
             phase_count,
-            requires_optional_builder,
             api_cutoff: api_cutoff.to_owned(),
             retained_output_guard: self.retained_output_guard,
         };
@@ -349,12 +341,7 @@ impl WorkerPool {
                         let artifact = WorkerArtifact::Aot(aot);
                         if self.worker_artifact.as_ref() != Some(&artifact) {
                             self.restart_workers(root, artifact)?;
-                            self.initialize_pending_workers(
-                                root,
-                                package,
-                                phase_count,
-                                requires_optional_builder,
-                            )?;
+                            self.initialize_pending_workers(root, package, phase_count)?;
                             return Ok(());
                         }
                     }
@@ -369,21 +356,14 @@ impl WorkerPool {
                 worker.reset()?;
             }
             self.worker_resets += reset_count as u64;
-            self.initialize_pending_workers(root, package, phase_count, requires_optional_builder)?;
+            self.initialize_pending_workers(root, package, phase_count)?;
             return Ok(());
         }
 
         if let Some(previous) = self.initialized.as_ref() {
             self.resolver_usage.clear();
             let switch_count = self.initialized_workers.min(self.workers.len());
-            if previous.differs_only_in_package(&signature)
-                && switch_count > 0
-                && self
-                    .workers
-                    .iter()
-                    .take(switch_count)
-                    .all(|worker| worker.set_package_capable)
-            {
+            if previous.differs_only_in_package(&signature) && switch_count > 0 {
                 if self.native_overlay
                     && self
                         .workers
@@ -403,12 +383,7 @@ impl WorkerPool {
                     self.worker_package_switches += 1;
                 }
                 self.input_restrictions = workspace.input_restrictions();
-                if let Err(error) = self.initialize_pending_workers(
-                    root,
-                    package,
-                    phase_count,
-                    requires_optional_builder,
-                ) {
+                if let Err(error) = self.initialize_pending_workers(root, package, phase_count) {
                     self.initialized = None;
                     self.retire_workers(0);
                     self.initialized_workers = 0;
@@ -454,7 +429,7 @@ impl WorkerPool {
         }
         self.initialized_workers = 0;
         self.input_restrictions = workspace.input_restrictions();
-        self.initialize_pending_workers(root, package, phase_count, requires_optional_builder)?;
+        self.initialize_pending_workers(root, package, phase_count)?;
         self.initialized = Some(signature);
         Ok(())
     }
@@ -550,7 +525,6 @@ impl WorkerPool {
         root: &Path,
         package: &str,
         phase_count: usize,
-        requires_optional_builder: bool,
     ) -> io::Result<()> {
         let _wall = crate::wall::Span::new("pool_initialize_pending");
         let pending = self.workers.len().saturating_sub(self.initialized_workers);
@@ -559,7 +533,6 @@ impl WorkerPool {
                 root,
                 package,
                 phase_count,
-                requires_optional_builder,
                 &self.input_restrictions,
                 self.retained_output_guard,
             )?;
@@ -626,10 +599,6 @@ impl WorkerPool {
             .as_ref()
             .map(|signature| signature.phase_count)
             .unwrap_or(1);
-        let requires_optional_builder = self
-            .initialized
-            .as_ref()
-            .is_some_and(|signature| signature.requires_optional_builder);
 
         // Serializing resolver-backed batches on one resident worker only pays
         // off while each worker's analysis state is process-local. With the
@@ -640,12 +609,7 @@ impl WorkerPool {
         {
             match self.resolver_usage.get(&key).copied() {
                 Some(true) => {
-                    self.initialize_pending_workers(
-                        &root,
-                        &package,
-                        phase_count,
-                        requires_optional_builder,
-                    )?;
+                    self.initialize_pending_workers(&root, &package, phase_count)?;
                     let results = self.workers[0].build_batch(
                         workspace,
                         requests,
@@ -658,34 +622,15 @@ impl WorkerPool {
                 }
                 Some(false) => {}
                 None if requests.len() > 1 && self.max_jobs > 1 => {
-                    // Keep an unclassified homogeneous batch on one worker:
-                    // Resolver use may depend on the input, so the first
-                    // action cannot safely classify the remaining actions.
-                    self.initialize_pending_workers(
-                        &root,
-                        &package,
-                        phase_count,
-                        requires_optional_builder,
-                    )?;
-                    let first_results = self.workers[0].build_batch(
+                    self.initialize_pending_workers(&root, &package, phase_count)?;
+                    let results = self.workers[0].build_batch(
                         workspace,
-                        &requests[..1],
+                        requests,
                         overlay,
                         deleted_overlay,
                         visibility,
                     )?;
-                    self.record_resolver_usage(&requests[..1], &first_results);
-
-                    let mut results = first_results;
-                    let remaining_results = self.workers[0].build_batch(
-                        workspace,
-                        &requests[1..],
-                        overlay,
-                        deleted_overlay,
-                        visibility,
-                    )?;
-                    self.record_resolver_usage(&requests[1..], &remaining_results);
-                    results.extend(remaining_results);
+                    self.record_resolver_usage(requests, &results);
                     return Ok(results);
                 }
                 None => {}
@@ -693,7 +638,7 @@ impl WorkerPool {
         }
 
         self.prepare_for_requests(workspace, requests.len())?;
-        self.initialize_pending_workers(&root, &package, phase_count, requires_optional_builder)?;
+        self.initialize_pending_workers(&root, &package, phase_count)?;
         // Resolver-backed batches share the on-disk byte store, so extra
         // workers mostly duplicate each other's analysis warm-up instead of
         // splitting useful work. Roughly half the pool is the measured sweet
@@ -742,19 +687,12 @@ impl WorkerPool {
                 self.preflight_initialization.as_ref() == Some(signature)
                     && signature.root == workspace.root
                     && signature.phase_count == phase_count
-                    && !signature.requires_optional_builder
                     && signature.retained_output_guard == self.retained_output_guard
             });
         if !matches {
             return Err(io::Error::other(
                 "workspace dispatch requires a deferred pool",
             ));
-        }
-        if !self.workers[0].workspace_reset_delta_capable {
-            return Err(io::Error::other(format!(
-                "worker does not support required capability: {}",
-                super::client::WORKSPACE_RESET_DELTA_CAPABILITY,
-            )));
         }
         self.preflight_initialization = None;
         let signature = self
@@ -1076,7 +1014,7 @@ impl WorkerPool {
             .as_ref()
             .map(|signature| signature.phase_count)
             .unwrap_or(1);
-        self.initialize_pending_workers(&root, &package, phase_count, true)?;
+        self.initialize_pending_workers(&root, &package, phase_count)?;
         self.workers[0].build_batch_lazy(
             workspace,
             requests,
@@ -1148,7 +1086,7 @@ impl WorkerPool {
             .ok_or_else(|| io::Error::other("worker pool must be initialized"))?;
         let (root, package, phase_count) =
             (signature.root, signature.package, signature.phase_count);
-        self.initialize_pending_workers(&root, &package, phase_count, true)?;
+        self.initialize_pending_workers(&root, &package, phase_count)?;
         let worker_count = self.workers.len().min(if shared_analysis_cache_enabled() {
             roots.len()
         } else {
@@ -1455,7 +1393,6 @@ mod tests {
             package: package.to_owned(),
             config_digest: "digest-a".to_owned(),
             phase_count: 2,
-            requires_optional_builder: false,
             api_cutoff: BTreeSet::from(["builder_a".to_owned()]),
             retained_output_guard: false,
         }
@@ -1479,10 +1416,6 @@ mod tests {
         let mut other_phases = sample_signature("app_b");
         other_phases.phase_count = 3;
         assert!(!base.differs_only_in_package(&other_phases));
-
-        let mut other_optional = sample_signature("app_b");
-        other_optional.requires_optional_builder = true;
-        assert!(!base.differs_only_in_package(&other_optional));
 
         let mut other_cutoff = sample_signature("app_b");
         other_cutoff.api_cutoff.insert("builder_b".to_owned());
@@ -1643,7 +1576,7 @@ done
         )?;
         write_frame(
             &mut std::fs::File::create(root.0.join("response-1-2.bin"))?,
-            &json!({"v": 1, "type": "package_set", "id": 2, "package": "app_b"}),
+            &json!({"v": 1, "type": "package_set", "id": 2, "package": "app_b", "preserve_state": false}),
         )?;
         write_frame(
             &mut std::fs::File::create(root.0.join("response-1-3.bin"))?,
@@ -1659,7 +1592,7 @@ done
         pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
         let cutoff = BTreeSet::new();
 
-        pool.initialize(&workspace, "app_a", "digest", 1, false, &cutoff)?;
+        pool.initialize(&workspace, "app_a", "digest", 1, &cutoff)?;
         let metrics = pool.metrics();
         assert_eq!(metrics.worker_starts, 1);
         assert_eq!(metrics.worker_initializes, 1);
@@ -1669,12 +1602,12 @@ done
             "app|lib/a.dart".to_owned(),
             "digest-a".to_owned(),
         )]));
-        pool.initialize(&workspace, "app_b", "digest", 1, false, &cutoff)?;
+        pool.initialize(&workspace, "app_b", "digest", 1, &cutoff)?;
         let switch_request: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(root.0.join("request-1-2.json"))?)?;
         assert_eq!(switch_request["type"], "set_package");
         assert_eq!(switch_request["package"], "app_b");
-        assert!(switch_request.get("preserve_state").is_none());
+        assert_eq!(switch_request["preserve_state"], false);
         assert_eq!(
             switch_request["asset_digests"],
             json!({"app|lib/a.dart": "digest-a"})
@@ -1685,18 +1618,18 @@ done
         assert_eq!(metrics.worker_package_switches, 1);
 
         let error = pool
-            .initialize(&workspace, "app_c", "digest", 1, false, &cutoff)
+            .initialize(&workspace, "app_c", "digest", 1, &cutoff)
             .unwrap_err();
         let second_switch_request: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(root.0.join("request-1-3.json"))?)?;
-        assert!(second_switch_request.get("preserve_state").is_none());
+        assert_eq!(second_switch_request["preserve_state"], false);
         assert!(second_switch_request.get("asset_digests").is_none());
         assert!(error.to_string().contains("package switch rejected"));
         assert!(pool.initialized.is_none());
         assert!(pool.workers.is_empty());
         assert_eq!(pool.initialized_workers, 0);
 
-        pool.initialize(&workspace, "app_c", "digest", 1, false, &cutoff)?;
+        pool.initialize(&workspace, "app_c", "digest", 1, &cutoff)?;
         let metrics = pool.metrics();
         assert_eq!(metrics.active_workers, 1);
         assert_eq!(metrics.worker_starts, 2);
@@ -1758,13 +1691,7 @@ done
             "type": "initialized",
             "id": 1,
             "accelerator_version": env!("CARGO_PKG_VERSION"),
-            "capabilities": [
-                "asset-rpc-binary-read-v1",
-                "build-result-binary-v1",
-                "shared-blocked-assets-v1",
-                "reset-overlay-blob-v1",
-                "set-package-v1",
-            ]
+            "capabilities": []
         });
         for spawn in 1..=4 {
             write_frame(
@@ -1774,7 +1701,7 @@ done
         }
         write_frame(
             &mut std::fs::File::create(root.0.join("response-1-2.bin"))?,
-            &json!({"v": 1, "type": "package_set", "id": 2, "package": "app_b"}),
+            &json!({"v": 1, "type": "package_set", "id": 2, "package": "app_b", "preserve_state": false}),
         )?;
         write_frame(
             &mut std::fs::File::create(root.0.join("response-2-2.bin"))?,
@@ -1787,14 +1714,14 @@ done
         let cutoff = BTreeSet::new();
 
         pool.prepare_for_requests(&workspace, 2)?;
-        pool.initialize(&workspace, "app_a", "digest", 1, false, &cutoff)?;
+        pool.initialize(&workspace, "app_a", "digest", 1, &cutoff)?;
         let metrics = pool.metrics();
         assert_eq!(metrics.active_workers, 2);
         assert_eq!(metrics.worker_initializes, 2);
         assert_eq!(metrics.worker_package_switches, 0);
 
         let error = pool
-            .initialize(&workspace, "app_b", "digest", 1, false, &cutoff)
+            .initialize(&workspace, "app_b", "digest", 1, &cutoff)
             .unwrap_err();
         assert!(error.to_string().contains("second worker rejected switch"));
         assert!(pool.workers.is_empty());
@@ -1803,7 +1730,7 @@ done
         assert_eq!(pool.metrics().worker_package_switches, 1);
 
         pool.prepare_for_requests(&workspace, 2)?;
-        pool.initialize(&workspace, "app_b", "digest", 1, false, &cutoff)?;
+        pool.initialize(&workspace, "app_b", "digest", 1, &cutoff)?;
         for spawn in [3, 4] {
             let request: serde_json::Value = serde_json::from_reader(std::fs::File::open(
                 root.0.join(format!("request-{spawn}-1.json")),
