@@ -1159,40 +1159,17 @@ mod tests {
         asset_matches_glob, collect_files, glob_candidates, glob_literal_prefix, lower_bound,
         matches_glob,
     };
+    use crate::test_support::TempDir;
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "build-runner-accelerator-workspace-test-{}-{}",
-                std::process::id(),
-                NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed),
-            ));
-            fs::create_dir_all(&path).expect("create test temp directory");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn temp_dir() -> TempDir {
+        TempDir::new("workspace-test")
     }
 
     #[test]
     fn canonical_package_paths_are_usable_by_both_runtimes() {
-        let temp = TempDir::new();
+        let temp = temp_dir();
         let path = super::canonicalize(temp.path()).unwrap();
         assert!(path.is_absolute());
         assert!(path.is_dir());
@@ -1202,7 +1179,7 @@ mod tests {
 
     #[test]
     fn preparation_preserves_json_validation_for_known_and_unknown_fields() {
-        let temp = TempDir::new();
+        let temp = temp_dir();
         let tool = temp.path().join(".dart_tool");
         fs::create_dir_all(&tool).unwrap();
         fs::write(temp.path().join("pubspec.yaml"), "name: app\n").unwrap();
@@ -1254,7 +1231,7 @@ mod tests {
 
     #[test]
     fn ordinary_resolution_reuses_both_views_but_reloads_at_preparation_boundaries() {
-        let temp = TempDir::new();
+        let temp = temp_dir();
         let tool = temp.path().join(".dart_tool");
         fs::create_dir_all(&tool).unwrap();
         fs::write(temp.path().join("pubspec.yaml"), "name: app\n").unwrap();
@@ -1284,7 +1261,7 @@ mod tests {
 
     #[test]
     fn manifest_fingerprint_tracks_pub_workspace_graph_changes() {
-        let temp = TempDir::new();
+        let temp = temp_dir();
         let tool = temp.path().join(".dart_tool");
         fs::create_dir_all(&tool).unwrap();
         fs::create_dir_all(temp.path().join("dep")).unwrap();
@@ -1364,7 +1341,7 @@ mod tests {
 
     #[test]
     fn package_file_uris_resolve_to_native_absolute_paths() {
-        let temp = TempDir::new();
+        let temp = temp_dir();
         let expected = temp.path().join("package space");
         let uri_path = expected
             .to_string_lossy()
@@ -1514,7 +1491,7 @@ mod tests {
 
     #[test]
     fn package_scan_prunes_out_of_source_paths_and_symlinks() {
-        let temp = TempDir::new();
+        let temp = temp_dir();
         let root = temp.path().join("workspace");
         let sdk = temp.path().join("flutter-sdk");
         fs::create_dir_all(root.join("lib")).expect("create workspace lib");

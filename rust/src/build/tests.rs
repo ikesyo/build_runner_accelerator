@@ -5,12 +5,12 @@ use crate::builder::{BuildTo, BuilderDefinition, BuilderKind, ConfiguredBuilder,
 use crate::graph::{ActionState, GraphState};
 use crate::plan::{BuildAction, BuildSpec, BuilderInstance};
 use crate::workspace::Workspace;
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) fn configured_builder(
     id: &str,
@@ -412,24 +412,12 @@ struct TemporaryWorkspace(PathBuf);
 
 impl TemporaryWorkspace {
     fn new() -> io::Result<Self> {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "build-stage-output-reuse-{}-{nonce}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&root)?;
-        let temporary = Self(crate::workspace::canonicalize(root)?);
-        fs::create_dir_all(temporary.0.join(".dart_tool"))?;
-        fs::create_dir_all(temporary.0.join("lib"))?;
-        fs::write(temporary.0.join("pubspec.yaml"), "name: app\n")?;
-        fs::write(
-            temporary.0.join(".dart_tool/package_config.json"),
-            r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../"}]}"#,
-        )?;
-        Ok(temporary)
+        let (dir, _) = crate::test_support::TempDir::workspace("build-stage-output-reuse", "app")?;
+        let canonical = crate::workspace::canonicalize(dir.path())?;
+        // Replace the guard path with the canonicalized path before dropping the temporary handle.
+        let mut dir = dir;
+        dir.0 = PathBuf::new();
+        Ok(Self(canonical))
     }
 }
 
@@ -1717,53 +1705,119 @@ fn planning_marks_api_cutoff_instances_and_rejects_unknown_builders() -> io::Res
     Ok(())
 }
 
+struct CutoffCase {
+    temporary: TemporaryWorkspace,
+    workspace: Workspace,
+    config: RustBuildConfig,
+    old_snapshot: crate::snapshot::Snapshot,
+    state: GraphState,
+    plan: super::planning::PlannedActions,
+    spec: BuildSpec,
+    key: String,
+}
+
+impl CutoffCase {
+    fn new(entry: &str, extra_assets: &[&str], entry_deps: &[&str]) -> io::Result<Self> {
+        use super::planning;
+        use crate::snapshot::AssetSnapshot;
+        let (temporary, workspace, config, mut old_snapshot) = planning_fixture(1)?;
+        for asset in std::iter::once(&entry).chain(extra_assets) {
+            old_snapshot.insert(
+                (*asset).into(),
+                AssetSnapshot {
+                    exists: true,
+                    digest: "v1".into(),
+                    size: 2,
+                },
+            );
+        }
+        let mut state = GraphState {
+            schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
+            config_digest: "config".into(),
+            assets: old_snapshot.clone(),
+            ..GraphState::default()
+        };
+        state.resolver_dep_graph.insert(
+            entry.into(),
+            entry_deps.iter().map(|d| (*d).to_owned()).collect(),
+        );
+        let cutoff_set = BTreeSet::from(["app:factory".to_owned()]);
+        let plan = planning::create(&workspace, &state, &config, &old_snapshot, &cutoff_set)?;
+        let spec = plan
+            .specs
+            .iter()
+            .find(|spec| spec.instance.api_cutoff)
+            .expect("the factory spec opted in")
+            .clone();
+        let key = spec.action_key();
+        state.actions.insert(
+            key.clone(),
+            ActionState {
+                builder: spec.instance.builder.id.clone(),
+                input: spec.input.clone(),
+                outputs: spec.outputs.clone(),
+                resolver_entrypoints: vec![entry.into()],
+                status: "success".into(),
+                ..ActionState::default()
+            },
+        );
+        Ok(Self {
+            temporary,
+            workspace,
+            config,
+            old_snapshot,
+            state,
+            plan,
+            spec,
+            key,
+        })
+    }
+
+    fn assess(
+        &self,
+        snapshot: &crate::snapshot::Snapshot,
+        generated: &BTreeSet<String>,
+        enabled: bool,
+    ) -> (
+        Option<super::cutoff::Assessment>,
+        super::cutoff::CutoffDiagnostics,
+    ) {
+        let context = self.state.dirty_context(snapshot);
+        let mut diagnostics = super::cutoff::CutoffDiagnostics {
+            enabled,
+            ..Default::default()
+        };
+        let assessment = super::cutoff::assess(
+            &self.state,
+            &self.plan.specs,
+            &context,
+            snapshot,
+            generated,
+            &super::cutoff::DeferralScope::default(),
+            &mut diagnostics,
+        );
+        (assessment, diagnostics)
+    }
+}
+
 #[test]
 fn api_cutoff_evidence_waives_resolver_only_dirtiness() -> io::Result<()> {
     use super::cutoff::CutoffEvidence;
     use super::{dirty, planning};
     use crate::metrics::FilesystemMetrics;
     use crate::snapshot::AssetSnapshot;
-    let (temporary, workspace, config, base_snapshot) = planning_fixture(1)?;
     let entry = "app|lib/entry.dart";
     let dep = "app|lib/dep.dart";
-    let mut old_snapshot = base_snapshot.clone();
-    for asset in [entry, dep] {
-        old_snapshot.insert(
-            asset.into(),
-            AssetSnapshot {
-                exists: true,
-                digest: "v1".into(),
-                size: 2,
-            },
-        );
-    }
-    let mut state = GraphState {
-        schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
-        config_digest: "config".into(),
-        assets: old_snapshot.clone(),
-        ..GraphState::default()
-    };
-    state
-        .resolver_dep_graph
-        .insert(entry.into(), vec![dep.into()]);
-    let cutoff_set: BTreeSet<String> = ["app:factory".to_owned()].into_iter().collect();
-    let plan = planning::create(&workspace, &state, &config, &old_snapshot, &cutoff_set)?;
-    let spec = plan
-        .specs
-        .iter()
-        .find(|spec| spec.instance.api_cutoff)
-        .expect("the factory spec opted in")
-        .clone();
-    let key = spec.action_key();
+    let mut case = CutoffCase::new(entry, &[dep], &[dep])?;
     // Output digests are collected from disk during analysis, so the
     // recorded outputs must exist as files with matching digests.
     let output_digest = crate::digest::digest_bytes(b"out");
-    for output in &spec.outputs {
+    for output in &case.spec.outputs {
         let path = output.split('|').nth(1).expect("asset path");
-        let file = temporary.0.join(path);
-        std::fs::create_dir_all(file.parent().expect("output parent"))?;
-        std::fs::write(&file, b"out")?;
-        old_snapshot.insert(
+        let file = case.temporary.0.join(path);
+        fs::create_dir_all(file.parent().expect("output parent"))?;
+        fs::write(&file, b"out")?;
+        case.old_snapshot.insert(
             output.clone(),
             AssetSnapshot {
                 exists: true,
@@ -1772,63 +1826,59 @@ fn api_cutoff_evidence_waives_resolver_only_dirtiness() -> io::Result<()> {
             },
         );
     }
-    state.assets.clone_from(&old_snapshot);
-    state.actions.insert(
-        key.clone(),
-        ActionState {
-            builder: spec.instance.builder.id.clone(),
-            input: spec.input.clone(),
-            outputs: spec.outputs.clone(),
-            output_digests: spec
-                .outputs
-                .iter()
-                .map(|output| (output.clone(), output_digest.clone()))
-                .collect(),
-            resolver_entrypoints: vec![entry.into()],
-            status: "success".into(),
-            ..ActionState::default()
-        },
-    );
-    let mut current_snapshot = old_snapshot.clone();
+    case.state.assets.clone_from(&case.old_snapshot);
+    case.state
+        .actions
+        .get_mut(&case.key)
+        .unwrap()
+        .output_digests = case
+        .spec
+        .outputs
+        .iter()
+        .map(|output| (output.clone(), output_digest.clone()))
+        .collect();
+    let mut current_snapshot = case.old_snapshot.clone();
     current_snapshot.get_mut(dep).expect("dep recorded").digest = "v2".into();
     let analyze = |plan: &planning::PlannedActions, cutoff: Option<&CutoffEvidence>| {
         dirty::analyze(
-            &workspace,
-            &state,
-            &config,
+            &case.workspace,
+            &case.state,
+            &case.config,
             "config",
             &current_snapshot,
             plan,
             &BTreeSet::new(),
             &mut FilesystemMetrics::default(),
             cutoff,
-            &state.dirty_context(&current_snapshot),
+            &case.state.dirty_context(&current_snapshot),
         )
     };
-    // Without evidence the tainted entrypoint dirties the action.
-    let without = analyze(&plan, None)?;
+    let without = analyze(&case.plan, None)?;
     assert!(
-        without.dirty.iter().any(|dirty| dirty.action_key() == key),
+        without.dirty.iter().any(|d| d.action_key() == case.key),
         "resolver taint must dirty the action without evidence"
     );
-    // With a clean verdict the same change leaves the action clean.
     let evidence = CutoffEvidence {
         deferred: BTreeMap::new(),
-        clean_actions: BTreeSet::from([key.clone()]),
+        clean_actions: BTreeSet::from([case.key.clone()]),
         learned: BTreeMap::new(),
     };
-    let with = analyze(&plan, Some(&evidence))?;
+    let with = analyze(&case.plan, Some(&evidence))?;
     assert!(with.pending.is_empty());
     assert!(
-        with.dirty.iter().all(|dirty| dirty.action_key() != key),
+        with.dirty.iter().all(|d| d.action_key() != case.key),
         "signature evidence must waive the resolver-only dirtiness"
     );
-    // A plan that did not opt the builder in ignores the evidence.
-    let plain_plan =
-        planning::create(&workspace, &state, &config, &old_snapshot, &BTreeSet::new())?;
+    let plain_plan = planning::create(
+        &case.workspace,
+        &case.state,
+        &case.config,
+        &case.old_snapshot,
+        &BTreeSet::new(),
+    )?;
     let plain = analyze(&plain_plan, Some(&evidence))?;
     assert!(
-        plain.dirty.iter().any(|dirty| dirty.action_key() == key),
+        plain.dirty.iter().any(|d| d.action_key() == case.key),
         "evidence must not waive actions that did not opt in"
     );
     Ok(())
@@ -1836,386 +1886,149 @@ fn api_cutoff_evidence_waives_resolver_only_dirtiness() -> io::Result<()> {
 
 #[test]
 fn api_cutoff_assess_excludes_actions_with_recorded_ast_access() -> io::Result<()> {
-    use super::{cutoff, planning};
-    use crate::snapshot::AssetSnapshot;
-    let (_temporary, workspace, config, base_snapshot) = planning_fixture(1)?;
+    use super::cutoff;
     let entry = "app|lib/entry.dart";
     let dep = "app|lib/dep.dart";
-    let mut old_snapshot = base_snapshot.clone();
-    for asset in [entry, dep] {
-        old_snapshot.insert(
-            asset.into(),
-            AssetSnapshot {
-                exists: true,
-                digest: "v1".into(),
-                size: 2,
-            },
-        );
-    }
-    let mut state = GraphState {
-        schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
-        config_digest: "config".into(),
-        assets: old_snapshot.clone(),
-        ..GraphState::default()
-    };
-    state
-        .resolver_dep_graph
-        .insert(entry.into(), vec![dep.into()]);
-    let cutoff_set: BTreeSet<String> = ["app:factory".to_owned()].into_iter().collect();
-    let plan = planning::create(&workspace, &state, &config, &old_snapshot, &cutoff_set)?;
-    let spec = plan
-        .specs
-        .iter()
-        .find(|spec| spec.instance.api_cutoff)
-        .expect("the factory spec opted in")
-        .clone();
-    let key = spec.action_key();
-    state.actions.insert(
-        key.clone(),
-        ActionState {
-            builder: spec.instance.builder.id.clone(),
-            input: spec.input.clone(),
-            outputs: spec.outputs.clone(),
-            resolver_entrypoints: vec![entry.into()],
-            status: "success".into(),
-            ..ActionState::default()
-        },
-    );
-    let mut current_snapshot = old_snapshot.clone();
+    let mut case = CutoffCase::new(entry, &[dep], &[dep])?;
+    let mut current_snapshot = case.old_snapshot.clone();
     current_snapshot.get_mut(dep).expect("dep recorded").digest = "v2".into();
     let generated = BTreeSet::new();
-    // Control: the same change reaches the opted-in action and makes
-    // it a preflight candidate.
-    {
-        let context = state.dirty_context(&current_snapshot);
-        let mut diagnostics = cutoff::CutoffDiagnostics {
-            enabled: true,
-            ..Default::default()
-        };
-        let assessment = cutoff::assess(
-            &state,
-            &plan.specs,
-            &context,
-            &current_snapshot,
-            &generated,
-            &cutoff::DeferralScope::default(),
-            &mut diagnostics,
-        );
-        assert!(assessment.is_some(), "control action must be a candidate");
-        assert_eq!(
-            diagnostics
-                .assess
-                .values()
-                .map(|counts| counts.candidates)
-                .sum::<usize>(),
-            1,
-            "the control action must be counted as a candidate"
-        );
-    }
-    // A direct read of a non-Dart file rides along in the recorded
-    // resolver_reads union, but it is not a signature root: it has
-    // no fingerprint, so folding it in would block every waiver.
-    // With matching fingerprints the action still proves clean.
-    {
-        let action = state.actions.get_mut(&key).expect("action recorded");
-        action.reads = vec!["app|lib/config.yaml".into()];
-        action.resolver_reads = vec!["app|lib/config.yaml".into()];
-    }
-    state.asset_fingerprints.insert(
-        entry.into(),
-        crate::protocol::ApiFingerprintRecord {
-            digest: "v1".into(),
-            fingerprint: "fp-entry".into(),
-        },
-    );
-    state.asset_fingerprints.insert(
-        dep.into(),
-        crate::protocol::ApiFingerprintRecord {
-            digest: "v1".into(),
-            fingerprint: "fp-dep".into(),
-        },
-    );
-    {
-        let context = state.dirty_context(&current_snapshot);
-        let mut diagnostics = cutoff::CutoffDiagnostics {
-            enabled: true,
-            ..Default::default()
-        };
-        let assessment = cutoff::assess(
-            &state,
-            &plan.specs,
-            &context,
-            &current_snapshot,
-            &generated,
-            &cutoff::DeferralScope::default(),
-            &mut diagnostics,
-        )
-        .expect("a direct non-Dart read must not block candidacy");
-        let results = BTreeMap::from([(
-            dep.to_string(),
-            crate::worker::ApiUnitEvidence {
-                fingerprint: Some("fp-dep".into()),
-                deps: Some(Vec::new()),
-            },
-        )]);
-        let evidence = cutoff::evaluate(&state, &assessment, &results, "config", &mut diagnostics);
-        assert!(
-            evidence.clean_actions.contains(&key),
-            "matching fingerprints must waive the action despite the direct config read"
-        );
-        assert_eq!(
-            diagnostics
-                .evaluate
-                .values()
-                .map(|counts| counts.signature_unchanged)
-                .sum::<usize>(),
-            1,
-            "the waived action must be counted as signature unchanged"
-        );
-    }
-    {
-        let action = state.actions.get_mut(&key).expect("action recorded");
-        action.reads = Vec::new();
-        action.resolver_reads = Vec::new();
-    }
-    state.asset_fingerprints.clear();
-    // A changed direct read makes the action dirty on its direct
-    // terms, so it is not a candidate either: preflight evidence
-    // could never waive it.
-    state.actions.get_mut(&key).expect("action recorded").reads = vec![dep.into()];
-    {
-        let context = state.dirty_context(&current_snapshot);
-        let mut diagnostics = cutoff::CutoffDiagnostics {
-            enabled: true,
-            ..Default::default()
-        };
-        let assessment = cutoff::assess(
-            &state,
-            &plan.specs,
-            &context,
-            &current_snapshot,
-            &generated,
-            &cutoff::DeferralScope::default(),
-            &mut diagnostics,
-        );
-        assert!(
-            assessment.is_none(),
-            "an action with a changed direct read must not be a candidate"
-        );
-        assert_eq!(
-            diagnostics
-                .assess
-                .values()
-                .map(|counts| counts.own_input_or_direct_read_changed)
-                .sum::<usize>(),
-            1,
-            "the exclusion must be counted with its reason"
-        );
-    }
-    state.actions.get_mut(&key).expect("action recorded").reads = Vec::new();
-    // Recorded AST access (a resolver content read) downgrades the
-    // whole action: it is no longer a candidate at all (ADR 0056).
-    state
-        .actions
-        .get_mut(&key)
-        .expect("action recorded")
-        .resolver_content_reads = vec![dep.into()];
-    let context = state.dirty_context(&current_snapshot);
-    let mut diagnostics = cutoff::CutoffDiagnostics {
-        enabled: true,
-        ..Default::default()
-    };
-    let assessment = cutoff::assess(
-        &state,
-        &plan.specs,
-        &context,
-        &current_snapshot,
-        &generated,
-        &cutoff::DeferralScope::default(),
-        &mut diagnostics,
-    );
-    assert!(
-        assessment.is_none(),
-        "an action with recorded AST access must not be a candidate"
-    );
+
+    // Control: the same change reaches the opted-in action and makes it a preflight candidate.
+    let (assessment, diagnostics) = case.assess(&current_snapshot, &generated, true);
+    assert!(assessment.is_some(), "control action must be a candidate");
     assert_eq!(
         diagnostics
             .assess
             .values()
-            .map(|counts| counts.ast_or_content_read)
+            .map(|c| c.candidates)
             .sum::<usize>(),
-        1,
-        "the downgrade must be counted with its reason"
+        1
+    );
+
+    // Direct non-Dart read rides along in resolver_reads union but is not a signature root.
+    let action = case.state.actions.get_mut(&case.key).unwrap();
+    action.reads = vec!["app|lib/config.yaml".into()];
+    action.resolver_reads = vec!["app|lib/config.yaml".into()];
+    for (asset, fp) in [(entry, "fp-entry"), (dep, "fp-dep")] {
+        case.state.asset_fingerprints.insert(
+            asset.into(),
+            crate::protocol::ApiFingerprintRecord {
+                digest: "v1".into(),
+                fingerprint: fp.into(),
+            },
+        );
+    }
+    let (assessment, mut diagnostics) = case.assess(&current_snapshot, &generated, true);
+    let assessment = assessment.expect("a direct non-Dart read must not block candidacy");
+    let results = BTreeMap::from([(
+        dep.to_string(),
+        crate::worker::ApiUnitEvidence {
+            fingerprint: Some("fp-dep".into()),
+            deps: Some(Vec::new()),
+        },
+    )]);
+    let evidence = cutoff::evaluate(
+        &case.state,
+        &assessment,
+        &results,
+        "config",
+        &mut diagnostics,
+    );
+    assert!(evidence.clean_actions.contains(&case.key));
+    assert_eq!(
+        diagnostics
+            .evaluate
+            .values()
+            .map(|c| c.signature_unchanged)
+            .sum::<usize>(),
+        1
+    );
+
+    let action = case.state.actions.get_mut(&case.key).unwrap();
+    action.reads = Vec::new();
+    action.resolver_reads = Vec::new();
+    case.state.asset_fingerprints.clear();
+
+    // A changed direct read makes the action dirty on its direct terms.
+    case.state.actions.get_mut(&case.key).unwrap().reads = vec![dep.into()];
+    let (assessment, diagnostics) = case.assess(&current_snapshot, &generated, true);
+    assert!(assessment.is_none());
+    assert_eq!(
+        diagnostics
+            .assess
+            .values()
+            .map(|c| c.own_input_or_direct_read_changed)
+            .sum::<usize>(),
+        1
+    );
+
+    // Recorded AST access (resolver content read) downgrades the whole action (ADR 0056).
+    let action = case.state.actions.get_mut(&case.key).unwrap();
+    action.reads = Vec::new();
+    action.resolver_content_reads = vec![dep.into()];
+    let (assessment, diagnostics) = case.assess(&current_snapshot, &generated, true);
+    assert!(assessment.is_none());
+    assert_eq!(
+        diagnostics
+            .assess
+            .values()
+            .map(|c| c.ast_or_content_read)
+            .sum::<usize>(),
+        1
     );
     Ok(())
 }
 
 #[test]
 fn api_cutoff_assess_skips_preflight_when_every_candidate_is_blocked() -> io::Result<()> {
-    use super::{cutoff, planning};
-    use crate::snapshot::AssetSnapshot;
-    let (_temporary, workspace, config, base_snapshot) = planning_fixture(1)?;
     let entry = "app|lib/entry.dart";
     let gen_unit = "app|lib/gen_unit.dart";
     let lib2 = "app|lib/lib2.dart";
-    let mut old_snapshot = base_snapshot.clone();
-    for asset in [entry, gen_unit, lib2] {
-        old_snapshot.insert(
-            asset.into(),
-            AssetSnapshot {
-                exists: true,
-                digest: "v1".into(),
-                size: 2,
-            },
-        );
-    }
-    let mut state = GraphState {
-        schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
-        config_digest: "config".into(),
-        assets: old_snapshot.clone(),
-        ..GraphState::default()
-    };
-    state
-        .resolver_dep_graph
-        .insert(entry.into(), vec![gen_unit.into(), lib2.into()]);
-    let cutoff_set: BTreeSet<String> = ["app:factory".to_owned()].into_iter().collect();
-    let plan = planning::create(&workspace, &state, &config, &old_snapshot, &cutoff_set)?;
-    let spec = plan
-        .specs
-        .iter()
-        .find(|spec| spec.instance.api_cutoff)
-        .expect("the factory spec opted in")
-        .clone();
-    state.actions.insert(
-        spec.action_key(),
-        ActionState {
-            builder: spec.instance.builder.id.clone(),
-            input: spec.input.clone(),
-            outputs: spec.outputs.clone(),
-            resolver_entrypoints: vec![entry.into()],
-            status: "success".into(),
-            ..ActionState::default()
-        },
-    );
-    let gen_uniterated: BTreeSet<String> = [gen_unit.to_owned()].into_iter().collect();
-    // Both closure units changed; lib2 keeps the query non-empty,
-    // so only the recorded-graph proof can skip the preflight.
-    let mut changed_snapshot = old_snapshot.clone();
+    let case = CutoffCase::new(entry, &[gen_unit, lib2], &[gen_unit, lib2])?;
+    let gen_uniterated = BTreeSet::from([gen_unit.to_owned()]);
+    let mut changed_snapshot = case.old_snapshot.clone();
     for asset in [gen_unit, lib2] {
-        changed_snapshot
-            .get_mut(asset)
-            .expect("unit recorded")
-            .digest = "v2".into();
+        changed_snapshot.get_mut(asset).unwrap().digest = "v2".into();
     }
-    // Control: without the gen_uniterated marker the same change is a
-    // preflight candidate.
-    {
-        let context = state.dirty_context(&changed_snapshot);
-        let mut diagnostics = cutoff::CutoffDiagnostics {
-            enabled: true,
-            ..Default::default()
-        };
-        let assessment = cutoff::assess(
-            &state,
-            &plan.specs,
-            &context,
-            &changed_snapshot,
-            &BTreeSet::new(),
-            &cutoff::DeferralScope::default(),
-            &mut diagnostics,
-        );
-        assert!(assessment.is_some(), "control change must be a candidate");
-        assert!(!diagnostics.preflight_skipped);
-    }
-    // Every candidate's closure reaches the gen_uniterated unit: the
-    // preflight is skipped and the outcome is attributed.
-    {
-        let context = state.dirty_context(&changed_snapshot);
-        let mut diagnostics = cutoff::CutoffDiagnostics {
-            enabled: true,
-            ..Default::default()
-        };
-        let assessment = cutoff::assess(
-            &state,
-            &plan.specs,
-            &context,
-            &changed_snapshot,
-            &gen_uniterated,
-            &cutoff::DeferralScope::default(),
-            &mut diagnostics,
-        );
-        assert!(
-            assessment.is_none(),
-            "a proven-blocked candidate set must skip the preflight"
-        );
-        assert!(diagnostics.preflight_skipped);
-        assert_eq!(
-            diagnostics
-                .evaluate
-                .values()
-                .map(|counts| counts.generated_asset)
-                .sum::<usize>(),
-            1,
-            "the skip must attribute the candidate to the gen_uniterated-asset rule"
-        );
-    }
-    // The skip is a decision, not a diagnostics feature: it also
-    // applies with the metrics output off.
-    {
-        let context = state.dirty_context(&changed_snapshot);
-        let mut diagnostics = cutoff::CutoffDiagnostics::default();
-        let assessment = cutoff::assess(
-            &state,
-            &plan.specs,
-            &context,
-            &changed_snapshot,
-            &gen_uniterated,
-            &cutoff::DeferralScope::default(),
-            &mut diagnostics,
-        );
-        assert!(
-            assessment.is_none(),
-            "the skip must not depend on diagnostics"
-        );
-    }
-    // A deleted unit in the closure proves the same block, with
-    // the lifecycle attribution.
-    let mut deleted_snapshot = old_snapshot.clone();
+
+    // Control: without the gen_uniterated marker the same change is a preflight candidate.
+    let (assessment, diagnostics) = case.assess(&changed_snapshot, &BTreeSet::new(), true);
+    assert!(assessment.is_some());
+    assert!(!diagnostics.preflight_skipped);
+
+    // Every candidate's closure reaches the gen_uniterated unit: preflight is skipped.
+    let (assessment, diagnostics) = case.assess(&changed_snapshot, &gen_uniterated, true);
+    assert!(assessment.is_none());
+    assert!(diagnostics.preflight_skipped);
+    assert_eq!(
+        diagnostics
+            .evaluate
+            .values()
+            .map(|c| c.generated_asset)
+            .sum::<usize>(),
+        1
+    );
+
+    // The skip is a decision, not a diagnostics feature: applies with metrics off too.
+    let (assessment, _) = case.assess(&changed_snapshot, &gen_uniterated, false);
+    assert!(assessment.is_none());
+
+    // A deleted unit in the closure proves the same block, with lifecycle attribution.
+    let mut deleted_snapshot = case.old_snapshot.clone();
     deleted_snapshot.remove(gen_unit);
-    deleted_snapshot
-        .get_mut(lib2)
-        .expect("unit recorded")
-        .digest = "v2".into();
-    {
-        let context = state.dirty_context(&deleted_snapshot);
-        let mut diagnostics = cutoff::CutoffDiagnostics {
-            enabled: true,
-            ..Default::default()
-        };
-        let assessment = cutoff::assess(
-            &state,
-            &plan.specs,
-            &context,
-            &deleted_snapshot,
-            &BTreeSet::new(),
-            &cutoff::DeferralScope::default(),
-            &mut diagnostics,
-        );
-        assert!(
-            assessment.is_none(),
-            "a deleted unit in the closure must skip the preflight"
-        );
-        assert!(diagnostics.preflight_skipped);
-        assert_eq!(
-            diagnostics
-                .evaluate
-                .values()
-                .map(|counts| counts.deleted_or_appeared)
-                .sum::<usize>(),
-            1,
-            "the skip must attribute the candidate to the lifecycle rule"
-        );
-    }
+    deleted_snapshot.get_mut(lib2).unwrap().digest = "v2".into();
+    let (assessment, diagnostics) = case.assess(&deleted_snapshot, &BTreeSet::new(), true);
+    assert!(assessment.is_none());
+    assert!(diagnostics.preflight_skipped);
+    assert_eq!(
+        diagnostics
+            .evaluate
+            .values()
+            .map(|c| c.deleted_or_appeared)
+            .sum::<usize>(),
+        1
+    );
     Ok(())
 }
 
@@ -3952,14 +3765,132 @@ fn api_cutoff_boundary_requires_all_exact_producer_outputs() -> io::Result<()> {
 }
 
 #[cfg(unix)]
+struct MockCutoffWorker<'a> {
+    root: &'a std::path::Path,
+    executable: PathBuf,
+    step: usize,
+}
+
+#[cfg(unix)]
+impl<'a> MockCutoffWorker<'a> {
+    fn new(root: &'a std::path::Path, name: &str) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let executable = root.join(name);
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+step=1
+while :; do
+    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    [ -n "$header" ] || exit 0
+    set -- $header
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="request-$step.json" 2>/dev/null
+    cat "response-$step.bin"
+    step=$((step + 1))
+done
+"#,
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        Ok(Self {
+            root,
+            executable,
+            step: 0,
+        })
+    }
+
+    fn control(&mut self, kind: &str) -> io::Result<()> {
+        use crate::protocol::write_frame;
+        use serde_json::json;
+        self.step += 1;
+        let mut file = fs::File::create(self.root.join(format!("response-{}.bin", self.step)))?;
+        write_frame(
+            &mut file,
+            &json!({
+                "v": 1, "type": kind, "id": self.step,
+                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                "capabilities": [
+                    "asset-rpc-binary-read-v1", "build-result-binary-v1",
+                    "api-fingerprints-v1", "shared-library-parts-v1",
+                    "shared-blocked-assets-v1", "reset-overlay-blob-v1",
+                ],
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn batch(&mut self, results: Vec<serde_json::Value>, payload: &[u8]) -> io::Result<()> {
+        use crate::protocol::{BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic};
+        use serde_json::json;
+        self.step += 1;
+        let mut file = fs::File::create(self.root.join(format!("response-{}.bin", self.step)))?;
+        write_binary_frame_with_magic(
+            &mut file,
+            BINARY_BUILD_RESULT_MAGIC,
+            &json!({
+                "v": 1, "type": "build_batch_result", "id": self.step, "encoding": "raw",
+                "results": results, "dep_graph": {},
+            }),
+            payload,
+        )?;
+        Ok(())
+    }
+
+    fn simple_batch(&mut self, status: &str, output: Option<(&str, &[u8])>) -> io::Result<()> {
+        use serde_json::json;
+        let outputs: Vec<_> = output
+            .iter()
+            .map(|(asset, bytes)| json!({"asset": asset, "length": bytes.len()}))
+            .collect();
+        self.batch(
+            vec![json!({
+                "v": 1, "type": "build_result", "id": 0, "status": status,
+                "encoding": "raw", "outputs": outputs, "deleted": [], "reads": [],
+                "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+                "glob_reads": [], "diagnostics": [], "error": "requested producer failure",
+            })],
+            output.map_or(&[], |(_, bytes)| bytes),
+        )
+    }
+
+    fn output_result(asset: &str, bytes: &[u8]) -> serde_json::Value {
+        serde_json::json!({
+            "v": 1, "type": "build_result", "id": 0, "status": "success",
+            "encoding": "raw", "outputs": [{"asset": asset, "length": bytes.len()}],
+            "deleted": [], "reads": [], "resolver_reads": [],
+            "resolver_entrypoints": [], "resolver_used": false,
+            "glob_reads": [], "diagnostics": [],
+        })
+    }
+
+    fn shared_result(
+        id: usize,
+        header: &str,
+        source: &str,
+        original: &str,
+        with_part: &str,
+        without_part: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "v": 1, "type": "build_result", "id": id, "status": "success",
+            "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
+            "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+            "glob_reads": [], "diagnostics": [],
+            "shared_part": {
+                "header": header, "imports": "", "source": source,
+                "original": original, "with_part": with_part, "without_part": without_part,
+            },
+        })
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn api_cutoff_execution_settles_pending_actions_with_a_resident_pool() -> io::Result<()> {
     use super::execution::{ExecutionInputs, run};
     use super::shared_parts::{SharedLibraryPlan, part_id};
-    use crate::protocol::{BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic, write_frame};
     use crate::visibility::AssetVisibility;
-    use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
 
     let mut fixture = DeferredCutoffFixture::new(1)?;
     let owner = "app|lib/owner.dart";
@@ -3986,95 +3917,34 @@ fn api_cutoff_execution_settles_pending_actions_with_a_resident_pool() -> io::Re
     fixture.specs.extend([contributor, observer.clone()]);
 
     let root = &fixture.temporary.0;
-    let worker = root.join("cutoff-worker.sh");
-    fs::write(
-        &worker,
-        r#"#!/bin/sh
-set -eu
-step=1
-while :; do
-    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
-    [ -n "$header" ] || exit 0
-    set -- $header
-    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
-    dd bs=1 count="$length" of="request-$step.json" 2>/dev/null
-    cat "response-$step.bin"
-    step=$((step + 1))
-done
-"#,
-    )?;
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
-
     // One resident worker serves all attempts. Replies are framed like the
     // real worker and the captured requests pin selection and reset ordering.
-    let mut step = 0;
-    let mut reply = |kind: &str, status: &str, output: Option<(&str, &[u8])>| -> io::Result<()> {
-        step += 1;
-        let mut file = fs::File::create(root.join(format!("response-{step}.bin")))?;
-        if kind == "build_batch_result" {
-            let outputs: Vec<_> = output
-                .iter()
-                .map(|(asset, bytes)| {
-                    json!({
-                        "asset": asset, "length": bytes.len(),
-                    })
-                })
-                .collect();
-            write_binary_frame_with_magic(
-                &mut file,
-                BINARY_BUILD_RESULT_MAGIC,
-                &json!({
-                    "v": 1, "type": kind, "id": step, "encoding": "raw",
-                    "results": [{
-                        "v": 1, "type": "build_result", "id": 0, "status": status,
-                        "encoding": "raw", "outputs": outputs, "deleted": [], "reads": [],
-                        "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
-                        "glob_reads": [], "diagnostics": [], "error": "requested producer failure",
-                    }],
-                    "dep_graph": {},
-                }),
-                output.map_or(&[], |(_, bytes)| bytes),
-            )?;
-        } else {
-            write_frame(
-                &mut file,
-                &json!({
-                    "v": 1, "type": kind, "id": step, "accelerator_version": env!("CARGO_PKG_VERSION"),
-                    "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
-                        "api-fingerprints-v1", "shared-library-parts-v1", "shared-blocked-assets-v1",
-                    "reset-overlay-blob-v1"],
-                }),
-            )?;
-        }
-        Ok(())
-    };
-    reply("initialized", "", None)?;
+    let mut mock = MockCutoffWorker::new(root, "cutoff-worker.sh")?;
+    mock.control("initialized")?;
     // Pending-only build. Shared refresh has resolver updates before selection.
-    reply("reset_resolver", "", None)?;
-    reply("build_batch_result", "success", None)?;
+    mock.control("reset_resolver")?;
+    mock.simple_batch("success", None)?;
     // A successful producer omitting the part, then a trigger-skipped producer.
     for status in ["success", "not_triggered"] {
-        reply("reset", "", None)?;
-        reply("reset_resolver", "", None)?;
-        reply("build_batch_result", status, None)?;
-        reply("reset_resolver", "", None)?;
-        reply("build_batch_result", "success", None)?;
+        mock.control("reset")?;
+        mock.control("reset_resolver")?;
+        mock.simple_batch(status, None)?;
+        mock.control("reset_resolver")?;
+        mock.simple_batch("success", None)?;
     }
-    reply("reset", "", None)?;
-    reply("reset_resolver", "", None)?;
-    reply("build_batch_result", "failure", None)?;
+    mock.control("reset")?;
+    mock.control("reset_resolver")?;
+    mock.simple_batch("failure", None)?;
     // Retry with an identical part. The empty consumer slot must pass its
     // notifications on to the next runnable builder.
-    reply("reset", "", None)?;
-    reply("reset_resolver", "", None)?;
-    reply(
-        "build_batch_result",
-        "success",
-        Some((CUTOFF_PART, CUTOFF_PART.as_bytes())),
-    )?;
-    reply("reset_resolver", "", None)?;
-    reply("build_batch_result", "success", None)?;
-    reply("reset", "", None)?;
+    mock.control("reset")?;
+    mock.control("reset_resolver")?;
+    mock.simple_batch("success", Some((CUTOFF_PART, CUTOFF_PART.as_bytes())))?;
+    mock.control("reset_resolver")?;
+    mock.simple_batch("success", None)?;
+    mock.control("reset")?;
+    let worker = mock.executable;
+    let step = mock.step;
 
     let config = dirty_test_config(&fixture.builders);
     let plan = super::planning::PlannedActions {
@@ -4284,10 +4154,7 @@ fn read_resolved_worker_requests(root: &std::path::Path, count: usize) -> Vec<se
 fn api_cutoff_execution_two_directive_replays_after_pass1_waiver() -> io::Result<()> {
     use super::execution::{ExecutionInputs, run};
     use super::shared_parts::{SharedLibraryPlan, part_id};
-    use crate::protocol::{BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic, write_frame};
     use crate::visibility::AssetVisibility;
-    use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
 
     let mut fixture = DeferredCutoffFixture::new(1)?;
     let owner1 = "app|lib/owner1.dart";
@@ -4330,110 +4197,25 @@ fn api_cutoff_execution_two_directive_replays_after_pass1_waiver() -> io::Result
         .extend([contributor1.clone(), contributor2.clone()]);
 
     let root = &fixture.temporary.0;
-    let worker = root.join("cutoff-replay-worker.sh");
-    fs::write(
-        &worker,
-        r#"#!/bin/sh
-set -eu
-step=1
-while :; do
-    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
-    [ -n "$header" ] || exit 0
-    set -- $header
-    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
-    dd bs=1 count="$length" of="request-$step.json" 2>/dev/null
-    cat "response-$step.bin"
-    step=$((step + 1))
-done
-"#,
-    )?;
-    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700))?;
-
-    let step = std::cell::Cell::new(0usize);
-    let reply_control = |kind: &str| -> io::Result<()> {
-        let current = step.get() + 1;
-        step.set(current);
-        let mut file = fs::File::create(root.join(format!("response-{current}.bin")))?;
-        write_frame(
-            &mut file,
-            &json!({
-                "v": 1, "type": kind, "id": current,
-                "accelerator_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": [
-                    "asset-rpc-binary-read-v1",
-                    "build-result-binary-v1",
-                    "api-fingerprints-v1",
-                    "shared-library-parts-v1",
-                    "shared-blocked-assets-v1",
-                    "reset-overlay-blob-v1",
-                ],
-            }),
-        )?;
-        Ok(())
-    };
-    let reply_batch = |results: Vec<serde_json::Value>, payload: &[u8]| -> io::Result<()> {
-        let current = step.get() + 1;
-        step.set(current);
-        let mut file = fs::File::create(root.join(format!("response-{current}.bin")))?;
-        write_binary_frame_with_magic(
-            &mut file,
-            BINARY_BUILD_RESULT_MAGIC,
-            &json!({
-                "v": 1, "type": "build_batch_result", "id": current, "encoding": "raw",
-                "results": results,
-                "dep_graph": {},
-            }),
-            payload,
-        )?;
-        Ok(())
-    };
-    let output_result = |asset: &str, bytes: &[u8]| {
-        json!({
-            "v": 1, "type": "build_result", "id": 0, "status": "success",
-            "encoding": "raw",
-            "outputs": [{"asset": asset, "length": bytes.len()}],
-            "deleted": [], "reads": [], "resolver_reads": [],
-            "resolver_entrypoints": [], "resolver_used": false,
-            "glob_reads": [], "diagnostics": [],
-        })
-    };
-    let shared_result = |id: usize,
-                         header: &str,
-                         source: &str,
-                         original: &str,
-                         with_part: &str,
-                         without_part: &str| {
-        json!({
-            "v": 1, "type": "build_result", "id": id, "status": "success",
-            "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
-            "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
-            "glob_reads": [], "diagnostics": [],
-            "shared_part": {
-                "header": header,
-                "imports": "",
-                "source": source,
-                "original": original,
-                "with_part": with_part,
-                "without_part": without_part,
-            },
-        })
-    };
-
+    let mut mock = MockCutoffWorker::new(root, "cutoff-replay-worker.sh")?;
     let producer = fixture.specs[0].clone();
     let consumer = fixture.specs[1].clone();
     let consumer_output = consumer.outputs[0].clone();
 
     // Pass 1: producer emits identical bytes, contributor1 triggers an edit to
     // owner1, and the deferred consumer is waived at its builder boundary.
-    reply_control("initialized")?;
-    reply_control("reset_resolver")?;
-    reply_batch(
-        vec![output_result(CUTOFF_PART, CUTOFF_PART.as_bytes())],
+    mock.control("initialized")?;
+    mock.control("reset_resolver")?;
+    mock.batch(
+        vec![MockCutoffWorker::output_result(
+            CUTOFF_PART,
+            CUTOFF_PART.as_bytes(),
+        )],
         CUTOFF_PART.as_bytes(),
     )?;
-    reply_control("reset_resolver")?;
-    reply_batch(
-        vec![shared_result(
+    mock.control("reset_resolver")?;
+    mock.batch(
+        vec![MockCutoffWorker::shared_result(
             0,
             "part of '../owner1.dart';\n",
             "const first = 1;\n",
@@ -4445,10 +4227,10 @@ done
     )?;
     // Replay 1: owner1 edit activates the pass-1 waived consumer and also runs
     // contributor2, which triggers a second directive edit on owner2.
-    reply_control("reset_resolver")?;
-    reply_batch(
+    mock.control("reset_resolver")?;
+    mock.batch(
         vec![
-            shared_result(
+            MockCutoffWorker::shared_result(
                 0,
                 "part of '../owner1.dart';\n",
                 "const first = 1;\n",
@@ -4456,7 +4238,7 @@ done
                 owner1_with_part,
                 owner1_initial,
             ),
-            shared_result(
+            MockCutoffWorker::shared_result(
                 1,
                 "part of '../owner2.dart';\n",
                 "const second = 2;\n",
@@ -4467,16 +4249,19 @@ done
         ],
         &[],
     )?;
-    reply_control("reset_resolver")?;
-    reply_batch(
-        vec![output_result(&consumer_output, b"consumer-replay-1")],
+    mock.control("reset_resolver")?;
+    mock.batch(
+        vec![MockCutoffWorker::output_result(
+            &consumer_output,
+            b"consumer-replay-1",
+        )],
         b"consumer-replay-1",
     )?;
     // Replay 2: owner2 stabilizes, and the pass-1 waived consumer remains
     // seeded without being re-activated from committed state.
-    reply_control("reset_resolver")?;
-    reply_batch(
-        vec![shared_result(
+    mock.control("reset_resolver")?;
+    mock.batch(
+        vec![MockCutoffWorker::shared_result(
             0,
             "part of '../owner2.dart';\n",
             "const second = 2;\n",
@@ -4486,11 +4271,16 @@ done
         )],
         &[],
     )?;
-    reply_control("reset_resolver")?;
-    reply_batch(
-        vec![output_result(&consumer_output, b"consumer-replay-2")],
+    mock.control("reset_resolver")?;
+    mock.batch(
+        vec![MockCutoffWorker::output_result(
+            &consumer_output,
+            b"consumer-replay-2",
+        )],
         b"consumer-replay-2",
     )?;
+    let worker = mock.executable;
+    let step = mock.step;
 
     let config = dirty_test_config(&fixture.builders);
     let plan = super::planning::PlannedActions {
@@ -4573,7 +4363,7 @@ done
         owner2_with_part.as_bytes()
     );
 
-    let requests = read_resolved_worker_requests(root, step.get());
+    let requests = read_resolved_worker_requests(root, step);
     let consumer_batches: Vec<_> = requests
         .iter()
         .filter(|request| {

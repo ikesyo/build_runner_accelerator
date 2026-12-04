@@ -20,6 +20,8 @@ mod runner_compatibility;
 mod shared_library;
 mod snapshot;
 mod telemetry;
+#[cfg(test)]
+mod test_support;
 mod trace_cap;
 mod validated_digest;
 mod visibility;

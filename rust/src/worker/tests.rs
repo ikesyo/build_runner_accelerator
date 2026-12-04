@@ -29,45 +29,30 @@ mod batch_transport {
     use serde_json::Value;
     use std::io;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::PathBuf;
 
-    struct TemporaryRoot(PathBuf);
+    use crate::test_support::TempDir;
 
-    impl Drop for TemporaryRoot {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    struct TemporaryRoot(TempDir);
 
     impl TemporaryRoot {
         fn workspace() -> io::Result<(Self, Workspace)> {
-            let root = Self(std::env::temp_dir().join(format!(
-                "batch-transport-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            )));
-            std::fs::create_dir_all(root.0.join(".dart_tool"))?;
-            std::fs::create_dir_all(root.0.join("lib"))?;
-            std::fs::write(root.0.join("lib/input.txt"), "input\n")?;
-            std::fs::write(root.0.join("pubspec.yaml"), "name: example\n")?;
-            std::fs::write(
-                root.0.join(".dart_tool/package_config.json"),
-                r#"{"configVersion":2,"packages":[{"name":"example","rootUri":"../"}]}"#,
-            )?;
-            let workspace = Workspace::load(root.0.clone())?;
-            Ok((root, workspace))
+            let (dir, _) = TempDir::workspace("batch-transport", "example")?;
+            std::fs::write(dir.path().join("lib/input.txt"), "input\n")?;
+            let workspace = Workspace::load(dir.0.clone())?;
+            Ok((Self(dir), workspace))
+        }
+
+        fn path(&self) -> &std::path::Path {
+            self.0.path()
         }
 
         fn replay(&self, response: Vec<u8>, script: &str) -> io::Result<WorkerClient> {
-            std::fs::write(self.0.join("response.bin"), response)?;
-            let executable = self.0.join("worker.sh");
+            std::fs::write(self.path().join("response.bin"), response)?;
+            let executable = self.path().join("worker.sh");
             std::fs::write(&executable, script)?;
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
             WorkerClient::start(
-                &self.0,
+                self.path(),
                 "unused",
                 "unused",
                 &WorkerArtifact::Aot(executable),
@@ -75,57 +60,18 @@ mod batch_transport {
         }
     }
 
+    const DELTA_CAPS: &[&str] = &[
+        "asset-rpc-binary-read-v1",
+        "build-result-binary-v1",
+        "shared-blocked-assets-v1",
+        "reset-overlay-blob-v1",
+        "workspace-reset-delta-v1",
+    ];
+    const PRESERVE_SWITCH_CAPS: &[&str] = &[];
+
     #[test]
     fn workspace_lease_after_skipped_reset_sends_updates_and_known_deletions() -> io::Result<()> {
-        use super::super::workspace::{
-            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
-        };
-        use std::fs;
-        use std::sync::{OnceLock, mpsc};
-
-        let (root, workspace) = TemporaryRoot::workspace()?;
-        let executable = root.0.join("worker.sh");
-        // Capture each framed request before replying to it.
-        fs::write(
-            &executable,
-            r#"#!/bin/sh
-set -eu
-for id in 1 2 3 4 5 6; do
-    set -- $(dd bs=1 count=4 2>/dev/null | od -An -tu1)
-    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
-    dd bs=1 count="$length" of="request-$id.json" 2>/dev/null
-    cat "response-$id.bin"
-done
-"#,
-        )?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
-        write_frame(
-            &mut fs::File::create(root.0.join("response-1.bin"))?,
-            &json!({
-                "v": 1, "type": "initialized", "id": 1,
-                "accelerator_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
-                    "shared-blocked-assets-v1", "reset-overlay-blob-v1",
-                    "workspace-reset-delta-v1"]
-            }),
-        )?;
-        for id in [3, 4, 6] {
-            write_binary_frame_with_magic(
-                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
-                BINARY_BUILD_RESULT_MAGIC,
-                &json!({
-                    "v": 1, "type": "build_batch_result", "id": id, "encoding": "raw",
-                    "results": [{
-                        "v": 1, "type": "build_result", "id": 0, "status": "success",
-                        "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
-                        "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
-                        "glob_reads": [], "diagnostics": []
-                    }],
-                    "dep_graph": {}
-                }),
-                &[],
-            )?;
-        }
+        use super::super::workspace::WorkspaceBaseline;
 
         let updated = "example|lib/updated.dart";
         let removed = "example|lib/removed.dart";
@@ -146,63 +92,38 @@ done
             &visibility,
             &empty,
         );
-        for (id, target) in [(2, initial.id()), (5, changed.id())] {
-            write_frame(
-                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
-                &json!({"v": 1, "type": "reset_resolver", "id": id, "epoch": 1, "target": target}),
-            )?;
-        }
-        let requests = Arc::new(vec![
-            build_request(0, false),
-            build_request(1, true),
-            build_request(1, false),
-        ]);
-        let (leases, work) = mpsc::sync_channel(3);
-        let (completed, results) = mpsc::channel();
-        for (index, baseline) in [initial.clone(), changed.clone(), changed.clone()]
-            .into_iter()
-            .enumerate()
-        {
-            leases
-                .send(WorkspaceLease {
-                    trace_context: None,
-                    queued: None,
-                    application: index,
-                    package: "example".into(),
-                    requests: requests.clone(),
-                    range: index..index + 1,
-                    baseline,
-                })
-                .unwrap();
-        }
-        drop(leases);
-        let outcome = run_worker(
-            0,
-            &WorkspaceWorkerFactory {
-                reset_blobs: ResetBlobCache::default(),
-                workspace: &workspace,
-                dart_binary: "unused",
-                worker_executable: "unused",
-                auto_worker_artifact: false,
-                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
-                phase_count: 2,
-                restrictions: BTreeMap::new(),
-                retained_output_guard: false,
-                asset_digests: None,
-                visibility: &visibility,
-            },
-            work,
-            completed,
+        let run = SwitchHarness::run_with(
+            &[
+                SwitchReply::Init(DELTA_CAPS),
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: initial.id(),
+                },
+                SwitchReply::Batch,
+                SwitchReply::Batch,
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: changed.id(),
+                },
+                SwitchReply::Batch,
+            ],
+            &[
+                ("example", initial.clone()),
+                ("example", changed.clone()),
+                ("example", changed.clone()),
+            ],
+            vec![
+                build_request(0, false),
+                build_request(1, true),
+                build_request(1, false),
+            ],
+            2,
             None,
-        );
-        for index in 0..3 {
-            let completion = results.recv().unwrap();
-            assert_eq!(completion.application, index);
-            assert_eq!(completion.results?.len(), 1);
-        }
-        assert_eq!(outcome.resets, 2);
+        )?;
+        run.assert_all_succeeded(3);
+        assert_eq!(run.outcome.resets, 2);
 
-        let requests = read_resolved_requests(&root.0, 6)?;
+        let requests = read_resolved_requests(run.root.path(), 6)?;
         let first_reset = &requests[1];
         assert_eq!(first_reset["epoch"], 1);
         assert_eq!(first_reset["base"], 0);
@@ -288,126 +209,52 @@ done
     }
 
     fn run_workspace_package_switch(switch_fails: bool) -> io::Result<()> {
-        use super::super::workspace::{
-            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
-        };
-        use std::fs;
-        use std::sync::{OnceLock, mpsc};
-
-        let (root, workspace) = TemporaryRoot::workspace()?;
-        let executable = root.0.join("worker.sh");
-        fs::write(
-            &executable,
-            r#"#!/bin/sh
-set -eu
-for id in 1 2 3 4; do
-    set -- $(dd bs=1 count=4 2>/dev/null | od -An -tu1)
-    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
-    dd bs=1 count="$length" of="request-$id.json" 2>/dev/null
-    cat "response-$id.bin"
-done
-"#,
-        )?;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
-
-        write_frame(
-            &mut fs::File::create(root.0.join("response-1.bin"))?,
-            &json!({
-                "v": 1, "type": "initialized", "id": 1,
-                "accelerator_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": []
-            }),
-        )?;
-        let switch_response = if switch_fails {
-            json!({"v": 1, "type": "error", "id": 3, "error": "package switch rejected"})
+        let baseline = source_baseline(&[]);
+        let switch_reply = if switch_fails {
+            SwitchReply::Raw(
+                json!({"v": 1, "type": "error", "id": 3, "error": "package switch rejected"}),
+            )
         } else {
-            json!({"v": 1, "type": "package_set", "id": 3, "package": "other", "preserve_state": true})
-        };
-        write_frame(
-            &mut fs::File::create(root.0.join("response-3.bin"))?,
-            &switch_response,
-        )?;
-        for id in [2, 4] {
-            write_empty_batch_response(&root.0.join(format!("response-{id}.bin")), id)?;
-        }
-
-        let visibility = AssetVisibility::default();
-        let empty = BTreeSet::new();
-        let first_baseline =
-            WorkspaceBaseline::new(&BTreeMap::new(), &empty, &empty, &visibility, &empty);
-        let second_baseline = first_baseline.clone();
-        let requests = Arc::new(vec![build_request(0, false), build_request(0, false)]);
-        let (leases, work) = mpsc::sync_channel(2);
-        let (completed, results) = mpsc::channel();
-        for (index, (package, baseline)) in
-            [("example", first_baseline), ("other", second_baseline)]
-                .into_iter()
-                .enumerate()
-        {
-            leases
-                .send(WorkspaceLease {
-                    trace_context: None,
-                    queued: None,
-                    application: index,
-                    package: package.into(),
-                    requests: requests.clone(),
-                    range: index..index + 1,
-                    baseline,
-                })
-                .unwrap();
-        }
-        drop(leases);
-
-        let outcome = run_worker(
-            0,
-            &WorkspaceWorkerFactory {
-                reset_blobs: ResetBlobCache::default(),
-                workspace: &workspace,
-                dart_binary: "unused",
-                worker_executable: "unused",
-                auto_worker_artifact: false,
-                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
-                phase_count: 1,
-                restrictions: BTreeMap::new(),
-                retained_output_guard: false,
-                asset_digests: None,
-                visibility: &visibility,
-            },
-            work,
-            completed,
-            None,
-        );
-        for index in 0..2 {
-            let completion = results.recv().unwrap();
-            assert_eq!(completion.application, index);
-            if switch_fails && index == 1 {
-                assert!(completion.results.is_err());
-            } else {
-                assert_eq!(completion.results?.len(), 1);
+            SwitchReply::PackageSet {
+                package: "other",
+                preserve_state: Some(true),
             }
-        }
-        assert_eq!(outcome.resets, 0);
-
-        let read_request = |id| -> io::Result<Value> {
-            Ok(serde_json::from_reader(fs::File::open(
-                root.0.join(format!("request-{id}.json")),
-            )?)?)
         };
-        assert_eq!(read_request(1)?["type"], "initialize");
-        assert_eq!(read_request(1)?["package"], "example");
-        assert_eq!(read_request(2)?["type"], "build_batch");
-        let third = read_request(3)?;
+        let run = SwitchHarness::run(
+            &[
+                SwitchReply::Init(PRESERVE_SWITCH_CAPS),
+                SwitchReply::Batch,
+                switch_reply,
+                SwitchReply::Batch,
+            ],
+            &[("example", baseline.clone()), ("other", baseline)],
+        )?;
+        assert_eq!(run.completions.len(), 2);
+        assert_eq!(run.completions[0].application, 0);
+        assert_eq!(run.completions[0].results.as_ref().unwrap().len(), 1);
+        assert_eq!(run.completions[1].application, 1);
+        if switch_fails {
+            assert!(run.completions[1].results.is_err());
+        } else {
+            assert_eq!(run.completions[1].results.as_ref().unwrap().len(), 1);
+        }
+        assert_eq!(run.outcome.resets, 0);
+
+        assert_eq!(run.raw_request(1)?["type"], "initialize");
+        assert_eq!(run.raw_request(1)?["package"], "example");
+        assert_eq!(run.raw_request(2)?["type"], "build_batch");
+        let third = run.raw_request(3)?;
         assert_eq!(third["package"], "other");
         assert_eq!(third["type"], "set_package");
         if switch_fails {
-            assert_eq!(outcome.initializes, 1);
-            assert_eq!(outcome.package_switches, 0);
-            assert!(outcome.worker.is_none());
+            assert_eq!(run.outcome.initializes, 1);
+            assert_eq!(run.outcome.package_switches, 0);
+            assert!(run.outcome.worker.is_none());
             return Ok(());
         }
-        assert_eq!(read_request(4)?["type"], "build_batch");
-        assert_eq!(outcome.initializes, 1);
-        assert_eq!(outcome.package_switches, 1);
+        assert_eq!(run.raw_request(4)?["type"], "build_batch");
+        assert_eq!(run.outcome.initializes, 1);
+        assert_eq!(run.outcome.package_switches, 1);
         Ok(())
     }
 
@@ -516,33 +363,7 @@ fi
 
     #[test]
     fn workspace_delta_first_reset_reuse_multi_skip_empty_blob_and_metrics() -> io::Result<()> {
-        use super::super::workspace::{
-            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
-        };
-        use std::fs;
-        use std::sync::{OnceLock, mpsc};
-
-        let (root, workspace) = TemporaryRoot::workspace()?;
-        let executable = root.0.join("worker.sh");
-        // Frames:
-        // 1: initialize
-        // 2: reset (0 -> A), 3: batch (lease 0, normal A)
-        // 4: batch (lease 1, Reuse A - no reset!)
-        // 5: batch (lease 2, Skip B - post_process)
-        // 6: batch (lease 3, Skip C - post_process)
-        // 7: reset (A -> D), 8: batch (lease 4, normal D)
-        // 9: reset (D -> E, empty puts!), 10: batch (lease 5, normal E)
-        write_capturing_worker_script(&executable, 10, None)?;
-        write_frame(
-            &mut fs::File::create(root.0.join("response-1.bin"))?,
-            &json!({
-                "v": 1, "type": "initialized", "id": 1,
-                "accelerator_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
-                    "shared-blocked-assets-v1", "reset-overlay-blob-v1",
-                    "workspace-reset-delta-v1"]
-            }),
-        )?;
+        use super::super::workspace::WorkspaceBaseline;
 
         let keep_arc = "example|lib/keep_arc.dart";
         let keep_bytes = "example|lib/keep_bytes.dart";
@@ -609,86 +430,57 @@ fi
             &empty,
         );
 
-        for (id, target) in [
-            (2, baseline_a.id()),
-            (7, baseline_d.id()),
-            (9, baseline_e.id()),
-        ] {
-            write_frame(
-                &mut fs::File::create(root.0.join(format!("response-{id}.bin")))?,
-                &json!({"v": 1, "type": "reset_resolver", "id": id, "epoch": 1, "target": target}),
-            )?;
-        }
-        for id in [3, 4, 5, 6, 8, 10] {
-            write_empty_batch_response(&root.0.join(format!("response-{id}.bin")), id)?;
-        }
-
-        let requests = Arc::new(vec![
-            build_request(0, false),
-            build_request(0, false),
-            build_request(1, true),
-            build_request(1, true),
-            build_request(1, false),
-            build_request(2, false),
-        ]);
-        let (leases, work) = mpsc::sync_channel(6);
-        let (completed, results) = mpsc::channel();
-        for (index, baseline) in [
-            baseline_a.clone(),
-            baseline_a.clone(),
-            baseline_b,
-            baseline_c,
-            baseline_d.clone(),
-            baseline_e.clone(),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            leases
-                .send(WorkspaceLease {
-                    trace_context: None,
-                    queued: None,
-                    application: index,
-                    package: "example".into(),
-                    requests: requests.clone(),
-                    range: index..index + 1,
-                    baseline,
-                })
-                .unwrap();
-        }
-        drop(leases);
-
-        let outcome = run_worker(
-            0,
-            &WorkspaceWorkerFactory {
-                reset_blobs: ResetBlobCache::default(),
-                workspace: &workspace,
-                dart_binary: "unused",
-                worker_executable: "unused",
-                auto_worker_artifact: false,
-                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
-                phase_count: 3,
-                restrictions: BTreeMap::new(),
-                retained_output_guard: false,
-                asset_digests: None,
-                visibility: &visibility,
-            },
-            work,
-            completed,
+        // 1: init, 2: reset(0->A), 3: batch(A), 4: batch(Reuse A),
+        // 5-6: batch(Skip B, C), 7: reset(A->D), 8: batch(D), 9: reset(D->E), 10: batch(E).
+        let run = SwitchHarness::run_with(
+            &[
+                SwitchReply::Init(DELTA_CAPS),
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: baseline_a.id(),
+                },
+                SwitchReply::Batch,
+                SwitchReply::Batch,
+                SwitchReply::Batch,
+                SwitchReply::Batch,
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: baseline_d.id(),
+                },
+                SwitchReply::Batch,
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: baseline_e.id(),
+                },
+                SwitchReply::Batch,
+            ],
+            &[
+                ("example", baseline_a.clone()),
+                ("example", baseline_a.clone()),
+                ("example", baseline_b),
+                ("example", baseline_c),
+                ("example", baseline_d.clone()),
+                ("example", baseline_e.clone()),
+            ],
+            vec![
+                build_request(0, false),
+                build_request(0, false),
+                build_request(1, true),
+                build_request(1, true),
+                build_request(1, false),
+                build_request(2, false),
+            ],
+            3,
             None,
-        );
-        for index in 0..6 {
-            let completion = results.recv().unwrap();
-            assert_eq!(completion.application, index);
-            assert_eq!(completion.results?.len(), 1);
-        }
-        assert_eq!(outcome.resets, 3);
+        )?;
+        run.assert_all_succeeded(6);
+        assert_eq!(run.outcome.resets, 3);
 
-        let requests = read_resolved_requests(&root.0, 10)?;
-        let read_request = |id: usize| -> io::Result<Value> { Ok(requests[id - 1].clone()) };
+        let requests = read_resolved_requests(run.root.path(), 10)?;
+        let read_request = |id: usize| -> &Value { &requests[id - 1] };
 
         // Reset 1 (id=2): empty -> A
-        let r1 = read_request(2)?;
+        let r1 = read_request(2);
         assert_eq!(r1["epoch"], 1);
         assert_eq!(r1["base"], 0);
         assert_eq!(r1["target"], baseline_a.id());
@@ -699,27 +491,22 @@ fi
         let r1_index = r1["overlay_blob"]["index"].as_object().unwrap();
         assert_eq!(r1_index.len(), 5);
         assert_eq!(r1_index[empty_file]["length"], 0);
-        assert_eq!(
-            fs::read(root.0.join("blob-2.bin"))?,
-            b"unchanged-arcsame-bytesolddrop"
-        );
-        // Blob file is unlinked after ACK.
+        assert_eq!(run.blob(2)?, b"unchanged-arcsame-bytesolddrop");
         assert!(!std::path::Path::new(r1["overlay_blob"]["path"].as_str().unwrap()).exists());
 
         // Lease 1 (id=4): Reuse A — no reset frame between batch 3 and batch 4.
-        assert_eq!(read_request(4)?["type"], "build_batch");
-        // Skipped leases 2 & 3 still get their own blocked_assets.
+        assert_eq!(read_request(4)["type"], "build_batch");
         assert_eq!(
-            read_request(5)?["blocked_assets"],
+            read_request(5)["blocked_assets"],
             json!(["example|lib/skip_b_del.dart"])
         );
         assert_eq!(
-            read_request(6)?["blocked_assets"],
+            read_request(6)["blocked_assets"],
             json!(["example|lib/skip_c_del.dart"])
         );
 
         // Reset 2 (id=7): direct diff(A, D), skipping B and C.
-        let r2 = read_request(7)?;
+        let r2 = read_request(7);
         assert_eq!(r2["epoch"], 1);
         assert_eq!(r2["base"], baseline_a.id());
         assert_eq!(r2["target"], baseline_d.id());
@@ -732,11 +519,11 @@ fi
             r2_index.keys().cloned().collect::<Vec<_>>(),
             vec![added.to_owned(), modified.to_owned()]
         );
-        assert_eq!(fs::read(root.0.join("blob-7.bin"))?, b"freshnew-content");
+        assert_eq!(run.blob(7)?, b"freshnew-content");
         assert!(!std::path::Path::new(r2["overlay_blob"]["path"].as_str().unwrap()).exists());
 
         // Reset 3 (id=9): diff(D, E) has only a deletion (no puts) -> explicit null-path descriptor, no file.
-        let r3 = read_request(9)?;
+        let r3 = read_request(9);
         assert_eq!(r3["epoch"], 1);
         assert_eq!(r3["base"], baseline_d.id());
         assert_eq!(r3["target"], baseline_e.id());
@@ -746,10 +533,9 @@ fi
             r3["overlay_blob"],
             json!({"path": null, "length": 0, "index": {}})
         );
-        assert!(!root.0.join("blob-9.bin").exists());
+        assert!(!run.has_blob(9));
 
-        // Metrics verify full-equivalent vs sent delta counts and blob file count.
-        let m = outcome.reset_metrics;
+        let m = run.outcome.reset_metrics;
         assert_eq!(m.full_overlay_entries, 14);
         assert_eq!(m.full_deleted_entries, 1);
         assert_eq!(
@@ -771,115 +557,42 @@ fi
 
     #[test]
     fn workspace_delta_different_workers_different_bases_to_same_target() -> io::Result<()> {
-        use super::super::workspace::{
-            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
-        };
-        use std::fs;
-        use std::sync::{OnceLock, mpsc};
-
         let a_only = "example|lib/a_only.dart";
         let b_only = "example|lib/b_only.dart";
         let shared_key = "example|lib/shared.dart";
-        let visibility = AssetVisibility::default();
-        let empty = BTreeSet::new();
-        let shared_bytes = Arc::<[u8]>::from(&b"common"[..]);
+        let base_a = source_baseline(&[(a_only, b"from-a"), (shared_key, b"common")]);
+        let base_b = source_baseline(&[(b_only, b"from-b")]);
+        let target = source_baseline(&[
+            (a_only, b"from-a"),
+            (b_only, b"from-b"),
+            (shared_key, b"common"),
+        ]);
 
-        let base_a = WorkspaceBaseline::new(
-            &BTreeMap::from([
-                (a_only.into(), Arc::<[u8]>::from(&b"from-a"[..])),
-                (shared_key.into(), Arc::clone(&shared_bytes)),
-            ]),
-            &empty,
-            &empty,
-            &visibility,
-            &empty,
-        );
-        let base_b = WorkspaceBaseline::new(
-            &BTreeMap::from([(b_only.into(), Arc::<[u8]>::from(&b"from-b"[..]))]),
-            &empty,
-            &empty,
-            &visibility,
-            &empty,
-        );
-        let target = WorkspaceBaseline::new(
-            &BTreeMap::from([
-                (a_only.into(), Arc::<[u8]>::from(&b"from-a"[..])),
-                (b_only.into(), Arc::<[u8]>::from(&b"from-b"[..])),
-                (shared_key.into(), Arc::clone(&shared_bytes)),
-            ]),
-            &empty,
-            &empty,
-            &visibility,
-            &empty,
-        );
-
-        let run_one = |initial: Arc<WorkspaceBaseline>| -> io::Result<(Value, Vec<u8>)> {
-            let (root, workspace) = TemporaryRoot::workspace()?;
-            let executable = root.0.join("worker.sh");
-            write_capturing_worker_script(&executable, 5, None)?;
-            write_frame(
-                &mut fs::File::create(root.0.join("response-1.bin"))?,
-                &json!({
-                    "v": 1, "type": "initialized", "id": 1,
-                    "accelerator_version": env!("CARGO_PKG_VERSION"),
-                    "capabilities": []
-                }),
-            )?;
-            write_frame(
-                &mut fs::File::create(root.0.join("response-2.bin"))?,
-                &json!({"v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": initial.id()}),
-            )?;
-            write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
-            write_frame(
-                &mut fs::File::create(root.0.join("response-4.bin"))?,
-                &json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 1, "target": target.id()}),
-            )?;
-            write_empty_batch_response(&root.0.join("response-5.bin"), 5)?;
-
-            let requests = Arc::new(vec![build_request(0, false), build_request(1, false)]);
-            let (leases, work) = mpsc::sync_channel(2);
-            let (completed, results) = mpsc::channel();
-            for (index, baseline) in [initial, target.clone()].into_iter().enumerate() {
-                leases
-                    .send(WorkspaceLease {
-                        trace_context: None,
-                        queued: None,
-                        application: index,
-                        package: "example".into(),
-                        requests: requests.clone(),
-                        range: index..index + 1,
-                        baseline,
-                    })
-                    .unwrap();
-            }
-            drop(leases);
-            let outcome = run_worker(
-                0,
-                &WorkspaceWorkerFactory {
-                    reset_blobs: ResetBlobCache::default(),
-                    workspace: &workspace,
-                    dart_binary: "unused",
-                    worker_executable: "unused",
-                    auto_worker_artifact: false,
-                    artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
-                    phase_count: 2,
-                    restrictions: BTreeMap::new(),
-                    retained_output_guard: false,
-                    asset_digests: None,
-                    visibility: &visibility,
-                },
-                work,
-                completed,
-                None,
-            );
-            assert_eq!(outcome.resets, 2);
-            for _ in 0..2 {
-                assert_eq!(results.recv().unwrap().results?.len(), 1);
-            }
-            let req = read_resolved_requests(&root.0, 5)?[3].clone();
-            let blob = fs::read(root.0.join("blob-4.bin"))?;
-            Ok((req, blob))
-        };
+        let run_one =
+            |initial: Arc<super::super::workspace::WorkspaceBaseline>| -> io::Result<(Value, Vec<u8>)> {
+                let run = SwitchHarness::run_with(
+                    &[
+                        SwitchReply::Init(PRESERVE_SWITCH_CAPS),
+                        SwitchReply::Reset {
+                            epoch: 1,
+                            target: initial.id(),
+                        },
+                        SwitchReply::Batch,
+                        SwitchReply::Reset {
+                            epoch: 1,
+                            target: target.id(),
+                        },
+                        SwitchReply::Batch,
+                    ],
+                    &[("example", initial), ("example", target.clone())],
+                    vec![build_request(0, false), build_request(1, false)],
+                    2,
+                    None,
+                )?;
+                assert_eq!(run.outcome.resets, 2);
+                run.assert_all_succeeded(2);
+                Ok((run.request(4)?, run.blob(4)?))
+            };
 
         let (req_a, blob_a) = run_one(base_a.clone())?;
         assert_eq!(req_a["base"], base_a.id());
@@ -894,8 +607,6 @@ fi
         assert_eq!(blob_b, b"from-acommon");
         Ok(())
     }
-
-    const PRESERVE_SWITCH_CAPS: &[&str] = &[];
 
     fn source_baseline(
         entries: &[(&str, &[u8])],
@@ -939,17 +650,29 @@ fi
             replies: &[SwitchReply],
             leases: &[(&str, Arc<super::super::workspace::WorkspaceBaseline>)],
         ) -> io::Result<Self> {
+            let requests = (0..leases.len()).map(|_| build_request(0, false)).collect();
+            Self::run_with(replies, leases, requests, 1, None)
+        }
+
+        fn run_with(
+            replies: &[SwitchReply],
+            leases: &[(&str, Arc<super::super::workspace::WorkspaceBaseline>)],
+            requests: Vec<BuildRequest>,
+            phase_count: usize,
+            disconnect_at: Option<usize>,
+        ) -> io::Result<Self> {
             use super::super::workspace::{
                 ResetBlobCache, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
             };
             use std::sync::{OnceLock, mpsc};
 
             let (root, workspace) = TemporaryRoot::workspace()?;
-            let executable = root.0.join("worker.sh");
-            write_capturing_worker_script(&executable, replies.len(), None)?;
+            let executable = root.path().join("worker.sh");
+            let script_steps = disconnect_at.unwrap_or(replies.len()).max(replies.len());
+            write_capturing_worker_script(&executable, script_steps, disconnect_at)?;
             for (index, reply) in replies.iter().enumerate() {
                 let id = (index + 1) as u64;
-                let path = root.0.join(format!("response-{id}.bin"));
+                let path = root.path().join(format!("response-{id}.bin"));
                 match reply {
                     SwitchReply::Init(extra) => {
                         write_frame(
@@ -998,11 +721,7 @@ fi
             }
 
             let visibility = AssetVisibility::default();
-            let requests = Arc::new(
-                (0..leases.len())
-                    .map(|_| build_request(0, false))
-                    .collect::<Vec<_>>(),
-            );
+            let requests = Arc::new(requests);
             let (sender, work) = mpsc::sync_channel(leases.len());
             let (completed, results) = mpsc::channel();
             for (index, (package, baseline)) in leases.iter().enumerate() {
@@ -1029,7 +748,7 @@ fi
                     worker_executable: "unused",
                     auto_worker_artifact: false,
                     artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
-                    phase_count: 1,
+                    phase_count,
                     restrictions: BTreeMap::new(),
                     retained_output_guard: false,
                     asset_digests: None,
@@ -1047,23 +766,29 @@ fi
             })
         }
 
+        fn raw_request(&self, id: usize) -> io::Result<Value> {
+            Ok(serde_json::from_reader(std::fs::File::open(
+                self.root.path().join(format!("request-{id}.json")),
+            )?)?)
+        }
+
         fn request(&self, id: usize) -> io::Result<Value> {
-            let resolved = read_resolved_requests(&self.root.0, id)?;
+            let resolved = read_resolved_requests(self.root.path(), id)?;
             resolved.into_iter().nth(id - 1).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, format!("request-{id}.json"))
             })
         }
 
         fn blob(&self, id: usize) -> io::Result<Vec<u8>> {
-            std::fs::read(self.root.0.join(format!("blob-{id}.bin")))
+            std::fs::read(self.root.path().join(format!("blob-{id}.bin")))
         }
 
         fn has_request(&self, id: usize) -> bool {
-            self.root.0.join(format!("request-{id}.json")).exists()
+            self.root.path().join(format!("request-{id}.json")).exists()
         }
 
         fn has_blob(&self, id: usize) -> bool {
-            self.root.0.join(format!("blob-{id}.bin")).exists()
+            self.root.path().join(format!("blob-{id}.bin")).exists()
         }
 
         fn assert_all_succeeded(&self, expected: usize) {
@@ -1283,95 +1008,33 @@ fi
 
     #[test]
     fn workspace_delta_asset_interning() -> io::Result<()> {
-        use super::super::workspace::{
-            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
-        };
-        use std::fs;
-        use std::sync::{OnceLock, mpsc};
-
-        let (root, workspace) = TemporaryRoot::workspace()?;
-        let executable = root.0.join("worker.sh");
-        write_capturing_worker_script(&executable, 5, None)?;
-        write_frame(
-            &mut fs::File::create(root.0.join("response-1.bin"))?,
-            &json!({
-                "v": 1, "type": "initialized", "id": 1,
-                "accelerator_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": []
-            }),
-        )?;
         let a = "example|lib/a.dart";
         let b = "example|lib/b.dart";
-        let visibility = AssetVisibility::default();
-        let empty = BTreeSet::new();
-        let first = WorkspaceBaseline::new(
-            &BTreeMap::from([(a.into(), Arc::<[u8]>::from(&b"one"[..]))]),
-            &empty,
-            &empty,
-            &visibility,
-            &empty,
-        );
-        let second = WorkspaceBaseline::new(
-            &BTreeMap::from([(b.into(), Arc::<[u8]>::from(&b"two"[..]))]),
-            &empty,
-            &empty,
-            &visibility,
-            &empty,
-        );
-        write_frame(
-            &mut fs::File::create(root.0.join("response-2.bin"))?,
-            &json!({"v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": first.id()}),
-        )?;
-        write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
-        write_frame(
-            &mut fs::File::create(root.0.join("response-4.bin"))?,
-            &json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 1, "target": second.id()}),
-        )?;
-        write_empty_batch_response(&root.0.join("response-5.bin"), 5)?;
-
-        let requests = Arc::new(vec![build_request(0, false), build_request(1, false)]);
-        let (leases, work) = mpsc::sync_channel(2);
-        let (completed, results) = mpsc::channel();
-        for (index, baseline) in [first.clone(), second.clone()].into_iter().enumerate() {
-            leases
-                .send(WorkspaceLease {
-                    trace_context: None,
-                    queued: None,
-                    application: index,
-                    package: "example".into(),
-                    requests: requests.clone(),
-                    range: index..index + 1,
-                    baseline,
-                })
-                .unwrap();
-        }
-        drop(leases);
-
-        let outcome = run_worker(
-            0,
-            &WorkspaceWorkerFactory {
-                reset_blobs: ResetBlobCache::default(),
-                workspace: &workspace,
-                dart_binary: "unused",
-                worker_executable: "unused",
-                auto_worker_artifact: false,
-                artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
-                phase_count: 2,
-                restrictions: BTreeMap::new(),
-                retained_output_guard: false,
-                asset_digests: None,
-                visibility: &visibility,
-            },
-            work,
-            completed,
+        let first = source_baseline(&[(a, b"one")]);
+        let second = source_baseline(&[(b, b"two")]);
+        let run = SwitchHarness::run_with(
+            &[
+                SwitchReply::Init(PRESERVE_SWITCH_CAPS),
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: first.id(),
+                },
+                SwitchReply::Batch,
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: second.id(),
+                },
+                SwitchReply::Batch,
+            ],
+            &[("example", first), ("example", second)],
+            vec![build_request(0, false), build_request(1, false)],
+            2,
             None,
-        );
-        assert_eq!(outcome.resets, 2);
-        for _ in 0..2 {
-            assert_eq!(results.recv().unwrap().results?.len(), 1);
-        }
-        let r1: Value = serde_json::from_reader(fs::File::open(root.0.join("request-2.json"))?)?;
-        let r2: Value = serde_json::from_reader(fs::File::open(root.0.join("request-4.json"))?)?;
+        )?;
+        assert_eq!(run.outcome.resets, 2);
+        run.assert_all_succeeded(2);
+        let r1 = run.raw_request(2)?;
+        let r2 = run.raw_request(4)?;
         assert_eq!(r1["asset_dict_add"], json!([a]));
         assert_eq!(r1["updated_sources"], json!([0]));
         assert!(r1["overlay_blob"]["index"].get("0").is_some());
@@ -1389,12 +1052,6 @@ fi
 
     #[test]
     fn workspace_delta_failure_injection_retires_worker_without_advancing_base() -> io::Result<()> {
-        use super::super::workspace::{
-            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
-        };
-        use std::fs;
-        use std::sync::{OnceLock, mpsc};
-
         enum Fault {
             WrongEpoch,
             WrongTarget,
@@ -1410,122 +1067,51 @@ fi
             Fault::ErrorReply,
             Fault::Disconnect,
         ] {
-            let (root, workspace) = TemporaryRoot::workspace()?;
-            let executable = root.0.join("worker.sh");
-            write_capturing_worker_script(
-                &executable,
-                4,
+            let first = source_baseline(&[("example|lib/a.dart", b"v1")]);
+            let second = source_baseline(&[("example|lib/a.dart", b"v2")]);
+            let third = source_baseline(&[("example|lib/a.dart", b"v3")]);
+            let mut replies = vec![
+                SwitchReply::Init(DELTA_CAPS),
+                SwitchReply::Reset {
+                    epoch: 1,
+                    target: first.id(),
+                },
+                SwitchReply::Batch,
+            ];
+            match fault {
+                Fault::WrongEpoch => replies.push(SwitchReply::Raw(
+                    json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 99, "target": second.id()}),
+                )),
+                Fault::WrongTarget => replies.push(SwitchReply::Raw(
+                    json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 1, "target": first.id()}),
+                )),
+                Fault::MalformedAck => {
+                    replies.push(SwitchReply::Raw(json!({"v": 1, "type": "reset_resolver", "id": 4})));
+                }
+                Fault::ErrorReply => replies.push(SwitchReply::Raw(
+                    json!({"v": 1, "type": "error", "id": 4, "error": "stale base or bad blob"}),
+                )),
+                Fault::Disconnect => {}
+            }
+            let run = SwitchHarness::run_with(
+                &replies,
+                &[("example", first), ("example", second), ("example", third)],
+                vec![
+                    build_request(0, false),
+                    build_request(1, false),
+                    build_request(2, false),
+                ],
+                3,
                 matches!(fault, Fault::Disconnect).then_some(4),
             )?;
-            write_frame(
-                &mut fs::File::create(root.0.join("response-1.bin"))?,
-                &json!({
-                    "v": 1, "type": "initialized", "id": 1,
-                    "accelerator_version": env!("CARGO_PKG_VERSION"),
-                    "capabilities": ["asset-rpc-binary-read-v1", "build-result-binary-v1",
-                        "shared-blocked-assets-v1", "reset-overlay-blob-v1",
-                        "workspace-reset-delta-v1"]
-                }),
-            )?;
-            let visibility = AssetVisibility::default();
-            let empty = BTreeSet::new();
-            let first = WorkspaceBaseline::new(
-                &BTreeMap::from([("example|lib/a.dart".into(), Arc::<[u8]>::from(&b"v1"[..]))]),
-                &empty,
-                &empty,
-                &visibility,
-                &empty,
-            );
-            let second = WorkspaceBaseline::new(
-                &BTreeMap::from([("example|lib/a.dart".into(), Arc::<[u8]>::from(&b"v2"[..]))]),
-                &empty,
-                &empty,
-                &visibility,
-                &empty,
-            );
-            let third = WorkspaceBaseline::new(
-                &BTreeMap::from([("example|lib/a.dart".into(), Arc::<[u8]>::from(&b"v3"[..]))]),
-                &empty,
-                &empty,
-                &visibility,
-                &empty,
-            );
-            write_frame(
-                &mut fs::File::create(root.0.join("response-2.bin"))?,
-                &json!({"v": 1, "type": "reset_resolver", "id": 2, "epoch": 1, "target": first.id()}),
-            )?;
-            write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
-            let bad_reply = match fault {
-                Fault::WrongEpoch => Some(
-                    json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 99, "target": second.id()}),
-                ),
-                Fault::WrongTarget => Some(
-                    json!({"v": 1, "type": "reset_resolver", "id": 4, "epoch": 1, "target": first.id()}),
-                ),
-                Fault::MalformedAck => Some(json!({"v": 1, "type": "reset_resolver", "id": 4})),
-                Fault::ErrorReply => Some(
-                    json!({"v": 1, "type": "error", "id": 4, "error": "stale base or bad blob"}),
-                ),
-                Fault::Disconnect => None,
-            };
-            if let Some(reply) = bad_reply {
-                write_frame(
-                    &mut fs::File::create(root.0.join("response-4.bin"))?,
-                    &reply,
-                )?;
-            }
-
-            let requests = Arc::new(vec![
-                build_request(0, false),
-                build_request(1, false),
-                build_request(2, false),
-            ]);
-            let (leases, work) = mpsc::sync_channel(3);
-            let (completed, results) = mpsc::channel();
-            for (index, baseline) in [first, second, third].into_iter().enumerate() {
-                leases
-                    .send(WorkspaceLease {
-                        trace_context: None,
-                        queued: None,
-                        application: index,
-                        package: "example".into(),
-                        requests: requests.clone(),
-                        range: index..index + 1,
-                        baseline,
-                    })
-                    .unwrap();
-            }
-            drop(leases);
-
-            let outcome = run_worker(
-                0,
-                &WorkspaceWorkerFactory {
-                    reset_blobs: ResetBlobCache::default(),
-                    workspace: &workspace,
-                    dart_binary: "unused",
-                    worker_executable: "unused",
-                    auto_worker_artifact: false,
-                    artifact: OnceLock::from(Ok(WorkerArtifact::Aot(executable))),
-                    phase_count: 3,
-                    restrictions: BTreeMap::new(),
-                    retained_output_guard: false,
-                    asset_digests: None,
-                    visibility: &visibility,
-                },
-                work,
-                completed,
-                None,
-            );
 
             // Lease 0 succeeded; lease 1 failed; lease 2 was never attempted on the retired worker.
-            assert_eq!(results.recv().unwrap().results?.len(), 1);
-            assert!(results.recv().unwrap().results.is_err());
-            assert!(results.try_recv().is_err());
-            assert_eq!(outcome.resets, 1);
-            assert!(outcome.worker.is_none());
-            // The blob for the failed reset is still cleaned up.
-            let failed_req: Value =
-                serde_json::from_reader(fs::File::open(root.0.join("request-4.json"))?)?;
+            assert_eq!(run.completions.len(), 2);
+            assert_eq!(run.completions[0].results.as_ref().unwrap().len(), 1);
+            assert!(run.completions[1].results.is_err());
+            assert_eq!(run.outcome.resets, 1);
+            assert!(run.outcome.worker.is_none());
+            let failed_req = run.raw_request(4)?;
             assert!(
                 !std::path::Path::new(failed_req["overlay_blob"]["path"].as_str().unwrap())
                     .exists()
@@ -1821,7 +1407,7 @@ fi
 
         for case in [Case::Valid, Case::WrongTarget, Case::WrongId] {
             let (root, workspace) = TemporaryRoot::workspace()?;
-            let executable = root.0.join("worker.sh");
+            let executable = root.path().join("worker.sh");
             let script = match case {
                 Case::Valid => {
                     r#"#!/bin/sh
@@ -1900,7 +1486,7 @@ exit 0
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
 
             write_frame(
-                &mut fs::File::create(root.0.join("response-1.bin"))?,
+                &mut fs::File::create(root.path().join("response-1.bin"))?,
                 &json!({
                     "v": 1, "type": "initialized", "id": 1,
                     "accelerator_version": env!("CARGO_PKG_VERSION"),
@@ -1938,11 +1524,11 @@ exit 0
                 }),
             };
             write_frame(
-                &mut fs::File::create(root.0.join("response-2.bin"))?,
+                &mut fs::File::create(root.path().join("response-2.bin"))?,
                 &reset_reply,
             )?;
             if matches!(case, Case::Valid) {
-                write_empty_batch_response(&root.0.join("response-3.bin"), 3)?;
+                write_empty_batch_response(&root.path().join("response-3.bin"), 3)?;
             }
 
             let requests = Arc::new(vec![build_request(0, false)]);
@@ -1983,9 +1569,9 @@ exit 0
 
             let completion = results.recv().unwrap();
             let req1: Value =
-                serde_json::from_reader(fs::File::open(root.0.join("request-1.json"))?)?;
+                serde_json::from_reader(fs::File::open(root.path().join("request-1.json"))?)?;
             let req2: Value =
-                serde_json::from_reader(fs::File::open(root.0.join("request-2.json"))?)?;
+                serde_json::from_reader(fs::File::open(root.path().join("request-2.json"))?)?;
             assert_eq!(req1["type"], "initialize");
             assert_eq!(req2["type"], "reset_resolver");
 
@@ -1995,8 +1581,9 @@ exit 0
                     assert_eq!(outcome.resets, 1);
                     let worker = outcome.worker.as_ref().expect("worker stays alive");
                     assert_eq!(worker.metrics().batch_pre_encoded, 1);
-                    let req3: Value =
-                        serde_json::from_reader(fs::File::open(root.0.join("request-3.json"))?)?;
+                    let req3: Value = serde_json::from_reader(fs::File::open(
+                        root.path().join("request-3.json"),
+                    )?)?;
                     assert_eq!(req3["type"], "build_batch");
                     assert_eq!(req3["id"], 3);
                 }
@@ -2008,7 +1595,7 @@ exit 0
                     );
                     assert_eq!(outcome.resets, 0);
                     assert!(outcome.worker.is_none());
-                    let probe_status: i32 = fs::read_to_string(root.0.join("probe_status"))?
+                    let probe_status: i32 = fs::read_to_string(root.path().join("probe_status"))?
                         .trim()
                         .parse()
                         .expect("probe_status should be an integer exit code");
@@ -2016,7 +1603,7 @@ exit 0
                         matches!(probe_status, 0 | 124),
                         "expected probe exit status 0 or 124, got: {probe_status}"
                     );
-                    let probe2_status_path = root.0.join("probe2_status");
+                    let probe2_status_path = root.path().join("probe2_status");
                     if probe2_status_path.exists() {
                         let probe2_status: i32 = fs::read_to_string(&probe2_status_path)?
                             .trim()
@@ -2028,7 +1615,7 @@ exit 0
                         );
                     }
                     assert!(
-                        !root.0.join("request-3.json").exists(),
+                        !root.path().join("request-3.json").exists(),
                         "batch frame must not be sent after a rejected reset ACK"
                     );
                 }
