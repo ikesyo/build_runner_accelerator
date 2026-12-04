@@ -28,32 +28,13 @@ rust_baseline_dir="$test_baselines_dir/rust"
 baseline_ready=0
 no_op_checked=0
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   local cleanup_status=$?
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace(s) and logs\n' >&2
-    return 0
-  fi
-  remove_tree "$temporary_dir"
+  verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'arbitrary-builder: FAIL: %s\n' "$*" >&2
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=arbitrary-builder verification_fail "$@"; }
 
 all_cases=(
   generated-output-delete
@@ -117,35 +98,7 @@ run_rust() {
   VERIFY_COMMAND_LOG="$log" VERIFY_WORKSPACE="$directory" worker_run_frontend \
     build --root "$directory" --dart "$dart_bin"
 }
-run_stock() {
-  local directory=$1
-  local log=$2
-  verification_run_stock_build "$directory" "build/stock/$(basename "$directory")" "$log" \
-    "$dart_bin" "$pub_cache" build --delete-conflicting-outputs
-}
-assert_same_file() {
-  local expected=$1
-  local actual=$2
-  [[ -f "$expected" ]] || fail "missing expected file: $expected"
-  [[ -f "$actual" ]] || fail "missing actual file: $actual"
-  cmp "$expected" "$actual" || fail "file mismatch: $expected vs $actual"
-}
-
-assert_no_file() {
-  local file=$1
-  [[ ! -e "$file" ]] || fail "unexpected file remains: $file"
-}
-
-assert_contains() {
-  local file=$1
-  local expected=$2
-  grep -Fq -- "$expected" "$file" || {
-    printf '%s\n' "--- $file ---" >&2
-    sed -n '1,180p' "$file" >&2
-    fail "${file##*/} does not contain: $expected"
-  }
-}
-
+run_stock() { verification_run_stock_default "$1" "$2"; }
 assert_failure_diagnostic() {
   local file=$1
   grep -Eiq 'error|exception|failed|invalid|type' "$file" || {
@@ -168,14 +121,6 @@ prepare_package() {
   printf 'target ignored\n' >"$directory/lib/target-ignored.txt"
   verification_run_pub_get "$directory" "pub-get/$(basename "$directory")" \
     "$dart_bin" "$pub_cache" "${pub_get_args[@]}"
-}
-
-restore_baseline() {
-  local baseline_dir=$1
-  local active_dir=$2
-  # Keep the active path stable and preserve cache mtimes and symlinks.
-  rm -rf "$active_dir"
-  cp -Rp "$baseline_dir" "$active_dir"
 }
 
 assert_baseline() {

@@ -63,10 +63,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-fail() {
-  printf 'verify: FAIL: %s\n' "$*" >&2
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=verify verification_fail "$@"; }
 
 if [[ "$verify_level" == full ]]; then
   verify_jobs=${VERIFY_JOBS:-1}

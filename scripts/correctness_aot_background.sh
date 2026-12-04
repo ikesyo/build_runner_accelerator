@@ -10,6 +10,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
+source "$script_dir/verification_support.sh"
 fixture_dir="$repo_root/fixtures/current_json_app"
 dart_bin=$(resolve_toolchain_dart)
 dart_sdk=$(resolve_toolchain_dart_sdk)
@@ -30,18 +31,6 @@ compile_started="$temporary_dir/compile-started"
 release_compile="$temporary_dir/release-compile"
 script_started="$temporary_dir/script-started"
 dart_wrapper="$temporary_dir/dart-wrapper"
-
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    rm -f -- "$path"
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
 
 cleanup() {
   rm -f -- "$release_compile"

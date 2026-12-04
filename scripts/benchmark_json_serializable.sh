@@ -6,6 +6,7 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
+source "$script_dir/verification_support.sh"
 dart_bin=$(resolve_toolchain_dart)
 pub_cache=$(resolve_toolchain_pub_cache)
 jobs=${JOBS:-1}
@@ -103,37 +104,7 @@ summarize_io() {
   printf '%s read_bytes=%s open_count=%s\n' "$label" "$read_bytes" "$open_count" >>"$metrics_path"
 }
 
-measure() {
-  local label=$1
-  shift
-  local status=0
-  if [[ "$io_metrics" == 1 ]]; then
-    io_trace_path="$results_dir/$label.strace"
-  else
-    io_trace_path=
-  fi
-  if [[ -x /usr/bin/time ]]; then
-    /usr/bin/time -f "$label real=%e user=%U sys=%S maxrss_kb=%M" \
-      "$@" >"$results_dir/$label.stdout" 2>"$results_dir/$label.stderr" || status=$?
-    cat "$results_dir/$label.stderr" >>"$metrics_path"
-  else
-    TIMEFORMAT="$label real=%3R user=%3U sys=%3S maxrss_kb=unavailable"
-    { time "$@"; } >"$results_dir/$label.stdout" 2>>"$metrics_path" || status=$?
-    printf '%s maxrss_kb=unavailable cache_kb=%s\n' \
-      "$label" "$(cache_size_kb "$label")" >>"$metrics_path"
-  fi
-  if [[ -x /usr/bin/time ]]; then
-    printf '%s cache_kb=%s\n' "$label" "$(cache_size_kb "$label")" >>"$metrics_path"
-  fi
-  summarize_io "$label"
-  io_trace_path=
-  if ((status != 0)); then
-    if [[ -x /usr/bin/time ]]; then
-      cat "$results_dir/$label.stderr" >&2
-    fi
-    return "$status"
-  fi
-}
+measure() { verification_bench_measure "$@"; }
 
 cache_size_kb() {
   local label=$1

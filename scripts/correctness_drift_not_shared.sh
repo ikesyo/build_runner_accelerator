@@ -21,45 +21,13 @@ if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
   pub_get_args+=(--offline)
 fi
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  if [[ -L "$path" ]]; then
-    find "$path" -maxdepth 0 -type l -delete
-    return 0
-  fi
-  find "$path" -depth -type f -delete
-  find "$path" -depth -type l -delete
-  find "$path" -depth -type d -empty -delete
-}
-
 cleanup() {
   local cleanup_status=$?
-  if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
-    printf 'verification: retaining failure workspace(s) and logs: %s\n' "$temporary_dir" >&2
-    return 0
-  fi
-  remove_tree "$temporary_dir"
+  verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'drift-not-shared-compatibility: FAIL: %s\n' "$*" >&2
-  for log in "$temporary_dir"/*.log; do
-    [[ -f "$log" ]] || continue
-    printf '%s\n' "--- $log ---" >&2
-    sed -n '1,260p' "$log" >&2
-  done
-  exit 1
-}
-
-assert_same_file() {
-  local expected=$1
-  local actual=$2
-  [[ -f "$expected" ]] || fail "missing expected file: $expected"
-  [[ -f "$actual" ]] || fail "missing actual file: $actual"
-  cmp -s "$expected" "$actual" || fail "file mismatch: $expected vs $actual"
-}
+fail() { VERIFY_SCRIPT_LABEL=drift-not-shared-compatibility VERIFY_FAIL_LOG_DIR="$temporary_dir" verification_fail "$@"; }
 
 assert_same_tree() {
   local expected_root=$1

@@ -58,12 +58,6 @@ now_ms() {
   python3 -c 'import time; print(int(time.monotonic() * 1000))'
 }
 
-assert_contains() {
-  local file=$1 expected=$2
-  grep -Fq -- "$expected" "$file" \
-    || fail "${file##*/} does not contain: $expected" "$file"
-}
-
 assert_not_contains() {
   local file=$1 unexpected=$2
   if grep -Fq -- "$unexpected" "$file"; then

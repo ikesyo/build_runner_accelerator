@@ -44,12 +44,6 @@ rust_dir="$test_fixtures_dir/rust"
 stock_baseline_dir="$test_baselines_dir/stock"
 rust_baseline_dir="$test_baselines_dir/rust"
 
-remove_tree() {
-  local path=$1
-  [[ -e "$path" || -L "$path" ]] || return 0
-  rm -rf "$path"
-}
-
 cleanup() {
   local cleanup_status=$?
   if ((cleanup_status != 0)) && [[ "${VERIFY_KEEP_TEMP_ON_FAILURE:-1}" != 0 ]]; then
@@ -64,10 +58,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-fail() {
-  printf 'correctness: FAIL: %s\n' "$*" >&2
-  exit 1
-}
+fail() { VERIFY_SCRIPT_LABEL=correctness verification_fail "$@"; }
 
 is_known_case() {
   local wanted=$1
@@ -134,57 +125,13 @@ prepare_package() {
     "$dart_bin" "$pub_cache"
 }
 
-run_stock() {
-  local directory=$1
-  local log=$2
-  verification_run_stock_build "$directory" "build/stock/$(basename "$directory")" "$log" \
-    "$dart_bin" "$pub_cache" build --delete-conflicting-outputs
-}
+run_stock() { verification_run_stock_default "$1" "$2"; }
 run_rust() {
   local directory=$1
   local log=$2
   VERIFY_COMMAND_LOG="$log" VERIFY_WORKSPACE="$directory" worker_run_frontend \
     build --root "$directory" --dart "$dart_bin"
 }
-assert_contains() {
-  local file=$1
-  local text=$2
-  grep -Fq -- "$text" "$file" || {
-    printf '%s\n' "--- $file ---" >&2
-    sed -n '1,160p' "$file" >&2
-    fail "${file##*/} does not contain: $text"
-  }
-}
-
-assert_different_status() {
-  local label=$1
-  shift
-  if "$@"; then
-    fail "$label unexpectedly succeeded"
-  fi
-}
-
-assert_same_file() {
-  local expected=$1
-  local actual=$2
-  [[ -f "$expected" ]] || fail "missing expected file: $expected"
-  [[ -f "$actual" ]] || fail "missing actual file: $actual"
-  cmp "$expected" "$actual" || fail "file mismatch: $expected vs $actual"
-}
-
-assert_no_file() {
-  local file=$1
-  [[ ! -e "$file" ]] || fail "unexpected file remains: $file"
-}
-
-restore_baseline() {
-  local baseline_dir=$1
-  local active_dir=$2
-  # Keep the active path stable and preserve cache mtimes and symlinks.
-  rm -rf "$active_dir"
-  cp -Rp "$baseline_dir" "$active_dir"
-}
-
 setup_case() {
   local name=$1
   stock_package_name=fast_build_correctness_stock
