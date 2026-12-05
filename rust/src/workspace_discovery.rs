@@ -185,13 +185,14 @@ fn validate(mut result: WorkspaceDiscovery, current: &Path) -> io::Result<Worksp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
 
     #[test]
     fn discovery_rejects_duplicate_or_external_output_roots() {
-        let root = std::env::temp_dir().join(format!("workspace-discovery-{}", std::process::id()));
-        let member = root.join("member");
+        let dir = TempDir::new("workspace-discovery-validate");
+        let member = dir.path().join("member");
         fs::create_dir_all(&member).unwrap();
-        let root = canonicalize(root).unwrap();
+        let root = canonicalize(dir.path()).unwrap();
         let member = canonicalize(member).unwrap();
         let info = |outputs| WorkspaceDiscovery {
             root: root.clone(),
@@ -210,10 +211,10 @@ mod tests {
         let mut external = valid;
         external.insert("outside".into(), root.parent().unwrap().to_path_buf());
         assert!(validate(info(external), &member).is_err());
-        fs::remove_dir_all(root).unwrap();
     }
 
     struct Fixture {
+        _dir: TempDir,
         root: PathBuf,
     }
 
@@ -221,19 +222,18 @@ mod tests {
         /// A pub workspace: root package `ws_root` with members `a` (ws_a)
         /// and `b` (ws_b), plus a hosted dependency that is not a member.
         fn new(name: &str) -> Self {
-            let root = std::env::temp_dir()
-                .join(format!("workspace-discovery-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
+            let dir = TempDir::new(&format!("workspace-discovery-{name}"));
+            let root = dir.path().to_path_buf();
             for member in ["a", "b"] {
-                let dir = root.join(member);
-                fs::create_dir_all(dir.join(".dart_tool/pub")).unwrap();
+                let member_dir = root.join(member);
+                fs::create_dir_all(member_dir.join(".dart_tool/pub")).unwrap();
                 fs::write(
-                    dir.join("pubspec.yaml"),
+                    member_dir.join("pubspec.yaml"),
                     format!("name: ws_{member}\nresolution: workspace\n"),
                 )
                 .unwrap();
                 fs::write(
-                    dir.join(".dart_tool/pub/workspace_ref.json"),
+                    member_dir.join(".dart_tool/pub/workspace_ref.json"),
                     "{\"workspaceRoot\": \"../../..\"}",
                 )
                 .unwrap();
@@ -264,7 +264,7 @@ mod tests {
                 ]}",
             )
             .unwrap();
-            Self { root }
+            Self { _dir: dir, root }
         }
 
         fn canonical_root(&self) -> PathBuf {
@@ -272,59 +272,62 @@ mod tests {
         }
     }
 
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
-
     #[test]
-    fn discovery_from_member_resolves_workspace() {
-        let fixture = Fixture::new("member");
+    fn discovery_from_member_and_root_resolves_workspace() {
+        let fixture = Fixture::new("member-and-root");
         let root = fixture.canonical_root();
-        let info = discover(&fixture.root.join("a")).unwrap();
-        assert!(info.build_workspace);
-        assert_eq!(info.root, root);
-        assert_eq!(info.current_package, "ws_a");
+
+        let from_member = discover(&fixture.root.join("a")).unwrap();
+        assert!(from_member.build_workspace);
+        assert_eq!(from_member.root, root);
+        assert_eq!(from_member.current_package, "ws_a");
         assert_eq!(
-            info.output_packages.keys().collect::<Vec<_>>(),
+            from_member.output_packages.keys().collect::<Vec<_>>(),
             vec!["ws_a", "ws_b", "ws_root"]
         );
-        assert_eq!(info.output_packages["ws_b"], root.join("b"));
+        assert_eq!(from_member.output_packages["ws_b"], root.join("b"));
+
+        let from_root = discover(&fixture.root).unwrap();
+        assert!(from_root.build_workspace);
+        assert_eq!(from_root.root, root);
+        assert_eq!(from_root.current_package, "ws_root");
+        assert_eq!(from_root.output_packages.len(), 3);
     }
 
     #[test]
-    fn discovery_from_root_resolves_workspace() {
-        let fixture = Fixture::new("root");
-        let root = fixture.canonical_root();
-        let info = discover(&fixture.root).unwrap();
-        assert!(info.build_workspace);
-        assert_eq!(info.root, root);
-        assert_eq!(info.current_package, "ws_root");
-        assert_eq!(info.output_packages.len(), 3);
-    }
-
-    #[test]
-    fn discovery_without_workspace_reference_is_single_package() {
-        let dir =
-            std::env::temp_dir().join(format!("workspace-discovery-solo-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join(".dart_tool")).unwrap();
-        fs::write(dir.join("pubspec.yaml"), "name: solo\n").unwrap();
+    fn discovery_without_or_with_stale_workspace_reference_is_single_package() {
+        let dir = TempDir::new("workspace-discovery-solo");
+        fs::create_dir_all(dir.path().join(".dart_tool")).unwrap();
+        fs::write(dir.path().join("pubspec.yaml"), "name: solo\n").unwrap();
         fs::write(
-            dir.join(".dart_tool/package_config.json"),
+            dir.path().join(".dart_tool/package_config.json"),
             "{\"configVersion\": 2, \"packages\": [{\"name\": \"solo\", \"rootUri\": \"../\"}]}",
         )
         .unwrap();
-        let info = discover(&dir).unwrap();
-        assert!(!info.build_workspace);
-        assert_eq!(info.root, canonicalize(&dir).unwrap());
-        assert_eq!(info.output_packages.len(), 1);
-        fs::remove_dir_all(dir).unwrap();
+        let solo = discover(dir.path()).unwrap();
+        assert!(!solo.build_workspace);
+        assert_eq!(solo.root, canonicalize(dir.path()).unwrap());
+        assert_eq!(solo.output_packages.len(), 1);
+
+        // Stale workspace_ref.json when member no longer opts in falls back to single package.
+        let fixture = Fixture::new("stale");
+        fs::write(fixture.root.join("a/pubspec.yaml"), "name: ws_a\n").unwrap();
+        fs::create_dir_all(fixture.root.join("a/.dart_tool")).unwrap();
+        fs::write(
+            fixture.root.join("a/.dart_tool/package_config.json"),
+            "{\"configVersion\": 2, \"packages\": [{\"name\": \"ws_a\", \"rootUri\": \"../../a/\"}]}",
+        )
+        .unwrap();
+        let stale = discover(&fixture.root.join("a")).unwrap();
+        assert!(!stale.build_workspace);
+        assert_eq!(stale.current_package, "ws_a");
+        assert_eq!(stale.output_packages.len(), 1);
     }
 
     #[test]
     fn pubspec_workspace_opt_in_matches_yaml_shapes() {
+        let dir = TempDir::new("workspace-opt-in");
+        let path = dir.path().join("pubspec.yaml");
         let cases: &[(&str, bool)] = &[
             ("name: x\nresolution: workspace\n", true),
             ("name: x\nworkspace:\n  - a\n", true),
@@ -339,8 +342,7 @@ mod tests {
             ("name: x\nresolution: null\n", false),
             ("name: x\nresolution:\n  workspace\n", true),
             ("name: x\nresolution: >-\n  workspace\n", true),
-            // Block scalars keep the trailing newline unless chomped, so
-            // unchomped forms are not the exact string `workspace`.
+            // Block scalars keep the trailing newline unless chomped.
             ("name: x\nresolution: |\n  workspace\n", false),
             ("name: x\nresolution: |-\n  workspace\n", true),
             ("name: x\nresolution: >\n  workspace\n", false),
@@ -360,86 +362,41 @@ mod tests {
             ("name: x\n", false),
         ];
         for (index, (text, expected)) in cases.iter().enumerate() {
-            let dir = std::env::temp_dir().join(format!(
-                "build_runner_accelerator_opt_in_{}_{index}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("pubspec.yaml");
             fs::write(&path, text).unwrap();
             let actual = pubspec_opts_into_workspace(&path).unwrap();
-            let _ = fs::remove_dir_all(&dir);
             assert_eq!(actual, *expected, "case {index}: {text:?}");
         }
     }
 
     #[test]
-    fn package_name_strips_comment_and_quotes() {
-        let cases: &[(&str, &str)] = &[
+    fn package_name_parses_valid_shapes_and_rejects_unparsable_pubspec() {
+        let dir = TempDir::new("workspace-pkg-name");
+        let path = dir.path().join("pubspec.yaml");
+        for (index, (text, expected)) in [
             ("name: ws_a\n", "ws_a"),
             ("name: ws_a # package name\n", "ws_a"),
             ("name: \"ws_a\"\n", "ws_a"),
             ("name: 'ws_a' # comment\n", "ws_a"),
             ("dependencies:\n  name: other\nname: ws_a\n", "ws_a"),
-        ];
-        for (index, (text, expected)) in cases.iter().enumerate() {
-            let dir = std::env::temp_dir().join(format!(
-                "build_runner_accelerator_pkg_name_{}_{index}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("pubspec.yaml");
+            ("name: 42\n", "42"),
+        ]
+        .iter()
+        .enumerate()
+        {
             fs::write(&path, text).unwrap();
-            let actual = package_name(&path).unwrap();
-            let _ = fs::remove_dir_all(&dir);
-            assert_eq!(actual, *expected, "case {index}: {text:?}");
+            assert_eq!(
+                package_name(&path).unwrap(),
+                *expected,
+                "case {index}: {text:?}"
+            );
         }
-    }
-
-    #[test]
-    fn package_name_rejects_unparsable_pubspec() {
-        // The line scan would still find `name:` in these files; a pubspec
-        // YAML rejects must fail instead, matching the stock Dart path.
-        let cases: &[&str] = &["name: ws_a\nbad: [1, 2\n", "name: ws_a\n\tfoo: bar\n"];
-        for (index, text) in cases.iter().enumerate() {
-            let dir = std::env::temp_dir().join(format!(
-                "build_runner_accelerator_pkg_name_bad_{}_{index}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("pubspec.yaml");
+        for (index, text) in ["name: ws_a\nbad: [1, 2\n", "name: ws_a\n\tfoo: bar\n"]
+            .iter()
+            .enumerate()
+        {
             fs::write(&path, text).unwrap();
-            assert!(package_name(&path).is_err(), "case {index}: {text:?}");
-            let _ = fs::remove_dir_all(&dir);
+            assert!(package_name(&path).is_err(), "bad case {index}: {text:?}");
         }
-        // A pubspec that parses but whose name is not a plain string still
-        // falls back to the line scan.
-        let dir = std::env::temp_dir().join(format!(
-            "build_runner_accelerator_pkg_name_nonstring_{}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("pubspec.yaml");
-        fs::write(&path, "name: 42\n").unwrap();
-        assert_eq!(package_name(&path).unwrap(), "42");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn discovery_with_stale_reference_falls_back_to_single_package() {
-        let fixture = Fixture::new("stale");
-        // The reference file remains, but the member no longer opts in.
-        fs::write(fixture.root.join("a/pubspec.yaml"), "name: ws_a\n").unwrap();
-        fs::create_dir_all(fixture.root.join("a/.dart_tool")).unwrap();
-        fs::write(
-            fixture.root.join("a/.dart_tool/package_config.json"),
-            "{\"configVersion\": 2, \"packages\": [{\"name\": \"ws_a\", \"rootUri\": \"../../a/\"}]}",
-        )
-        .unwrap();
-        let info = discover(&fixture.root.join("a")).unwrap();
-        assert!(!info.build_workspace);
-        assert_eq!(info.current_package, "ws_a");
-        assert_eq!(info.output_packages.len(), 1);
     }
 
     #[test]
