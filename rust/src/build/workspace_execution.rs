@@ -437,17 +437,20 @@ impl Schedule<'_> {
         pending: &[&'b DeferredAction],
     ) -> io::Result<PreparedApplication> {
         let mut activated = Vec::new();
-        for &proof in pending {
-            let outcome = boundary_outcome(proof, self.transaction);
-            if outcome != BoundaryOutcome::WaivedIdentical {
-                self.transaction.activate(self.state, &proof.spec);
-                activated.push(&proof.spec);
-            }
-            if self.metrics_enabled {
-                self.boundary_metrics
-                    .entry(builder.definition.id.clone())
-                    .or_default()
-                    .record(outcome);
+        if !pending.is_empty() {
+            let _boundary_span = crate::wall::Span::new("cutoff_boundary_check");
+            for &proof in pending {
+                let outcome = boundary_outcome(proof, self.transaction);
+                if outcome != BoundaryOutcome::WaivedIdentical {
+                    self.transaction.activate(self.state, &proof.spec);
+                    activated.push(&proof.spec);
+                }
+                if self.metrics_enabled {
+                    self.boundary_metrics
+                        .entry(builder.definition.id.clone())
+                        .or_default()
+                        .record(outcome);
+                }
             }
         }
         let mut specs = Vec::new();

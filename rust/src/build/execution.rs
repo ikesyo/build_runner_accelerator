@@ -336,6 +336,7 @@ pub(super) fn run(
                         build_config.global_phase(configured_builder),
                     ))
                 {
+                    let _boundary_span = crate::wall::Span::new("cutoff_boundary_check");
                     for proof in proofs {
                         let outcome = boundary_outcome(&proof, &transaction);
                         let key = proof.spec.action_key();

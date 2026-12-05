@@ -99,6 +99,31 @@ class WallSummaryTest(unittest.TestCase):
         self.assertEqual(sum(c['exclusive_us'] for c in categories.values()), 100)
         self.assertEqual(set(categories), set(CATEGORY_PRIORITY) | {'unattributed'})
 
+    def test_cutoff_spans_fill_planning_to_dirty_gap_and_boundary(self):
+        result = session(event('planning', 0, 10),
+                         event('dirty_context', 10, 15),
+                         event('cache_source_conflicts', 15, 18),
+                         event('cutoff_preflight', 18, 80),
+                         event('cutoff_assess_candidates', 18, 28),
+                         event('cutoff_assess_stability', 28, 40),
+                         event('cutoff_evaluate_fold', 50, 65),
+                         event('dirty_check', 80, 90),
+                         event('phase_select', 90, 100),
+                         event('cutoff_boundary_check', 92, 98), end=100)
+        categories = result['categories']
+        self.assertEqual(categories['cutoff_assess_candidates']['exclusive_us'], 10)
+        self.assertEqual(categories['cutoff_assess_stability']['exclusive_us'], 12)
+        self.assertEqual(categories['cutoff_evaluate_fold']['exclusive_us'], 15)
+        # The parent fills only the preflight time no child claims
+        # (pool setup / fingerprint query / gaps between sections).
+        self.assertEqual(categories['cutoff_preflight']['exclusive_us'], 25)
+        self.assertEqual(categories['dirty_context']['exclusive_us'], 5)
+        self.assertEqual(categories['cache_source_conflicts']['exclusive_us'], 3)
+        self.assertEqual(categories['cutoff_boundary_check']['exclusive_us'], 6)
+        self.assertEqual(categories['phase_select']['exclusive_us'], 4)
+        self.assertEqual(categories['unattributed']['exclusive_us'], 0)
+        self.assertEqual(sum(c['exclusive_us'] for c in categories.values()), 100)
+
     def test_crossing_categories_are_deterministic(self):
         events = [event('workspace_load', 5, 40),
                   event('graph_load', 20, 60), event('planning', 50, 90)]
