@@ -39,6 +39,7 @@ import os
 import random
 import stat
 import subprocess
+import sys
 import textwrap
 
 # ---------------------------------------------------------------------------
@@ -248,9 +249,15 @@ def build_graph(rng, shape, scale, pure):
         barrels.append(bn)
     lower += barrels
 
-    # hand-written part parents
+    # hand-written part parents; never convert the last plain SCC
+    # library, which the bench scenarios need
     cand = [n for n in lower + scc if n.kind == "plain" and n not in (hub_a, hub_b)]
+    scc_plain_left = sum(1 for n in scc if n.kind == "plain")
     for n in rng.sample(cand, min(len(cand), max(1, int(shape["part_parents"] * scale)))):
+        if id(n) in scc_ids:
+            if scc_plain_left <= 1:
+                continue
+            scc_plain_left -= 1
         n.kind = "part_parent"
 
     # --- edges -------------------------------------------------------------
@@ -992,7 +999,18 @@ def main():
             raise SystemExit(f"{out}/{child} already exists")
     gen_api(f"{out}/synthetic_api", SHAPE, a.scale)
     gen_ui(f"{out}/synthetic_ui", SHAPE, a.scale, a.pure_dart)
-    nodes, scenarios, hubs = build_graph(rng, SHAPE, a.scale, a.pure_dart)
+    try:
+        nodes, scenarios, hubs = build_graph(rng, SHAPE, a.scale, a.pure_dart)
+    except BaseException:
+        # Do not leave the sibling packages behind: they would block a
+        # rerun at the existence check above.
+        import shutil
+        for child in ("synthetic_api", "synthetic_ui"):
+            shutil.rmtree(f"{out}/{child}", ignore_errors=True)
+            if os.path.exists(f"{out}/{child}"):
+                print(f"warning: could not remove {out}/{child}; "
+                      "delete it before rerunning", file=sys.stderr)
+        raise
     gen_app(f"{out}/app", nodes, scenarios, a.pure_dart)
     libs = [n for n in nodes if n.path.startswith("lib/")]
     tests = [n for n in nodes if n.path.startswith("test/")]
