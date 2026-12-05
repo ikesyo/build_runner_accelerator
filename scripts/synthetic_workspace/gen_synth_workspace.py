@@ -538,6 +538,10 @@ def build_hub(args, rng, s, proto):
             for ms in u.mockspecs:
                 if ms not in u.imports:
                     u.imports.append(ms)
+        if is_mock and not u.mockspecs:
+            # No eligible mock target: emit a plain test instead of an
+            # empty @GenerateNiceMocks (see build_satellite).
+            u.kind = 'test'
         if proto:
             kp = int(rng.expovariate(1.0 / PROTO['hub_imports_per_test']))
             u.proto_imports = pick_weighted(rng, proto, pw, kp)
@@ -637,14 +641,15 @@ def build_satellite(idx, prof, rng, s, proto, lower, with_build_test, off=False)
         if proto and rng.random() < 0.4:
             u.proto_imports = rng.sample(proto[:200], 1)
     tests = []
-    ifaces = [u for u in units if u.kind == 'iface'] or [u for u in units if u.kind == 'plain'][:1] or units[:1]
+    ifaces = ([u for u in units if u.kind == 'iface'] or [u for u in units if u.kind == 'plain'][:1]
+              or ([u for u in units if not u.parted][:1] if off else units[:1]))
     mock_ix = set(rng.sample(range(n_test), mt)) if n_test else set()
     left = ms
     for t in range(n_test):
         is_mock = t in mock_ix
         u = Unit(name, f'test/s{t:04d}_test.dart', 'mocktest' if is_mock else 'test', f'P{idx:03d}X{t:04d}',
                  is_test=True)
-        pool = [x for x in units if not (off and x.parted)] or units[:1]
+        pool = [x for x in units if not (off and x.parted)] or ([] if off else units[:1])
         u.imports = rng.sample(pool, min(len(pool), rng.randint(1, 4)))
         if is_mock:
             rem = max(1, len([x for x in mock_ix if x >= t]))
@@ -654,6 +659,12 @@ def build_satellite(idx, prof, rng, s, proto, lower, with_build_test, off=False)
             for x in u.mockspecs:
                 if x not in u.imports:
                     u.imports.append(x)
+            if not u.mockspecs:
+                # No eligible mock target (possible with
+                # --mock-shared-parts off in a fully parted package):
+                # an empty @GenerateNiceMocks would import a .mocks.dart
+                # that mockito never writes, so emit a plain test.
+                u.kind = 'test'
         tests.append(u)
     deps_needed = {'freezed': fz > 0, 'json': js > 0, 'riverpod': rp > 0, 'mock': mt > 0}
     meta = dict(name=name, fzk=fzk if fz else '', jsk=jsk if js else '', rp=rp > 0, mock=mt > 0,

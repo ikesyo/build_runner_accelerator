@@ -145,14 +145,16 @@ def zipf_pick(rng, pool, alpha, k, exclude):
     if not pool:
         return []
     weights = [1.0 / (i + 1) ** alpha for i in range(len(pool))]
-    out = set()
+    out = []
+    seen = set()
     tries = 0
     while len(out) < k and tries < k * 20:
         tries += 1
         x = rng.choices(pool, weights)[0]
-        if x not in exclude:
-            out.add(x)
-    return list(out)
+        if x not in exclude and x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
 
 
 def build_graph(rng, shape, scale, pure):
@@ -220,12 +222,20 @@ def build_graph(rng, shape, scale, pure):
     main = new("T", "main", "lib/main.dart")
     top += [registry, main]
 
-    # widgets (flutter mode): a share of plain files in S/T become widgets
+    # widgets (flutter mode): a share of plain files in S/T become widgets;
+    # always keep a few plain SCC libraries for the bench scenarios
     lib_nodes = lower + scc + top
     n_flutter_lib = int(shape["flutter_files"] * scale * 0.93)
     plains_st = [n for n in scc + top if n.kind == "plain" and n not in (registry,)]
     rng.shuffle(plains_st)
+    scc_ids = {id(n) for n in scc}
+    scc_plain_cap = max(0, sum(1 for n in plains_st if id(n) in scc_ids) - 4)
+    converted_scc = 0
     for n in plains_st[:n_flutter_lib]:
+        if id(n) in scc_ids:
+            if converted_scc >= scc_plain_cap:
+                continue
+            converted_scc += 1
         n.kind = "widget"
         n.flutter = not pure
 
@@ -359,10 +369,20 @@ def build_graph(rng, shape, scale, pure):
         for d in n.deps:
             fan_in[d.id] = fan_in.get(d.id, 0) + 1
     rp_s_nodes = sorted([n for n in scc if n.kind == "riverpod"], key=lambda n: fan_in.get(n.id, 0))
+    if not rp_s_nodes or not any(n.kind == "plain" for n in scc) \
+            or not any(n.kind == "union_json" for n in scc):
+        raise SystemExit("scale too small: a bench scenario has no target library; use a larger --scale")
     comment = rp_s_nodes[len(rp_s_nodes) // 2]
     plain_s = sorted([n for n in scc if n.kind == "plain"], key=lambda n: -fan_in.get(n.id, 0))
     body = plain_s[0]
-    store = next(n for n in plain_s[len(plain_s) // 4:] if n.id not in shared_ids)
+    store = next((n for n in plain_s[len(plain_s) // 4:] if n.id not in shared_ids),
+                 next((n for n in plain_s if n.id not in shared_ids), plain_s[0]))
+    if store.id in shared_ids:
+        # The store mockers below add the store to their own mocks; if it
+        # also stayed in the shared mocks, MockC<store> would be defined
+        # by both files and ambiguous in tests importing both.
+        shared_ids.discard(store.id)
+        shared.deps = [n for n in shared.deps if n.id != store.id]
     mock_tests = [t for t in tests if t.mocks]
     users = [t for t in mock_tests if store in t.deps] + [t for t in mock_tests if store not in t.deps]
     for t in users[:max(1, int(shape["store_mockers"] * scale))]:
@@ -885,8 +905,15 @@ BENCH_SH = r"""#!/usr/bin/env bash
 # Logs go to bench_out/<case>.log and timings to bench_out/times.tsv
 # (name, seconds, exit code), the same format as the synthetic_workspace
 # bench, so results of the two workloads can be compared side by side.
+# The app must be its own Git worktree (the generator creates one unless
+# --no-git was used) and, for `run`, lib/ and test/ must be clean against
+# the committed baseline: restores use git checkout and would discard
+# uncommitted edits.
 set -euo pipefail
 cd "$(dirname "$0")"
+if [ "$(git rev-parse --show-toplevel 2>/dev/null)" != "$PWD" ]; then
+  echo "bench.sh: the app must be its own git worktree; run git init here first if it was generated with --no-git" >&2; exit 1
+fi
 : "${CMD:?set CMD, e.g. CMD='dart run build_runner build --delete-conflicting-outputs'}"
 CLEAN_DIRS=${CLEAN_DIRS:-".dart_tool/build .dart_tool/build_runner_accelerator"}
 COMMENT=@COMMENT@
@@ -901,9 +928,13 @@ timed() { local label=$1; shift; local t0 t1 rc=0; t0=$(now); "$@" >"bench_out/$
 label, dur, rc = '$label', $t1 - $t0, $rc
 print('%-14s %7.2fs rc=%d' % (label, dur, rc))
 with open('bench_out/times.tsv', 'a') as f: f.write('%s\t%.2f\trc=%d\n' % (label, dur, rc))
-"; }
+"; return $rc; }
 build() { eval "$CMD"; }
-restore() { git checkout -q -- lib test; build >/dev/null 2>&1; }
+restore() { git checkout -q -- lib test || return 1
+  git ls-files -o --exclude-standard -- lib test | grep -E '\.(g|freezed|mocks)\.dart$' | while IFS= read -r f; do rm -f "$f"; done || true
+  build >/dev/null 2>&1; }
+restore_checked() { restore || { echo "bench.sh: the untimed restore build failed; aborting" >&2; exit 1; }; }
+fail() { restore || true; echo "bench.sh: case $1 failed (see bench_out/$1.log); baseline restored" >&2; exit 1; }
 check() { local n; n=$(git status --short -- lib test | wc -l | tr -d ' '); echo "  changed files vs committed outputs: $n"; }
 
 case "${1:-run}" in
@@ -912,19 +943,24 @@ init)
   git add -A && git -c user.name=bench -c user.email=bench@example.invalid commit -qm "generated outputs" && echo "committed generated outputs"
   ;;
 run)
+  if [ -n "$(git status --porcelain -- lib test)" ]; then
+    echo "bench.sh: lib/ and test/ have uncommitted changes; commit or revert them first" >&2; exit 1
+  fi
   for d in $CLEAN_DIRS; do rm -rf "$d"; done
-  timed clean build; check
-  timed no-op build
-  for i in 1 2; do echo "// bench comment $i" >> "$COMMENT"; timed "comment-$i" build; done
-  restore
-  for i in 1 2; do perl -0pi -e "s|// BENCH_BODY|// BENCH_BODY\n    v += $i;|" "$BODY"; timed "body-$i" build; done
-  restore; check
+  git ls-files -- lib test | grep -E '\.(g|freezed|mocks)\.dart$' | while IFS= read -r f; do rm -f "$f"; done || true
+  timed clean build || fail clean; check
+  timed no-op build || fail no-op
+  for i in 1 2; do echo "// bench comment $i" >> "$COMMENT"; timed "comment-$i" build || fail "comment-$i"; done
+  restore_checked
+  for i in 1 2; do perl -0pi -e "s|// BENCH_BODY|// BENCH_BODY\n    v += $i;|" "$BODY"; timed "body-$i" build || fail "body-$i"; done
+  restore_checked; check
   perl -0pi -e 's|  // BENCH_API|  int benchProbe(String value) => value.length;\n  // BENCH_API|' "$STORE"
   perl -0pi -e 's|  // BENCH_UNION|  const factory __U__.benchProbe(int amount) = __U__BenchProbe;\n  // BENCH_UNION|' "$UNION"
   u=$(grep -o 'sealed class U[0-9]*' "$UNION" | awk '{print $3}'); perl -pi -e "s/__U__/$u/g" "$UNION"
-  timed semantic build
-  echo "  semantic generated diff: $(git diff -- '*.g.dart' '*.freezed.dart' '*.mocks.dart' | git hash-object --stdin | cut -c1-16) ($(git diff --name-only -- '*.g.dart' '*.freezed.dart' '*.mocks.dart' | wc -l | tr -d ' ') files)"
-  restore; check
+  timed semantic build || fail semantic
+  new_gen=$(git ls-files -o --exclude-standard -- '*.g.dart' '*.freezed.dart' '*.mocks.dart')
+  echo "  semantic generated diff: $({ git diff -- '*.g.dart' '*.freezed.dart' '*.mocks.dart'; printf '%s\n' "$new_gen" | while IFS= read -r f; do [ -n "$f" ] && printf '%s %s\n' "$(git hash-object "$f")" "$f"; done; } | git hash-object --stdin | cut -c1-16) ($(( $(git diff --name-only -- '*.g.dart' '*.freezed.dart' '*.mocks.dart' | wc -l) + $(printf '%s' "$new_gen" | grep -c .) )) files)"
+  restore_checked; check
   ;;
 *) echo "usage: $0 init|run"; exit 2;;
 esac
@@ -949,8 +985,11 @@ def main():
     ACCEL[0] = a.accelerator
     EXACT[0] = a.exact
     out = os.path.abspath(a.out)
-    if os.path.exists(os.path.join(out, "app")):
-        raise SystemExit(f"{out}/app already exists")
+    if a.scale < 0.05:
+        raise SystemExit("--scale below 0.05 cannot host the bench scenarios; use --scale 0.05 or larger")
+    for child in ("app", "synthetic_api", "synthetic_ui"):
+        if os.path.exists(os.path.join(out, child)):
+            raise SystemExit(f"{out}/{child} already exists")
     gen_api(f"{out}/synthetic_api", SHAPE, a.scale)
     gen_ui(f"{out}/synthetic_ui", SHAPE, a.scale, a.pure_dart)
     nodes, scenarios, hubs = build_graph(rng, SHAPE, a.scale, a.pure_dart)
