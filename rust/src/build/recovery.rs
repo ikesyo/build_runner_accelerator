@@ -511,51 +511,28 @@ mod tests {
     }
 
     #[test]
-    fn new_publications_keep_blake3_evidence() {
-        let fixture = Fixture::new();
-        fs::write(fixture.output(), b"old").unwrap();
-        fixture.prepare();
-        let journal: Journal = serde_json::from_slice(
-            &fs::read(directory(&fixture.graph()).join("journal.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(journal.version, JOURNAL_VERSION);
-        assert_eq!(journal.entries[0].before, Some(digest_bytes(b"old")));
-        assert_eq!(journal.entries[0].after, Some(digest_bytes(b"new")));
-        assert!(
-            journal.entries[0]
-                .after
-                .as_ref()
-                .unwrap()
-                .starts_with("b3-")
-        );
-    }
-
-    #[test]
-    fn equal_bytes_need_neither_output_nor_graph_backups() {
-        let fixture = Fixture::new();
-        fs::write(fixture.output(), b"same").unwrap();
-        fs::write(fixture.graph(), b"old graph").unwrap();
+    fn prepare_skips_unchanged_bytes_and_journals_removals_or_mismatches() {
+        // Equal bytes without remove_first create no undo journal or backups.
+        let equal = Fixture::new();
+        fs::write(equal.output(), b"same").unwrap();
+        fs::write(equal.graph(), b"old graph").unwrap();
         let paths = prepare(
-            &fixture.graph(),
-            BTreeMap::from([(fixture.output(), write(b"same", false))]),
+            &equal.graph(),
+            BTreeMap::from([(equal.output(), write(b"same", false))]),
             None,
         )
         .unwrap();
         assert!(paths.is_empty());
-        assert!(!directory(&fixture.graph()).exists());
-        assert_eq!(fs::read(fixture.output()).unwrap(), b"same");
-    }
+        assert!(!directory(&equal.graph()).exists());
+        assert_eq!(fs::read(equal.output()).unwrap(), b"same");
 
-    #[test]
-    fn comparison_uses_bytes_even_if_digests_match() {
-        let fixture = Fixture::new();
-        fs::write(fixture.output(), b"manual edit").unwrap();
-        // A digest is journal evidence, never a substitute for comparing bytes.
+        // A digest match never bypasses byte comparison.
+        let spoofed = Fixture::new();
+        fs::write(spoofed.output(), b"manual edit").unwrap();
         let paths = prepare(
-            &fixture.graph(),
+            &spoofed.graph(),
             BTreeMap::from([(
-                fixture.output(),
+                spoofed.output(),
                 Change::Write {
                     bytes: b"generated",
                     digest: digest_bytes(b"manual edit"),
@@ -565,54 +542,60 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(paths, BTreeSet::from([fixture.output()]));
+        assert_eq!(paths, BTreeSet::from([spoofed.output()]));
         assert_eq!(
-            fs::read(directory(&fixture.graph()).join("0")).unwrap(),
+            fs::read(directory(&spoofed.graph()).join("0")).unwrap(),
             b"manual edit"
         );
-    }
 
-    #[test]
-    fn equal_bytes_deleted_before_regeneration_are_still_journaled() {
-        let fixture = Fixture::new();
-        fs::write(fixture.output(), b"same").unwrap();
+        // Equal bytes with remove_first=true are still journaled and restored.
+        let removed = Fixture::new();
+        fs::write(removed.output(), b"same").unwrap();
         let paths = prepare(
-            &fixture.graph(),
-            BTreeMap::from([(fixture.output(), write(b"same", true))]),
+            &removed.graph(),
+            BTreeMap::from([(removed.output(), write(b"same", true))]),
             None,
         )
         .unwrap();
-        assert_eq!(paths, BTreeSet::from([fixture.output()]));
-        fs::remove_file(fixture.output()).unwrap();
-        recover(&fixture.graph()).unwrap();
-        assert_eq!(fs::read(fixture.output()).unwrap(), b"same");
-    }
+        assert_eq!(paths, BTreeSet::from([removed.output()]));
+        fs::remove_file(removed.output()).unwrap();
+        recover(&removed.graph()).unwrap();
+        assert_eq!(fs::read(removed.output()).unwrap(), b"same");
 
-    #[test]
-    fn mixed_commit_does_not_restore_or_claim_unchanged_outputs() {
-        let fixture = Fixture::new();
-        let unchanged = fixture.0.join("unchanged");
+        // Mixed commit records only changed outputs with BLAKE3 evidence and leaves unchanged files untouched.
+        let mixed = Fixture::new();
+        let unchanged = mixed.0.join("unchanged");
         fs::write(&unchanged, b"same").unwrap();
-        fs::write(fixture.output(), b"old").unwrap();
+        fs::write(mixed.output(), b"old").unwrap();
         let paths = prepare(
-            &fixture.graph(),
+            &mixed.graph(),
             BTreeMap::from([
                 (unchanged.clone(), write(b"same", false)),
-                (fixture.output(), write(b"new", false)),
+                (mixed.output(), write(b"new", false)),
             ]),
             None,
         )
         .unwrap();
-        assert_eq!(paths, BTreeSet::from([fixture.output()]));
+        assert_eq!(paths, BTreeSet::from([mixed.output()]));
         let journal: Journal = serde_json::from_slice(
-            &fs::read(directory(&fixture.graph()).join("journal.json")).unwrap(),
+            &fs::read(directory(&mixed.graph()).join("journal.json")).unwrap(),
         )
         .unwrap();
+        assert_eq!(journal.version, JOURNAL_VERSION);
         assert_eq!(journal.entries.len(), 1);
-        fs::write(fixture.output(), b"new").unwrap();
+        assert_eq!(journal.entries[0].before, Some(digest_bytes(b"old")));
+        assert_eq!(journal.entries[0].after, Some(digest_bytes(b"new")));
+        assert!(
+            journal.entries[0]
+                .after
+                .as_ref()
+                .unwrap()
+                .starts_with("b3-")
+        );
+        fs::write(mixed.output(), b"new").unwrap();
         fs::write(&unchanged, b"external edit to untouched output").unwrap();
-        recover(&fixture.graph()).unwrap();
-        assert_eq!(fs::read(fixture.output()).unwrap(), b"old");
+        recover(&mixed.graph()).unwrap();
+        assert_eq!(fs::read(mixed.output()).unwrap(), b"old");
         assert_eq!(
             fs::read(unchanged).unwrap(),
             b"external edit to untouched output"
@@ -634,23 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn damaged_backup_or_journal_blocks_graph_reuse_without_restoring_any_output() {
-        let fixture = Fixture::new();
-        fs::write(fixture.output(), b"old").unwrap();
-        fs::write(fixture.graph(), b"old graph").unwrap();
-        fixture.prepare();
-        fs::write(fixture.output(), b"new").unwrap();
-        fs::write(directory(&fixture.graph()).join("0"), b"damaged").unwrap();
-        assert!(recover_and_load(&fixture.graph()).is_err());
-        assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
-        fs::write(directory(&fixture.graph()).join("journal.json"), b"{").unwrap();
-        assert!(recover_and_load(&fixture.graph()).is_err());
-        assert!(pending(&fixture.graph()));
-        assert_eq!(fs::read(fixture.graph()).unwrap(), b"old graph");
-    }
-
-    #[test]
-    fn validates_later_backups_before_restoring_earlier_outputs() {
+    fn damaged_backup_or_journal_blocks_recovery_before_restoring_any_output() {
         let fixture = Fixture::new();
         let later = fixture.0.join("z-output");
         fs::write(fixture.output(), b"old first").unwrap();
@@ -666,16 +633,42 @@ mod tests {
         .unwrap();
         fs::write(fixture.output(), b"new first").unwrap();
         fs::write(&later, b"new last").unwrap();
+
+        // A later damaged backup must block restoring earlier outputs.
         let last_backup = directory(&fixture.graph()).join("1");
         fs::write(&last_backup, b"damaged").unwrap();
-        assert!(recover(&fixture.graph()).is_err());
+        assert!(recover_and_load(&fixture.graph()).is_err());
         assert_eq!(fs::read(fixture.output()).unwrap(), b"new first");
         assert_eq!(fs::read(&later).unwrap(), b"new last");
         assert!(pending(&fixture.graph()));
+
+        // A corrupt journal also blocks recovery without mutating outputs.
+        let journal_path = directory(&fixture.graph()).join("journal.json");
+        let valid_journal = fs::read(&journal_path).unwrap();
+        fs::write(&journal_path, b"{").unwrap();
+        assert!(recover_and_load(&fixture.graph()).is_err());
+        assert!(pending(&fixture.graph()));
+        assert_eq!(fs::read(fixture.output()).unwrap(), b"new first");
+        assert_eq!(fs::read(&later).unwrap(), b"new last");
+
+        // Once evidence is intact, recovery restores all outputs.
+        fs::write(&journal_path, valid_journal).unwrap();
         fs::write(last_backup, b"old last").unwrap();
         recover(&fixture.graph()).unwrap();
         assert_eq!(fs::read(fixture.output()).unwrap(), b"old first");
         assert_eq!(fs::read(later).unwrap(), b"old last");
+
+        // A corrupt journal also preserves an existing graph file untouched.
+        let with_graph = Fixture::new();
+        fs::write(with_graph.output(), b"old").unwrap();
+        fs::write(with_graph.graph(), b"old graph").unwrap();
+        with_graph.prepare();
+        fs::write(with_graph.output(), b"new").unwrap();
+        fs::write(directory(&with_graph.graph()).join("journal.json"), b"{").unwrap();
+        assert!(recover_and_load(&with_graph.graph()).is_err());
+        assert!(pending(&with_graph.graph()));
+        assert_eq!(fs::read(with_graph.graph()).unwrap(), b"old graph");
+        assert_eq!(fs::read(with_graph.output()).unwrap(), b"new");
     }
 
     #[test]
@@ -694,40 +687,39 @@ mod tests {
     }
 
     #[test]
-    fn partial_temporary_files_are_owned_and_recovery_removes_them() {
-        let fixture = Fixture::new();
-        fs::write(fixture.output(), b"old").unwrap();
-        fixture.prepare();
-        fs::write(temporary(&fixture.output()).unwrap(), b"partially written").unwrap();
-        recover(&fixture.graph()).unwrap();
-        assert_eq!(fs::read(fixture.output()).unwrap(), b"old");
-        assert!(!temporary(&fixture.output()).unwrap().exists());
-    }
-
-    #[test]
-    fn existing_temporary_file_is_unowned_and_prevents_publication() {
-        let fixture = Fixture::new();
-        fs::write(fixture.output(), b"old").unwrap();
-        fs::write(temporary(&fixture.output()).unwrap(), b"handwritten").unwrap();
+    fn temporary_file_ownership_removes_partial_and_rejects_preexisting() {
+        // Pre-existing temporary file is unowned and blocks publication.
+        let blocked = Fixture::new();
+        fs::write(blocked.output(), b"old").unwrap();
+        fs::write(temporary(&blocked.output()).unwrap(), b"handwritten").unwrap();
         assert!(
             prepare(
-                &fixture.graph(),
-                BTreeMap::from([(fixture.output(), write(b"new", false))]),
+                &blocked.graph(),
+                BTreeMap::from([(blocked.output(), write(b"new", false))]),
                 None,
             )
             .is_err()
         );
-        assert!(!pending(&fixture.graph()));
-        assert_eq!(fs::read(fixture.output()).unwrap(), b"old");
+        assert!(!pending(&blocked.graph()));
+        assert_eq!(fs::read(blocked.output()).unwrap(), b"old");
         assert_eq!(
-            fs::read(temporary(&fixture.output()).unwrap()).unwrap(),
+            fs::read(temporary(&blocked.output()).unwrap()).unwrap(),
             b"handwritten"
         );
+
+        // Partial temporary file created after prepare is owned and cleaned up on recovery.
+        let owned = Fixture::new();
+        fs::write(owned.output(), b"old").unwrap();
+        owned.prepare();
+        fs::write(temporary(&owned.output()).unwrap(), b"partially written").unwrap();
+        recover(&owned.graph()).unwrap();
+        assert_eq!(fs::read(owned.output()).unwrap(), b"old");
+        assert!(!temporary(&owned.output()).unwrap().exists());
     }
 
     #[cfg(unix)]
     #[test]
-    fn output_and_undo_symlinks_never_mutate_their_targets() {
+    fn output_undo_and_journal_symlinks_are_rejected_without_mutating_targets() {
         use std::os::unix::fs::symlink;
         let fixture = Fixture::new();
         let manual = fixture.0.join("manual");
@@ -737,7 +729,7 @@ mod tests {
         assert!(
             prepare(
                 &fixture.graph(),
-                BTreeMap::from([(fixture.output(), write(b"new", false)),]),
+                BTreeMap::from([(fixture.output(), write(b"new", false))]),
                 None,
             )
             .is_err()
@@ -751,6 +743,7 @@ mod tests {
         assert_eq!(fs::read(&manual).unwrap(), b"new");
         fs::remove_file(fixture.output()).unwrap();
         recover(&fixture.graph()).unwrap();
+
         fs::create_dir(fixture.0.join("manual-dir")).unwrap();
         symlink(fixture.0.join("manual-dir"), directory(&fixture.graph())).unwrap();
         assert!(prepare(&fixture.graph(), BTreeMap::new(), None).is_err());
@@ -758,20 +751,18 @@ mod tests {
             fs::read_dir(fixture.0.join("manual-dir")).unwrap().count(),
             0
         );
-    }
-    #[cfg(unix)]
-    #[test]
-    fn dangling_journal_link_is_an_error_not_an_absent_commit() {
-        let fixture = Fixture::new();
-        fs::create_dir(directory(&fixture.graph())).unwrap();
-        std::os::unix::fs::symlink(
-            fixture.0.join("missing"),
-            directory(&fixture.graph()).join("journal.json"),
+
+        // Dangling journal symlink is an error, not an absent commit.
+        let dangling = Fixture::new();
+        fs::create_dir(directory(&dangling.graph())).unwrap();
+        symlink(
+            dangling.0.join("missing"),
+            directory(&dangling.graph()).join("journal.json"),
         )
         .unwrap();
-        assert!(recover_and_load(&fixture.graph()).is_err());
+        assert!(recover_and_load(&dangling.graph()).is_err());
         assert!(
-            fs::symlink_metadata(directory(&fixture.graph()).join("journal.json"))
+            fs::symlink_metadata(directory(&dangling.graph()).join("journal.json"))
                 .unwrap()
                 .file_type()
                 .is_symlink()
@@ -824,16 +815,21 @@ mod tests {
         assert!(pending(&fixture.graph()));
     }
 
-    #[test]
-    fn obsolete_brag_v3_graph_is_discarded_when_new_journal_recovers() {
-        let fixture = Fixture::new();
-        fs::write(fixture.output(), b"old").unwrap();
+    fn legacy_brag_v3_bytes() -> Vec<u8> {
         let mut legacy = Vec::new();
         legacy.extend_from_slice(b"BRAG");
         legacy.push(3);
         let payload = [0_u8, 0, 0, 10, 0, 0, 0, 0];
         legacy.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         legacy.extend_from_slice(&payload);
+        legacy
+    }
+
+    #[test]
+    fn obsolete_brag_v3_graph_is_discarded_when_new_journal_recovers() {
+        let fixture = Fixture::new();
+        fs::write(fixture.output(), b"old").unwrap();
+        let legacy = legacy_brag_v3_bytes();
         fs::write(fixture.graph(), &legacy).unwrap();
         fixture.prepare();
 
@@ -872,44 +868,33 @@ mod tests {
     }
 
     #[test]
-    fn legacy_binary_unfinished_v3_graph_journal_refuses_recovery_and_preserves_backups() {
-        let fixture = Fixture::new();
-        let mut legacy = Vec::new();
-        legacy.extend_from_slice(b"BRAG");
-        legacy.push(3);
-        let payload = [0_u8, 0, 0, 10, 0, 0, 0, 0];
-        legacy.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        legacy.extend_from_slice(&payload);
-        write_existing_graph_journal(&fixture, &legacy);
-        fs::write(fixture.output(), b"new").unwrap();
-        fs::write(fixture.graph(), b"partially published graph").unwrap();
+    fn unrecoverable_undo_graphs_block_recovery_and_preserve_backups() {
+        // The last case keeps the live graph identical to the backed-up bytes
+        // (publication never replaced it); recovery must still refuse.
+        let cases: Vec<(Vec<u8>, &[u8])> = vec![
+            (legacy_brag_v3_bytes(), b"partially published graph"),
+            (b"old corrupt graph".to_vec(), b"partially published graph"),
+            (b"old corrupt graph".to_vec(), b"old corrupt graph"),
+        ];
+        for (backed_up, live_graph) in cases {
+            let fixture = Fixture::new();
+            write_existing_graph_journal(&fixture, &backed_up);
+            fs::write(fixture.output(), b"new").unwrap();
+            fs::write(fixture.graph(), live_graph).unwrap();
 
-        assert!(recover_and_load(&fixture.graph()).is_err());
-        assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
-        assert_eq!(
-            fs::read(fixture.graph()).unwrap(),
-            b"partially published graph"
-        );
-        assert!(pending(&fixture.graph()));
-        assert_eq!(
-            fs::read(directory(&fixture.graph()).join("graph")).unwrap(),
-            legacy
-        );
-        assert_eq!(
-            fs::read(directory(&fixture.graph()).join("0")).unwrap(),
-            b"old"
-        );
-    }
-
-    #[test]
-    fn corrupt_undo_graph_blocks_recovery_before_any_output_write() {
-        let fixture = Fixture::new();
-        fs::write(fixture.graph(), b"old corrupt graph").unwrap();
-        write_existing_graph_journal(&fixture, b"old corrupt graph");
-        fs::write(fixture.output(), b"new").unwrap();
-        assert!(recover_and_load(&fixture.graph()).is_err());
-        assert!(pending(&fixture.graph()));
-        assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
+            assert!(recover_and_load(&fixture.graph()).is_err());
+            assert_eq!(fs::read(fixture.output()).unwrap(), b"new");
+            assert_eq!(fs::read(fixture.graph()).unwrap(), live_graph);
+            assert!(pending(&fixture.graph()));
+            assert_eq!(
+                fs::read(directory(&fixture.graph()).join("graph")).unwrap(),
+                backed_up
+            );
+            assert_eq!(
+                fs::read(directory(&fixture.graph()).join("0")).unwrap(),
+                b"old"
+            );
+        }
     }
 
     #[test]

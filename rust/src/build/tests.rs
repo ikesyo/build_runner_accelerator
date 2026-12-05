@@ -513,13 +513,11 @@ fn graph_identity_rejects_resolution_changes_before_build_actions() -> io::Resul
 }
 
 #[test]
-fn commit_preserves_dynamic_output_reused_from_deleted_action() -> io::Result<()> {
-    commit_reused_dynamic_output(b"obsolete output")
-}
-
-#[test]
-fn commit_recreates_equal_dynamic_output_after_deleting_its_old_action() -> io::Result<()> {
-    commit_reused_dynamic_output(b"replacement output")
+fn commit_reuses_or_recreates_dynamic_output_from_deleted_action() -> io::Result<()> {
+    for previous_bytes in [&b"obsolete output"[..], &b"replacement output"[..]] {
+        commit_reused_dynamic_output(previous_bytes)?;
+    }
+    Ok(())
 }
 
 #[test]
