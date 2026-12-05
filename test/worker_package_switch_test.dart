@@ -264,6 +264,34 @@ void main() {
     );
   });
 
+  test('dep drain phase resets on a preserved package switch', () async {
+    final (:runtime, profile: _) = await createStartedRuntime();
+
+    await runtime.drainPendingDepLoadsForPhase(3);
+    expect(runtime.lastDepDrainPhase, 3);
+
+    expect(await runtime.setPackage('build', preserveState: true), isTrue);
+    expect(runtime.lastDepDrainPhase, -1);
+
+    // The new package's phase series starts below the previous package's
+    // high-water mark; the drain must run again instead of leaving the
+    // retained graph's expired loads to the next action.
+    await runtime.drainPendingDepLoadsForPhase(1);
+    expect(runtime.lastDepDrainPhase, 1);
+    await runtime.drainPendingDepLoadsForPhase(1);
+    expect(runtime.lastDepDrainPhase, 1);
+
+    // A switch back also resets, so a first action at the same phase
+    // number the previous package last drained still drains.
+    expect(
+      await runtime.setPackage('build_runner_accelerator', preserveState: true),
+      isTrue,
+    );
+    expect(runtime.lastDepDrainPhase, -1);
+    await runtime.drainPendingDepLoadsForPhase(1);
+    expect(runtime.lastDepDrainPhase, 1);
+  });
+
   test('preserveState poisoned fallback and startBuild full reset', () async {
     final (:runtime, :profile) = await createStartedRuntime();
     final asset = pkgAsset('poison.dart');
