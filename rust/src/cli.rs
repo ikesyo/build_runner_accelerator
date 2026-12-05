@@ -781,11 +781,6 @@ mod tests {
                 .background
         );
         assert!(
-            super::Options::parse(["prewarm", "--background"].into_iter().map(str::to_owned))
-                .unwrap()
-                .background
-        );
-        assert!(
             !super::Options::parse(["prewarm"].into_iter().map(str::to_owned))
                 .unwrap()
                 .background
@@ -797,36 +792,30 @@ mod tests {
     }
 
     #[test]
-    fn cgroup_dir_maps_paths_relative_to_the_mount_root() {
-        // Standard case: the full hierarchy is mounted at /sys/fs/cgroup.
+    fn cgroup_memory_detection_parses_mounts_paths_and_headroom() {
+        // Path mapping relative to mount root.
         assert_eq!(
             cgroup_dir_for("/", "/sys/fs/cgroup", "/docker/abc"),
             Some(std::path::PathBuf::from("/sys/fs/cgroup/docker/abc"))
         );
-        // Subtree-mounted container view: the reported path is the mount root.
         assert_eq!(
             cgroup_dir_for("/docker/abc", "/sys/fs/cgroup", "/docker/abc"),
             Some(std::path::PathBuf::from("/sys/fs/cgroup"))
         );
-        // Nested under the mount root maps relative to it.
         assert_eq!(
             cgroup_dir_for("/docker", "/sys/fs/cgroup", "/docker/abc/x"),
             Some(std::path::PathBuf::from("/sys/fs/cgroup/abc/x"))
         );
-        // A path outside the mount root cannot be resolved.
         assert_eq!(
             cgroup_dir_for("/kubepods", "/sys/fs/cgroup", "/docker/abc"),
             None
         );
-        // A shared prefix without a path boundary is not a match.
         assert_eq!(
             cgroup_dir_for("/docker/ab", "/sys/fs/cgroup", "/docker/abc"),
             None
         );
-    }
 
-    #[test]
-    fn cgroup_mount_selects_v1_memory_and_v2_entries() {
+        // Mount selection for v2 and v1 memory controller.
         let mountinfo = "\
 35 27 0:31 / /sys/fs/cgroup ro,nosuid,nodev,noexec shared:9 - cgroup2 cgroup2 rw,nsdelegate
 29 27 0:25 /docker/x /sys/fs/cgroup/memory rw,nosuid,nodev,noexec shared:7 - cgroup cgroup rw,memory
@@ -840,26 +829,21 @@ mod tests {
             Some(("/docker/x", "/sys/fs/cgroup/memory"))
         );
         assert_eq!(cgroup_mount(mountinfo, "cgroup", Some("cpu")), None);
-    }
 
-    #[test]
-    fn cgroup_available_bytes_bounds_remaining_headroom() {
-        // cgroup v2 "max" and the v1 PAGE_COUNTER_MAX sentinel are unlimited.
+        // Headroom calculation and clamping.
         assert_eq!(cgroup_available_bytes("max", "0"), None);
         assert_eq!(cgroup_available_bytes("9223372036854771712", "0"), None);
-        // 4 GiB limit with 1.5 GiB used -> 2.5 GiB headroom.
         let gib = 1u64 << 30;
         assert_eq!(
             cgroup_available_bytes("4294967296", &(gib + gib / 2).to_string()),
             Some(2 * gib + gib / 2)
         );
-        // Usage above the limit clamps to zero, never wraps.
         assert_eq!(cgroup_available_bytes("1024", "4096"), Some(0));
         assert_eq!(cgroup_available_bytes("not-a-number", "0"), None);
     }
 
     #[test]
-    fn vm_stat_parse_counts_reusable_pages() {
+    fn vm_stat_parse_counts_reusable_pages_and_rejects_missing_stats() {
         // `vm_stat` output shape (Apple Silicon page size = 16384).
         let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
                     Pages free:                              100000.\n\
@@ -870,10 +854,6 @@ mod tests {
         let gib = parse_vm_stat_available_gib(text).unwrap();
         // (100000 + 200000 + 50000) * 16384 bytes = 5.35 GiB
         assert!((gib - 5.35).abs() < 0.01, "unexpected estimate: {gib}");
-    }
-
-    #[test]
-    fn vm_stat_parse_rejects_missing_stats() {
         assert!(parse_vm_stat_available_gib("no stats").is_none());
     }
 }

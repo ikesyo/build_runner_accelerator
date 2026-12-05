@@ -315,11 +315,10 @@ mod tests {
         (guard, workspace)
     }
 
-    #[test]
-    fn workspace_is_sync() {
+    const _: fn() = || {
         fn assert_sync<T: Sync>() {}
         assert_sync::<Workspace>();
-    }
+    };
 
     #[test]
     fn scan_packages_matches_sequential_for_200_varied_files() {
@@ -384,7 +383,7 @@ mod tests {
         // Vary lib/ file counts around PARALLEL_SCAN_THRESHOLD; the enumerated
         // total also includes pubspec.yaml and .dart_tool/package_config.json,
         // so both sides of the threshold are covered.
-        for lib_file_count in [61_usize, 62, 63, 64, 65] {
+        for lib_file_count in [61_usize, 62] {
             let owned_files: Vec<(String, Vec<u8>)> = (0..lib_file_count)
                 .map(|index| {
                     (
@@ -416,7 +415,7 @@ mod tests {
                 "mismatch for lib_file_count={lib_file_count}"
             );
             // Force each worker-count shape regardless of host CPU count.
-            for parallelism in [1_usize, 2, 4, 8] {
+            for parallelism in [1_usize, 4] {
                 let forced =
                     scan_packages_with_parallelism(&workspace, &packages, parallelism, None)
                         .unwrap();

@@ -229,16 +229,6 @@ fn write_frame_into_buffer<W: Write, T: Serialize>(
     Ok(frame_size)
 }
 
-#[cfg(test)]
-pub fn write_binary_frame<W: Write, T: Serialize>(
-    writer: &mut W,
-    metadata: &T,
-    bytes: &[u8],
-) -> io::Result<usize> {
-    let mut buffer = Vec::new();
-    write_binary_frame_buffered(writer, metadata, bytes, &mut buffer)
-}
-
 pub fn write_binary_frame_buffered<W: Write, T: Serialize>(
     writer: &mut W,
     metadata: &T,
@@ -723,7 +713,7 @@ mod tests {
         ApiFingerprintRecord, BINARY_ASSET_RESPONSE_MAGIC, BINARY_BUILD_RESULT_MAGIC,
         IncomingFrame, MAX_FRAME_LENGTH, decode_build_batch_result_frame,
         decode_build_result_frame, merge_fingerprint_reports, read_message_with_size,
-        write_binary_frame, write_binary_frame_with_magic, write_frame,
+        write_binary_frame_with_magic,
     };
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -762,51 +752,6 @@ mod tests {
             BTreeMap::from([("app|lib/a.dart".to_owned(), Some(record("d-1", "f-1")))]),
         );
         assert_eq!(target.get("app|lib/a.dart"), Some(&None));
-    }
-
-    #[test]
-    fn frame_round_trip_uses_length_prefix() {
-        let message = json!({"v": 1, "type": "test", "unicode": "日本語"});
-        let mut bytes = Vec::new();
-        write_frame(&mut bytes, &message).expect("write frame");
-
-        let payload_length = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-        assert_eq!(payload_length as usize, bytes.len() - 4);
-        let (frame, frame_size) = read_message_with_size(&mut Cursor::new(bytes))
-            .unwrap()
-            .expect("frame");
-        let IncomingFrame::Json(decoded) = frame else {
-            panic!("expected JSON frame");
-        };
-        assert_eq!(decoded, message);
-        assert_eq!(frame_size, payload_length as usize + 4);
-    }
-
-    #[test]
-    fn binary_frame_contains_metadata_and_raw_bytes_in_one_payload() {
-        let metadata = json!({
-            "v": 1,
-            "type": "asset_response",
-            "id": 1000,
-            "ok": true,
-            "encoding": "raw",
-            "length": 7,
-        });
-        let raw_bytes = b"payload";
-        let mut bytes = Vec::new();
-        write_binary_frame(&mut bytes, &metadata, raw_bytes).expect("write binary frame");
-
-        let payload_length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
-        assert_eq!(payload_length, bytes.len() - 4);
-        assert_eq!(&bytes[4..8], BINARY_ASSET_RESPONSE_MAGIC);
-        let metadata_length = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
-        let metadata_start = 12;
-        let raw_start = metadata_start + metadata_length;
-        assert_eq!(
-            serde_json::from_slice::<Value>(&bytes[metadata_start..raw_start]).unwrap(),
-            metadata
-        );
-        assert_eq!(&bytes[raw_start..], raw_bytes);
     }
 
     #[test]
@@ -1001,21 +946,26 @@ mod tests {
     }
 
     #[test]
-    fn batch_result_collector_keeps_the_single_frame_allocation() {
-        let decoded = batch_fragment(42, &[0, 1], false, json!({}));
-        let original = decoded.results.as_ptr();
-        let mut collector = super::BuildBatchResultCollector::new(42, 2);
-        let result = collector.accept(decoded).unwrap().unwrap();
-        assert_eq!(result.results.as_ptr(), original);
-        assert!(!result.more);
-    }
+    fn batch_chunks_assemble_results_graph_and_fingerprints() {
+        // Single-frame fast path keeps the original Vec allocation.
+        let single = batch_fragment(42, &[0, 1], false, json!({}));
+        let original_ptr = single.results.as_ptr();
+        let mut fast = super::BuildBatchResultCollector::new(42, 2);
+        let fast_result = fast.accept(single).unwrap().unwrap();
+        assert_eq!(fast_result.results.as_ptr(), original_ptr);
+        assert!(!fast_result.more);
 
-    #[test]
-    fn batch_chunks_are_not_exposed_until_results_and_graph_are_complete() {
+        // Multi-chunk assembly holds output until the terminal chunk and merges graph + fingerprints.
         let mut collector = super::BuildBatchResultCollector::new(42, 3);
         assert!(
             collector
-                .accept(batch_fragment(42, &[0, 1], true, json!({})))
+                .accept(batch_fragment_with_fingerprints(
+                    42,
+                    &[0, 1],
+                    true,
+                    json!({}),
+                    json!({"app|lib/a.dart": {"digest": "d-a", "fingerprint": "fp-a"}}),
+                ))
                 .unwrap()
                 .is_none()
         );
@@ -1026,7 +976,13 @@ mod tests {
                 .is_none()
         );
         let result = collector
-            .accept(batch_fragment(42, &[], false, json!({"app|c": []})))
+            .accept(batch_fragment_with_fingerprints(
+                42,
+                &[],
+                false,
+                json!({"app|c": []}),
+                json!({"app|lib/b.dart": null}),
+            ))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1034,12 +990,29 @@ mod tests {
             vec![0, 1, 2]
         );
         assert!(result.results.iter().all(|r| r.execution_us == Some(5000)));
+        assert_eq!(
+            result.results[0].resolver_content_reads,
+            vec!["app|lib/dep.dart".to_owned()]
+        );
         assert_eq!(result.dep_graph.len(), 2);
+        assert_eq!(
+            result.api_fingerprints,
+            BTreeMap::from([
+                (
+                    "app|lib/a.dart".to_owned(),
+                    Some(ApiFingerprintRecord {
+                        digest: "d-a".to_owned(),
+                        fingerprint: "fp-a".to_owned(),
+                    }),
+                ),
+                ("app|lib/b.dart".to_owned(), None),
+            ])
+        );
         assert!(!result.more);
     }
 
     #[test]
-    fn batch_chunks_reject_wrong_ids_counts_and_empty_progress() {
+    fn batch_chunks_reject_invalid_frames_and_duplicate_entries() {
         for (id, ids, more) in [
             (43, vec![1], false),
             (42, vec![0], false),
@@ -1061,85 +1034,25 @@ mod tests {
                     .is_err()
             );
         }
-    }
 
-    #[test]
-    fn batch_chunks_reject_duplicate_dependency_entries() {
-        let mut collector = super::BuildBatchResultCollector::new(42, 1);
+        // Duplicate dependency graph entry across chunks is rejected.
+        let mut dep_collector = super::BuildBatchResultCollector::new(42, 1);
         assert!(
-            collector
+            dep_collector
                 .accept(batch_fragment(42, &[0], true, json!({"app|a": []})))
                 .unwrap()
                 .is_none()
         );
         assert!(
-            collector
+            dep_collector
                 .accept(batch_fragment(42, &[], false, json!({"app|a": ["app|b"]})))
                 .is_err()
         );
-    }
 
-    #[test]
-    fn batch_result_decodes_api_fingerprints_and_content_reads() {
-        let decoded = batch_fragment_with_fingerprints(
-            42,
-            &[0],
-            false,
-            json!({}),
-            json!({
-                "app|lib/a.dart": {"digest": "d-a", "fingerprint": "fp-a"},
-                "app|lib/b.dart": null,
-            }),
-        );
-        assert_eq!(
-            decoded.api_fingerprints,
-            std::collections::BTreeMap::from([
-                (
-                    "app|lib/a.dart".to_owned(),
-                    Some(super::ApiFingerprintRecord {
-                        digest: "d-a".to_owned(),
-                        fingerprint: "fp-a".to_owned(),
-                    }),
-                ),
-                ("app|lib/b.dart".to_owned(), None),
-            ])
-        );
-        assert_eq!(
-            decoded.results[0].resolver_content_reads,
-            vec!["app|lib/dep.dart".to_owned()]
-        );
-    }
-
-    #[test]
-    fn batch_chunks_merge_fingerprints_and_reject_duplicates() {
-        let mut collector = super::BuildBatchResultCollector::new(42, 1);
+        // Duplicate API fingerprint entry across chunks is rejected.
+        let mut fp_collector = super::BuildBatchResultCollector::new(42, 1);
         assert!(
-            collector
-                .accept(batch_fragment_with_fingerprints(
-                    42,
-                    &[0],
-                    true,
-                    json!({}),
-                    json!({"app|lib/a.dart": {"digest": "d-a", "fingerprint": "fp-a"}}),
-                ))
-                .unwrap()
-                .is_none()
-        );
-        let result = collector
-            .accept(batch_fragment_with_fingerprints(
-                42,
-                &[],
-                false,
-                json!({}),
-                json!({"app|lib/b.dart": null}),
-            ))
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.api_fingerprints.len(), 2);
-
-        let mut collector = super::BuildBatchResultCollector::new(42, 1);
-        assert!(
-            collector
+            fp_collector
                 .accept(batch_fragment_with_fingerprints(
                     42,
                     &[0],
@@ -1151,7 +1064,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            collector
+            fp_collector
                 .accept(batch_fragment_with_fingerprints(
                     42,
                     &[],
@@ -1229,6 +1142,25 @@ mod tests {
         };
         assert_eq!(second, large);
         assert_eq!(recv_buffer.capacity(), 0);
+
+        // A small multibyte frame still reports its length-prefixed size.
+        let small = json!({"v": 1, "type": "test", "unicode": "日本語"});
+        let mut small_writer = RecordingWriter::new();
+        let mut small_buffer = Vec::new();
+        super::write_frame_buffered(&mut small_writer, &small, &mut small_buffer)
+            .expect("write small");
+        let joined = small_writer.joined();
+        let payload_length = u32::from_be_bytes(joined[..4].try_into().unwrap()) as usize;
+        assert_eq!(payload_length, joined.len() - 4);
+        let (IncomingFrame::Json(decoded), frame_size) =
+            super::read_message_with_size_buffered(&mut Cursor::new(joined), &mut recv_buffer)
+                .expect("read small")
+                .expect("frame")
+        else {
+            panic!("expected JSON frame");
+        };
+        assert_eq!(decoded, small);
+        assert_eq!(frame_size, payload_length + 4);
     }
 
     #[test]
@@ -1277,6 +1209,7 @@ mod tests {
             else {
                 panic!("expected binary frame");
             };
+            assert_eq!(frame.magic, *BINARY_ASSET_RESPONSE_MAGIC);
             assert_eq!(frame.metadata, expected_meta);
             assert_eq!(
                 &frame.payload[frame.bytes_start..],
