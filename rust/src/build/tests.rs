@@ -2034,6 +2034,204 @@ fn api_cutoff_assess_skips_preflight_when_every_candidate_is_blocked() -> io::Re
 }
 
 #[test]
+fn api_cutoff_assess_early_exit_for_statically_blocked_generated_asset() -> io::Result<()> {
+    let entry = "app|lib/entry.dart";
+    let gen_unit = "app|lib/gen_unit.dart";
+    let lib2 = "app|lib/lib2.dart";
+    let case = CutoffCase::new(entry, &[gen_unit, lib2], &[gen_unit, lib2])?;
+    let generated = BTreeSet::from([gen_unit.to_owned()]);
+    // Only the handwritten unit changed. The generated unit is
+    // unchanged, but it has no producer in the plan and no bound
+    // fingerprint, so it is blocked on every branch of the stability
+    // proof and the preflight is skipped without running it.
+    let mut changed_snapshot = case.old_snapshot.clone();
+    changed_snapshot.get_mut(lib2).unwrap().digest = "v2".into();
+    super::cutoff::reset_stability_call_count();
+    let (assessment, diagnostics) = case.assess(&changed_snapshot, &generated, true);
+    assert!(assessment.is_none());
+    assert!(diagnostics.preflight_skipped);
+    assert_eq!(
+        diagnostics
+            .evaluate
+            .values()
+            .map(|c| c.generated_asset)
+            .sum::<usize>(),
+        1
+    );
+    assert_eq!(super::cutoff::stability_call_count(), 0);
+    super::cutoff::reset_stability_call_count();
+    let (assessment, _) = case.assess(&changed_snapshot, &generated, false);
+    assert!(assessment.is_none());
+    assert_eq!(super::cutoff::stability_call_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_assess_falls_through_when_generated_asset_may_be_stable() -> io::Result<()> {
+    use super::cutoff;
+    use crate::plan::BuildAction;
+    use crate::protocol::ApiFingerprintRecord;
+    use std::sync::Arc;
+    let entry = "app|lib/entry.dart";
+    let gen_unit = "app|lib/gen_unit.dart";
+    let lib2 = "app|lib/lib2.dart";
+    let src = "app|lib/src.dart";
+    let mut case = CutoffCase::new(entry, &[gen_unit, lib2, src], &[gen_unit, lib2])?;
+    // The generated unit has a bound fingerprint and a recorded
+    // producer whose input did not change, so the cheap proof cannot
+    // exclude the candidate: assessment proceeds to the full proof.
+    case.state.asset_fingerprints.insert(
+        gen_unit.into(),
+        ApiFingerprintRecord {
+            digest: "v1".into(),
+            fingerprint: "f-gen".into(),
+        },
+    );
+    let producer_instance = case
+        .plan
+        .specs
+        .iter()
+        .find(|other| !other.instance.api_cutoff)
+        .expect("a non-opted-in spec exists")
+        .instance
+        .clone();
+    let producer = Arc::new(BuildAction {
+        instance: producer_instance,
+        input: src.into(),
+        outputs: vec![gen_unit.into()],
+    });
+    case.state.actions.insert(
+        producer.action_key(),
+        ActionState {
+            builder: producer.instance.builder.id.clone(),
+            input: src.into(),
+            outputs: vec![gen_unit.into()],
+            resolver_entrypoints: vec![src.into()],
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    let mut specs = case.plan.specs.clone();
+    specs.push(producer);
+    let generated = BTreeSet::from([gen_unit.to_owned()]);
+    let mut changed_snapshot = case.old_snapshot.clone();
+    changed_snapshot.get_mut(lib2).unwrap().digest = "v2".into();
+    let context = case.state.dirty_context(&changed_snapshot);
+    let mut diagnostics = cutoff::CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    cutoff::reset_stability_call_count();
+    let assessment = cutoff::assess(
+        &case.state,
+        &specs,
+        &context,
+        &changed_snapshot,
+        &generated,
+        &cutoff::DeferralScope::default(),
+        &mut diagnostics,
+    );
+    assert!(assessment.is_some());
+    assert!(!diagnostics.preflight_skipped);
+    assert_eq!(cutoff::stability_call_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_assess_early_exit_keeps_generated_attribution_over_lifecycle() -> io::Result<()> {
+    use super::cutoff;
+    use crate::plan::BuildAction;
+    use std::sync::Arc;
+    let entry = "app|lib/entry.dart";
+    let gen_unit = "app|lib/gen_unit.dart";
+    let lib2 = "app|lib/lib2.dart";
+    let src = "app|lib/src.dart";
+    let deleted_unit = "app|lib/deleted.dart";
+    let mut case = CutoffCase::new(
+        entry,
+        &[gen_unit, lib2, src, deleted_unit],
+        &[gen_unit, lib2, deleted_unit],
+    )?;
+    // The generated unit's producer is dirty (its input changed) but
+    // carries a valid reuse obligation, so the full proof classifies
+    // it as conditional: a candidate reaching it is attributed to
+    // generated assets even when a deleted unit in the same closure
+    // also blocks it. The cheap proof cannot classify the generated
+    // unit, so with diagnostics on it must fall through instead of
+    // attributing the candidate to the deletion.
+    let base = &case.spec.instance;
+    let producer = Arc::new(BuildAction {
+        instance: Arc::new(crate::plan::BuilderInstance {
+            builder: base.builder.clone(),
+            target: base.target.clone(),
+            package: base.package.clone(),
+            is_root: base.is_root,
+            phase: base.phase,
+            instance_key: base.instance_key.clone(),
+            options: base.options.clone(),
+            part_directive_suffix: base.part_directive_suffix.clone(),
+            api_cutoff: false,
+        }),
+        input: src.into(),
+        outputs: vec![gen_unit.into()],
+    });
+    case.state.actions.insert(
+        producer.action_key(),
+        ActionState {
+            builder: producer.instance.builder.id.clone(),
+            input: src.into(),
+            outputs: vec![gen_unit.into()],
+            resolver_entrypoints: vec![src.into()],
+            output_digests: BTreeMap::from([(gen_unit.to_owned(), "v1".to_owned())]),
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    let mut specs = case.plan.specs.clone();
+    specs.push(producer);
+    let generated = BTreeSet::from([gen_unit.to_owned()]);
+    let mut changed_snapshot = case.old_snapshot.clone();
+    changed_snapshot.remove(deleted_unit);
+    changed_snapshot.get_mut(lib2).unwrap().digest = "v2".into();
+    changed_snapshot.get_mut(src).unwrap().digest = "v2".into();
+    let context = case.state.dirty_context(&changed_snapshot);
+    let mut diagnostics = cutoff::CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    cutoff::reset_stability_call_count();
+    let assessment = cutoff::assess(
+        &case.state,
+        &specs,
+        &context,
+        &changed_snapshot,
+        &generated,
+        &cutoff::DeferralScope::default(),
+        &mut diagnostics,
+    );
+    assert!(assessment.is_none());
+    assert!(diagnostics.preflight_skipped);
+    assert_eq!(cutoff::stability_call_count(), 1);
+    assert_eq!(
+        diagnostics
+            .evaluate
+            .values()
+            .map(|c| c.generated_asset)
+            .sum::<usize>(),
+        1
+    );
+    assert_eq!(
+        diagnostics
+            .evaluate
+            .values()
+            .map(|c| c.deleted_or_appeared)
+            .sum::<usize>(),
+        0
+    );
+    Ok(())
+}
+
+#[test]
 fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
     use super::{cutoff, planning};
     use crate::plan::BuildAction;
@@ -2332,12 +2530,14 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
             .expect("producer action recorded")
             .reads = vec![gen2.into()];
         let snapshot = changed_snapshot(&[lib2]);
+        cutoff::reset_stability_call_count();
         let (assessment, diagnostics) = assess(&state, &snapshot);
         assert!(
             assessment.is_none(),
             "a producer cycle must block the waiver"
         );
         assert!(diagnostics.preflight_skipped);
+        assert_eq!(cutoff::stability_call_count(), 0);
     }
     // Cascade isolation: the candidate observes only gen2, and
     // gen_unit reaches it solely as gen2's producer input. Changing

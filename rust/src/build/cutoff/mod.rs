@@ -14,7 +14,16 @@ use fold::{
     FingerprintView, GraphView, bound_fingerprints, fold_map, forward_closure,
     reverse_reachable_sets,
 };
-use stability::{StabilityInputs, unstable_generated_assets};
+use stability::{StabilityInputs, certainly_blocked_assets, unstable_generated_assets};
+#[cfg(test)]
+pub(super) fn stability_call_count() -> usize {
+    stability::stability_call_count()
+}
+
+#[cfg(test)]
+pub(super) fn reset_stability_call_count() {
+    stability::reset_stability_call_count();
+}
 
 use crate::builder::BuilderKind;
 use crate::digest::bare_digest;
@@ -352,27 +361,102 @@ pub(super) fn assess(
         })
         .map(|asset| (*asset).to_owned())
         .collect();
-    let stability = {
-        let _stability_span = crate::wall::Span::new("cutoff_assess_stability");
-        unstable_generated_assets(
-            state,
-            specs,
-            &StabilityInputs {
-                changed: &changed_set,
-                tainted,
-                generated: &generated,
-                current_snapshot,
-                conflicts: &scope.conflicts,
-            },
-            &closure,
-            &recorded,
-        )
-    };
     let lifecycle: BTreeSet<&str> = deleted
         .iter()
         .chain(&appeared)
         .map(String::as_str)
         .collect();
+    let stability_inputs = StabilityInputs {
+        changed: &changed_set,
+        tainted,
+        generated: &generated,
+        current_snapshot,
+        conflicts: &scope.conflicts,
+    };
+    // Early exit: when the recorded graph alone proves every
+    // candidate reaches a certainly blocked generated asset or a
+    // deleted/appeared unit, the full stability proof below would
+    // exclude every candidate as well (a certainly blocked asset is
+    // blocked on every branch of the proof, and blocked or lifecycle
+    // reach disqualifies deferral), so skip the proof entirely. Any
+    // candidate the cheap proof cannot account for falls through to
+    // the full proof.
+    {
+        let _early_span = crate::wall::Span::new("cutoff_assess_early_exit");
+        let certainly_blocked =
+            certainly_blocked_assets(state, specs, &stability_inputs, &closure, &recorded);
+        if !certainly_blocked.is_empty() || !lifecycle.is_empty() {
+            let blocked_targets: BTreeSet<&str> =
+                certainly_blocked.iter().map(String::as_str).collect();
+            let [early_blocked_roots, early_lifecycle_roots] = {
+                let _reverse_span = crate::wall::Span::new("cutoff_assess_reverse");
+                reverse_reachable_sets(
+                    &recorded,
+                    &all_roots,
+                    &closure,
+                    [&blocked_targets, &lifecycle],
+                )
+            };
+            // With diagnostics on, attribution must match the full
+            // path exactly: a candidate covered only by lifecycle
+            // reach is attributed to generated assets there when it
+            // also reaches a generated asset the proof classifies as
+            // blocked or conditional. Such a candidate's generated
+            // reach is unresolved here when it touches a relevant
+            // generated asset outside the certainly blocked set, so
+            // fall through rather than attribute it to lifecycle.
+            let attribution_exact = !diagnostics.enabled
+                || candidates.iter().all(|candidate| {
+                    candidate.reaches(&early_blocked_roots)
+                        || !candidate.reaches(&early_lifecycle_roots)
+                })
+                || {
+                    let unresolved: BTreeSet<&str> = generated
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|asset| {
+                            closure.contains(*asset) && !certainly_blocked.contains(*asset)
+                        })
+                        .collect();
+                    if unresolved.is_empty() {
+                        true
+                    } else {
+                        let [unresolved_roots] =
+                            reverse_reachable_sets(&recorded, &all_roots, &closure, [&unresolved]);
+                        candidates.iter().all(|candidate| {
+                            candidate.reaches(&early_blocked_roots)
+                                || !candidate.reaches(&unresolved_roots)
+                        })
+                    }
+                };
+            if attribution_exact
+                && candidates.iter().all(|candidate| {
+                    candidate.reaches(&early_blocked_roots)
+                        || candidate.reaches(&early_lifecycle_roots)
+                })
+            {
+                if diagnostics.enabled {
+                    diagnostics.preflight_skipped = true;
+                    for candidate in &candidates {
+                        let counts = diagnostics
+                            .evaluate
+                            .entry(candidate.builder.clone())
+                            .or_default();
+                        if candidate.reaches(&early_blocked_roots) {
+                            counts.generated_asset += 1;
+                        } else {
+                            counts.deleted_or_appeared += 1;
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    let stability = {
+        let _stability_span = crate::wall::Span::new("cutoff_assess_stability");
+        unstable_generated_assets(state, specs, &stability_inputs, &closure, &recorded)
+    };
     let blocked_targets: BTreeSet<_> = stability.blocked.iter().map(String::as_str).collect();
     let conditional_targets: BTreeSet<_> = stability.may_run.keys().map(String::as_str).collect();
     let (shared_assets, shared_producers) = scope
