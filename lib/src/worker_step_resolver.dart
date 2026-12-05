@@ -67,9 +67,16 @@ class WorkerStepResolver implements ReleasableResolver {
   int _linkingCalls = 0;
 
   Future<void> _ensureAnalysisStarted() => _analysisStarted ??= () async {
-    final timer = timingEnabled ? (Stopwatch()..start()) : null;
+    final timer =
+        startupGate != null && (timingEnabled || workerSummaryMetrics.enabled)
+        ? (Stopwatch()..start())
+        : null;
     _lease = await startupGate?.acquire();
-    resolverActionMetrics.stopTimer(ActionMetric.analysisStartupWaitUs, timer);
+    if (timer != null) {
+      final us = timer.elapsedMicroseconds;
+      resolverActionMetrics.add(ActionMetric.analysisStartupWaitUs, us);
+      workerSummaryMetrics.recordAnalysisStartupWait(us);
+    }
   }();
 
   void _finishLinking() {

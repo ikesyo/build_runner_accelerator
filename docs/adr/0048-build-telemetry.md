@@ -26,7 +26,7 @@ would misclassify overlapping workers and controller waits.
 | Mode | `BUILD_RUNNER_ACCELERATOR_METRICS` | Diagnostics |
 | --- | --- | --- |
 | Off | Unset, `0`, or any unrecognized value | Metrics disabled. |
-| Summary | `summary` | Rust build/watch aggregates, scheduler idle time, and actual IPC frame and byte counts. Omits `build_result_json_bytes` and Dart metrics. |
+| Summary | `summary` | Rust build/watch aggregates, scheduler idle time, and actual IPC frame and byte counts. Omits `build_result_json_bytes` and per-action Dart metrics; Dart workers instead emit cumulative packed byte store, dep-parse cache and analysis startup gate counters, plus per-builder cycle graph walk totals, drained at build, batch and query boundaries. |
 | Full | `1` | Summary plus hypothetical JSON result sizes, plan and cutoff diagnostics, catalog and worker-kernel detail, and Dart action, resolver and manifest diagnostics. |
 
 `BUILD_RUNNER_ACCELERATOR_PLAN_ONLY=1` enables plan diagnostics in every mode.

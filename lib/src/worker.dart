@@ -15,6 +15,7 @@ import 'frontend_binary_resolver.dart' show buildRunnerAcceleratorVersion;
 import 'manifest/trigger_worker.dart' show writeManifestTriggers;
 import 'protocol.dart';
 import 'resolver_host.dart' show ResolverInitializationProfile;
+import 'resolver_metrics.dart' show emitWorkerSummaryMetrics;
 import 'worker_action_runner.dart';
 import 'worker_factory_probe.dart';
 import 'worker_runtime.dart';
@@ -193,12 +194,22 @@ Future<void> runWorker({
             // no build started there is nothing to read through and
             // every entry is simply unavailable.
             if (!runtime.buildStarted) {
-              await writer.send(<String, dynamic>{
-                'v': 1,
-                'type': 'api_fingerprints',
-                'id': query.id,
-                'results': await runtime.apiFingerprintQuery(query.entries),
-              });
+              try {
+                final results = await runtime.apiFingerprintQuery(
+                  query.entries,
+                );
+                // Drain before publishing the response; see the build
+                // handlers in WorkerActionRunner for why.
+                await emitWorkerSummaryMetrics();
+                await writer.send(<String, dynamic>{
+                  'v': 1,
+                  'type': 'api_fingerprints',
+                  'id': query.id,
+                  'results': results,
+                });
+              } finally {
+                await emitWorkerSummaryMetrics();
+              }
               break;
             }
             final queryRpc = RpcSession(
@@ -218,14 +229,21 @@ Future<void> runWorker({
               blockedAssets: const <AssetId>{},
             );
             try {
+              final results = await runtime.apiFingerprintQuery(query.entries);
+              // A build whose dirty actions are all waived by the API
+              // cutoff may end with queries only; drain before publishing
+              // the response so their cache lookups are not lost when the
+              // worker is retired.
+              await emitWorkerSummaryMetrics();
               await writer.send(<String, dynamic>{
                 'v': 1,
                 'type': 'api_fingerprints',
                 'id': query.id,
-                'results': await runtime.apiFingerprintQuery(query.entries),
+                'results': results,
               });
             } finally {
               runtime.io.endAction();
+              await emitWorkerSummaryMetrics();
             }
           case WorkerBuildMessage build:
             await actionRunner.handleBuild(build.request);

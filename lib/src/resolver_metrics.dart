@@ -146,3 +146,140 @@ final class ResolverActionMetrics {
 
 /// The process-wide sink; see [ResolverActionMetrics].
 final resolverActionMetrics = ResolverActionMetrics();
+
+/// Process-wide cumulative counters for
+/// `BUILD_RUNNER_ACCELERATOR_METRICS=summary`.
+///
+/// The full mode's per-action lines are too heavy for large builds, so
+/// summary mode collects only the cache and graph-walk counters needed to
+/// find the dominant cost, aggregated over the worker's lifetime. Lines
+/// are drained at build/batch boundaries (see [drainLines]): workers are
+/// killed rather than shut down gracefully, so waiting until process exit
+/// would lose the totals, while cumulative values make the last drained
+/// line per worker its final total.
+final class WorkerSummaryMetrics {
+  WorkerSummaryMetrics({required this.enabled});
+
+  final bool enabled;
+
+  int byteStoreGets = 0;
+  int byteStoreHits = 0;
+  int byteStoreGetUs = 0;
+  int byteStorePuts = 0;
+  int byteStorePutUs = 0;
+  int analysisStartupWaits = 0;
+  int analysisStartupWaitUs = 0;
+  int depParseCacheHits = 0;
+  int depParseCacheMisses = 0;
+  int depParseCacheLookupUs = 0;
+
+  /// Builder of the action currently running on this worker; cycle graph
+  /// walks are attributed to it.
+  String? currentBuilder;
+
+  final Map<String, int> _cycleGraphWalkUsByBuilder = <String, int>{};
+  final Map<String, int> _cycleGraphWalksByBuilder = <String, int>{};
+
+  /// Builder -> (walk_us, walks) as of the last drain. Both values are
+  /// compared: a walk that measures 0us still moves the count.
+  final Map<String, (int, int)> _drainedCycleGraphWalks =
+      <String, (int, int)>{};
+
+  bool _changed = false;
+
+  void beginAction(String builder) {
+    currentBuilder = builder;
+  }
+
+  Stopwatch? startTimer() => enabled ? (Stopwatch()..start()) : null;
+
+  void recordByteStoreGet(int us, {required bool hit}) {
+    byteStoreGets++;
+    if (hit) byteStoreHits++;
+    byteStoreGetUs += us;
+    _changed = true;
+  }
+
+  void recordByteStorePut(int us) {
+    byteStorePuts++;
+    byteStorePutUs += us;
+    _changed = true;
+  }
+
+  void recordAnalysisStartupWait(int us) {
+    analysisStartupWaits++;
+    analysisStartupWaitUs += us;
+    _changed = true;
+  }
+
+  void recordDepParseCacheLookup(int us, {required bool hit}) {
+    if (hit) {
+      depParseCacheHits++;
+    } else {
+      depParseCacheMisses++;
+    }
+    depParseCacheLookupUs += us;
+    _changed = true;
+  }
+
+  void recordCycleGraphWalk(int us) {
+    final builder = currentBuilder;
+    if (builder == null) return;
+    _cycleGraphWalkUsByBuilder.update(
+      builder,
+      (total) => total + us,
+      ifAbsent: () => us,
+    );
+    _cycleGraphWalksByBuilder.update(
+      builder,
+      (count) => count + 1,
+      ifAbsent: () => 1,
+    );
+    _changed = true;
+  }
+
+  /// The summary lines accumulated since the previous drain, or an empty
+  /// list when disabled or nothing changed. Builder lines are emitted
+  /// only for builders whose walk totals moved since the last drain.
+  List<String> drainLines() {
+    if (!enabled || !_changed) return const <String>[];
+    _changed = false;
+    final lines = <String>[
+      'Dart summary metrics: worker_pid=$pid packed_byte_store_gets=$byteStoreGets packed_byte_store_hits=$byteStoreHits packed_byte_store_get_us=$byteStoreGetUs packed_byte_store_puts=$byteStorePuts packed_byte_store_put_us=$byteStorePutUs analysis_startup_waits=$analysisStartupWaits analysis_startup_wait_us=$analysisStartupWaitUs dep_parse_cache_hits=$depParseCacheHits dep_parse_cache_misses=$depParseCacheMisses dep_parse_cache_lookup_us=$depParseCacheLookupUs',
+    ];
+    for (final entry in _cycleGraphWalkUsByBuilder.entries) {
+      final walks = _cycleGraphWalksByBuilder[entry.key]!;
+      if (_drainedCycleGraphWalks[entry.key] == (entry.value, walks)) {
+        continue;
+      }
+      _drainedCycleGraphWalks[entry.key] = (entry.value, walks);
+      lines.add(
+        'Dart summary metrics: worker_pid=$pid builder=${entry.key} cycle_graph_walk_us=${entry.value} cycle_graph_walks=$walks',
+      );
+    }
+    return lines;
+  }
+}
+
+/// The process-wide summary sink; see [WorkerSummaryMetrics].
+final workerSummaryMetrics = WorkerSummaryMetrics(
+  enabled: summaryMetricsEnabled,
+);
+
+/// Writes any pending summary lines to stderr and flushes, so the lines
+/// are out before the caller publishes its response: once Rust has the
+/// response it may retire and kill the worker, and an unflushed stderr
+/// write could be lost with it. Called at build, batch and query
+/// boundaries. Best-effort: a broken stderr must not fail a build.
+Future<void> emitWorkerSummaryMetrics() async {
+  final lines = workerSummaryMetrics.drainLines();
+  if (lines.isEmpty) return;
+  try {
+    for (final line in lines) {
+      stderr.writeln(line);
+    }
+    await stderr.flush();
+  } on Object {
+    // Diagnostics never fail a build.
+  }
+}
