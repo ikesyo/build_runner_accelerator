@@ -22,6 +22,21 @@ pub(super) struct GeneratedStability {
     pub(super) may_run: BTreeMap<String, (u32, Obligation)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static STABILITY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn stability_call_count() -> usize {
+    STABILITY_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_stability_call_count() {
+    STABILITY_CALLS.with(|calls| calls.set(0));
+}
+
 pub(super) fn unstable_generated_assets(
     state: &GraphState,
     specs: &[BuildSpec],
@@ -29,6 +44,8 @@ pub(super) fn unstable_generated_assets(
     closure: &BTreeSet<String>,
     recorded: &GraphView<'_>,
 ) -> GeneratedStability {
+    #[cfg(test)]
+    STABILITY_CALLS.with(|calls| calls.set(calls.get() + 1));
     let generated = inputs.generated;
     // The universe contains recorded outputs and current declarations.
     let relevant: Vec<&String> = generated
@@ -74,6 +91,215 @@ pub(super) fn unstable_generated_assets(
         &dirty_producers,
         &subgraph.cycles,
     )
+}
+
+/// The relevant generated assets that are blocked no matter how the
+/// stability fixpoint turns out, proven from recorded state alone.
+/// The only graph work is the restricted cycle check (producer
+/// discovery and resolver closure walks without glob matching);
+/// the seed, propagation and classification stages of the full
+/// proof do not run.
+/// An asset qualifies outright when a seed condition already makes
+/// it unstable and the same condition disqualifies its reuse
+/// obligation (changed, ambiguous, conflicted, producer-less, a
+/// shared part, a recorded owner that is missing or does not match
+/// the planned producer, or a producer on a consumption cycle —
+/// detected on a restricted edge set that omits glob matches, so a
+/// cycle found there is a cycle in the full graph). The remaining
+/// assets qualify when
+/// their fingerprint is not bound to the recorded bytes and the
+/// obligation fails a static condition (one that does not depend on
+/// the propagated dirty-producer set or on cycles): a stable asset
+/// then blocks for lack of a bound fingerprint, and an unstable one
+/// blocks for lack of an obligation. Callers may treat
+/// reachability of this set as reachability of the proof's blocked
+/// set.
+pub(super) fn certainly_blocked_assets(
+    state: &GraphState,
+    specs: &[BuildSpec],
+    inputs: &StabilityInputs<'_>,
+    closure: &BTreeSet<String>,
+    recorded: &GraphView<'_>,
+) -> BTreeSet<String> {
+    let relevant: Vec<&String> = inputs
+        .generated
+        .iter()
+        .filter(|asset| closure.contains(*asset))
+        .collect();
+    if relevant.is_empty() {
+        return BTreeSet::new();
+    }
+    if state.was_filtered {
+        return relevant.into_iter().cloned().collect();
+    }
+    let index = ProducerIndex::build(state, specs);
+    let cycle_producers =
+        direct_cycle_producers(state, &index, inputs.generated, recorded, &relevant);
+    relevant
+        .into_iter()
+        .filter(|asset| certainly_blocked(state, inputs, &index, &cycle_producers, asset))
+        .cloned()
+        .collect()
+}
+
+/// Producers on a cycle of the restricted consumption graph: the
+/// same edges `producer_consumed_assets` computes, minus the glob
+/// matches. A cycle here is a cycle in the full graph (glob matches
+/// only add edges), and producers on a full-graph cycle are seeded
+/// dirty with their obligations disqualified, so their outputs are
+/// blocked outright. The walk reuses one closure cache per root, as
+/// the full discovery does, but skips the glob scans, the seed and
+/// propagation fixpoints, and the classification pass.
+fn direct_cycle_producers(
+    state: &GraphState,
+    index: &ProducerIndex<'_>,
+    generated: &BTreeSet<String>,
+    recorded: &GraphView<'_>,
+    relevant: &[&String],
+) -> BTreeSet<String> {
+    let mut consumed_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut closure_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<String> = relevant.iter().map(|asset| (*asset).clone()).collect();
+    while let Some(asset) = stack.pop() {
+        if !visited.insert(asset.clone()) {
+            continue;
+        }
+        let Some(spec) = index.producers.get(asset.as_str()) else {
+            continue;
+        };
+        let key = spec.action_key();
+        if consumed_by.contains_key(&key) {
+            continue;
+        }
+        let consumed =
+            restricted_consumed_assets(state, spec, generated, recorded, &mut closure_cache);
+        stack.extend(consumed.iter().cloned());
+        consumed_by.insert(key, consumed);
+    }
+    producer_cycle_members(&consumed_by, &index.producers)
+}
+
+/// `producer_consumed_assets` without the glob matches: the recorded
+/// action's input and direct reads, plus the generated members of
+/// its resolver roots' recorded closures, own outputs exempt.
+fn restricted_consumed_assets(
+    state: &GraphState,
+    spec: &BuildSpec,
+    universe: &BTreeSet<String>,
+    recorded: &GraphView<'_>,
+    closure_cache: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Vec<String> {
+    let Some(action) = state.actions.get(&spec.action_key()) else {
+        return Vec::new();
+    };
+    let own_outputs: BTreeSet<&str> = action.outputs.iter().map(String::as_str).collect();
+    let mut consumed: BTreeSet<String> = BTreeSet::new();
+    let mut candidates: Vec<String> = vec![action.input.clone()];
+    candidates.extend(action.reads.iter().cloned());
+    for root in action
+        .resolver_entrypoints
+        .iter()
+        .chain(action.resolver_reads.iter())
+    {
+        if !closure_cache.contains_key(root) {
+            let members: BTreeSet<String> = forward_closure(recorded, &[root.as_str()])
+                .into_iter()
+                .filter(|asset| universe.contains(asset))
+                .collect();
+            closure_cache.insert(root.clone(), members);
+        }
+        candidates.extend(closure_cache[root].iter().cloned());
+    }
+    for asset in candidates {
+        if universe.contains(&asset) && !own_outputs.contains(asset.as_str()) {
+            consumed.insert(asset);
+        }
+    }
+    consumed.into_iter().collect()
+}
+
+fn certainly_blocked(
+    state: &GraphState,
+    inputs: &StabilityInputs<'_>,
+    index: &ProducerIndex<'_>,
+    cycle_producers: &BTreeSet<String>,
+    asset: &str,
+) -> bool {
+    // Seeded unstable with a matching obligation disqualifier:
+    // changed (the obligation's recorded/current byte equality
+    // cannot hold for an entry the snapshot comparison just flagged
+    // as changed), ambiguous, or conflicted.
+    if inputs.changed.contains(asset)
+        || index.ambiguous.contains(asset)
+        || inputs.conflicts.contains(asset)
+    {
+        return true;
+    }
+    // Producer-less assets are seeded unstable and have no producer
+    // to carry an obligation.
+    let Some(spec) = index.producers.get(asset) else {
+        return true;
+    };
+    // A shared part is seeded unstable and its obligation is
+    // disqualified outright, as is an asset whose recorded owner is
+    // missing or is not the planned producer.
+    if crate::build::shared_parts::owns_part(spec, asset) {
+        return true;
+    }
+    match index.recorded_owners.get(asset) {
+        Some(key) if **key == spec.action_key() => {}
+        _ => return true,
+    }
+    // A producer on a consumption cycle is seeded dirty and its
+    // obligation is disqualified, however the fixpoint reaches it.
+    if cycle_producers.contains(&spec.action_key()) {
+        return true;
+    }
+    if fingerprint_bound(state, asset) {
+        return false;
+    }
+    static_obligation_impossible(state, inputs, index, asset)
+}
+
+/// The `reuse_obligation` conditions that can be decided without the
+/// propagation results: ambiguity, conflicts, producer and recorded
+/// owner identity, builder shape, output location, action status and
+/// recorded/current byte agreement.
+fn static_obligation_impossible(
+    state: &GraphState,
+    inputs: &StabilityInputs<'_>,
+    index: &ProducerIndex<'_>,
+    asset: &str,
+) -> bool {
+    if index.ambiguous.contains(asset) || inputs.conflicts.contains(asset) {
+        return true;
+    }
+    let Some(spec) = index.producers.get(asset) else {
+        return true;
+    };
+    let Some(key) = index.recorded_owners.get(asset) else {
+        return true;
+    };
+    let action = &state.actions[*key];
+    spec.action_key() != **key
+        || spec.instance.builder.kind != BuilderKind::Normal
+        || spec.instance.builder.is_optional
+        || state
+            .output_locations
+            .get(asset)
+            .is_some_and(|cached| *cached != (spec.instance.builder.build_to == BuildTo::Cache))
+        || crate::build::shared_parts::owns_part(spec, asset)
+        || action.status != "success"
+        || match (state.assets.get(asset), inputs.current_snapshot.get(asset)) {
+            (Some(previous), Some(current)) => {
+                !previous.exists
+                    || !current.exists
+                    || previous.digest != current.digest
+                    || action.output_digests.get(asset) != Some(&previous.digest)
+            }
+            _ => true,
+        }
 }
 
 /// Producer, phase and recorded-owner indexes over the plan and the
