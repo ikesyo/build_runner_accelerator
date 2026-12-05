@@ -112,6 +112,7 @@ class WorkerRuntime {
       sharedPartEncoder != null && sharedPartStepFactory != null;
   bool get buildStarted => _buildStarted;
   int get phaseCount => _phaseCount;
+  int get lastDepDrainPhase => _lastDepDrainPhase;
 
   WorkerResolversImpl resolver;
   final ResourceManager resourceManager = ResourceManager();
@@ -159,10 +160,12 @@ class WorkerRuntime {
   bool resolverInitialized = false;
   int _phaseCount = 1;
 
-  /// Highest phase at which the dep-load queue was drained. Assets that
-  /// expired before a phase are re-loaded by the next library load at any
-  /// later phase, regardless of which closure they belong to; running that
-  /// drain between actions keeps the reload reads unattributed.
+  /// Highest phase at which the dep-load queue was drained in the current
+  /// package's phase series. Assets that expired before a phase are
+  /// re-loaded by the next library load at any later phase, regardless of
+  /// which closure they belong to; running that drain between actions keeps
+  /// the reload reads unattributed. Phase numbering restarts for each
+  /// package, so this resets whenever the worker switches package.
   int _lastDepDrainPhase = -1;
 
   /// Starts a new build series for [package].
@@ -203,6 +206,12 @@ class WorkerRuntime {
       await resourceManager.disposeAll();
       builders.clear();
       postProcessBuilders.clear();
+      // The retained dep graph outlives the switch, but phase numbering
+      // restarts for the new package: without this reset the drain guard
+      // would skip draining at the new package's lower phases, and the
+      // previous package's expired dep loads would be reloaded under the
+      // next lease's first action and attributed to it.
+      _lastDepDrainPhase = -1;
       syncShadow?.evictedGlobKeys.addAll(visibleAssetsCache.keys);
       visibleAssetsCache.clear();
       batchResolverEntrypoints.clear();
