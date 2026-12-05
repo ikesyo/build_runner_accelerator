@@ -274,7 +274,8 @@ mod tests {
     }
 
     #[test]
-    fn warm_worker_chooses_before_cold_worker() {
+    fn warm_matching_prefers_affinity_and_defers_staffed_applications() {
+        // Warm worker claims its matching package ahead of a cold worker.
         let packages = [None, Some("a")];
         assert_eq!(
             dispatch_round(&mut two_applications(), &packages, &[false]),
@@ -284,43 +285,9 @@ mod tests {
             dispatch_round(&mut two_applications(), &packages, &[true, false]),
             [(1, 0), (0, 1)]
         );
-    }
 
-    #[test]
-    fn warm_workers_compete_for_one_input() {
-        assert_eq!(
-            dispatch_round(&mut two_applications(), &[Some("a"); 2], &[true, false]),
-            [(0, 0), (1, 1)]
-        );
-    }
-
-    #[test]
-    fn lone_worker_defers_staffed_match() {
-        let mut ready = two_applications();
-        ready.insert(0, "a", 1, 1, None);
-        assert_eq!(ready.choose_matching(0, Some("a")), None);
-        assert_eq!(
-            dispatch_round(&mut ready, &[Some("a")], &[true, false]),
-            [(0, 1)]
-        );
-    }
-
-    #[test]
-    fn pinned_match_is_visible_only_to_owner() {
-        let mut ready = ReadyInputs::default();
-        ready.insert(0, "a", 1, 0, Some(1));
-        assert_eq!(ready.choose(0, Some("a")), None);
-        assert_eq!(
-            dispatch_round(&mut ready, &[Some("a"); 2], &[true, false]),
-            [(1, 0)]
-        );
-    }
-
-    #[test]
-    fn reinserted_match_defers_to_unstaffed_application() {
-        // A has several inputs: the first warm worker's lease reinserts it
-        // as staffed, so the second warm worker's matching pass yields to
-        // unstaffed B and only the general pass assigns B to it.
+        // A staffed match (in_flight > 0, including after reinsertion) yields in
+        // the matching pass so unstaffed applications are picked first.
         let mut ready = ReadyInputs::default();
         ready.insert(0, "a", 3, 0, None);
         ready.insert(1, "b", 1, 0, None);
@@ -329,10 +296,25 @@ mod tests {
         ready.insert(0, "a", 2, 1, None);
         assert_eq!(ready.choose_matching(1, Some("a")), None);
         assert_eq!(ready.choose(1, Some("a")), Some(1));
-    }
+        assert_eq!(
+            dispatch_round(&mut ready, &[Some("a")], &[true, false]),
+            [(0, 1)]
+        );
 
-    #[test]
-    fn unmatched_workers_fill_available_slots() {
+        // Two warm workers competing for one matching input split the work,
+        // a pinned input is visible only to its owner, and unmatched workers
+        // fill available slots in the general pass.
+        assert_eq!(
+            dispatch_round(&mut two_applications(), &[Some("a"); 2], &[true, false]),
+            [(0, 0), (1, 1)]
+        );
+        let mut pinned = ReadyInputs::default();
+        pinned.insert(0, "a", 1, 0, Some(1));
+        assert_eq!(pinned.choose(0, Some("a")), None);
+        assert_eq!(
+            dispatch_round(&mut pinned, &[Some("a"); 2], &[true, false]),
+            [(1, 0)]
+        );
         assert_eq!(
             dispatch_round(&mut two_applications(), &[Some("c"), None], &[true, false]),
             [(0, 0), (1, 1)]

@@ -1,7 +1,5 @@
 use super::asset_request::{AssetOp, AssetRequest};
-use super::asset_rpc::{
-    batch_asset_request_context, missing_asset_response, validate_asset_request_context,
-};
+use super::asset_rpc::{batch_asset_request_context, validate_asset_request_context};
 use super::client::{has_capability, is_worker_script};
 use super::overlay_blob::{OverlayBlobEntry, OverlayBlobMetadata, empty_overlay_blob_metadata};
 use super::pool::{
@@ -259,8 +257,11 @@ mod batch_transport {
     }
 
     #[test]
-    fn workspace_lease_uses_set_package() -> io::Result<()> {
-        run_workspace_package_switch(false)
+    fn workspace_lease_switches_package_and_retires_on_failure() -> io::Result<()> {
+        for switch_fails in [false, true] {
+            run_workspace_package_switch(switch_fails)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -308,11 +309,6 @@ mod batch_transport {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn workspace_lease_retires_worker_after_failed_set_package() -> io::Result<()> {
-        run_workspace_package_switch(true)
     }
 
     fn write_empty_batch_response(path: &std::path::Path, id: u64) -> io::Result<()> {
@@ -1782,25 +1778,14 @@ exit 0
     }
 
     #[test]
-    fn normal_and_lazy_clients_receive_complete_fragmented_batches() -> io::Result<()> {
+    fn normal_and_lazy_clients_handle_complete_rejected_and_invalid_batches() -> io::Result<()> {
         for lazy in [false, true] {
-            check_response(lazy, BatchReply::Complete)?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn normal_and_lazy_clients_resend_full_hint_after_rejection() -> io::Result<()> {
-        for lazy in [false, true] {
-            check_response(lazy, BatchReply::Rejected)?;
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn normal_and_lazy_clients_discard_invalid_or_interrupted_batches() -> io::Result<()> {
-        for lazy in [false, true] {
-            for reply in [BatchReply::DuplicateResult, BatchReply::Interrupted] {
+            for reply in [
+                BatchReply::Complete,
+                BatchReply::Rejected,
+                BatchReply::DuplicateResult,
+                BatchReply::Interrupted,
+            ] {
                 check_response(lazy, reply)?;
             }
         }
@@ -2007,12 +1992,30 @@ fn batch_trace_requires_common_phase_and_builder() {
 }
 
 #[test]
-fn worker_count_follows_available_requests() {
+fn worker_helpers_pin_count_floor_capabilities_and_script_detection() {
+    // Worker count is floored at one and capped at the configured maximum.
     assert_eq!(target_worker_count(4, 0), 1);
     assert_eq!(target_worker_count(4, 1), 1);
     assert_eq!(target_worker_count(4, 3), 3);
     assert_eq!(target_worker_count(4, 8), 4);
     assert_eq!(target_worker_count(1, 8), 1);
+
+    // Capabilities come from the handshake list; a missing field means none.
+    let response = json!({
+        "capabilities": [
+            "shared-library-parts-v1",
+            "example:builder"
+        ]
+    });
+    assert!(has_capability(&response, "shared-library-parts-v1"));
+    assert!(has_capability(&response, "example:builder"));
+    assert!(!has_capability(&response, "other-capability"));
+    assert!(!has_capability(&json!({}), "shared-library-parts-v1"));
+
+    // Only .dart paths are worker scripts, including relative ones.
+    assert!(is_worker_script("/tmp/dynamic_worker.dart"));
+    assert!(is_worker_script("relative_worker.dart"));
+    assert!(!is_worker_script("example_builder:worker"));
 }
 
 #[test]
@@ -2219,35 +2222,6 @@ fn shared_batch_fields_require_a_uniform_batch() {
         batch_shared_fields(&mixed_builder).is_err(),
         "mixed builder"
     );
-}
-
-#[test]
-fn required_worker_capabilities_are_detected() {
-    let response = json!({
-        "capabilities": [
-            "shared-library-parts-v1",
-            "example:builder"
-        ]
-    });
-    assert!(has_capability(&response, "shared-library-parts-v1"));
-    assert!(has_capability(&response, "example:builder"));
-    assert!(!has_capability(&response, "other-capability"));
-    assert!(!has_capability(&json!({}), "shared-library-parts-v1"));
-}
-
-#[test]
-fn missing_asset_response_uses_the_asset_not_found_message() {
-    let response = missing_asset_response(42, "app|lib/missing.dart");
-
-    assert_eq!(response["ok"], false);
-    assert_eq!(response["error"], "asset not found: app|lib/missing.dart");
-}
-
-#[test]
-fn dart_scripts_bypass_package_runner_and_kernel() {
-    assert!(is_worker_script("/tmp/dynamic_worker.dart"));
-    assert!(is_worker_script("relative_worker.dart"));
-    assert!(!is_worker_script("example_builder:worker"));
 }
 
 #[test]

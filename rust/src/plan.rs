@@ -505,75 +505,126 @@ mod tests {
     }
 
     #[test]
-    fn outputs_for_uses_builder_definition_metadata() {
-        let builder = test_builder(
-            "example:builder",
-            BuildTo::Source,
-            vec![test_ext(
-                ".dart",
-                InputMatch::Suffix,
-                false,
-                &[".one.dart", ".two.dart"],
-            )],
+    fn outputs_for_handles_suffix_exact_capture_all_and_empty_mappings() {
+        type Case = (
+            &'static str,
+            BuildTo,
+            Vec<BuilderExtension>,
+            &'static str,
+            Vec<&'static str>,
         );
-        assert_eq!(
-            outputs_for(&builder, "app|lib/model.dart").unwrap(),
-            vec!["app|lib/model.one.dart", "app|lib/model.two.dart"]
-        );
-    }
-
-    #[test]
-    fn exact_input_outputs_preserve_package_and_use_literal_paths() {
-        let builder = test_builder(
-            "example:builder",
-            BuildTo::Source,
-            vec![test_ext(
-                "lib/special.txt",
-                InputMatch::Exact,
-                true,
-                &["lib/special.generated.txt"],
-            )],
-        );
-        assert_eq!(
-            outputs_for(&builder, "app|lib/special.txt").unwrap(),
-            vec!["app|lib/special.generated.txt"]
-        );
-        for path in crate::placeholders::PATHS {
-            let mut invalid = builder.as_ref().clone();
-            invalid.extensions[0].output_suffixes = vec![path.to_owned()];
-            let error = outputs_for(&invalid, "app|lib/special.txt").unwrap_err();
-            assert!(error.to_string().contains("virtual placeholder output"));
-        }
-    }
-
-    #[test]
-    fn multiple_mappings_union_outputs_for_overlapping_input() {
-        let builder = test_builder(
-            "example:builder",
-            BuildTo::Source,
-            vec![
-                test_ext(".txt", InputMatch::Suffix, false, &[".multi"]),
-                test_ext(
+        let cases: Vec<Case> = vec![
+            (
+                "suffix multi-output",
+                BuildTo::Source,
+                vec![test_ext(
+                    ".dart",
+                    InputMatch::Suffix,
+                    false,
+                    &[".one.dart", ".two.dart"],
+                )],
+                "app|lib/model.dart",
+                vec!["app|lib/model.one.dart", "app|lib/model.two.dart"],
+            ),
+            (
+                "multiple mappings union (suffix + exact)",
+                BuildTo::Source,
+                vec![
+                    test_ext(".txt", InputMatch::Suffix, false, &[".multi"]),
+                    test_ext(
+                        "lib/special.txt",
+                        InputMatch::Exact,
+                        true,
+                        &["lib/special.generated.txt"],
+                    ),
+                ],
+                "app|lib/special.txt",
+                vec!["app|lib/special.multi", "app|lib/special.generated.txt"],
+            ),
+            (
+                "multiple mappings non-overlapping",
+                BuildTo::Source,
+                vec![
+                    test_ext(".txt", InputMatch::Suffix, false, &[".multi"]),
+                    test_ext(
+                        "lib/special.txt",
+                        InputMatch::Exact,
+                        true,
+                        &["lib/special.generated.txt"],
+                    ),
+                ],
+                "app|lib/input.txt",
+                vec!["app|lib/input.multi"],
+            ),
+            (
+                "exact mapping alone",
+                BuildTo::Source,
+                vec![test_ext(
                     "lib/special.txt",
                     InputMatch::Exact,
                     true,
                     &["lib/special.generated.txt"],
-                ),
-            ],
-        );
-        assert_eq!(
-            outputs_for(&builder, "app|lib/input.txt").unwrap(),
-            vec!["app|lib/input.multi"]
-        );
-        assert_eq!(
-            outputs_for(&builder, "app|lib/special.txt").unwrap(),
-            vec!["app|lib/special.multi", "app|lib/special.generated.txt"]
-        );
-    }
+                )],
+                "app|lib/special.txt",
+                vec!["app|lib/special.generated.txt"],
+            ),
+            (
+                "capture replacement",
+                BuildTo::Source,
+                vec![test_ext(
+                    "assets/{{dir}}/{{file}}.txt",
+                    InputMatch::Capture,
+                    true,
+                    &["lib/generated/{{dir}}/{{file}}.dart"],
+                )],
+                "app|assets/nested/input.txt",
+                vec!["app|lib/generated/nested/input.dart"],
+            ),
+            (
+                "all input coexists with suffix",
+                BuildTo::Source,
+                vec![
+                    test_ext(".txt", InputMatch::Suffix, false, &[".regular"]),
+                    test_ext("", InputMatch::All, false, &[".all"]),
+                ],
+                "app|lib/input.txt",
+                vec!["app|lib/input.regular", "app|lib/input.txt.all"],
+            ),
+            (
+                "all input without suffix match",
+                BuildTo::Source,
+                vec![
+                    test_ext(".txt", InputMatch::Suffix, false, &[".regular"]),
+                    test_ext("", InputMatch::All, false, &[".all"]),
+                ],
+                "app|lib/README",
+                vec!["app|lib/README.all"],
+            ),
+            (
+                "all input with a non-matching suffix",
+                BuildTo::Source,
+                vec![
+                    test_ext(".txt", InputMatch::Suffix, false, &[".regular"]),
+                    test_ext("", InputMatch::All, false, &[".all"]),
+                ],
+                "app|lib/model.dart",
+                vec!["app|lib/model.dart.all"],
+            ),
+            (
+                "empty output mapping",
+                BuildTo::Cache,
+                vec![test_ext(".dart", InputMatch::Suffix, false, &[])],
+                "app|lib/model.dart",
+                vec![],
+            ),
+        ];
+        for (name, build_to, extensions, input, expected) in cases {
+            let builder = test_builder("example:builder", build_to, extensions);
+            assert_eq!(outputs_for(&builder, input).unwrap(), expected, "{name}");
+        }
 
-    #[test]
-    fn capture_input_outputs_replace_named_parts_and_preserve_package() {
-        let builder = test_builder(
+        // Capture mismatch errors out.
+        let capture = test_builder(
             "example:builder",
             BuildTo::Source,
             vec![test_ext(
@@ -583,11 +634,25 @@ mod tests {
                 &["lib/generated/{{dir}}/{{file}}.dart"],
             )],
         );
-        assert_eq!(
-            outputs_for(&builder, "app|assets/nested/input.txt").unwrap(),
-            vec!["app|lib/generated/nested/input.dart"]
+        assert!(outputs_for(&capture, "app|other/nested/input.txt").is_err());
+
+        // Virtual placeholder outputs are rejected.
+        let exact = test_builder(
+            "example:builder",
+            BuildTo::Source,
+            vec![test_ext(
+                "lib/special.txt",
+                InputMatch::Exact,
+                true,
+                &["lib/special.generated.txt"],
+            )],
         );
-        assert!(outputs_for(&builder, "app|other/nested/input.txt").is_err());
+        for path in crate::placeholders::PATHS {
+            let mut invalid = exact.as_ref().clone();
+            invalid.extensions[0].output_suffixes = vec![path.to_owned()];
+            let error = outputs_for(&invalid, "app|lib/special.txt").unwrap_err();
+            assert!(error.to_string().contains("virtual placeholder output"));
+        }
     }
 
     #[test]
@@ -627,43 +692,6 @@ mod tests {
         let error = validate_unique_outputs(&specs).unwrap_err();
         assert!(error.to_string().contains("builder outputs collide"));
         assert!(error.to_string().contains("app|lib/generated.txt"));
-    }
-
-    #[test]
-    fn empty_input_mapping_matches_every_asset_and_coexists_with_suffixes() {
-        let builder = test_builder(
-            "example:builder",
-            BuildTo::Source,
-            vec![
-                test_ext(".txt", InputMatch::Suffix, false, &[".regular"]),
-                test_ext("", InputMatch::All, false, &[".all"]),
-            ],
-        );
-        assert_eq!(
-            outputs_for(&builder, "app|lib/README").unwrap(),
-            vec!["app|lib/README.all"]
-        );
-        assert_eq!(
-            outputs_for(&builder, "app|lib/input.txt").unwrap(),
-            vec!["app|lib/input.regular", "app|lib/input.txt.all"]
-        );
-        assert_eq!(
-            outputs_for(&builder, "app|lib/model.dart").unwrap(),
-            vec!["app|lib/model.dart.all"]
-        );
-    }
-
-    #[test]
-    fn empty_output_mapping_is_a_valid_expected_output_plan() {
-        let builder = test_builder(
-            "example:builder",
-            BuildTo::Cache,
-            vec![test_ext(".dart", InputMatch::Suffix, false, &[])],
-        );
-        assert_eq!(
-            outputs_for(&builder, "app|lib/model.dart").unwrap(),
-            Vec::<String>::new()
-        );
     }
 
     #[test]

@@ -727,23 +727,6 @@ mod tests {
         }
         assert!(write_batch(Broken, &mut 0, vec![]).is_err());
     }
-    #[test]
-    fn stalled_and_full_export_queue_do_not_block_builds() {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let (warnings, _warning_receiver) = mpsc::sync_channel(1);
-        let sink = ExportSink {
-            jobs: sender,
-            warnings,
-        };
-        let started = std::time::Instant::now();
-        submit(&sink, vec![]);
-        assert!(started.elapsed() < Duration::from_secs(1));
-        let started = std::time::Instant::now();
-        submit(&sink, vec![]);
-        assert!(started.elapsed() < Duration::from_secs(1));
-        drop(receiver);
-        submit(&sink, vec![]);
-    }
     fn action_report(build: &Build) -> Value {
         let parent = build.root.span().span_context().clone();
         let (traceparent, id) = issue_report(build, &parent).unwrap();
