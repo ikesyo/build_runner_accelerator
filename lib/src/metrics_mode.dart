@@ -13,3 +13,5 @@ final metricsMode = parseMetricsMode(
 );
 
 bool get fullMetricsEnabled => metricsMode == MetricsMode.full;
+
+bool get summaryMetricsEnabled => metricsMode == MetricsMode.summary;

@@ -5,6 +5,7 @@ import 'package:analyzer/src/dart/analysis/byte_store.dart';
 import 'package:path/path.dart' as p;
 
 import 'indexed_blob_store.dart';
+import 'resolver_metrics.dart';
 
 /// Bounded generations of v2 analyzer packs. Single-pack caches are ignored.
 final class PackedAnalysisByteStore implements ByteStore {
@@ -16,11 +17,25 @@ final class PackedAnalysisByteStore implements ByteStore {
   bool get hasLinkedEntries => _store.containsKeySuffix('.linked');
 
   @override
-  Uint8List? get(String key) => _store.get(key);
+  Uint8List? get(String key) {
+    final timer = workerSummaryMetrics.startTimer();
+    final bytes = _store.get(key);
+    if (timer != null) {
+      workerSummaryMetrics.recordByteStoreGet(
+        timer.elapsedMicroseconds,
+        hit: bytes != null,
+      );
+    }
+    return bytes;
+  }
 
   @override
   Uint8List putGet(String key, Uint8List bytes) {
+    final timer = workerSummaryMetrics.startTimer();
     _store.put(key, bytes);
+    if (timer != null) {
+      workerSummaryMetrics.recordByteStorePut(timer.elapsedMicroseconds);
+    }
     return bytes;
   }
 

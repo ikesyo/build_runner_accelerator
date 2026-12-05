@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'blake3.dart';
 import 'cache_directory.dart';
 import 'indexed_blob_store.dart';
+import 'resolver_metrics.dart';
 
 /// Content-keyed cache of parsed import/export/part dependencies.
 ///
@@ -72,6 +73,18 @@ final class AssetDepsCache {
   }
 
   AssetDeps? lookup(String key) {
+    final timer = workerSummaryMetrics.startTimer();
+    final deps = _lookup(key);
+    if (timer != null) {
+      workerSummaryMetrics.recordDepParseCacheLookup(
+        timer.elapsedMicroseconds,
+        hit: deps != null,
+      );
+    }
+    return deps;
+  }
+
+  AssetDeps? _lookup(String key) {
     final bytes = _packed.get(key);
     if (bytes == null) return null;
     try {

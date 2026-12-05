@@ -37,7 +37,16 @@ class WorkerActionRunner {
   final Map<String, PostProcessBuilderFactory> postProcessCatalog;
 
   Future<void> handleBuild(WorkerBuildRequest request) async {
-    await writer.sendBuildResult(await _runSingleBuild(request));
+    try {
+      final result = await _runSingleBuild(request);
+      // Drain before publishing the result: once Rust has it, the worker
+      // may be retired and killed before any later code runs. The finally
+      // drain covers failures; it is a no-op when nothing changed since.
+      await emitWorkerSummaryMetrics();
+      await writer.sendBuildResult(result);
+    } finally {
+      await emitWorkerSummaryMetrics();
+    }
   }
 
   Future<void> handleNestedBuild(WorkerBuildRequest request) async {
@@ -137,6 +146,15 @@ class WorkerActionRunner {
   }
 
   Future<void> handleBuildBatch(WorkerBuildBatchMessage message) async {
+    try {
+      await _handleBuildBatch(message);
+    } finally {
+      // See handleBuild: drain even when the batch fails.
+      await emitWorkerSummaryMetrics();
+    }
+  }
+
+  Future<void> _handleBuildBatch(WorkerBuildBatchMessage message) async {
     final results = <JsonMap>[];
     final blockedAssets = runtime.transport.resolveBatchBlockedAssets(
       message.blockedAssets,
@@ -200,6 +218,8 @@ class WorkerActionRunner {
         'actions': actions,
       });
     }
+    // Drain before publishing the result; see handleBuild.
+    await emitWorkerSummaryMetrics();
     await writer.sendBuildResult(result);
   }
 
@@ -215,6 +235,9 @@ class WorkerActionRunner {
     // worker, so the caller's setting is restored afterwards.
     final previousLearning = runtime.resolver.model.fingerprintLearningEnabled;
     runtime.resolver.model.setFingerprintLearningEnabled(request.apiCutoff);
+    // A nested action replaces the summary metrics' current builder; the
+    // enclosing action's later walks must keep its own attribution.
+    final previousBuilder = workerSummaryMetrics.currentBuilder;
     try {
       return await _runBuildAction(
         request,
@@ -223,6 +246,7 @@ class WorkerActionRunner {
       );
     } finally {
       runtime.resolver.model.setFingerprintLearningEnabled(previousLearning);
+      workerSummaryMetrics.currentBuilder = previousBuilder;
     }
   }
 
@@ -279,6 +303,7 @@ class WorkerActionRunner {
       );
       actionStarted = true;
       resolverActionMetrics.beginAction();
+      workerSummaryMetrics.beginAction(request.builder);
       final activitySnapshot = runtime.resolverProfile.enabled
           ? _activityDurations()
           : const <String, int>{};

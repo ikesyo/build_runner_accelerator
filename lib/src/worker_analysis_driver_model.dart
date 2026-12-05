@@ -348,11 +348,17 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
         );
         buildStep.inputTracker.addResolverEntrypoint(entrypoint);
         final walkTimer = resolverActionMetrics.startTimer();
+        final summaryWalkTimer = workerSummaryMetrics.startTimer();
         await _workerGraphLoader.libraryCycleGraphOf(nodeLoader, entrypoint);
         resolverActionMetrics.stopTimer(
           ActionMetric.cycleGraphWalkUs,
           walkTimer,
         );
+        if (summaryWalkTimer != null) {
+          workerSummaryMetrics.recordCycleGraphWalk(
+            summaryWalkTimer.elapsedMicroseconds,
+          );
+        }
       });
     } else {
       buildStep.inputTracker.add(entrypoint);
