@@ -22,6 +22,41 @@ The stock-versus-native application comparison below measures a separate workloa
 For opt-in build tracing overhead and its measurement limits, see
 [the telemetry overhead check](benchmarks/build-telemetry-2026-11.md).
 
+## Synthetic project generators
+
+Two standalone generators under `scripts/` produce large synthetic projects
+whose shape (package layout, file counts, import graph, builder mix) mirrors
+a production project without containing any of its code or names. Both need
+only Python 3 and a fixed seed produces the same project.
+
+- [synthetic_workspace](../scripts/synthetic_workspace/README.md):
+  a Pub workspace monorepo (78 packages, about 8,900 files at scale 1.0)
+  with a large hub package, custom builder wrappers and a proto-style
+  non-build_runner package. Its `bench.sh` compares stock and accelerator
+  clean, no-op and incremental builds, and `--mock-shared-parts off`
+  produces a layout where the two-stage API cutoff can apply.
+- [synthetic_app](../scripts/synthetic_app/README.md):
+  a single large Flutter (or `--pure-dart`) app (about 2,100 lib and 510
+  test libraries at scale 1.0) with one giant import cycle and
+  clean / no-op / comment / body / semantic edit scenarios. Its
+  `graph_stats.py` prints the structural statistics of any package, for
+  checking a generated project against a real one.
+
+```bash
+python3 scripts/synthetic_workspace/gen_synth_workspace.py /tmp/synth_ws
+python3 scripts/synthetic_app/gen_synthetic_app.py /tmp/synth_app --pure-dart
+```
+
+Use `--scale 0.1` (workspace) or `--scale 0.25` (app) for a quick smoke
+test before generating a full-size project.
+
+Both generators take `--scale`, `--seed` and `--accelerator` (a version
+constraint or `path:/path/to/checkout`), and both benches share the case
+names (`clean`, `no-op`, `comment`, plus `body` / `semantic` for the app
+and `comment-revert` for the workspace) and the `bench_out/times.tsv`
+result format (name, seconds, exit code), so the two workloads can be
+compared side by side.
+
 ## Mixed application comparison (2026-10-24)
 
 This synthetic benchmark compares stock build_runner with the accelerator
