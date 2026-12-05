@@ -7,27 +7,10 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
 source "$script_dir/verification_support.sh"
-dart_bin=$(resolve_toolchain_dart)
-pub_cache=$(resolve_toolchain_pub_cache)
-fixture_dir="$repo_root/fixtures/drift_analyzer_app"
-test_root=$(mktemp -d "${TMPDIR:-/tmp}/build-runner-accelerator-drift-not-shared-watch.XXXXXX")
-watch_dir="$test_root/fixtures/watch"
-results_dir=$(mktemp -d)
-log_path="$results_dir/watch.log"
-watch_pid=
-pub_get_args=()
-if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
-  pub_get_args+=(--offline)
-fi
-
-cleanup() {
-  local cleanup_status=$?
-  worker_stop_process_group "$watch_pid"
-  verification_cleanup_dirs "$cleanup_status" "$test_root" "$results_dir"
-}
-trap cleanup EXIT INT TERM
 
 fail() { verification_watch_fail 'drift-not-shared-watch' "$watch_dir" "$log_path" "$watch_pid" "$@"; }
+
+watch_smoke_init 'drift-not-shared-watch' drift_analyzer_app drift-not-shared
 
 wait_for_success_count() {
   local expected=$1
@@ -53,23 +36,11 @@ wait_for_failure_count() {
   fail 'watch failure was not observed'
 }
 
-[[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
-worker_ensure_frontend || fail 'Rust frontend build failed'
-
-mkdir -p "$watch_dir"
-worker_attach "$test_root"
 cp "$fixture_dir/pubspec.yaml" "$watch_dir/pubspec.yaml"
 cp "$fixture_dir/pubspec.lock" "$watch_dir/pubspec.lock"
 cp "$fixture_dir/build.not_shared.failure.yaml" "$watch_dir/build.yaml"
 cp -R "$fixture_dir/lib" "$watch_dir/"
-verification_run_pub_get "$watch_dir" 'pub-get/watch' "$dart_bin" "$pub_cache" \
-  "${pub_get_args[@]}"
-
-worker_start_frontend_process_group "$log_path" \
-  BUILD_RUNNER_ACCELERATOR_METRICS=1 PUB_CACHE="$pub_cache" \
-  BUILD_RUNNER_ACCELERATOR_BIN="$BUILD_RUNNER_ACCELERATOR_BIN" -- \
-  watch --root "$watch_dir" --dart "$dart_bin" --jobs 1 --interval-ms 200
-watch_pid=$worker_last_pid
+watch_smoke_start --jobs 1
 
 wait_for_success_count 1
 [[ -f "$watch_dir/lib/database.drift.dart" ]] || fail 'initial not_shared output missing'
