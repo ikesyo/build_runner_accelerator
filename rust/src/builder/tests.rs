@@ -113,7 +113,7 @@ fn single_manifest(id: &str, common: Value, builder_patch: Value) -> BuilderMani
 }
 
 #[test]
-fn dynamic_manifest_preserves_builder_phase_order() {
+fn dynamic_manifest_preserves_phase_order_and_metadata() {
     let m = manifest(
         vec![
             builder_entry(
@@ -149,23 +149,13 @@ fn dynamic_manifest_preserves_builder_phase_order() {
         config
             .builders
             .iter()
-            .map(|b| b.definition.id.as_str())
+            .map(|b| (b.definition.id.as_str(), b.definition.phase))
             .collect::<Vec<_>>(),
-        vec!["example:phase-one", "example:phase-two"]
+        vec![("example:phase-one", 0), ("example:phase-two", 1)]
     );
-    assert_eq!(
-        config
-            .builders
-            .iter()
-            .map(|b| b.definition.phase)
-            .collect::<Vec<_>>(),
-        vec![0, 1]
-    );
-}
 
-#[test]
-fn configured_phase_is_the_global_worker_phase() {
-    let m = manifest(
+    // Configured phase overrides definition phase as the global worker phase.
+    let global = manifest(
         vec![
             builder_entry(
                 "example:phase-one",
@@ -187,95 +177,62 @@ fn configured_phase_is_the_global_worker_phase() {
             ),
         ],
     );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert_eq!(config.global_phase(&config.builders[0]), 3);
-    assert_eq!(config.global_phase(&config.builders[1]), 7);
-    assert_eq!(config.phase_count(), 8);
-}
+    let global_config = rust_build_config_from_manifest(global).unwrap();
+    assert_eq!(global_config.global_phase(&global_config.builders[0]), 3);
+    assert_eq!(global_config.global_phase(&global_config.builders[1]), 7);
+    assert_eq!(global_config.phase_count(), 8);
 
-#[test]
-fn dynamic_manifest_preserves_configured_input_exclusions() {
-    let ext = json!({"extensions": [suffix_ext(".txt", &[".gen.txt"])]});
-    let m = manifest(
-        vec![merge(
-            builder_entry("example:builder", ext.clone()),
-            json!({"excluded_input_suffixes": [".later.txt"]}),
-        )],
-        vec![merge(
-            def_entry("example:builder", ext),
-            json!({"excluded_input_suffixes": [".all.txt"]}),
-        )],
-    );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert_eq!(config.builders[0].excluded_input_suffixes, [".later.txt"]);
-    assert_eq!(
-        config.builders[0].definition.excluded_input_suffixes,
-        [".all.txt"]
-    );
-}
-
-#[test]
-fn dynamic_manifest_preserves_multiple_outputs() {
-    for output_suffixes in [vec![".gen.txt"], vec![".gen.txt", ".meta.txt"]] {
-        let m = single_manifest(
-            "example:builder",
-            json!({"extensions": [suffix_ext(".txt", &output_suffixes)]}),
-            json!({}),
-        );
-        let config = rust_build_config_from_manifest(m).unwrap();
-        assert_eq!(
-            config.builders[0].definition.extensions[0].output_suffixes,
-            output_suffixes
-        );
-    }
-}
-
-#[test]
-fn dynamic_manifest_preserves_all_required_input_suffixes() {
-    let m = single_manifest(
-        "example:builder",
-        json!({"required_input_suffixes": [".first", ".second"], "build_to": "cache"}),
-        json!({}),
-    );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert_eq!(
-        config.builders[0].definition.required_input_suffixes,
-        [".first", ".second"]
-    );
-}
-
-#[test]
-fn dynamic_manifest_preserves_optional_builder_flag() {
-    let m = single_manifest(
-        "example:optional",
-        json!({"extensions": [suffix_ext(".txt", &[".optional.txt"])], "is_optional": true}),
-        json!({}),
-    );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert!(config.builders[0].definition.is_optional);
-}
-
-#[test]
-fn dynamic_manifest_preserves_trigger_metadata_and_digest() {
+    // Builder/definition metadata (exclusions, outputs, required suffixes, optional flag, triggers).
     let common = json!({
-        "extensions": [suffix_ext(".dart", &[".generated.dart"])],
+        "extensions": [suffix_ext(".dart", &[".gen.dart", ".meta.dart"])],
+        "required_input_suffixes": [".first", ".second"],
+        "is_optional": true,
         "triggers": [
             {"kind": "import", "value": "example/marker.dart"},
             {"kind": "annotation", "value": "Marker"}
         ],
     });
-    let m = manifest_with(
+    let rich = manifest_with(
         vec![merge(
-            builder_entry("example:trigger", common.clone()),
-            json!({"generate_for": ["lib/**/*.dart"]}),
+            builder_entry("example:rich", common.clone()),
+            json!({
+                "generate_for": ["lib/**/*.dart"],
+                "excluded_input_suffixes": [".later.dart"],
+            }),
         )],
-        vec![def_entry("example:trigger", common)],
+        vec![merge(
+            def_entry("example:rich", common),
+            json!({"excluded_input_suffixes": [".all.dart"]}),
+        )],
         json!({"trigger_digest": "trigger-digest"}),
     );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert_eq!(config.trigger_digest.as_deref(), Some("trigger-digest"));
+    let rich_config = rust_build_config_from_manifest(rich).unwrap();
+    let b = &rich_config.builders[0];
     assert_eq!(
-        config.builders[0].definition.triggers,
+        rich_config.trigger_digest.as_deref(),
+        Some("trigger-digest")
+    );
+    assert_eq!(b.excluded_input_suffixes, [".later.dart"]);
+    assert_eq!(b.definition.excluded_input_suffixes, [".all.dart"]);
+    assert_eq!(
+        b.definition.extensions[0].output_suffixes,
+        [".gen.dart", ".meta.dart"]
+    );
+    // A single-output manifest keeps exactly that one suffix as well.
+    let single = single_manifest(
+        "example:builder",
+        json!({"extensions": [suffix_ext(".txt", &[".gen.txt"])]}),
+        json!({}),
+    );
+    let single_config = rust_build_config_from_manifest(single).unwrap();
+    assert_eq!(
+        single_config.builders[0].definition.extensions[0].output_suffixes,
+        [".gen.txt"]
+    );
+    assert_eq!(b.definition.required_input_suffixes, [".first", ".second"]);
+    assert!(b.definition.is_optional);
+    assert_eq!(
+        b.definition.triggers,
         vec![
             super::BuilderTrigger {
                 kind: "import".to_owned(),
@@ -290,25 +247,9 @@ fn dynamic_manifest_preserves_trigger_metadata_and_digest() {
 }
 
 #[test]
-fn dynamic_manifest_rejects_unsupported_trigger_kind() {
-    let ext = json!({"extensions": [suffix_ext(".dart", &[".generated.dart"])]});
-    let m = manifest(
-        vec![merge(
-            builder_entry("example:trigger", ext.clone()),
-            json!({"generate_for": ["lib/**/*.dart"]}),
-        )],
-        vec![merge(
-            def_entry("example:trigger", ext),
-            json!({"triggers": [{"kind": "library", "value": "example/marker.dart"}]}),
-        )],
-    );
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert!(error.to_string().contains("unsupported trigger"));
-}
-
-#[test]
-fn dynamic_manifest_accepts_multiple_extension_mappings() {
-    let m = single_manifest(
+fn dynamic_manifest_accepts_extension_and_post_process_variants() {
+    // Multiple extensions (suffix + exact).
+    let multi = single_manifest(
         "example:builder",
         json!({
             "extensions": [
@@ -323,21 +264,19 @@ fn dynamic_manifest_accepts_multiple_extension_mappings() {
         }),
         json!({}),
     );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert_eq!(config.builders[0].definition.extensions.len(), 2);
+    let multi_cfg = rust_build_config_from_manifest(multi).unwrap();
+    assert_eq!(multi_cfg.builders[0].definition.extensions.len(), 2);
     assert_eq!(
-        config.builders[0].definition.extensions[1].output_suffixes,
+        multi_cfg.builders[0].definition.extensions[1].output_suffixes,
         ["lib/special.generated.txt"]
     );
     assert_eq!(
-        config.builders[0].definition.extensions[1].input_match,
+        multi_cfg.builders[0].definition.extensions[1].input_match,
         InputMatch::Exact
     );
-}
 
-#[test]
-fn dynamic_manifest_accepts_all_input_mapping() {
-    let m = single_manifest(
+    // All-input mapping.
+    let all = single_manifest(
         "example:all",
         json!({
             "extensions": [{
@@ -349,70 +288,13 @@ fn dynamic_manifest_accepts_all_input_mapping() {
         }),
         json!({"generate_for": ["**"]}),
     );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    let extension = &config.builders[0].definition.extensions[0];
-    assert_eq!(extension.input_match, InputMatch::All);
-    assert_eq!(extension.input_suffix, "");
-}
+    let all_cfg = rust_build_config_from_manifest(all).unwrap();
+    let all_ext = &all_cfg.builders[0].definition.extensions[0];
+    assert_eq!(all_ext.input_match, InputMatch::All);
+    assert_eq!(all_ext.input_suffix, "");
 
-#[test]
-fn dynamic_manifest_rejects_non_empty_all_input_metadata() {
-    let m = single_manifest(
-        "example:all",
-        json!({
-            "extensions": [{
-                "input_suffix": ".dart",
-                "input_match": "all",
-                "input_anchored": false,
-                "output_suffixes": [".all"]
-            }]
-        }),
-        json!({"generate_for": ["**"]}),
-    );
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("unsupported build extension metadata")
-    );
-}
-
-#[test]
-fn dynamic_manifest_accepts_post_process_definition() {
-    let m = manifest(
-        vec![post_builder("example:post", ".gen.txt", "cache", json!({}))],
-        vec![post_def("example:post", ".gen.txt", "cache", json!({}))],
-    );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert_eq!(config.builders[0].definition.kind, BuilderKind::PostProcess);
-    assert_eq!(config.builders[0].definition.build_to, BuildTo::Cache);
-    assert_eq!(
-        config.builders[0].definition.post_process_input_extensions,
-        [".gen.txt"]
-    );
-    assert!(config.builders[0].definition.extensions.is_empty());
-    assert!(config.builders[0].definition.output_is_optional);
-}
-
-#[test]
-fn dynamic_manifest_accepts_source_post_process_definition() {
-    let m = manifest(
-        vec![post_builder(
-            "example:post",
-            ".gen.txt",
-            "source",
-            json!({}),
-        )],
-        vec![post_def("example:post", ".gen.txt", "source", json!({}))],
-    );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert_eq!(config.builders[0].definition.kind, BuilderKind::PostProcess);
-    assert_eq!(config.builders[0].definition.build_to, BuildTo::Source);
-}
-
-#[test]
-fn dynamic_manifest_accepts_capture_mapping() {
-    let m = single_manifest(
+    // Capture mapping.
+    let capture = single_manifest(
         "example:capture",
         json!({
             "extensions": [{
@@ -424,17 +306,42 @@ fn dynamic_manifest_accepts_capture_mapping() {
         }),
         json!({"generate_for": ["lib/assets/**/*.txt"]}),
     );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert_eq!(
-        config.builders[0].definition.extensions[0].input_match,
-        InputMatch::Capture
-    );
-    assert!(config.builders[0].definition.extensions[0].input_is_anchored);
+    let capture_cfg = rust_build_config_from_manifest(capture).unwrap();
+    let cap_ext = &capture_cfg.builders[0].definition.extensions[0];
+    assert_eq!(cap_ext.input_match, InputMatch::Capture);
+    assert!(cap_ext.input_is_anchored);
+
+    // Post-process definitions (cache and source).
+    for (build_to_str, expected_build_to) in
+        [("cache", BuildTo::Cache), ("source", BuildTo::Source)]
+    {
+        let post = manifest(
+            vec![post_builder(
+                "example:post",
+                ".gen.txt",
+                build_to_str,
+                json!({}),
+            )],
+            vec![post_def(
+                "example:post",
+                ".gen.txt",
+                build_to_str,
+                json!({}),
+            )],
+        );
+        let post_cfg = rust_build_config_from_manifest(post).unwrap();
+        let def = &post_cfg.builders[0].definition;
+        assert_eq!(def.kind, BuilderKind::PostProcess);
+        assert_eq!(def.build_to, expected_build_to);
+        assert_eq!(def.post_process_input_extensions, [".gen.txt"]);
+        assert!(def.extensions.is_empty());
+        assert!(def.output_is_optional);
+    }
 }
 
 #[test]
-fn dynamic_manifest_preserves_per_application_runtime_mapping() {
-    let m = single_manifest(
+fn dynamic_manifest_preserves_runtime_mappings() {
+    let normal = single_manifest(
         "example:builder",
         json!({"extensions": [suffix_ext(".dart", &[".static"])], "build_to": "cache"}),
         json!({
@@ -443,168 +350,18 @@ fn dynamic_manifest_preserves_per_application_runtime_mapping() {
             "runtime_mapping": {"extensions": [suffix_ext(".dart", &[".runtime"])]},
         }),
     );
-    let config = rust_build_config_from_manifest(m).unwrap();
-    assert!(!config.builders[0].is_root);
+    let normal_cfg = rust_build_config_from_manifest(normal).unwrap();
+    assert!(!normal_cfg.builders[0].is_root);
     assert_eq!(
-        config.builders[0].definition.extensions[0].output_suffixes,
+        normal_cfg.builders[0].definition.extensions[0].output_suffixes,
         [".static".to_owned()]
     );
     assert_eq!(
-        config.builders[0].effective_definition().extensions[0].output_suffixes,
+        normal_cfg.builders[0].effective_definition().extensions[0].output_suffixes,
         [".runtime"]
     );
-}
 
-#[test]
-fn dynamic_manifest_rejects_unsupported_version() {
-    let m = manifest_with(vec![], vec![], json!({"version": 7}));
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert_eq!(error.to_string(), "unsupported builder manifest version: 7");
-}
-
-#[test]
-fn dynamic_manifest_rejects_missing_worker_entrypoint() {
-    let m = manifest_with(vec![], vec![], json!({"worker_entrypoint": ""}));
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "builder manifest has no worker entrypoint"
-    );
-}
-
-#[test]
-fn dynamic_manifest_rejects_duplicate_definitions() {
-    let m = manifest(
-        vec![],
-        vec![
-            def_entry("example:builder", json!({})),
-            def_entry("example:builder", json!({})),
-        ],
-    );
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "builder manifest contains duplicate definitions"
-    );
-}
-
-#[test]
-fn dynamic_manifest_rejects_configured_builder_without_definition() {
-    let m = manifest(
-        vec![builder_entry("example:configured", json!({}))],
-        vec![def_entry("example:other", json!({}))],
-    );
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "configured builder is missing from definitions: example:configured"
-    );
-}
-
-#[test]
-fn dynamic_manifest_rejects_configured_builder_without_generate_for() {
-    let mut b = builder_entry("example:builder", json!({"generate_for": []}));
-    b.as_object_mut().unwrap().remove("is_root");
-    let m = manifest(vec![b], vec![def_entry("example:builder", json!({}))]);
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "configured builder has no generate_for: example:builder"
-    );
-}
-
-#[test]
-fn dynamic_manifest_rejects_configured_builder_without_target_scope() {
-    let m = single_manifest("example:builder", json!({}), json!({"target": ""}));
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "configured builder has no target scope: example:builder"
-    );
-}
-
-#[test]
-fn dynamic_manifest_rejects_invalid_input_match() {
-    let m = single_manifest(
-        "example:builder",
-        json!({
-            "extensions": [{
-                "input_suffix": ".txt",
-                "input_match": "regex",
-                "input_anchored": false,
-                "output_suffixes": [".generated"]
-            }]
-        }),
-        json!({}),
-    );
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "unsupported input match for example:builder: regex"
-    );
-}
-
-#[test]
-fn dynamic_manifest_rejects_invalid_capture_output() {
-    let m = single_manifest(
-        "example:capture",
-        json!({
-            "extensions": [{
-                "input_suffix": "lib/assets/{{file}}.txt",
-                "input_match": "capture",
-                "input_anchored": false,
-                "output_suffixes": ["lib/generated/{{missing}}.dart"]
-            }]
-        }),
-        json!({"generate_for": ["lib/assets/**/*.txt"]}),
-    );
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("unsupported build extension metadata")
-    );
-}
-
-#[test]
-fn dynamic_manifest_rejects_post_process_triggers() {
-    let triggers = json!({"triggers": [{"kind": "import", "value": "example/marker.dart"}]});
-    let m = manifest(
-        vec![post_builder(
-            "example:post",
-            ".generated",
-            "cache",
-            triggers.clone(),
-        )],
-        vec![post_def("example:post", ".generated", "cache", triggers)],
-    );
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "unsupported triggers for post-process builder: example:post"
-    );
-}
-
-#[test]
-fn dynamic_manifest_rejects_mismatched_normal_runtime_mapping() {
-    let m = single_manifest(
-        "example:builder",
-        json!({"extensions": [suffix_ext(".dart", &[".generated.dart"])], "build_to": "cache"}),
-        json!({
-            "generate_for": ["lib/**/*.dart"],
-            "runtime_mapping": {"input_extensions": [".runtime.dart"]},
-        }),
-    );
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "invalid runtime mapping for example:builder: normal builders cannot carry input_extensions"
-    );
-}
-
-#[test]
-fn dynamic_manifest_preserves_post_process_runtime_mapping() {
-    let m = manifest(
+    let post = manifest(
         vec![post_builder(
             "example:post",
             ".static",
@@ -613,52 +370,224 @@ fn dynamic_manifest_preserves_post_process_runtime_mapping() {
         )],
         vec![post_def("example:post", ".static", "cache", json!({}))],
     );
-    let config = rust_build_config_from_manifest(m).unwrap();
+    let post_cfg = rust_build_config_from_manifest(post).unwrap();
     assert_eq!(
-        config.builders[0].definition.post_process_input_extensions,
+        post_cfg.builders[0]
+            .definition
+            .post_process_input_extensions,
         [".static"]
     );
     assert_eq!(
-        config.builders[0]
+        post_cfg.builders[0]
             .effective_definition()
             .post_process_input_extensions,
         [".runtime"]
     );
-    assert_eq!(config.phase_count(), 1);
+    assert_eq!(post_cfg.phase_count(), 1);
 }
 
 #[test]
-fn flattened_manifest_is_rejected_without_guessing_extensions() {
-    let mut def = def_entry(
+fn dynamic_manifest_rejects_invalid_manifests() {
+    let mut missing_gen_for = builder_entry("example:builder", json!({"generate_for": []}));
+    missing_gen_for.as_object_mut().unwrap().remove("is_root");
+
+    let mut flattened_def = def_entry(
         "app:copy",
         json!({"input_suffix": ".txt", "output_suffix": ".out"}),
     );
-    def.as_object_mut().unwrap().remove("extensions");
-    let m = manifest_with(
-        vec![],
-        vec![def],
-        json!({"fingerprint": "x", "worker_entrypoint": "worker.dart"}),
-    );
-    assert!(rust_build_config_from_manifest(m).is_err());
-}
+    flattened_def.as_object_mut().unwrap().remove("extensions");
 
-#[test]
-fn configured_manifest_requires_root_bit() {
-    let mut b = builder_entry(
+    let mut missing_root = builder_entry(
         "app:copy",
         json!({"target": "app:app", "package": "app", "generate_for": ["**"]}),
     );
-    let map = b.as_object_mut().unwrap();
-    map.remove("is_root");
-    map.remove("extensions");
-    let m = manifest_with(
-        vec![b],
-        vec![def_entry(
-            "app:copy",
-            json!({"extensions": [suffix_ext(".txt", &[".out"])]}),
-        )],
-        json!({"fingerprint": "x", "worker_entrypoint": "worker.dart"}),
-    );
-    let error = rust_build_config_from_manifest(m).unwrap_err();
-    assert!(error.to_string().contains("is_root"));
+    missing_root.as_object_mut().unwrap().remove("is_root");
+    missing_root.as_object_mut().unwrap().remove("extensions");
+
+    let trigger_ext = json!({"extensions": [suffix_ext(".dart", &[".generated.dart"])]});
+    let post_triggers = json!({"triggers": [{"kind": "import", "value": "example/marker.dart"}]});
+
+    let cases: Vec<(&str, BuilderManifestFile, &str, bool)> = vec![
+        (
+            "unsupported trigger kind",
+            manifest(
+                vec![merge(
+                    builder_entry("example:trigger", trigger_ext.clone()),
+                    json!({"generate_for": ["lib/**/*.dart"]}),
+                )],
+                vec![merge(
+                    def_entry("example:trigger", trigger_ext),
+                    json!({"triggers": [{"kind": "library", "value": "example/marker.dart"}]}),
+                )],
+            ),
+            "unsupported trigger",
+            false,
+        ),
+        (
+            "non-empty all input",
+            single_manifest(
+                "example:all",
+                json!({
+                    "extensions": [{
+                        "input_suffix": ".dart",
+                        "input_match": "all",
+                        "input_anchored": false,
+                        "output_suffixes": [".all"]
+                    }]
+                }),
+                json!({"generate_for": ["**"]}),
+            ),
+            "unsupported build extension metadata",
+            false,
+        ),
+        (
+            "unsupported version",
+            manifest_with(vec![], vec![], json!({"version": 7})),
+            "unsupported builder manifest version: 7",
+            true,
+        ),
+        (
+            "missing worker entrypoint",
+            manifest_with(vec![], vec![], json!({"worker_entrypoint": ""})),
+            "builder manifest has no worker entrypoint",
+            true,
+        ),
+        (
+            "duplicate definitions",
+            manifest(
+                vec![],
+                vec![
+                    def_entry("example:builder", json!({})),
+                    def_entry("example:builder", json!({})),
+                ],
+            ),
+            "builder manifest contains duplicate definitions",
+            true,
+        ),
+        (
+            "configured builder without definition",
+            manifest(
+                vec![builder_entry("example:configured", json!({}))],
+                vec![def_entry("example:other", json!({}))],
+            ),
+            "configured builder is missing from definitions: example:configured",
+            true,
+        ),
+        (
+            "configured builder without generate_for",
+            manifest(
+                vec![missing_gen_for],
+                vec![def_entry("example:builder", json!({}))],
+            ),
+            "configured builder has no generate_for: example:builder",
+            true,
+        ),
+        (
+            "configured builder without target scope",
+            single_manifest("example:builder", json!({}), json!({"target": ""})),
+            "configured builder has no target scope: example:builder",
+            true,
+        ),
+        (
+            "invalid input match",
+            single_manifest(
+                "example:builder",
+                json!({
+                    "extensions": [{
+                        "input_suffix": ".txt",
+                        "input_match": "regex",
+                        "input_anchored": false,
+                        "output_suffixes": [".generated"]
+                    }]
+                }),
+                json!({}),
+            ),
+            "unsupported input match for example:builder: regex",
+            true,
+        ),
+        (
+            "invalid capture output",
+            single_manifest(
+                "example:capture",
+                json!({
+                    "extensions": [{
+                        "input_suffix": "lib/assets/{{file}}.txt",
+                        "input_match": "capture",
+                        "input_anchored": false,
+                        "output_suffixes": ["lib/generated/{{missing}}.dart"]
+                    }]
+                }),
+                json!({"generate_for": ["lib/assets/**/*.txt"]}),
+            ),
+            "unsupported build extension metadata",
+            false,
+        ),
+        (
+            "post-process triggers",
+            manifest(
+                vec![post_builder(
+                    "example:post",
+                    ".generated",
+                    "cache",
+                    post_triggers.clone(),
+                )],
+                vec![post_def(
+                    "example:post",
+                    ".generated",
+                    "cache",
+                    post_triggers,
+                )],
+            ),
+            "unsupported triggers for post-process builder: example:post",
+            true,
+        ),
+        (
+            "mismatched normal runtime mapping",
+            single_manifest(
+                "example:builder",
+                json!({"extensions": [suffix_ext(".dart", &[".generated.dart"])], "build_to": "cache"}),
+                json!({
+                    "generate_for": ["lib/**/*.dart"],
+                    "runtime_mapping": {"input_extensions": [".runtime.dart"]},
+                }),
+            ),
+            "invalid runtime mapping for example:builder: normal builders cannot carry input_extensions",
+            true,
+        ),
+        (
+            "flattened manifest",
+            manifest_with(
+                vec![],
+                vec![flattened_def],
+                json!({"fingerprint": "x", "worker_entrypoint": "worker.dart"}),
+            ),
+            "",
+            false,
+        ),
+        (
+            "missing is_root",
+            manifest_with(
+                vec![missing_root],
+                vec![def_entry(
+                    "app:copy",
+                    json!({"extensions": [suffix_ext(".txt", &[".out"])]}),
+                )],
+                json!({"fingerprint": "x", "worker_entrypoint": "worker.dart"}),
+            ),
+            "is_root",
+            false,
+        ),
+    ];
+
+    for (name, m, expected, exact) in cases {
+        let error = rust_build_config_from_manifest(m).unwrap_err().to_string();
+        if exact {
+            assert_eq!(error, expected, "{name}");
+        } else {
+            assert!(
+                error.contains(expected),
+                "{name}: expected {expected:?}, got {error:?}"
+            );
+        }
+    }
 }
