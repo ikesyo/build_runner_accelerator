@@ -887,235 +887,88 @@ mod tests {
     }
 
     #[test]
-    fn resolve_demand_target_returns_none_on_overlay_hit() {
+    fn resolve_demand_target_enforces_overlay_builder_kind_built_force_deleted_and_phase_rules() {
         let asset = "app|lib/input.out";
         let spec = test_spec("app:gen", BuilderKind::Normal, 0, asset);
         let key = spec.action_key();
         let specs = BTreeMap::from([(asset.to_owned(), spec.clone())]);
         let visibility =
             AssetVisibility::from_specs(&[spec], &GraphState::default(), &empty_config());
-        let deleted = BTreeSet::new();
-        let lazy = LazyBuildState::new(BTreeSet::from([key.clone()]));
-
-        let mut overlay = BTreeMap::new();
-        let resolved = resolve_demand_target(
-            asset,
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
-            &specs,
-            &lazy,
-        );
-        assert_eq!(
-            resolved.as_ref().map(|(_, k)| k.as_str()),
-            Some(key.as_str())
-        );
-
-        overlay.insert(asset.to_owned(), Arc::from(&b"cached"[..]));
-        assert!(
-            resolve_demand_target(
-                asset,
-                &overlay,
-                &deleted,
-                &visibility,
-                1,
-                BuilderKind::Normal,
-                &specs,
-                &lazy,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn resolve_demand_target_ignores_non_normal_builder() {
-        let asset = "app|lib/input.post";
-        let spec = test_spec("app:post", BuilderKind::PostProcess, 0, asset);
-        let key = spec.action_key();
-        let specs = BTreeMap::from([(asset.to_owned(), spec)]);
-        let visibility = AssetVisibility::default();
-        let overlay = BTreeMap::new();
-        let deleted = BTreeSet::new();
-
-        let ordinary = LazyBuildState::new(BTreeSet::from([key]));
-        assert!(
-            resolve_demand_target(
-                asset,
-                &overlay,
-                &deleted,
-                &visibility,
-                1,
-                BuilderKind::Normal,
-                &specs,
-                &ordinary,
-            )
-            .is_none()
-        );
-
-        let filtered =
-            LazyBuildState::filtered(GraphState::default(), BTreeMap::new(), true, false);
-        assert!(
-            resolve_demand_target(
-                asset,
-                &overlay,
-                &deleted,
-                &visibility,
-                1,
-                BuilderKind::Normal,
-                &specs,
-                &filtered,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn resolve_demand_target_skips_built_keys() {
-        let asset = "app|lib/input.out";
-        let spec = test_spec("app:gen", BuilderKind::Normal, 0, asset);
-        let key = spec.action_key();
-        let specs = BTreeMap::from([(asset.to_owned(), spec.clone())]);
-        let visibility =
-            AssetVisibility::from_specs(&[spec], &GraphState::default(), &empty_config());
-        let overlay = BTreeMap::new();
-        let deleted = BTreeSet::new();
-
-        let mut ordinary = LazyBuildState::new(BTreeSet::from([key.clone()]));
-        ordinary.built_keys.insert(key.clone());
-        assert!(
-            resolve_demand_target(
-                asset,
-                &overlay,
-                &deleted,
-                &visibility,
-                1,
-                BuilderKind::Normal,
-                &specs,
-                &ordinary,
-            )
-            .is_none()
-        );
-
-        let mut filtered =
-            LazyBuildState::filtered(GraphState::default(), BTreeMap::new(), true, false);
-        filtered.built_keys.insert(key);
-        assert!(
-            resolve_demand_target(
-                asset,
-                &overlay,
-                &deleted,
-                &visibility,
-                1,
-                BuilderKind::Normal,
-                &specs,
-                &filtered,
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn resolve_demand_target_gates_non_filtered_on_force_keys_and_deleted_overlay() {
-        let asset = "app|lib/input.out";
-        let spec = test_spec("app:gen", BuilderKind::Normal, 0, asset);
-        let key = spec.action_key();
-        let specs = BTreeMap::from([(asset.to_owned(), spec.clone())]);
-        let visibility =
-            AssetVisibility::from_specs(&[spec], &GraphState::default(), &empty_config());
-        let overlay = BTreeMap::new();
+        let empty_overlay = BTreeMap::new();
         let empty_deleted = BTreeSet::new();
-
-        let unforced = LazyBuildState::new(BTreeSet::new());
-        assert!(
+        let deleted = BTreeSet::from([asset.to_owned()]);
+        let resolve = |overlay: &BTreeMap<String, Arc<[u8]>>,
+                       del: &BTreeSet<String>,
+                       phase: u32,
+                       lazy: &LazyBuildState| {
             resolve_demand_target(
                 asset,
-                &overlay,
-                &empty_deleted,
+                overlay,
+                del,
                 &visibility,
-                1,
+                phase,
                 BuilderKind::Normal,
                 &specs,
-                &unforced,
+                lazy,
             )
-            .is_none()
-        );
+            .map(|(_, k)| k)
+        };
+
+        // Ordinary mode: requires force_keys, skips overlay hits, built keys, and deleted overlays.
+        let unforced = LazyBuildState::new(BTreeSet::new());
+        assert_eq!(resolve(&empty_overlay, &empty_deleted, 1, &unforced), None);
 
         let forced = LazyBuildState::new(BTreeSet::from([key.clone()]));
-        let resolved = resolve_demand_target(
-            asset,
-            &overlay,
-            &empty_deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
-            &specs,
-            &forced,
-        );
         assert_eq!(
-            resolved.as_ref().map(|(_, k)| k.as_str()),
+            resolve(&empty_overlay, &empty_deleted, 1, &forced).as_deref(),
             Some(key.as_str())
         );
 
-        let deleted = BTreeSet::from([asset.to_owned()]);
-        assert!(
-            resolve_demand_target(
-                asset,
-                &overlay,
-                &deleted,
-                &visibility,
-                1,
-                BuilderKind::Normal,
-                &specs,
-                &forced,
-            )
-            .is_none()
-        );
-    }
+        let cached_overlay = BTreeMap::from([(asset.to_owned(), Arc::from(&b"cached"[..]))]);
+        assert_eq!(resolve(&cached_overlay, &empty_deleted, 1, &forced), None);
+        assert_eq!(resolve(&empty_overlay, &deleted, 1, &forced), None);
 
-    #[test]
-    fn resolve_demand_target_filtered_pending_producer_bypasses_deleted_but_honors_phase() {
-        let asset = "app|lib/input.out";
-        let spec = test_spec("app:gen", BuilderKind::Normal, 0, asset);
-        let key = spec.action_key();
-        let specs = BTreeMap::from([(asset.to_owned(), spec.clone())]);
-        let visibility =
-            AssetVisibility::from_specs(&[spec], &GraphState::default(), &empty_config());
-        let overlay = BTreeMap::new();
-        let deleted = BTreeSet::from([asset.to_owned()]);
-        let filtered =
+        let mut built_ordinary = LazyBuildState::new(BTreeSet::from([key.clone()]));
+        built_ordinary.built_keys.insert(key.clone());
+        assert_eq!(
+            resolve(&empty_overlay, &empty_deleted, 1, &built_ordinary),
+            None
+        );
+
+        // Filtered mode: bypasses deleted_overlay for later phase, honors phase visibility, skips built keys.
+        let mut filtered =
             LazyBuildState::filtered(GraphState::default(), BTreeMap::new(), true, false);
-
-        // Later phase sees the pending producer even when deleted_overlay contains the stale output.
-        let resolved = resolve_demand_target(
-            asset,
-            &overlay,
-            &deleted,
-            &visibility,
-            1,
-            BuilderKind::Normal,
-            &specs,
-            &filtered,
-        );
         assert_eq!(
-            resolved.as_ref().map(|(_, k)| k.as_str()),
+            resolve(&empty_overlay, &deleted, 1, &filtered).as_deref(),
             Some(key.as_str())
         );
+        assert_eq!(resolve(&empty_overlay, &deleted, 0, &filtered), None);
+        filtered.built_keys.insert(key);
+        assert_eq!(resolve(&empty_overlay, &empty_deleted, 1, &filtered), None);
 
-        // Same phase remains blocked by phase visibility.
-        assert!(
-            resolve_demand_target(
-                asset,
-                &overlay,
-                &deleted,
-                &visibility,
-                0,
-                BuilderKind::Normal,
-                &specs,
-                &filtered,
-            )
-            .is_none()
-        );
+        // Non-normal (post-process) builders are never resolved on demand.
+        let post_asset = "app|lib/input.post";
+        let post_spec = test_spec("app:post", BuilderKind::PostProcess, 0, post_asset);
+        let post_key = post_spec.action_key();
+        let post_specs = BTreeMap::from([(post_asset.to_owned(), post_spec)]);
+        let post_vis = AssetVisibility::default();
+        for lazy in [
+            LazyBuildState::new(BTreeSet::from([post_key])),
+            LazyBuildState::filtered(GraphState::default(), BTreeMap::new(), true, false),
+        ] {
+            assert!(
+                resolve_demand_target(
+                    post_asset,
+                    &empty_overlay,
+                    &empty_deleted,
+                    &post_vis,
+                    1,
+                    BuilderKind::Normal,
+                    &post_specs,
+                    &lazy,
+                )
+                .is_none()
+            );
+        }
     }
 }

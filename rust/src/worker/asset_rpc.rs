@@ -9,8 +9,6 @@ use crate::visibility::AssetVisibility;
 use crate::worker::LazyBuildState;
 use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
 use serde::Serialize;
-#[cfg(test)]
-use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -803,12 +801,6 @@ fn asset_disk_path(
             format!("asset not found: {asset}"),
         ))
     }
-}
-
-#[cfg(test)]
-pub(super) fn missing_asset_response(id: u64, asset: &str) -> Value {
-    let message = format!("asset not found: {asset}");
-    serde_json::to_value(AssetResponse::error(id, &message)).expect("serialize missing response")
 }
 
 #[cfg(test)]

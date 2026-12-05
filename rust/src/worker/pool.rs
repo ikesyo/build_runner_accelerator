@@ -1392,14 +1392,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn failed_parallel_dispatch_discards_all_resident_dependency_edges() -> io::Result<()> {
-        failed_dispatch_discards_all_resident_dependency_edges(2)
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn failed_direct_dispatch_discards_all_resident_dependency_edges() -> io::Result<()> {
-        failed_dispatch_discards_all_resident_dependency_edges(1)
+    fn failed_dispatch_discards_all_resident_dependency_edges_for_direct_and_parallel()
+    -> io::Result<()> {
+        for worker_limit in [1, 2] {
+            failed_dispatch_discards_all_resident_dependency_edges(worker_limit)?;
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
