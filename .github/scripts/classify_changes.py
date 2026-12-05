@@ -58,15 +58,12 @@ NO_CI_SCRIPTS = {
     'benchmark_optional_builder.sh',
     'benchmark_riverpod.sh', 'benchmark_shared_byte_store.py',
     'benchmark_workspace_scheduler.py', 'check_otel_trace.py',
-    'correctness_aot_background.sh',
-    'correctness_aot_prewarm.sh', 'correctness_arbitrary_dependency_builder.sh',
-    'correctness_current_json.sh', 'create_release_manifest.py',
+    'create_release_manifest.py',
     'generate_application_fixture.py', 'generate_json_serializable_fixture.sh',
     'measure_process.py',
     'probe_worker_dependencies.py',
     'summarize_ci_timings.py', 'summarize_frontend_wall.py',
     'verify.sh',
-    'watch_smoke_current_json.sh',
 }
 
 # Scripts and fixtures exercised only by the always-on package jobs, never by
