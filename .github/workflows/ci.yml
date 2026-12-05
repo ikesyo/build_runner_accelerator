@@ -714,13 +714,13 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_web_compilers_ddc bash scripts/correctness_web_compilers_ddc.sh
+              run_timed correctness_web_compilers_ddc env WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/correctness_web_compilers.sh
               run_timed correctness_built_value bash scripts/correctness_built_value.sh
           - name: DDC watch
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed watch_smoke_web_compilers_ddc bash scripts/watch_smoke_web_compilers_ddc.sh
+              run_timed watch_smoke_web_compilers_ddc env WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/watch_smoke_web_compilers.sh
               run_timed correctness_output_policies@modes env OUTPUT_POLICY_CASE_GROUP=modes bash scripts/correctness_output_policies.sh
 
   integration-builders:
