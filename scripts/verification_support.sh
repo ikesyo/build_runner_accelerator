@@ -468,3 +468,79 @@ verification_bench_measure() {
     cat "$results_dir/$label.stderr" >>"$metrics_path"
   fi
 }
+
+watch_smoke_init() {
+  local label=$1
+  local fixture_name=$2
+  local prefix=$3
+  watch_smoke_label=$label
+  dart_bin=$(resolve_toolchain_dart)
+  pub_cache=$(resolve_toolchain_pub_cache)
+  fixture_dir="$repo_root/fixtures/$fixture_name"
+  test_root=$(mktemp -d "${TMPDIR:-/tmp}/build-runner-accelerator-${prefix}-watch-root.XXXXXX")
+  watch_dir="$test_root/fixtures/watch"
+  results_dir=$(mktemp -d)
+  pub_get_args=()
+  if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
+    pub_get_args+=(--offline)
+  fi
+  log_path="$results_dir/watch.log"
+  watch_pid=
+  trap 'watch_smoke_cleanup $?' EXIT INT TERM
+  [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
+  worker_ensure_frontend || fail 'Rust frontend build failed'
+  mkdir -p "$watch_dir/lib"
+  worker_attach "$test_root"
+}
+
+watch_smoke_cleanup() {
+  local cleanup_status=$1
+  worker_stop_process_group "${watch_pid:-}"
+  verification_cleanup_dirs "$cleanup_status" "${test_root:-}" "${results_dir:-}"
+}
+
+watch_smoke_start() {
+  verification_run_pub_get "$watch_dir" "pub-get/watch" "$dart_bin" "$pub_cache"     "${pub_get_args[@]}"
+  worker_start_frontend_process_group "$log_path"     BUILD_RUNNER_ACCELERATOR_METRICS=1 PUB_CACHE="$pub_cache"     BUILD_RUNNER_ACCELERATOR_BIN="$BUILD_RUNNER_ACCELERATOR_BIN" --     watch --root "$watch_dir" --dart "$dart_bin" --interval-ms 200 "$@"
+  watch_pid=$worker_last_pid
+}
+
+watch_smoke_wait_initial() {
+  local rel all_present
+  for _ in $(seq 1 "$(verification_watch_poll_iterations 200)"); do
+    if grep -Fq 'Watching ' "$log_path"; then
+      all_present=1
+      for rel in "$@"; do
+        if [[ ! -f "$watch_dir/$rel" ]]; then
+          all_present=0
+          break
+        fi
+      done
+      if ((all_present == 1)); then
+        return 0
+      fi
+    fi
+    kill -0 "$watch_pid" 2>/dev/null || fail 'watch process exited during startup'
+    sleep 0.2
+  done
+  fail 'watch startup timed out'
+}
+
+watch_smoke_assert_worker_retained() {
+  local expected_rebuilds=${1:-}
+  local starts_variants metrics_count final_metrics starts_total resets_total
+  # The resident pool may scale out during the first build (--jobs defaults to
+  # the CPU count); the invariant is that later builds never spawn again.
+  if [[ -n "$expected_rebuilds" ]]; then
+    metrics_count=$(grep -Fc 'Rust metrics:' "$log_path" || true)
+    ((metrics_count >= expected_rebuilds + 1)) ||       fail "watch emitted only $metrics_count metrics lines"
+  fi
+  starts_variants=$(grep -o 'worker_starts_total=[0-9]*' "$log_path" | sort -u | wc -l || true)
+  ((starts_variants == 1)) || fail 'watch did not retain the initial worker'
+  if [[ -n "$expected_rebuilds" ]]; then
+    final_metrics=$(grep -F 'Rust metrics:' "$log_path" | tail -n 1 || true)
+    starts_total=$(grep -o 'worker_starts_total=[0-9]*' <<<"$final_metrics" | grep -o '[0-9]*')
+    resets_total=$(grep -o 'worker_resets_total=[0-9]*' <<<"$final_metrics" | grep -o '[0-9]*')
+    ((resets_total == starts_total * expected_rebuilds)) ||       fail 'watch did not reset the resident worker between builds'
+  fi
+}
