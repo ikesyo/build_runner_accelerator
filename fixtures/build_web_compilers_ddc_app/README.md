@@ -83,8 +83,8 @@ and generated module-library glob members matched too. No Resolver was used.
 Run the regression with:
 
 ```bash
-bash scripts/correctness_web_compilers_ddc.sh
-bash scripts/watch_smoke_web_compilers_ddc.sh
+WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/correctness_web_compilers.sh
+WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/watch_smoke_web_compilers.sh
 ```
 
 Use one SDK/cache; source `.toolchains/task-env.sh` in the managed environment,

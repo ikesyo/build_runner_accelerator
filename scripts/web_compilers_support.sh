@@ -7,7 +7,9 @@ web_prepare() {
   mkdir -p "$workspace_root/fixtures"
   worker_attach "$workspace_root"
   local directory
-  local fixture=${WEB_COMPILERS_FIXTURE:-build_web_compilers_app}
+  local default_fixture=build_web_compilers_app
+  [[ "${WEB_COMPILERS_MODE:-dart2js}" != ddc ]] || default_fixture=build_web_compilers_ddc_app
+  local fixture=${WEB_COMPILERS_FIXTURE:-$default_fixture}
   for directory in "$stock_dir" "$rust_dir"; do
     mkdir -p "$directory"
     cp "$repo_root/fixtures/$fixture/"{pubspec.yaml,pubspec.lock,build.yaml} "$directory/"
