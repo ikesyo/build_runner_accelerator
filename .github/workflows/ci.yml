@@ -134,17 +134,17 @@ jobs:
                 cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets --all-features -- -D warnings
                 cargo test --locked --manifest-path rust/Cargo.toml
               fi
-              run_timed correctness_sdk@baseline-${{ matrix.resolution }} bash scripts/correctness_sdk.sh --resolution "${{ matrix.resolution }}" --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/baseline"
+              run_timed correctness_sdk@baseline-${{ matrix.resolution }} bash scripts/run_python_correctness.sh scripts/correctness_sdk.py --resolution "${{ matrix.resolution }}" --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/baseline"
               if [[ '${{ matrix.resolution }}' == upgrade ]]; then
-                run_timed correctness_nested_packages@recovery-actions:builder-transition env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=builder-transition bash scripts/correctness_nested_packages.sh
+                run_timed correctness_nested_packages@recovery-actions:builder-transition env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=builder-transition bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
               fi
           - name: Pinned runner lifecycle or publication recovery
             shell: bash
             run: |
               source scripts/ci_timing.sh
               if [[ '${{ matrix.resolution }}' == downgrade ]]; then
-                run_timed correctness_sdk@runner-2.17.1 bash scripts/correctness_sdk.sh --resolution downgrade --runner 2.17.1 --worker-mode jit --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/runner-2.17.1"
-                run_timed correctness_nested_packages@default-off env NESTED_PACKAGE_CASE_GROUP=default-off bash scripts/correctness_nested_packages.sh
+                run_timed correctness_sdk@runner-2.17.1 bash scripts/run_python_correctness.sh scripts/correctness_sdk.py --resolution downgrade --runner 2.17.1 --worker-mode jit --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/runner-2.17.1"
+                run_timed correctness_nested_packages@default-off env NESTED_PACKAGE_CASE_GROUP=default-off bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
               else
                 (cd fixtures/post_process_builder_app && dart --suppress-analytics pub get)
                 run_timed correctness_commit_recovery bash scripts/correctness_commit_recovery.sh
@@ -154,7 +154,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               if [[ '${{ matrix.resolution }}' == downgrade ]]; then
-                run_timed correctness_shared_parts bash scripts/correctness_shared_parts.sh --resolution downgrade --worker-mode jit --jobs 2 --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/shared-parts"
+                run_timed correctness_shared_parts bash scripts/run_python_correctness.sh scripts/correctness_shared_parts.py --resolution downgrade --worker-mode jit --jobs 2 --results "$RUNNER_TEMP/sdk-results/${{ matrix.sdk }}/shared-parts"
               else
                 run_timed correctness_dependency_window@2.16.0-13.3.0 python3 scripts/correctness_dependency_window.py --runner 2.16.0 --analyzer 13.3.0
                 run_timed watch_smoke bash scripts/watch_smoke.sh
@@ -198,26 +198,26 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@selection-source env BUILD_FILTER_CASE_GROUP=selection-source bash scripts/correctness_build_filter.sh
-              run_timed correctness_nested_packages@default-on env NESTED_PACKAGE_CASE_GROUP=default-on bash scripts/correctness_nested_packages.sh
+              run_timed correctness_build_filter@selection-source env BUILD_FILTER_CASE_GROUP=selection-source bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
+              run_timed correctness_nested_packages@default-on env NESTED_PACKAGE_CASE_GROUP=default-on bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
           - name: Cache selection
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@selection-cache env BUILD_FILTER_CASE_GROUP=selection-cache bash scripts/correctness_build_filter.sh
+              run_timed correctness_build_filter@selection-cache env BUILD_FILTER_CASE_GROUP=selection-cache bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
           - name: Package selection, narrow scope, and capture builder
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@selection-packages env BUILD_FILTER_CASE_GROUP=selection-packages bash scripts/correctness_build_filter.sh
-              run_timed correctness_nested_packages@narrow env NESTED_PACKAGE_CASE_GROUP=narrow bash scripts/correctness_nested_packages.sh
+              run_timed correctness_build_filter@selection-packages env BUILD_FILTER_CASE_GROUP=selection-packages bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
+              run_timed correctness_nested_packages@narrow env NESTED_PACKAGE_CASE_GROUP=narrow bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
               run_timed correctness_capture_builder env PUB_GET_OFFLINE=1 bash scripts/correctness_capture_builder.sh
           - name: Globs and nested state recovery
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@glob env BUILD_FILTER_CASE_GROUP=glob bash scripts/correctness_build_filter.sh
-              run_timed correctness_nested_packages@recovery-state env NESTED_PACKAGE_CASE_GROUP=recovery-state bash scripts/correctness_nested_packages.sh
+              run_timed correctness_build_filter@glob env BUILD_FILTER_CASE_GROUP=glob bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
+              run_timed correctness_nested_packages@recovery-state env NESTED_PACKAGE_CASE_GROUP=recovery-state bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
 
   integration-filter-graph:
     needs: changes
@@ -248,24 +248,24 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@resolver env BUILD_FILTER_CASE_GROUP=resolver bash scripts/correctness_build_filter.sh
+              run_timed correctness_build_filter@resolver env BUILD_FILTER_CASE_GROUP=resolver bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
           - name: State
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@state env BUILD_FILTER_CASE_GROUP=state bash scripts/correctness_build_filter.sh
+              run_timed correctness_build_filter@state env BUILD_FILTER_CASE_GROUP=state bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
           - name: Unsupported optional/post-process and nested boundaries
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@unsupported-optional-post env BUILD_FILTER_CASE_GROUP=unsupported-optional-post bash scripts/correctness_build_filter.sh
-              run_timed correctness_nested_packages@explicit-cache,boundary env NESTED_PACKAGE_CASE_GROUP=explicit-cache,boundary bash scripts/correctness_nested_packages.sh
+              run_timed correctness_build_filter@unsupported-optional-post env BUILD_FILTER_CASE_GROUP=unsupported-optional-post bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
+              run_timed correctness_nested_packages@explicit-cache,boundary env NESTED_PACKAGE_CASE_GROUP=explicit-cache,boundary bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
           - name: Unsupported zero/trigger and nested sources/globs
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@unsupported-zero-trigger env BUILD_FILTER_CASE_GROUP=unsupported-zero-trigger bash scripts/correctness_build_filter.sh
-              run_timed correctness_nested_packages@source,glob env NESTED_PACKAGE_CASE_GROUP=source,glob bash scripts/correctness_nested_packages.sh
+              run_timed correctness_build_filter@unsupported-zero-trigger env BUILD_FILTER_CASE_GROUP=unsupported-zero-trigger bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
+              run_timed correctness_nested_packages@source,glob env NESTED_PACKAGE_CASE_GROUP=source,glob bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
 
   integration-boundaries:
     needs: changes
@@ -296,30 +296,30 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@watch-source env BUILD_FILTER_CASE_GROUP=watch-source bash scripts/correctness_build_filter.sh
+              run_timed correctness_build_filter@watch-source env BUILD_FILTER_CASE_GROUP=watch-source bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
           - name: Cache watch and API cutoff watch
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@watch-cache env BUILD_FILTER_CASE_GROUP=watch-cache bash scripts/correctness_build_filter.sh
+              run_timed correctness_build_filter@watch-cache env BUILD_FILTER_CASE_GROUP=watch-cache bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
               run_timed correctness_api_cutoff_watch env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_watch.sh
           - name: Nested native watch and failure/cancel recovery
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_nested_packages@watch-native env NESTED_PACKAGE_CASE_GROUP=watch-native bash scripts/correctness_nested_packages.sh
-              run_timed correctness_nested_packages@recovery-actions:failure-cancel env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=failure-cancel bash scripts/correctness_nested_packages.sh
+              run_timed correctness_nested_packages@watch-native env NESTED_PACKAGE_CASE_GROUP=watch-native bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
+              run_timed correctness_nested_packages@recovery-actions:failure-cancel env NESTED_PACKAGE_CASE_GROUP=recovery-actions NESTED_PACKAGE_RECOVERY_CASE=failure-cancel bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
           - name: Classification and watch boundary
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@watch-classification env BUILD_FILTER_CASE_GROUP=watch-classification bash scripts/correctness_build_filter.sh
-              run_timed correctness_nested_packages@watch-boundary env NESTED_PACKAGE_CASE_GROUP=watch-boundary bash scripts/correctness_nested_packages.sh
+              run_timed correctness_build_filter@watch-classification env BUILD_FILTER_CASE_GROUP=watch-classification bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
+              run_timed correctness_nested_packages@watch-boundary env NESTED_PACKAGE_CASE_GROUP=watch-boundary bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
           - name: Source edits and runner 2.16.0 / Analyzer 14.5
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@watch-source-edits env BUILD_FILTER_CASE_GROUP=watch-source-edits bash scripts/correctness_build_filter.sh
+              run_timed correctness_build_filter@watch-source-edits env BUILD_FILTER_CASE_GROUP=watch-source-edits bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
               if [[ '${{ github.event_name }}' != pull_request ]]; then
                 run_timed correctness_dependency_window@2.16.0-14.5.0 python3 scripts/correctness_dependency_window.py --runner 2.16.0 --analyzer 14.5.0
               fi
@@ -327,7 +327,7 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_build_filter@routing env BUILD_FILTER_CASE_GROUP=routing bash scripts/correctness_build_filter.sh
+              run_timed correctness_build_filter@routing env BUILD_FILTER_CASE_GROUP=routing bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
 
   integration-settings:
     needs: changes
@@ -449,7 +449,7 @@ jobs:
               OUTPUT_POLICY_COVERAGE: ${{ github.event_name == 'pull_request' && 'pairwise' || 'full' }}
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_output_policies@source-filtered env OUTPUT_POLICY_CASE_GROUP=source-filtered bash scripts/correctness_output_policies.sh
+              run_timed correctness_output_policies@source-filtered env OUTPUT_POLICY_CASE_GROUP=source-filtered bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
 
   integration-output-policies:
     needs: changes
@@ -481,17 +481,17 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_output_policies@source env OUTPUT_POLICY_CASE_GROUP=source bash scripts/correctness_output_policies.sh
+              run_timed correctness_output_policies@source env OUTPUT_POLICY_CASE_GROUP=source bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
           - name: Cache output policies
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_output_policies@cache env OUTPUT_POLICY_CASE_GROUP=cache bash scripts/correctness_output_policies.sh
+              run_timed correctness_output_policies@cache env OUTPUT_POLICY_CASE_GROUP=cache bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
           - name: Failure recovery, routing, and scheduler reuse
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_output_policies@failure,routing env OUTPUT_POLICY_CASE_GROUP=failure,routing bash scripts/correctness_output_policies.sh
+              run_timed correctness_output_policies@failure,routing env OUTPUT_POLICY_CASE_GROUP=failure,routing bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
               run_timed correctness_workspace_scheduler_reuse bash scripts/correctness_workspace_scheduler_reuse.sh
           - name: Runner 2.16.1 / Analyzer 14.5 and config watches
             shell: bash
@@ -534,7 +534,7 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_cli bash scripts/correctness_cli.sh
+              run_timed correctness_cli bash scripts/run_python_correctness.sh scripts/correctness_cli.py
           - name: API cutoff generated part
             shell: bash
             run: |
@@ -547,7 +547,7 @@ jobs:
               OUTPUT_POLICY_COVERAGE: ${{ github.event_name == 'pull_request' && 'pairwise' || 'full' }}
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_output_policies@cache-filtered env OUTPUT_POLICY_CASE_GROUP=cache-filtered bash scripts/correctness_output_policies.sh
+              run_timed correctness_output_policies@cache-filtered env OUTPUT_POLICY_CASE_GROUP=cache-filtered bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
               run_timed smoke env SMOKE_SKIP_RUST_TESTS=1 bash scripts/smoke.sh
           - name: Single-package scheduler
             shell: bash
@@ -709,7 +709,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed watch_smoke_web_compilers bash scripts/watch_smoke_web_compilers.sh
-              run_timed correctness_output_policies@api env OUTPUT_POLICY_CASE_GROUP=api bash scripts/correctness_output_policies.sh
+              run_timed correctness_output_policies@api env OUTPUT_POLICY_CASE_GROUP=api bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
           - name: DDC lifecycle
             shell: bash
             run: |
@@ -721,7 +721,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed watch_smoke_web_compilers_ddc env WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/watch_smoke_web_compilers.sh
-              run_timed correctness_output_policies@modes env OUTPUT_POLICY_CASE_GROUP=modes bash scripts/correctness_output_policies.sh
+              run_timed correctness_output_policies@modes env OUTPUT_POLICY_CASE_GROUP=modes bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
 
   integration-builders:
     needs: changes

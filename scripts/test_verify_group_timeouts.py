@@ -23,7 +23,7 @@ class VerifyGroupTimeoutTest(unittest.TestCase):
             'resolve_toolchain_pub_cache() { echo /tmp; }\n')
         (stub / 'worker.sh').write_text('worker_ensure_frontend() { :; }\nworker_prepare() { :; }\n')
         (stub / 'sync_release_metadata.py').write_text('pass\n')
-        (stub / 'correctness_output_policies.sh').write_text('exec python3 "$(dirname "$0")/probe.py"\n')
+        (stub / 'run_python_correctness.sh').write_text('exec python3 "$(dirname "$0")/probe.py"\n')
         (stub / 'probe.py').write_text('''import os
 from pathlib import Path
 import subprocess

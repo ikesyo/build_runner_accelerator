@@ -70,7 +70,6 @@ NO_CI_SCRIPTS = {
 # gated jobs.
 FLOOR_ONLY_SCRIPTS = {
     'correctness_commit_recovery.py', 'correctness_commit_recovery.sh',
-    'correctness_sdk.sh', 'correctness_shared_parts.sh',
     'generate_test_aggregates.py', 'verification_pool.sh', 'watch_smoke.sh',
 }
 

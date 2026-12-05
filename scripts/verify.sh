@@ -229,7 +229,7 @@ run_script_probe() {
   timeout_seconds=${4:-$case_timeout_seconds}
   local interpreter=bash
   [[ "$script_name" != *.py ]] || interpreter=python3
-  if verification_run_command_in_dir "$repo_root" "case/$probe_name" "$log" "$timeout_seconds" "$interpreter" "$script_dir/$script_name"; then
+  if verification_run_command_in_dir "$repo_root" "case/$probe_name" "$log" "$timeout_seconds" "$interpreter" "$script_dir/$script_name" "${@:5}"; then
     grep -F -- "$output_prefix" "$log" || {
       printf 'missing expected output: %s\n' "$output_prefix" >&2
       return 1
@@ -284,16 +284,16 @@ run_output_policies_suite() {
   rm -f -- "$progress_file"
   VERIFY_GROUP_PROGRESS_FILE="$progress_file" \
     OUTPUT_POLICY_CASE_GROUP=routing,modes,source,source-filtered,cache,cache-filtered,failure,api run_script_probe output-policies \
-    correctness_output_policies.sh 'output-policies stock/native comparisons passed' "$suite_timeout"
+    run_python_correctness.sh 'output-policies stock/native comparisons passed' "$suite_timeout" scripts/correctness_output_policies.py
 }
 
 run_core_suite() {
   VERIFY_WATCH=0 run_quick
   run_script_probe compile-isolation correctness_compile_isolation.py 'compile-isolation: PASS'
-  run_script_probe cli correctness_cli.sh 'cli-compatibility: PASS'
+  run_script_probe cli run_python_correctness.sh 'cli-compatibility: PASS' '' scripts/correctness_cli.py
   run_script_probe settings correctness_settings.sh 'settings-compatibility: PASS'
-  run_script_probe build-filter correctness_build_filter.sh 'build-filter stock/native comparisons passed'
-  run_script_probe nested-packages correctness_nested_packages.sh 'nested-packages: PASS'
+  run_script_probe build-filter run_python_correctness.sh 'build-filter stock/native comparisons passed' '' scripts/correctness_build_filter.py
+  run_script_probe nested-packages run_python_correctness.sh 'nested-packages: PASS' '' scripts/correctness_nested_packages.py
   run_script_probe commit-recovery correctness_commit_recovery.sh 'commit-recovery: PASS'
   run_script_probe api-cutoff-watch correctness_api_cutoff_watch.sh 'api-cutoff-watch: PASS'
   run_script_probe api-cutoff-diff correctness_api_cutoff_diff.sh 'api-cutoff-diff: PASS'

@@ -13,9 +13,9 @@ unrelated actions. Watch comparisons wait for both build-completion messages.
 Run from the repository root with one Dart SDK and Pub cache for both sides:
 
 ```bash
-bash scripts/correctness_shared_parts.sh
-bash scripts/correctness_shared_parts.sh --worker-mode aot --jobs 2
-DART_BIN=/path/to/dart-3.11.0/bin/dart bash scripts/correctness_shared_parts.sh --resolution downgrade --jobs 2
+bash scripts/run_python_correctness.sh scripts/correctness_shared_parts.py
+bash scripts/run_python_correctness.sh scripts/correctness_shared_parts.py --worker-mode aot --jobs 2
+DART_BIN=/path/to/dart-3.11.0/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_shared_parts.py --resolution downgrade --jobs 2
 ```
 
 The probe uses separate stock/native workspaces and identical lockfiles. It
