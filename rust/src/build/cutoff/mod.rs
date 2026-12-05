@@ -166,6 +166,7 @@ pub(super) fn assess(
     let mut scratch_counts: AssessCounts;
     let mut query: BTreeMap<String, String> = BTreeMap::new();
     let mut first_package = None;
+    let candidates_span = crate::wall::Span::new("cutoff_assess_candidates");
     for spec in specs {
         if !spec.instance.api_cutoff {
             continue;
@@ -263,9 +264,11 @@ pub(super) fn assess(
             deferred: None,
         });
     }
+    drop(candidates_span);
     if candidates.is_empty() {
         return None;
     }
+    let closure_span = crate::wall::Span::new("cutoff_assess_closure");
     // Every changed unit in the candidates' recorded closures needs
     // a current fingerprint and refreshed edges for the comparison.
     // The closures share the dependency tree, so walk their union
@@ -291,7 +294,9 @@ pub(super) fn assess(
             query.insert(asset.to_owned(), current.digest.clone());
         }
     }
+    drop(closure_span);
     if query.is_empty() {
+        let _reverse_span = crate::wall::Span::new("cutoff_assess_reverse");
         if diagnostics.enabled {
             // No unit in the changed closures can be queried, so
             // evaluate never runs; attribute each candidate here
@@ -347,19 +352,22 @@ pub(super) fn assess(
         })
         .map(|asset| (*asset).to_owned())
         .collect();
-    let stability = unstable_generated_assets(
-        state,
-        specs,
-        &StabilityInputs {
-            changed: &changed_set,
-            tainted,
-            generated: &generated,
-            current_snapshot,
-            conflicts: &scope.conflicts,
-        },
-        &closure,
-        &recorded,
-    );
+    let stability = {
+        let _stability_span = crate::wall::Span::new("cutoff_assess_stability");
+        unstable_generated_assets(
+            state,
+            specs,
+            &StabilityInputs {
+                changed: &changed_set,
+                tainted,
+                generated: &generated,
+                current_snapshot,
+                conflicts: &scope.conflicts,
+            },
+            &closure,
+            &recorded,
+        )
+    };
     let lifecycle: BTreeSet<&str> = deleted
         .iter()
         .chain(&appeared)
@@ -378,17 +386,21 @@ pub(super) fn assess(
             lifecycle_roots,
             conditional_roots,
             shared_roots,
-        ] = reverse_reachable_sets(
-            &recorded,
-            &all_roots,
-            &closure,
-            [
-                &blocked_targets,
-                &lifecycle,
-                &conditional_targets,
-                &shared_assets,
-            ],
-        );
+        ] = {
+            let _reverse_span = crate::wall::Span::new("cutoff_assess_reverse");
+            reverse_reachable_sets(
+                &recorded,
+                &all_roots,
+                &closure,
+                [
+                    &blocked_targets,
+                    &lifecycle,
+                    &conditional_targets,
+                    &shared_assets,
+                ],
+            )
+        };
+        let _deferred_span = crate::wall::Span::new("cutoff_assess_deferred");
         let specs_by_key: BTreeMap<_, _> =
             specs.iter().map(|spec| (spec.action_key(), spec)).collect();
         let possible: BTreeSet<_> = candidates
@@ -546,6 +558,7 @@ pub(super) fn evaluate(
     let mut learned = BTreeMap::new();
     let mut edge_overrides = BTreeMap::new();
     let mut fingerprint_overrides = BTreeMap::new();
+    let evidence_span = crate::wall::Span::new("cutoff_evaluate_evidence");
     let mut bound_fingerprints = bound_fingerprints(state);
     let mut unanswered_targets = BTreeSet::new();
     for (asset, digest) in &assessment.query {
@@ -592,6 +605,7 @@ pub(super) fn evaluate(
             );
         }
     }
+    drop(evidence_span);
     let new_graph = GraphView {
         base: &state.resolver_dep_graph,
         overrides: Some(&edge_overrides),
@@ -612,14 +626,23 @@ pub(super) fn evaluate(
         .iter()
         .flat_map(|candidate| candidate.roots.iter().map(String::as_str))
         .collect();
-    let new_closure = forward_closure(&new_graph, &all_roots);
-    let old_folds = fold_map(
-        &assessment.recorded_closure,
-        &old_graph,
-        &old_fingerprints,
-        seed,
-    );
-    let new_folds = fold_map(&new_closure, &new_graph, &new_fingerprints, seed);
+    let new_closure = {
+        let _closure_span = crate::wall::Span::new("cutoff_evaluate_closure");
+        forward_closure(&new_graph, &all_roots)
+    };
+    let (old_folds, new_folds) = {
+        let _fold_span = crate::wall::Span::new("cutoff_evaluate_fold");
+        (
+            fold_map(
+                &assessment.recorded_closure,
+                &old_graph,
+                &old_fingerprints,
+                seed,
+            ),
+            fold_map(&new_closure, &new_graph, &new_fingerprints, seed),
+        )
+    };
+    let reverse_span = crate::wall::Span::new("cutoff_evaluate_reverse");
     let generated_targets = assessment
         .unstable_generated
         .iter()
@@ -692,9 +715,11 @@ pub(super) fn evaluate(
             &refreshed_dependency_targets,
         ],
     );
+    drop(reverse_span);
     let mut clean_actions = BTreeSet::new();
     let mut deferred = BTreeMap::new();
     let mut scratch_counts: EvaluateCounts;
+    let _candidates_span = crate::wall::Span::new("cutoff_evaluate_candidates");
     for candidate in &assessment.candidates {
         let reaches = |roots: &BTreeSet<String>| candidate.reaches(roots);
         let counts = if diagnostics.enabled {

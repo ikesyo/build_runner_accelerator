@@ -285,13 +285,19 @@ pub(crate) fn run_with_config_session(
     // The dirty context (snapshot comparison plus the reverse
     // resolver graph walk) is computed once and shared between the
     // cutoff preflight and dirty analysis.
-    let dirty_context = state.dirty_context(&current_snapshot);
+    let dirty_context = {
+        let _context_span = crate::wall::Span::new("dirty_context");
+        state.dirty_context(&current_snapshot)
+    };
     // ADR 0056 stage 4: when changed sources reach opted-in actions'
     // resolver observations, preflight their current fingerprints so
     // dirty analysis can waive actions whose effective signature is
     // unchanged. A pool started here is handed to execution below, so
     // the preflight worker stays on as a build worker.
-    let cache_source_conflicts = find_cache_source_conflicts(&workspace, &plan.specs)?;
+    let cache_source_conflicts = {
+        let _conflicts_span = crate::wall::Span::new("cache_source_conflicts");
+        find_cache_source_conflicts(&workspace, &plan.specs)?
+    };
     let cutoff_scope = cutoff::DeferralScope {
         shared_libraries: Some(&plan.shared_libraries),
         conflicts: cache_source_conflicts
@@ -620,6 +626,7 @@ fn prepare_cutoff(
     if retained_output_guard && !options.workspace_output_packages.is_empty() {
         return Ok((None, None));
     }
+    let _preflight_span = crate::wall::Span::new("cutoff_preflight");
     let generated = state.recorded_generated_assets();
     let mut diagnostics = cutoff::CutoffDiagnostics {
         enabled: crate::metrics::full_enabled(),
@@ -646,6 +653,7 @@ fn prepare_cutoff(
     if diagnostics.enabled {
         diagnostics.print_assess();
     }
+    let pool_setup_span = crate::wall::Span::new("cutoff_pool_setup");
     let mut active_pool =
         execution::PoolHandle::start_or_reuse(pool, options, workspace, build_config)?;
     // Both pool paths get the per-build pool state execution would
@@ -672,8 +680,11 @@ fn prepare_cutoff(
             reuse_preflight: false,
         },
     )?;
-    let results =
-        active_pool.api_fingerprint_query(workspace, &assessment.query, &plan.visibility)?;
+    drop(pool_setup_span);
+    let results = {
+        let _query_span = crate::wall::Span::new("cutoff_fingerprint_query");
+        active_pool.api_fingerprint_query(workspace, &assessment.query, &plan.visibility)?
+    };
     // The query is read-only: let execution reuse this initialization
     // when its signature matches instead of resetting the workers.
     active_pool.mark_preflight_initialization();
