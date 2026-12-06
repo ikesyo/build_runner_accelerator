@@ -417,7 +417,7 @@ printf 'workspace-json: PASS stock/native=yes clean=yes noop=yes edit=yes delete
 run_scheduler_group() {
   current_label=workspace-scheduler
   ensure_worker_prepared
-  local sched_dir=${SCHEDULER_RESULTS_DIR:-$temporary_dir/scheduler}
+  local sched_dir=${SCHEDULER_RESULTS_DIR:-$(mktemp -d)}
   local sched_stock="$workspace_root/fixtures/sched-stock"
   local sched_native="$workspace_root/fixtures/sched-native"
   mkdir -p "$sched_dir"
@@ -619,7 +619,7 @@ sched_compare dag-recovery
 
 run_scheduler_reuse_group() {
   current_label=scheduler-reuse
-  local reuse_dir=${SCHEDULER_REUSE_RESULTS_DIR:-$temporary_dir/scheduler-reuse}
+  local reuse_dir=${SCHEDULER_REUSE_RESULTS_DIR:-$(mktemp -d)}
   local reuse_stock="$workspace_root/fixtures/reuse-stock"
   local reuse_native="$workspace_root/fixtures/reuse-native"
   mkdir -p "$reuse_dir"
@@ -665,23 +665,39 @@ printf 'scheduler-reuse: PASS stock/native=yes resolver-dependencies=yes options
 }
 
 known_groups=(option json scheduler scheduler-reuse)
-selection=${WORKSPACE_CASE_GROUP:-option,json,scheduler,scheduler-reuse}
+selection=${WORKSPACE_CASE_GROUP:-}
+if [[ -z "$selection" || "$selection" == all ]]; then
+  selection=$(IFS=','; printf '%s' "${known_groups[*]}")
+fi
 IFS=',' read -r -a selected_groups <<< "$selection"
+declare -A seen_groups=()
 for group in "${selected_groups[@]}"; do
   case " ${known_groups[*]} " in
     *" $group "*) ;;
     *) printf 'workspace: unknown WORKSPACE_CASE_GROUP entry: %s\n' "$group" >&2; exit 2 ;;
   esac
+  if [[ -n "${seen_groups[$group]:-}" ]]; then
+    printf 'workspace: duplicate WORKSPACE_CASE_GROUP entry: %s\n' "$group" >&2; exit 2
+  fi
+  seen_groups[$group]=1
 done
 if [[ -n "${VERIFY_GROUP_PROGRESS_FILE:-}" ]]; then
   : >"$VERIFY_GROUP_PROGRESS_FILE"
 fi
+group_progress() {
+  local group=$1
+  if [[ -n "${VERIFY_GROUP_PROGRESS_FILE:-}" ]]; then
+    local progress_file=$VERIFY_GROUP_PROGRESS_FILE
+    local pending="${progress_file}.tmp"
+    printf '%s %s\n' "$(date +%s)" "$group" >"$pending"
+    mv -- "$pending" "$progress_file"
+  fi
+}
+
 overall_started=$(date +%s)
 for group in "${selected_groups[@]}"; do
   group_started=$(date +%s)
-  if [[ -n "${VERIFY_GROUP_PROGRESS_FILE:-}" ]]; then
-    printf '%s %s\n' "$group" "$group_started" >>"$VERIFY_GROUP_PROGRESS_FILE"
-  fi
+  group_progress "$group"
   case "$group" in
     option) run_option_group ;;
     json) run_json_group ;;
