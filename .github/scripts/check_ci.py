@@ -138,7 +138,6 @@ GROUP_SUITES = (
 # to be ones the script actually recognizes.
 CASE_FILTER_SUITES = (
     ('scripts/correctness_json_serializable.sh',),
-    ('scripts/correctness_drift_analyzer.sh',),
 )
 
 # Shell suites that select case groups with an environment variable, like the
@@ -147,6 +146,7 @@ CASE_FILTER_SUITES = (
 SHELL_GROUP_SUITES = (
     ('optional', 'scripts/correctness_optional.sh', 'OPTIONAL_CASE_GROUP'),
     ('arbitrary', 'scripts/correctness_arbitrary.sh', 'ARBITRARY_CASE_GROUP'),
+    ('drift', 'scripts/correctness_drift.sh', 'DRIFT_CASE_GROUP'),
 )
 
 

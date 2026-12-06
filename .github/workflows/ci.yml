@@ -753,21 +753,17 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_drift_analyzer@core env CASE_FILTER=core bash scripts/correctness_drift_analyzer.sh
-              run_timed correctness_drift_not_shared bash scripts/correctness_drift_not_shared.sh
+              run_timed correctness_drift@analyzer-core,not-shared env DRIFT_CASE_GROUP=analyzer-core,not-shared bash scripts/correctness_drift.sh
           - name: Drift rename and failure
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_drift_analyzer@rename-delete env CASE_FILTER=rename-delete bash scripts/correctness_drift_analyzer.sh
-              run_timed correctness_drift_analyzer@failure env CASE_FILTER=failure bash scripts/correctness_drift_analyzer.sh
+              run_timed correctness_drift@analyzer-rename-delete,analyzer-failure env DRIFT_CASE_GROUP=analyzer-rename-delete,analyzer-failure bash scripts/correctness_drift.sh
           - name: Drift watches and conventional generator
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed watch_smoke_drift_analyzer bash scripts/watch_smoke_drift_analyzer.sh
-              run_timed watch_smoke_drift_not_shared bash scripts/watch_smoke_drift_not_shared.sh
-              run_timed correctness_drift bash scripts/correctness_drift.sh
+              run_timed correctness_drift@watch-analyzer,watch-not-shared,monolithic env DRIFT_CASE_GROUP=watch-analyzer,watch-not-shared,monolithic bash scripts/correctness_drift.sh
           - name: Registry contracts and watch
             shell: bash
             run: |

@@ -332,6 +332,8 @@ run_compatibility_graph_suite() {
 }
 
 run_compatibility_mapping_suite() {
+  local suite_timeout
+  suite_timeout=$(verification_timeout_seconds VERIFY_SUITE_TIMEOUT_SECONDS 1800) || return 2
   run_script_probe registry-builder correctness_registry_builder.sh 'registry-builder: PASS stock-only='
   run_script_probe registry-override correctness_registry_override.sh 'registry-override: PASS'
   run_script_probe registry-override-watch watch_smoke_registry_override.sh 'registry-override-watch: PASS'
@@ -343,11 +345,8 @@ run_compatibility_mapping_suite() {
   WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc run_script_probe web-compilers-ddc-watch watch_smoke_web_compilers.sh 'web-compilers-watch: PASS'
   run_script_probe empty-input-mapping correctness_empty_input_mapping.sh 'empty-input-mapping:'
   run_script_probe empty-input-mapping-watch watch_smoke_empty_input_mapping.sh 'empty-input-mapping-watch:'
-  run_script_probe drift correctness_drift.sh 'drift-compatibility:'
-  run_script_probe drift-analyzer correctness_drift_analyzer.sh 'drift-analyzer-compatibility:'
-  run_script_probe drift-analyzer-watch watch_smoke_drift_analyzer.sh 'drift-analyzer-watch:'
-  run_script_probe drift-not-shared correctness_drift_not_shared.sh 'drift-not-shared-compatibility:'
-  run_script_probe drift-not-shared-watch watch_smoke_drift_not_shared.sh 'drift-not-shared-watch:'
+  VERIFY_GROUP_PROGRESS_FILE="$results_dir/drift-group-start" \
+    run_script_probe drift correctness_drift.sh 'drift: PASS' "$suite_timeout"
 }
 
 verification_pool_run_item() {
