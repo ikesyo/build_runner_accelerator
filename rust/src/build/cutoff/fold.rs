@@ -120,6 +120,9 @@ pub(super) struct UniverseReachability<'a> {
     bitset_words: usize,
     scc_of: HashMap<&'a str, usize>,
     bitsets: Vec<u64>,
+    /// Per-SCC OR of the row's words; zero marks a row that reaches no
+    /// universe asset, so queries can skip unioning and scanning it.
+    row_or: Vec<u64>,
 }
 
 impl<'a> UniverseReachability<'a> {
@@ -139,6 +142,7 @@ impl<'a> UniverseReachability<'a> {
                 bitset_words: 0,
                 scc_of: HashMap::new(),
                 bitsets: Vec::new(),
+                row_or: Vec::new(),
             });
         }
         // The node set is the graph itself: every key and every dep
@@ -225,12 +229,17 @@ impl<'a> UniverseReachability<'a> {
                 }
             }
         }
+        let row_or: Vec<u64> = bitsets
+            .chunks(bitset_words.max(1))
+            .map(|row| row.iter().fold(0u64, |acc, &word| acc | word))
+            .collect();
         Some(Self {
             universe: universe_assets,
             universe_set: universe,
             bitset_words,
             scc_of,
             bitsets,
+            row_or,
         })
     }
 
@@ -258,10 +267,10 @@ impl<'a> UniverseReachability<'a> {
                 }
                 continue;
             };
-            any = true;
-            if self.bitset_words == 0 {
+            if self.bitset_words == 0 || self.row_or[scc_id] == 0 {
                 continue;
             }
+            any = true;
             let start = scc_id * self.bitset_words;
             let src = &self.bitsets[start..start + self.bitset_words];
             for (d, &s) in scratch.iter_mut().zip(src.iter()) {
