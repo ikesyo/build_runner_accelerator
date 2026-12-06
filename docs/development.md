@@ -122,10 +122,10 @@ Run the closest comparison script when changing a boundary:
 
 | Change area | Focused check |
 | --- | --- |
-| Filter selection, graph, deletion, or watch | `BUILD_FILTER_CASE_GROUP=watch-source bash scripts/correctness_build_filter.sh` |
+| Filter selection, graph, deletion, or watch | `BUILD_FILTER_CASE_GROUP=watch-source bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py` |
 | Settings and config reload | `SETTINGS_CASE_GROUP=paths bash scripts/correctness_settings.sh` |
-| Output verification, retention, or policy routing | `bash scripts/correctness_output_policies.sh` |
-| CLI rejection, migration, or process signals | `bash scripts/correctness_cli.sh` |
+| Output verification, retention, or policy routing | `bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py` |
+| CLI rejection, migration, or process signals | `bash scripts/run_python_correctness.sh scripts/correctness_cli.py` |
 | Optional producer and post-process demand | `scripts/correctness_optional_cleanup.sh`, `scripts/watch_smoke_optional_cleanup.sh`; see the [fixture guide](../fixtures/optional_cleanup_app/README.md) |
 | Interrupted publication and recovery | `bash scripts/correctness_commit_recovery.sh` (test-only native adapter, forced process kill, stock equality and no-op) |
 | Watch lifecycle | `bash scripts/watch_smoke.sh` |
@@ -135,7 +135,7 @@ Run the closest comparison script when changing a boundary:
 | Conduit registry with a fixture-only Analyzer override | `scripts/correctness_registry_override.sh`, `scripts/watch_smoke_registry_override.sh`; [exact configuration and limits](../fixtures/registry_builder_override_app/README.md) |
 | Published dart2js compiler chain | `scripts/correctness_web_compilers.sh`, `scripts/watch_smoke_web_compilers.sh`; [versions, raw-byte boundary and configuration](../fixtures/build_web_compilers_app/README.md) |
 | Published DDC compiler chain, hot reload disabled | `WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/correctness_web_compilers.sh`, `WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/watch_smoke_web_compilers.sh`; [artifact contract and configuration](../fixtures/build_web_compilers_ddc_app/README.md) |
-| Nested path packages and source visibility | `bash scripts/correctness_nested_packages.sh` |
+| Nested path packages and source visibility | `bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py` |
 | Pub workspace output scope and state transitions | `bash scripts/correctness_workspace.sh` |
 | Workspace/single-package input overlap, jobs limits, isolation and resolver reuse | `bash scripts/correctness_workspace_scheduler.sh` (retains action intervals and stock/native logs) |
 | Manifest or builder output | The relevant fixture script; see the full verification groups. |
@@ -159,8 +159,8 @@ case groups through the same runner locally and in CI. For example:
 
 ```bash
 SETTINGS_CASE_GROUP=values,watch-default bash scripts/correctness_settings.sh
-BUILD_FILTER_CASE_GROUP=selection-source,selection-cache bash scripts/correctness_build_filter.sh
-OUTPUT_POLICY_CASE_GROUP=failure,routing bash scripts/correctness_output_policies.sh
+BUILD_FILTER_CASE_GROUP=selection-source,selection-cache bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
+OUTPUT_POLICY_CASE_GROUP=failure,routing bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
 ```
 
 Each invocation prepares the shell harness once. Each group gets a separate
@@ -208,10 +208,10 @@ dependency-window and JSON conditional-dependency checks.
 Run the same comparison locally with an installed SDK:
 
 ```bash
-DART_BIN=/path/to/dart-3.11.0/bin/dart bash scripts/correctness_sdk.sh --resolution downgrade
-DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/correctness_sdk.sh --resolution upgrade
-DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/correctness_sdk.sh --resolution upgrade --runner 2.17.1 --worker-mode aot
-DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/correctness_shared_parts.sh --worker-mode aot --jobs 2
+DART_BIN=/path/to/dart-3.11.0/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_sdk.py --resolution downgrade
+DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_sdk.py --resolution upgrade
+DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_sdk.py --resolution upgrade --runner 2.17.1 --worker-mode aot
+DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_shared_parts.py --worker-mode aot --jobs 2
 ```
 
 `fixtures/sdk_compat_app` exercises a Resolver-based builder with one worker
