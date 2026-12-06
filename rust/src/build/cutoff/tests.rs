@@ -398,3 +398,486 @@ fn evaluate_rejects_fingerprints_not_bound_to_the_snapshot() {
     );
     assert!(evidence.clean_actions.is_empty());
 }
+
+fn naive_reachable_universe(
+    graph: &GraphView<'_>,
+    universe: &BTreeSet<String>,
+    roots: &[&str],
+) -> BTreeSet<String> {
+    forward_closure(graph, roots)
+        .into_iter()
+        .filter(|asset| universe.contains(asset))
+        .collect()
+}
+
+fn indexed_reachable(
+    index: &UniverseReachability<'_>,
+    scratch: &mut Vec<u64>,
+    roots: &[&str],
+) -> BTreeSet<String> {
+    let mut reached = BTreeSet::new();
+    index.for_each_reachable(roots.iter().copied(), scratch, |asset| {
+        reached.insert(asset.to_owned());
+    });
+    reached
+}
+
+fn oracle_reachable(reachability: &mut Reachability<'_>, roots: &[&str]) -> BTreeSet<String> {
+    let mut reached = BTreeSet::new();
+    reachability.for_each_reachable(roots.iter().copied(), |asset| {
+        reached.insert(asset.to_owned());
+    });
+    reached
+}
+
+#[test]
+fn reachability_index_matches_naive_forward_closure() {
+    // Hand-built graph covering:
+    // - multi-node cycles (c1 <-> c2 <-> c3 containing a generated asset,
+    //   and d1 <-> d2 with no generated members feeding into c1)
+    // - self-loops (generated and non-generated)
+    // - a diamond (top -> left, right -> join)
+    // - roots that are themselves generated (with deps, empty deps, and
+    //   absent from the graph)
+    // - roots absent from the graph (both generated and non-generated)
+    // - dep targets that are not graph keys (both generated and non-generated)
+    // - generated assets reachable only through non-generated intermediates
+    let edges = graph(&[
+        ("c1", &["c2", "mid1"]),
+        ("c2", &["c3"]),
+        ("c3", &["c1", "cycle_leaf_gen"]),
+        ("d1", &["d2"]),
+        ("d2", &["d1", "c1"]),
+        ("self_gen", &["self_gen"]),
+        ("self_src", &["self_src"]),
+        ("self_src_to_gen", &["self_src_to_gen", "cycle_leaf_gen"]),
+        ("top", &["left", "right"]),
+        ("left", &["join", "left_gen"]),
+        ("right", &["join"]),
+        ("join", &[]),
+        ("gen_with_dep", &["dep_gen"]),
+        ("gen_empty", &[]),
+        ("has_unkeyed_deps", &["unkeyed_gen", "unkeyed_src"]),
+        ("entry", &["mid1"]),
+        ("mid1", &["mid2"]),
+        ("mid2", &["deep_gen"]),
+        ("isolated_src", &[]),
+    ]);
+    let universe: BTreeSet<String> = [
+        "c2",
+        "cycle_leaf_gen",
+        "self_gen",
+        "join",
+        "left_gen",
+        "gen_with_dep",
+        "dep_gen",
+        "gen_empty",
+        "gen_absent_from_graph",
+        "unkeyed_gen",
+        "deep_gen",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let view = GraphView {
+        base: &edges,
+        overrides: None,
+    };
+    let index = UniverseReachability::build(&view, &universe).expect("fits budget");
+    let mut scratch = Vec::new();
+
+    let all_probe_roots = [
+        "c1",
+        "c2",
+        "c3",
+        "d1",
+        "d2",
+        "cycle_leaf_gen",
+        "self_gen",
+        "self_src",
+        "self_src_to_gen",
+        "top",
+        "left",
+        "right",
+        "join",
+        "left_gen",
+        "gen_with_dep",
+        "dep_gen",
+        "gen_empty",
+        "gen_absent_from_graph",
+        "has_unkeyed_deps",
+        "unkeyed_gen",
+        "unkeyed_src",
+        "entry",
+        "mid1",
+        "mid2",
+        "deep_gen",
+        "isolated_src",
+        "missing_source",
+    ];
+    for root in all_probe_roots {
+        let expected = naive_reachable_universe(&view, &universe, &[root]);
+        let actual = indexed_reachable(&index, &mut scratch, &[root]);
+        assert_eq!(actual, expected, "mismatch for single root {root}");
+    }
+
+    // Multi-root unions reusing the same scratch buffer, including a
+    // non-empty query followed by an empty one to verify scratch reset.
+    let multi_queries: &[&[&str]] = &[
+        &["top", "entry"],
+        &["isolated_src", "missing_source"],
+        &["d2", "self_gen", "gen_absent_from_graph"],
+        &["has_unkeyed_deps", "gen_empty", "missing_source"],
+        &["c1", "c2", "c3"],
+        &[],
+    ];
+    for roots in multi_queries {
+        let expected = naive_reachable_universe(&view, &universe, roots);
+        let actual = indexed_reachable(&index, &mut scratch, roots);
+        assert_eq!(actual, expected, "mismatch for roots {roots:?}");
+    }
+
+    // GraphView overrides replace base edges.
+    let overrides = graph(&[("entry", &["gen_empty"]), ("override_only", &["deep_gen"])]);
+    let overridden = GraphView {
+        base: &edges,
+        overrides: Some(&overrides),
+    };
+    let overridden_index =
+        UniverseReachability::build(&overridden, &universe).expect("fits budget");
+    for root in ["entry", "mid1", "override_only", "missing_source"] {
+        assert_eq!(
+            indexed_reachable(&overridden_index, &mut scratch, &[root]),
+            naive_reachable_universe(&overridden, &universe, &[root]),
+            "override mismatch for {root}"
+        );
+    }
+
+    // Empty universe always returns empty reachability.
+    let empty_universe = BTreeSet::new();
+    let empty_index = UniverseReachability::build(&view, &empty_universe).expect("empty fits");
+    for root in ["c1", "top", "missing_source"] {
+        assert!(indexed_reachable(&empty_index, &mut scratch, &[root]).is_empty());
+    }
+}
+
+#[test]
+fn reachability_index_multi_word_bitset_matches_naive() {
+    // 135 universe assets span 3 u64 words (bits 0..63, 64..127, 128..134).
+    let universe: BTreeSet<String> = (0..135).map(|i| format!("g{i:03}")).collect();
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    edges.insert("root_low".into(), vec!["g000".into(), "g063".into()]);
+    edges.insert("root_mid".into(), vec!["g064".into(), "g127".into()]);
+    edges.insert("root_high".into(), vec!["g128".into(), "g134".into()]);
+    edges.insert("cyc_a".into(), vec!["cyc_b".into(), "g000".into()]);
+    edges.insert(
+        "cyc_b".into(),
+        vec!["cyc_a".into(), "g064".into(), "g134".into()],
+    );
+    edges.insert(
+        "hub".into(),
+        vec!["root_low".into(), "root_mid".into(), "root_high".into()],
+    );
+    // Every universe asset is also a graph key, so each one holds its
+    // own bit position across all three words; the roots above reach
+    // bits in different words only through graph edges.
+    for asset in &universe {
+        edges.entry(asset.clone()).or_default();
+    }
+    let view = GraphView {
+        base: &edges,
+        overrides: None,
+    };
+    let mut indexed = Reachability::build(&view, &universe);
+    assert!(indexed.is_indexed());
+    let mut cached = Reachability::cached(&view, &universe);
+    assert!(!cached.is_indexed());
+
+    let queries: &[&[&str]] = &[
+        &["root_low"],
+        &["root_mid"],
+        &["root_high"],
+        &["cyc_a"],
+        &["cyc_b"],
+        &["hub"],
+        &["g063"],
+        &["g064"],
+        &["g070"],
+        &["g128"],
+        &["root_low", "root_high"],
+        &["absent"],
+    ];
+    for roots in queries {
+        let expected = naive_reachable_universe(&view, &universe, roots);
+        assert_eq!(oracle_reachable(&mut indexed, roots), expected);
+        assert_eq!(oracle_reachable(&mut cached, roots), expected);
+    }
+}
+
+#[test]
+fn reachability_index_matches_naive_on_seeded_random_graphs() {
+    // Deterministic xorshift64* so failures reproduce exactly.
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    for case in 0..48 {
+        let node_count = 1 + (next() % 40) as usize;
+        let names: Vec<String> = (0..node_count).map(|i| format!("n{i}")).collect();
+        // Vary density per case so both sparse chains and dense,
+        // cycle-heavy graphs occur.
+        let edge_pct = [5, 15, 35, 60][case % 4];
+        let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for name in &names {
+            let deps: Vec<String> = names
+                .iter()
+                .filter(|_| next() % 100 < edge_pct)
+                .cloned()
+                .collect();
+            // Leave some nodes unkeyed: they remain reachable dep
+            // targets with no outgoing edges.
+            if next() % 5 != 0 {
+                edges.insert(name.clone(), deps);
+            }
+        }
+        let universe: BTreeSet<String> =
+            names.iter().filter(|_| next() % 3 == 0).cloned().collect();
+        let view = GraphView {
+            base: &edges,
+            overrides: None,
+        };
+        let index = UniverseReachability::build(&view, &universe)
+            .expect("random graph stays within the bitset budget");
+        let mut scratch = Vec::new();
+        for root in names.iter().map(String::as_str).chain(["absent"]) {
+            assert_eq!(
+                indexed_reachable(&index, &mut scratch, &[root]),
+                naive_reachable_universe(&view, &universe, &[root]),
+                "case {case} root {root}",
+            );
+        }
+        let pair = [names[0].as_str(), names[node_count - 1].as_str()];
+        assert_eq!(
+            indexed_reachable(&index, &mut scratch, &pair),
+            naive_reachable_universe(&view, &universe, &pair),
+            "case {case} pair {pair:?}",
+        );
+    }
+}
+
+#[test]
+fn reachability_safety_valve_and_fallback_equivalence() {
+    // One graph key with 4 unkeyed dep targets; the other universe
+    // assets are isolated (outside the graph), so they are not nodes
+    // and get no bit: 5 nodes, 1 bitset word (1 in-graph universe
+    // asset). The 65 absent assets pin that property at the word
+    // boundary: an index that reserved a bit per universe asset would
+    // need 2 words (66 assets) and fall back at the limit below. This
+    // also exercises the exact node_count threshold, the Cached
+    // fallback path, and the out-of-graph universe root query (u2
+    // reaches only itself) on both paths.
+    let edges = graph(&[("a", &["u1", "d1", "d2", "d3"])]);
+    let universe: BTreeSet<String> = ["u1".to_owned(), "u2".to_owned()]
+        .into_iter()
+        .chain((0..64).map(|i| format!("absent_{i:02}")))
+        .collect();
+    let view = GraphView {
+        base: &edges,
+        overrides: None,
+    };
+
+    let mut at_limit = Reachability::build_with_word_limit(&view, &universe, 5);
+    assert!(
+        at_limit.is_indexed(),
+        "node_count * bitset_words == limit fits"
+    );
+
+    let mut over_limit = Reachability::build_with_word_limit(&view, &universe, 4);
+    assert!(
+        !over_limit.is_indexed(),
+        "node_count * bitset_words > limit falls back to cached walk"
+    );
+
+    let mut zero_limit = Reachability::build_with_word_limit(&view, &universe, 0);
+    assert!(!zero_limit.is_indexed());
+
+    let empty_universe = BTreeSet::new();
+    assert!(Reachability::build_with_word_limit(&view, &empty_universe, 0).is_indexed());
+
+    // Query twice to exercise both cache-miss and cache-hit paths in Cached.
+    for _ in 0..2 {
+        for roots in [
+            &["a"][..],
+            &["u1"],
+            &["u2"],
+            &["d1"],
+            &["missing"],
+            &["a", "u2"],
+        ] {
+            let expected = naive_reachable_universe(&view, &universe, roots);
+            assert_eq!(oracle_reachable(&mut at_limit, roots), expected);
+            assert_eq!(oracle_reachable(&mut over_limit, roots), expected);
+            assert_eq!(oracle_reachable(&mut zero_limit, roots), expected);
+        }
+    }
+}
+
+#[test]
+fn stability_proof_matches_between_indexed_and_cached_reachability() {
+    use crate::builder::{BuildTo, BuilderDefinition, BuilderKind};
+    use crate::plan::{BuildAction, BuilderInstance};
+    use crate::snapshot::AssetSnapshot;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let make_spec = |builder_name: &str, input: &str, output: &str| -> BuildSpec {
+        let id = format!("app:{builder_name}");
+        let builder = Arc::new(BuilderDefinition {
+            adds_to_library: false,
+            id: id.clone(),
+            kind: BuilderKind::Normal,
+            extensions: vec![],
+            post_process_input_extensions: vec![],
+            build_to: BuildTo::Source,
+            phase: 0,
+            is_optional: false,
+            output_is_optional: false,
+            required_input_suffixes: vec![],
+            excluded_input_suffixes: vec![],
+            applies_builder: None,
+            triggers: vec![],
+        });
+        let instance = Arc::new(BuilderInstance {
+            builder,
+            target: "app:app".to_string(),
+            package: "app".to_string(),
+            is_root: true,
+            phase: 0,
+            instance_key: id,
+            options: serde_json::Map::new(),
+            part_directive_suffix: None,
+            api_cutoff: true,
+        });
+        Arc::new(BuildAction {
+            instance,
+            input: input.to_string(),
+            outputs: vec![output.to_string()],
+        })
+    };
+
+    // Producer p1 emits g1 and resolves root_outside_closure -> mid -> g2.
+    // Producer p2 emits g2 and resolves p2_root -> g1, forming a 2-producer
+    // consumption cycle discovered through roots outside the candidate closure.
+    // Producer p3 emits g3 cleanly with no cycle.
+    let specs = vec![
+        make_spec("p1", "app|lib/a.dart", "app|lib/g1.dart"),
+        make_spec("p2", "app|lib/b.dart", "app|lib/g2.dart"),
+        make_spec("p3", "app|lib/c.dart", "app|lib/g3.dart"),
+    ];
+    let mut actions = BTreeMap::new();
+    let mut assets = BTreeMap::new();
+    let mut asset_fingerprints = BTreeMap::new();
+    let specs_roots = [
+        (&specs[0], vec!["app|lib/outside1.dart".to_string()]),
+        (&specs[1], vec!["app|lib/outside2.dart".to_string()]),
+        (&specs[2], vec!["app|lib/c.dart".to_string()]),
+    ];
+    for (spec, roots) in specs_roots {
+        let output = &spec.outputs[0];
+        let digest = format!("b3-d-{output}");
+        actions.insert(
+            spec.action_key(),
+            ActionState {
+                builder: spec.instance.builder.id.clone(),
+                input: spec.input.clone(),
+                outputs: vec![output.clone()],
+                output_digests: BTreeMap::from([(output.clone(), digest.clone())]),
+                resolver_entrypoints: roots,
+                status: "success".into(),
+                ..ActionState::default()
+            },
+        );
+        assets.insert(
+            output.clone(),
+            AssetSnapshot {
+                exists: true,
+                digest: digest.clone(),
+                size: 1,
+            },
+        );
+        asset_fingerprints.insert(
+            output.clone(),
+            ApiFingerprintRecord {
+                digest: format!("d-{output}"),
+                fingerprint: format!("fp-{output}"),
+            },
+        );
+    }
+
+    let state = GraphState {
+        assets: assets.clone(),
+        actions,
+        asset_fingerprints,
+        resolver_dep_graph: graph(&[
+            ("app|lib/main.dart", &["app|lib/g1.dart", "app|lib/g3.dart"]),
+            ("app|lib/outside1.dart", &["app|lib/mid.dart"]),
+            ("app|lib/mid.dart", &["app|lib/g2.dart"]),
+            ("app|lib/outside2.dart", &["app|lib/g1.dart"]),
+            ("app|lib/c.dart", &[]),
+        ]),
+        ..GraphState::default()
+    };
+    let recorded = GraphView {
+        base: &state.resolver_dep_graph,
+        overrides: None,
+    };
+    let generated: BTreeSet<String> = ["app|lib/g1.dart", "app|lib/g2.dart", "app|lib/g3.dart"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    // Candidate closure contains g1 and g3, but NOT outside1/outside2/mid/g2.
+    let closure = forward_closure(&recorded, &["app|lib/main.dart"]);
+    assert!(!closure.contains("app|lib/outside1.dart"));
+    assert!(!closure.contains("app|lib/g2.dart"));
+
+    let changed = BTreeSet::new();
+    let tainted = HashSet::new();
+    let conflicts = BTreeSet::new();
+    let inputs = StabilityInputs {
+        changed: &changed,
+        tainted: &tainted,
+        generated: &generated,
+        current_snapshot: &assets,
+        conflicts: &conflicts,
+    };
+
+    let mut indexed = Reachability::build(&recorded, &generated);
+    assert!(indexed.is_indexed());
+    let mut cached = Reachability::cached(&recorded, &generated);
+    assert!(!cached.is_indexed());
+
+    let blocked_indexed = certainly_blocked_assets(&state, &specs, &inputs, &closure, &mut indexed);
+    let blocked_cached = certainly_blocked_assets(&state, &specs, &inputs, &closure, &mut cached);
+    assert_eq!(blocked_indexed, blocked_cached);
+    assert_eq!(
+        blocked_indexed,
+        BTreeSet::from(["app|lib/g1.dart".to_string()]),
+        "g1 is on a cycle through roots outside the candidate closure; g3 is clean"
+    );
+
+    let full_indexed = unstable_generated_assets(&state, &specs, &inputs, &closure, &mut indexed);
+    let full_cached = unstable_generated_assets(&state, &specs, &inputs, &closure, &mut cached);
+    assert_eq!(full_indexed.blocked, full_cached.blocked);
+    assert_eq!(
+        full_indexed.may_run.keys().collect::<Vec<_>>(),
+        full_cached.may_run.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        full_indexed.blocked,
+        BTreeSet::from(["app|lib/g1.dart".to_string()])
+    );
+    assert!(full_indexed.may_run.is_empty());
+}

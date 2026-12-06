@@ -8,12 +8,12 @@ mod stability;
 
 use diagnostics::{AssessCounts, EvaluateCounts};
 pub(super) use diagnostics::{BoundaryCounts, BoundaryOutcome, CutoffDiagnostics};
-#[cfg(test)]
-use fold::fold_all;
 use fold::{
-    FingerprintView, GraphView, bound_fingerprints, fold_map, forward_closure,
+    FingerprintView, GraphView, Reachability, bound_fingerprints, fold_map, forward_closure,
     reverse_reachable_sets,
 };
+#[cfg(test)]
+use fold::{UniverseReachability, fold_all};
 use stability::{StabilityInputs, certainly_blocked_assets, unstable_generated_assets};
 #[cfg(test)]
 pub(super) fn stability_call_count() -> usize {
@@ -373,6 +373,12 @@ pub(super) fn assess(
         current_snapshot,
         conflicts: &scope.conflicts,
     };
+    let mut reachability =
+        if !state.was_filtered && generated.iter().any(|asset| closure.contains(asset)) {
+            Reachability::build(&recorded, &generated)
+        } else {
+            Reachability::cached(&recorded, &generated)
+        };
     // Early exit: when the recorded graph alone proves every
     // candidate reaches a certainly blocked generated asset or a
     // deleted/appeared unit, the full stability proof below would
@@ -384,7 +390,7 @@ pub(super) fn assess(
     {
         let _early_span = crate::wall::Span::new("cutoff_assess_early_exit");
         let certainly_blocked =
-            certainly_blocked_assets(state, specs, &stability_inputs, &closure, &recorded);
+            certainly_blocked_assets(state, specs, &stability_inputs, &closure, &mut reachability);
         if !certainly_blocked.is_empty() || !lifecycle.is_empty() {
             let blocked_targets: BTreeSet<&str> =
                 certainly_blocked.iter().map(String::as_str).collect();
@@ -455,7 +461,7 @@ pub(super) fn assess(
     }
     let stability = {
         let _stability_span = crate::wall::Span::new("cutoff_assess_stability");
-        unstable_generated_assets(state, specs, &stability_inputs, &closure, &recorded)
+        unstable_generated_assets(state, specs, &stability_inputs, &closure, &mut reachability)
     };
     let blocked_targets: BTreeSet<_> = stability.blocked.iter().map(String::as_str).collect();
     let conditional_targets: BTreeSet<_> = stability.may_run.keys().map(String::as_str).collect();
