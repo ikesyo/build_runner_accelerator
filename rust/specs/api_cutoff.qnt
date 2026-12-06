@@ -1,3 +1,15 @@
+// API-cutoff evidence lifecycle (ADRs 0056, 0061): persisted
+// fingerprint records and dirty classification over a three-unit
+// chain, across body-only and API edits, deletions, restorations,
+// stale bindings, unlearned fingerprints, and partial worker
+// answers.
+//
+// Model scope exclusions: generated-part conditional deferral,
+// was_filtered stability blocking, dependency-edge changes (worker
+// answers always report the recorded edges), import cycles, and
+// Dart Analyzer fingerprint extraction itself. Those stay covered
+// by cutoff/tests.rs and the --full matrix of the real-worker
+// correctness script.
 module api_cutoff {
   // Graph topology: main -> dep -> leaf
   // Actions:
