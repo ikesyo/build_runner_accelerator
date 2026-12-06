@@ -111,6 +111,9 @@ COVERAGE_SUITES = {
     'correctness_optional.sh': (
         "known_groups=(\n  builder\n  cleanup\n"
         "  builder-watch\n  cleanup-watch\n)\n"),
+    'correctness_arbitrary.sh': (
+        "known_groups=(\n  builder\n  dependency-target\n"
+        "  package-target\n  watch\n)\n"),
 }
 
 COVERAGE_LANES = [
@@ -137,6 +140,10 @@ COVERAGE_LANES = [
     'OPTIONAL_CASE_GROUP=builder,cleanup bash scripts/correctness_optional.sh',
     'OPTIONAL_CASE_GROUP=builder-watch,cleanup-watch '
     'bash scripts/correctness_optional.sh',
+    'ARBITRARY_CASE_GROUP=builder,dependency-target '
+    'bash scripts/correctness_arbitrary.sh',
+    'ARBITRARY_CASE_GROUP=package-target,watch '
+    'bash scripts/correctness_arbitrary.sh',
 ]
 
 

@@ -373,7 +373,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@values,watch-default env SETTINGS_CASE_GROUP=values,watch-default bash scripts/correctness_settings.sh
-              run_timed correctness_arbitrary_builder env PUB_GET_OFFLINE=1 bash scripts/correctness_arbitrary_builder.sh
+              run_timed correctness_arbitrary@builder env PUB_GET_OFFLINE=1 ARBITRARY_CASE_GROUP=builder bash scripts/correctness_arbitrary.sh
           - name: Config files, nested watch, and obsolete state
             shell: bash
             run: |
@@ -385,7 +385,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@watch-dot,watch-package env SETTINGS_CASE_GROUP=watch-dot,watch-package bash scripts/correctness_settings.sh
-              run_timed correctness_arbitrary_package_target_builder env PUB_GET_OFFLINE=1 bash scripts/correctness_arbitrary_package_target_builder.sh
+              run_timed correctness_arbitrary@package-target env PUB_GET_OFFLINE=1 ARBITRARY_CASE_GROUP=package-target bash scripts/correctness_arbitrary.sh
           - name: Reserved/topology watch
             shell: bash
             run: |
@@ -429,7 +429,7 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_settings@precedence env SETTINGS_CASE_GROUP=precedence bash scripts/correctness_settings.sh
               run_timed correctness_post_process_builder bash scripts/correctness_post_process_builder.sh
-              run_timed watch_smoke_arbitrary_builder bash scripts/watch_smoke_arbitrary_builder.sh
+              run_timed correctness_arbitrary@watch env ARBITRARY_CASE_GROUP=watch bash scripts/correctness_arbitrary.sh
           - name: JIT/AOT compile and publication recovery
             shell: bash
             # Keep prewarm and compile coverage cold, independent of other lanes.
@@ -666,7 +666,7 @@ jobs:
               run_timed watch_smoke_post_process_builder bash scripts/watch_smoke_post_process_builder.sh
               run_timed correctness_optional@cleanup-watch env OPTIONAL_CASE_GROUP=cleanup-watch bash scripts/correctness_optional.sh
               run_timed correctness_target_cycle bash scripts/correctness_target_cycle.sh
-              run_timed correctness_arbitrary_dependency_target bash scripts/correctness_arbitrary_dependency_target.sh
+              run_timed correctness_arbitrary@dependency-target env ARBITRARY_CASE_GROUP=dependency-target bash scripts/correctness_arbitrary.sh
               run_timed correctness_applies_builder bash scripts/correctness_applies_builder.sh
           - name: Pub workspace
             shell: bash

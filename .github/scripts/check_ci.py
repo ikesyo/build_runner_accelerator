@@ -146,6 +146,7 @@ CASE_FILTER_SUITES = (
 # and every group must be assigned by exactly one CI lane.
 SHELL_GROUP_SUITES = (
     ('optional', 'scripts/correctness_optional.sh', 'OPTIONAL_CASE_GROUP'),
+    ('arbitrary', 'scripts/correctness_arbitrary.sh', 'ARBITRARY_CASE_GROUP'),
 )
 
 
