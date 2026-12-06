@@ -213,7 +213,7 @@ class CheckCiCoverageTest(unittest.TestCase):
 
     def test_unrecognized_case_filter_fails(self):
         lanes = COVERAGE_LANES + [
-            'CASE_FILTER=typo bash scripts/correctness_drift_analyzer.sh']
+            'CASE_FILTER=typo bash scripts/correctness_json_serializable.sh']
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ValueError, 'CASE_FILTER'):
                 check_group_coverage(coverage_workflow(lanes),
