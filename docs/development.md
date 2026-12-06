@@ -11,6 +11,13 @@ Supported SDK/dependency ranges and the resolver backport are documented in
 CI checks Dart 3.11.0/minimum and Dart 3.13.3/current resolutions; use the same
 SDK and dependency solution for each stock/native comparison.
 
+For local development, `mise.toml` pins every tool in one place: Dart,
+Rust, Node, and the Quint CLI used by the model-based tests below. Run
+`mise install` in the checkout to provision them. The Dart and Rust
+versions there must match `.github/worker-toolchain.env` and
+`rust-toolchain.toml`, which CI's setup actions consume; CI installs Quint
+from the `mise.toml` pin through `.github/actions/setup-quint`.
+
 The worker imports private build_runner bootstrap, build-state and resolver
 interfaces, and analyzer resolver, scanner and byte-store interfaces. Dependency
 resolution and launcher compilation alone do not validate this boundary; the
@@ -82,6 +89,16 @@ cargo clippy --locked --manifest-path rust/Cargo.toml --all-targets --all-featur
 cargo test --locked --manifest-path rust/Cargo.toml
 ```
 
+The Rust tests include a Quint model-based test for interrupted-commit
+recovery (see [ADR 0065](adr/0065-quint-model-based-testing-for-commit-recovery.md)),
+which needs the `quint` CLI on PATH (`mise install` provides it). Run the
+spec simulation or just the MBT through mise:
+
+```bash
+mise run quint-check
+mise run mbt
+```
+
 The common verification wrapper builds once and reuses the frontend:
 
 ```bash
@@ -127,7 +144,7 @@ Run the closest comparison script when changing a boundary:
 | Output verification, retention, or policy routing | `bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py` |
 | CLI rejection, migration, or process signals | `bash scripts/run_python_correctness.sh scripts/correctness_cli.py` |
 | Optional producer and post-process demand | `scripts/correctness_optional_cleanup.sh`, `scripts/watch_smoke_optional_cleanup.sh`; see the [fixture guide](../fixtures/optional_cleanup_app/README.md) |
-| Interrupted publication and recovery | `bash scripts/correctness_commit_recovery.sh` (test-only native adapter, forced process kill, stock equality and no-op) |
+| Interrupted publication and recovery | `bash scripts/correctness_commit_recovery.sh` (test-only native adapter, forced process kill at the `after_output` point, stock equality and no-op; append `--all-points` for the full five-point matrix, and the Quint MBT in `cargo test` covers the full transition space) |
 | Watch lifecycle | `bash scripts/watch_smoke.sh` |
 | Freezed/Riverpod compatibility | `scripts/correctness_freezed.sh`, `scripts/watch_smoke_freezed.sh`, `scripts/correctness_riverpod.sh`, `scripts/watch_smoke_riverpod.sh` |
 | Drift analyzer, modular, not_shared, and cleanup | `scripts/correctness_drift_analyzer.sh`, `scripts/watch_smoke_drift_analyzer.sh`, `scripts/correctness_drift_not_shared.sh`, `scripts/watch_smoke_drift_not_shared.sh` |

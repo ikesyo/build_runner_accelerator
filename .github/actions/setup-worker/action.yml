@@ -47,6 +47,10 @@ inputs:
     description: Skip Cargo downloads, Rust target restore, and toolchain install when the built frontend binary restores exactly.
     required: false
     default: 'false'
+  setup-quint:
+    description: Install the Quint CLI pinned in mise.toml (needed by the Rust MBT tests).
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -276,6 +280,9 @@ runs:
         path: ${{ steps.versions.outputs.frontend-path }}
         key: ${{ steps.frontend-bin.outputs.cache-primary-key }}
         fail-on-cache-miss: true
+
+    - if: inputs.setup-quint == 'true'
+      uses: ./.github/actions/setup-quint
 
     - if: inputs.setup-rust == 'true' && !(inputs.frontend-only == 'true' && steps.frontend-bin.outputs.cache-hit == 'true')
       uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # 1.98.1

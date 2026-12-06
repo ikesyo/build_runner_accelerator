@@ -1,0 +1,14 @@
+name: Set up Quint
+description: Install the Quint CLI version pinned in mise.toml.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Quint
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=$(sed -n 's/^"npm:@informalsystems\/quint" = "\([^"]*\)"/\1/p' mise.toml | head -n 1)
+        [[ -n "$version" ]] || { echo 'Quint version is missing from mise.toml' >&2; exit 1; }
+        npm install -g "@informalsystems/quint@$version"
+        quint --version

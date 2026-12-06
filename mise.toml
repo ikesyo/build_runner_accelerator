@@ -1,0 +1,19 @@
+# Local development tool versions. This file is the single source for the
+# Dart, Rust, Node, and Quint versions used in local development; CI reads
+# the Quint version from here (see .github/actions/setup-quint), while the
+# Dart and Rust versions must match .github/worker-toolchain.env and
+# rust-toolchain.toml, which CI's setup actions consume.
+[tools]
+dart = "3.13.3"
+rust = "1.98.1"
+node = "24.23.0"
+"npm:@informalsystems/quint" = "0.35.0"
+
+# Check the commit-recovery invariants by simulating the Quint spec.
+[tasks.quint-check]
+run = "quint run rust/specs/commit_recovery.qnt --invariant=inv_all --max-steps=25 --max-samples=2000"
+
+# Replay Quint traces against the real recovery code (requires the tools
+# above; quint-connect invokes the `quint` binary from PATH).
+[tasks.mbt]
+run = "cargo test --locked --manifest-path rust/Cargo.toml build::recovery_mbt::mbt_commit_recovery -- --nocapture"
