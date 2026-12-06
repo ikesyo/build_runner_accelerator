@@ -85,6 +85,45 @@ def rewrite_repo_path(pubspec_path):
     pubspec_path.write_text(source.replace(target, f'    path: {yaml_quoted_path(REPO)}', 1))
 
 
+class CommandResult:
+    """Completed command with combined output, mirroring subprocess.run."""
+
+    def __init__(self, returncode, stdout):
+        self.returncode = returncode
+        self.stdout = stdout
+
+
+def run_logged(args, *, cwd, env, log_path, timeout):
+    """Run a command in its own process group, streaming output to a log.
+
+    On timeout the whole process group is terminated, so compiler and
+    worker descendants cannot outlive the command or leak into later
+    groups; the partial log is preserved either way. Returns a
+    CommandResult; a timeout is reported as exit code 124.
+    """
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open('w') as stream:
+        proc = subprocess.Popen(args, cwd=cwd, env=env, text=True,
+                                stdout=stream, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except ProcessLookupError:
+                    break
+                try:
+                    proc.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            returncode = 124
+    return CommandResult(returncode, log_path.read_text(errors='replace'))
+
+
 def pub_get(root, log_path=None):
     args = [DART, '--suppress-analytics', 'pub', 'get']
     if os.environ.get('PUB_GET_OFFLINE') == '1':
@@ -94,8 +133,9 @@ def pub_get(root, log_path=None):
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     with lock_file.open('a') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        result = subprocess.run(args, cwd=root, env=base_env(), text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        result = run_logged(args, cwd=root, env=base_env(),
+                            log_path=Path(root) / '.dart_tool' / 'api-cutoff-pub-get.log',
+                            timeout=timeout)
     if log_path is not None:
         log_path = Path(log_path)
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,10 +148,8 @@ def run_stock(root, flags, log_path):
     timeout = positive_int_env('VERIFY_BUILD_TIMEOUT_SECONDS', 300)
     log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run([DART, '--suppress-analytics', 'run', 'build_runner', *flags],
-                            cwd=root, env=base_env(), text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-    log_path.write_text(result.stdout)
+    result = run_logged([DART, '--suppress-analytics', 'run', 'build_runner', *flags],
+                        cwd=root, env=base_env(), log_path=log_path, timeout=timeout)
     assert result.returncode == 0, f'stock build failed ({log_path.name}, exit {result.returncode}):\n{tail_text(result.stdout)}'
     return result.stdout
 
@@ -123,10 +161,8 @@ def run_native(root, flags, log_path, *, metrics=True, extra_env=None, check=Tru
     env_overrides = {'BUILD_RUNNER_ACCELERATOR_METRICS': '1'} if metrics else {}
     if extra_env:
         env_overrides.update(extra_env)
-    result = subprocess.run([NATIVE, 'build', '--root', str(root), '--dart', DART, *flags],
-                            cwd=root, env=base_env(env_overrides), text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-    log_path.write_text(result.stdout)
+    result = run_logged([NATIVE, 'build', '--root', str(root), '--dart', DART, *flags],
+                        cwd=root, env=base_env(env_overrides), log_path=log_path, timeout=timeout)
     if check:
         assert result.returncode == 0, f'native build failed ({log_path.name}, exit {result.returncode}):\n{tail_text(result.stdout)}'
     return result.returncode, result.stdout
