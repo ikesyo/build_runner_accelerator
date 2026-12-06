@@ -112,16 +112,6 @@ prepare_optional_cleanup_package() {
 
 [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
 
-if [[ "${STOCK_ONLY:-0}" == 1 ]]; then
-  mkdir -p "$fixture_root" "$builder_log_dir"
-  run_cleanup_stock_only
-  exit 0
-fi
-
-worker_ensure_frontend || fail 'Rust frontend build failed'
-mkdir -p "$fixture_root" "$builder_log_dir"
-worker_attach "$workspace_root"
-
 run_cleanup_stock_only() {
   current_label=optional-cleanup
   watch_active=0
@@ -319,18 +309,6 @@ fi
 printf 'optional-builder: PASS\n'
 }
 
-run_cleanup_config() {
-  local config=$1
-  CONFIG=$config
-  cleanup_dir="$temporary_dir/cleanup-${config%.yaml}"
-  cleanup_dir=${cleanup_dir//./-}
-  mkdir -p "$cleanup_dir"
-  current_label=optional-cleanup
-  current_log_dir=$cleanup_dir
-  watch_active=0
-  c_stock="$cleanup_dir/workspace/fixtures/stock"
-  c_rust="$cleanup_dir/workspace/fixtures/rust"
-  worker_attach "$cleanup_dir/workspace"
 cleanup_prepare() {
   local directory=$1
   mkdir -p "$directory/lib"
@@ -374,6 +352,19 @@ check_absent() {
     [[ ! -e "$directory/lib/input.$suffix" ]] || fail "unexpected output: input.$suffix"
   done
 }
+
+run_cleanup_config() {
+  local config=$1
+  CONFIG=$config
+  cleanup_dir="$temporary_dir/cleanup-${config%.yaml}"
+  cleanup_dir=${cleanup_dir//./-}
+  mkdir -p "$cleanup_dir"
+  current_label=optional-cleanup
+  current_log_dir=$cleanup_dir
+  watch_active=0
+  c_stock="$cleanup_dir/workspace/fixtures/stock"
+  c_rust="$cleanup_dir/workspace/fixtures/rust"
+  worker_attach "$cleanup_dir/workspace"
 cleanup_prepare "$c_stock"
 cleanup_run_stock initial
 if [[ "${STOCK_ONLY:-0}" == 1 ]]; then
@@ -669,6 +660,17 @@ check_outputs input restored
 printf 'optional-cleanup-watch: change=yes failure-recovery=yes rename=yes delete=yes restore=yes\n'
   paired_watch_stop
 }
+
+if [[ "${STOCK_ONLY:-0}" == 1 ]]; then
+  mkdir -p "$fixture_root" "$builder_log_dir"
+  run_cleanup_stock_only
+  exit 0
+fi
+
+worker_ensure_frontend || fail 'Rust frontend build failed'
+mkdir -p "$fixture_root" "$builder_log_dir"
+worker_attach "$workspace_root"
+
 
 if group_selected builder; then
   group_progress builder
