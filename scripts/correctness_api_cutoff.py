@@ -129,8 +129,19 @@ def run_logged(args, *, cwd, env, log_path, timeout):
             returncode = 124
         except BaseException:
             # Interrupts and exits must not strand the command: it runs in
-            # its own session, so terminal signals never reach it.
+            # its own session, so terminal signals never reach it. The
+            # native supervisor runs the real build in a separate process
+            # group and forwards SIGTERM to it, so terminate gracefully
+            # first and only fall back to SIGKILL once that window passes.
             if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:

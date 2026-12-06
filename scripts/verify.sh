@@ -290,8 +290,6 @@ run_output_policies_suite() {
 run_core_suite() {
   local suite_timeout
   suite_timeout=$(verification_timeout_seconds VERIFY_SUITE_TIMEOUT_SECONDS 1800) || return 2
-  local cutoff_timeout
-  cutoff_timeout=$(verification_timeout_seconds VERIFY_API_CUTOFF_TIMEOUT_SECONDS 4800) || return 2
   local progress_dir
   progress_dir=$(mkdir -p -- "$results_dir" && cd -- "$results_dir" && pwd) || return 2
   VERIFY_WATCH=0 run_quick
@@ -303,7 +301,7 @@ run_core_suite() {
   run_script_probe commit-recovery correctness_commit_recovery.sh 'commit-recovery: PASS'
   VERIFY_GROUP_PROGRESS_FILE="$progress_dir/api-cutoff-group-start" \
     API_CUTOFF_CASE_GROUP=all \
-    run_script_probe api-cutoff run_python_correctness.sh 'api-cutoff: PASS' "$cutoff_timeout" scripts/correctness_api_cutoff.py
+    run_script_probe api-cutoff run_python_correctness.sh 'api-cutoff: PASS' "$suite_timeout" scripts/correctness_api_cutoff.py
   run_script_probe watch watch_smoke.sh 'watch-smoke:'
   run_all_json_cases
   run_built_value_correctness
