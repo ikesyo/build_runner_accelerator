@@ -76,6 +76,7 @@ struct RecoveryDriver {
 
 impl RecoveryDriver {
     fn new() -> Self {
+        crate::build::mbt_support::warm_up_quint_evaluator();
         let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
         let raw_dir =
             std::env::temp_dir().join(format!("bra-recovery-mbt-{}-{id}", std::process::id()));

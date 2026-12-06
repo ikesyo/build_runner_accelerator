@@ -14,6 +14,8 @@ mod workspace_execution;
 mod workspace_ready;
 
 #[cfg(test)]
+mod mbt_support;
+#[cfg(test)]
 mod recovery_mbt;
 #[cfg(test)]
 mod tests;

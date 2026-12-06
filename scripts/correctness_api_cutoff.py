@@ -8,6 +8,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 from correctness_groups import PreparedFixture, run_groups
@@ -650,13 +651,26 @@ def apply_diff_edit(root, mode):
     edit_unique(Path(root) / relpath, old, new)
 
 
+# The default diff run keeps the steps that pin the cutoff contract
+# end to end (baseline, no-op, body-only waiver, API rerun, and the
+# unflagged control). The remaining steps (doc comments, constants,
+# generated parts, import cycles) stay available with --full; the
+# model-based test in rust/specs/api_cutoff.qnt covers the evidence
+# lifecycle they exercise only indirectly.
+DIFF_DEFAULT_STEPS = ('initial', 'noop', 'body', 'api', 'unflagged')
+
+
 def run_diff(tmp):
+    if '--full' in sys.argv or os.environ.get('API_CUTOFF_DIFF_FULL') == '1':
+        steps = DIFF_STEPS
+    else:
+        steps = tuple(step for step in DIFF_STEPS if step[0] in DIFF_DEFAULT_STEPS)
     logs = tmp / 'logs'
     stock_dir, cutoff_dir, plain_dir = tmp / 'app-stock', tmp / 'app-cutoff', tmp / 'app-plain'
     for directory in (stock_dir, cutoff_dir, plain_dir):
         _templates.copy(_templates.api_cutoff_app, directory, prepare_api_cutoff_app)
 
-    for step, edit_mode, pattern, total, expected_outputs, plain_control, cutoff_flags in DIFF_STEPS:
+    for step, edit_mode, pattern, total, expected_outputs, plain_control, cutoff_flags in steps:
         if edit_mode is not None:
             for directory in (stock_dir, cutoff_dir, plain_dir):
                 apply_diff_edit(directory, edit_mode)
@@ -693,7 +707,7 @@ def run_diff(tmp):
             actual = count_builder_runs(plain_log, 'api_cutoff_app', 'summary')
             assert actual == 1, f'step {step}: unflagged summary ran {actual} time(s), expected 1 (control)'
 
-    print('api-cutoff-diff: PASS steps=14 stock-identical=yes plain-identical=yes', flush=True)
+    print(f'api-cutoff-diff: PASS steps={len(steps)} stock-identical=yes plain-identical=yes', flush=True)
 
 
 def run_watch(tmp):

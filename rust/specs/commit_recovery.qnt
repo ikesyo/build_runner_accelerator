@@ -1,3 +1,16 @@
+// Commit recovery (ADR 0040) as a state machine: an interrupted
+// publication, crashes at modeled steps, --only-check against a
+// pending journal, and a recovery that itself crashes after the
+// first restore and is completed by a second recovery.
+//
+// Model scope: the happy-path state space only. Outputs always
+// change, the graph is always decodable, and files are mutated only
+// by the commit itself; the driver performs the publication file
+// operations in model order. Production's per-output ordering and
+// commit boundaries, external edits, damaged backups, symlinks, the
+// discard path for undecodable graphs, and crashes after later
+// journal entries are covered by the Rust unit tests and the
+// real-process correctness script, not by this model.
 module commit_recovery {
   type FileVal = Absent | V0 | V1 | V2 | Handwritten
   type Phase = Idle | Committing | Crashed
