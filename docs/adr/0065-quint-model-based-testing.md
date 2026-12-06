@@ -101,8 +101,9 @@ The model deliberately abstracts away generated-part conditional
 deferral (`boundary_outcome`), `was_filtered` stability blocking,
 dependency-edge changes (worker answers always report the recorded
 edges), import cycles, and Dart Analyzer fingerprint extraction itself;
-those remain covered by `cutoff/tests.rs` and the real-worker
-correctness scripts.
+those remain covered by `cutoff/tests.rs` and by the `--full` matrix of
+the real-worker correctness script (its slimmed default run in CI keeps
+the initial, no-op, body-only, API, and unflagged steps).
 
 ## Consequences
 

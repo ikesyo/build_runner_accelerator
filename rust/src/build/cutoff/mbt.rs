@@ -160,13 +160,6 @@ impl CutoffDriver {
             .collect()
     }
 
-    fn committed_exists_of(&self, unit: &str) -> bool {
-        self.state
-            .assets
-            .get(asset_for(unit))
-            .is_some_and(|snap| snap.exists)
-    }
-
     fn action_name_from_key(&self, key: &str) -> &'static str {
         if key.contains("app:summary") {
             "summary"
@@ -368,37 +361,39 @@ impl Driver for CutoffDriver {
                     learned = evidence.learned;
                 }
 
-                // Commit the snapshot and apply the build-boundary
-                // fingerprint lifecycle: preflight-learned records and,
-                // when the summary action ran, execution reports refresh
-                // every existing unit; any other record survives only
-                // when its snapshot entry is unchanged, and a changed
-                // or vanished unit that was not relearned drops its
-                // record (FingerprintTracker::end_build).
-                let summary_runs = !context.changed().is_empty() && !waived.contains("summary");
-                for u in ["main", "dep", "leaf"] {
-                    let asset = asset_for(u).to_string();
-                    let exists = self.disk_exists[u];
-                    let relearned = exists
-                        && (summary_runs
-                            || matches!(learned.get(&asset), Some(Some(_))));
-                    if relearned {
-                        self.state.asset_fingerprints.insert(
-                            asset,
-                            ApiFingerprintRecord {
-                                digest: bare_for(self.disk_content[u]),
-                                fingerprint: fp_for(self.disk_api[u]),
-                            },
-                        );
-                    } else {
-                        let unchanged = self.committed_exists_of(u) == exists
-                            && (!exists || self.committed_content[u] == self.disk_content[u]);
-                        if !unchanged {
-                            self.state.asset_fingerprints.remove(&asset);
-                        }
-                    }
+                // Apply the build-boundary fingerprint lifecycle
+                // through the production merge and commit functions:
+                // preflight-learned records merge first, then the
+                // fingerprints reported during execution (when the
+                // summary action ran, the changed units it re-resolved,
+                // except units whose extraction failed), and
+                // `update_assets` runs the tracker's end-of-build
+                // cleanup against the previous and next snapshots.
+                let changed_assets: Vec<String> =
+                    context.changed().iter().map(ToString::to_string).collect();
+                let summary_runs = !changed_assets.is_empty() && !waived.contains("summary");
+                self.state.merge_api_fingerprints(learned);
+                if summary_runs {
+                    let reports: BTreeMap<String, Option<ApiFingerprintRecord>> = changed_assets
+                        .iter()
+                        .filter_map(|asset| {
+                            let u = unit_from_asset(asset);
+                            if self.disk_exists[u] && !fp_failed.contains(u) {
+                                Some((
+                                    asset.clone(),
+                                    Some(ApiFingerprintRecord {
+                                        digest: bare_for(self.disk_content[u]),
+                                        fingerprint: fp_for(self.disk_api[u]),
+                                    }),
+                                ))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    self.state.merge_api_fingerprints(reports);
                 }
-                self.state.assets = current;
+                self.state.update_assets(current);
                 self.committed_content = ["main", "dep", "leaf"]
                     .into_iter()
                     .map(|u| {

@@ -224,18 +224,21 @@ module api_cutoff {
     // Record lifecycle at the build boundary. Preflight evaluate
     // learns fingerprints for exactly the queried units the worker
     // answered; an answer without a fingerprint clears the record.
-    // When the summary action is not waived it runs, and execution
-    // reports refresh the record of every existing unit in its
-    // resolver closure (here: all units). Any other record survives
-    // only when the unit's snapshot entry is unchanged; a changed or
-    // vanished unit that was not relearned drops its record
+    // When the summary action is not waived it runs, and the
+    // fingerprints the workers report during that execution refresh
+    // the changed units they re-resolve (unchanged units produce no
+    // report and do not need one: the cleanup below keeps their
+    // records). A unit whose extraction failed is never relearned by
+    // either path in this build. Any other record survives only when
+    // the unit's snapshot entry is unchanged; a changed or vanished
+    // unit that was not relearned drops its record
     // (FingerprintTracker::end_build).
     val summary_runs = changed != Set() and not(waived.contains("summary"))
     val relearned = UNITS.filter(u =>
       disk_exists.get(u)
-      and (summary_runs
-        or (assess_runs and query.contains(u) and answered.contains(u)
-          and not(fp_failed.contains(u))))
+      and not(fp_failed.contains(u))
+      and ((assess_runs and query.contains(u) and answered.contains(u))
+        or (summary_runs and changed.contains(u)))
     )
     val snapshot_unchanged = UNITS.mapBy(u =>
       disk_exists.get(u) == committed_exists.get(u)
