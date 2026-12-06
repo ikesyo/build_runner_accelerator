@@ -875,4 +875,6 @@ pub(super) fn evaluate(
 }
 
 #[cfg(test)]
+mod mbt;
+#[cfg(test)]
 mod tests;

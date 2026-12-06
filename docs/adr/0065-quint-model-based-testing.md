@@ -71,6 +71,39 @@ model. External edits, damaged backups, symlinks, the
 after later journal entries remain covered by the Rust unit tests and
 the real-process correctness script, not by this model.
 
+## Second application: API-cutoff evidence lifecycle
+
+Model the persisted fingerprint and dirty-classification lifecycle of
+ADRs 0056 and 0061 in `rust/specs/api_cutoff.qnt`. Over a three-unit
+dependency chain (`main -> dep -> leaf`) and three opted-in action shapes
+(resolver-only `summary`, AST-downgraded `ast` with
+`resolver_content_reads`, and direct-read `direct`), the model explores
+arbitrary sequences of body-only edits, API edits, deletions,
+restorations, stale fingerprint bindings (a digest newer than the
+committed snapshot), unlearned fingerprints, and partial worker answers.
+Its safety invariants are that no action is ever waived when a reachable
+unit's API signature or existence changed, `ast` is never waived,
+`direct` is never waived when `dep` changed, and an unverified or stale
+baseline on a changed unit never waives an action.
+
+The driver (`rust/src/build/cutoff/mbt.rs`) replays generated traces
+directly against `GraphState::dirty_context`, `cutoff::assess`, and
+`cutoff::evaluate`, and applies the build-boundary record lifecycle
+(preflight learning, execution reports from a non-waived summary
+action, and `FingerprintTracker::end_build` cleanup of changed or
+vanished units that were not relearned) to
+`GraphState::asset_fingerprints` across builds. With multi-step
+evidence transitions covered by the model, `scripts/correctness_api_cutoff_diff.sh`
+defaults to a 5-step smoke pass (`initial`, `noop`, `body`, `api`,
+`unflagged`); `--full` still runs the full 14-step differential matrix.
+
+The model deliberately abstracts away generated-part conditional
+deferral (`boundary_outcome`), `was_filtered` stability blocking,
+dependency-edge changes (worker answers always report the recorded
+edges), import cycles, and Dart Analyzer fingerprint extraction itself;
+those remain covered by `cutoff/tests.rs` and the real-worker
+correctness scripts.
+
 ## Consequences
 
 - A model/implementation drift fails the Rust test suite instead of only
@@ -78,9 +111,5 @@ the real-process correctness script, not by this model.
 - Running `cargo test` without Quint installed fails the MBT tests;
   `mise install` in the checkout provides every pinned tool.
 - Future stateful work starts from a specification rather than only
-  from tests of sampled interleavings. The next planned application is
-  the API-cutoff / dirty-analysis evidence lifecycle: learned
-  fingerprints persist in the graph, and the safety invariant is that an
-  action is waived only when its effective signature is proven
-  unchanged. Cache-generation and lease protocols are further
-  candidates of the same shape.
+  from tests of sampled interleavings. Cache-generation and lease
+  protocols are further candidates of the same shape.
