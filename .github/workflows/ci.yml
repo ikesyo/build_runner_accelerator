@@ -650,21 +650,21 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_optional_builder bash scripts/correctness_optional_builder.sh
+              run_timed correctness_optional@builder env OPTIONAL_CASE_GROUP=builder bash scripts/correctness_optional.sh
               run_timed correctness_lifetime_compatibility bash scripts/correctness_lifetime_compatibility.sh
-              run_timed watch_smoke_optional_builder bash scripts/watch_smoke_optional_builder.sh
+              run_timed correctness_optional@builder-watch env OPTIONAL_CASE_GROUP=builder-watch bash scripts/correctness_optional.sh
               run_timed watch_smoke_trigger_builder bash scripts/watch_smoke_trigger_builder.sh
           - name: Optional cleanup lifecycle
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_optional_cleanup bash scripts/correctness_optional_cleanup.sh
+              run_timed correctness_optional@cleanup env OPTIONAL_CASE_GROUP=cleanup bash scripts/correctness_optional.sh
           - name: Post-process watch and graph
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed watch_smoke_post_process_builder bash scripts/watch_smoke_post_process_builder.sh
-              run_timed watch_smoke_optional_cleanup bash scripts/watch_smoke_optional_cleanup.sh
+              run_timed correctness_optional@cleanup-watch env OPTIONAL_CASE_GROUP=cleanup-watch bash scripts/correctness_optional.sh
               run_timed correctness_target_cycle bash scripts/correctness_target_cycle.sh
               run_timed correctness_arbitrary_dependency_target bash scripts/correctness_arbitrary_dependency_target.sh
               run_timed correctness_applies_builder bash scripts/correctness_applies_builder.sh

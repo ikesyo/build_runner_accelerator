@@ -108,6 +108,9 @@ COVERAGE_SUITES = {
         "if [[ \"$case_filter\" == shared-baseline ]]; then\n  :\nfi\n"),
     'correctness_drift_analyzer.sh': (
         "case \"$case_filter\" in\n  all | core | failure) ;;\nesac\n"),
+    'correctness_optional.sh': (
+        "known_groups=(\n  builder\n  cleanup\n"
+        "  builder-watch\n  cleanup-watch\n)\n"),
 }
 
 COVERAGE_LANES = [
@@ -131,6 +134,9 @@ COVERAGE_LANES = [
     '--runner 2.16.1 --analyzer 14.5.0',
     'CASE_FILTER=shared-baseline bash scripts/correctness_json_serializable.sh',
     'CASE_FILTER=core bash scripts/correctness_drift_analyzer.sh',
+    'OPTIONAL_CASE_GROUP=builder,cleanup bash scripts/correctness_optional.sh',
+    'OPTIONAL_CASE_GROUP=builder-watch,cleanup-watch '
+    'bash scripts/correctness_optional.sh',
 ]
 
 

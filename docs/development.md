@@ -143,7 +143,7 @@ Run the closest comparison script when changing a boundary:
 | Settings and config reload | `SETTINGS_CASE_GROUP=paths bash scripts/correctness_settings.sh` |
 | Output verification, retention, or policy routing | `bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py` |
 | CLI rejection, migration, or process signals | `bash scripts/run_python_correctness.sh scripts/correctness_cli.py` |
-| Optional producer and post-process demand | `scripts/correctness_optional_cleanup.sh`, `scripts/watch_smoke_optional_cleanup.sh`; see the [fixture guide](../fixtures/optional_cleanup_app/README.md) |
+| Optional producer and post-process demand | `scripts/correctness_optional.sh` (`OPTIONAL_CASE_GROUP` selects `builder`, `cleanup`, `builder-watch`, `cleanup-watch`); see the [fixture guide](../fixtures/optional_cleanup_app/README.md) |
 | Interrupted publication and recovery | `bash scripts/correctness_commit_recovery.sh` (test-only native adapter, forced process kill at the `after_output` point, stock equality and no-op; append `--all-points` for the full five-point matrix, and the Quint MBT in `cargo test` covers the recovery-state transitions) |
 | Watch lifecycle | `bash scripts/watch_smoke.sh` |
 | Freezed/Riverpod compatibility | `scripts/correctness_freezed.sh`, `scripts/watch_smoke_freezed.sh`, `scripts/correctness_riverpod.sh`, `scripts/watch_smoke_riverpod.sh` |

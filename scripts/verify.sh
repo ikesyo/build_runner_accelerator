@@ -312,13 +312,13 @@ run_current_codegen_suite() {
 }
 
 run_compatibility_lifecycle_suite() {
+  local suite_timeout
+  suite_timeout=$(verification_timeout_seconds VERIFY_SUITE_TIMEOUT_SECONDS 1800) || return 2
   run_script_probe lifetime correctness_lifetime_compatibility.sh 'lifetime-compatibility:'
-  run_script_probe optional-builder correctness_optional_builder.sh 'optional-builder: PASS'
-  run_script_probe optional-cleanup correctness_optional_cleanup.sh 'optional-cleanup: PASS'
-  run_script_probe optional-cleanup-watch watch_smoke_optional_cleanup.sh 'optional-cleanup-watch:'
+  VERIFY_GROUP_PROGRESS_FILE="$results_dir/optional-group-start" \
+    run_script_probe optional correctness_optional.sh 'optional: PASS' "$suite_timeout"
   run_script_probe post-process correctness_post_process_builder.sh 'post-process-builder:'
   run_script_probe post-process-watch watch_smoke_post_process_builder.sh 'post-process-builder-watch:'
-  run_script_probe optional-builder-watch watch_smoke_optional_builder.sh 'optional-builder-watch:'
   run_script_probe trigger-builder-watch watch_smoke_trigger_builder.sh 'trigger-builder-watch:'
 }
 
