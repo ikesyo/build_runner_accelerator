@@ -255,8 +255,9 @@ impl<'a> UniverseReachability<'a> {
         scratch: &mut Vec<u64>,
         mut visit: impl FnMut(&str),
     ) {
-        scratch.clear();
-        scratch.resize(self.bitset_words, 0);
+        // Scratch is zeroed lazily, on the first row that reaches a
+        // universe asset; a query over empty rows only pays the direct
+        // membership checks above.
         let mut any = false;
         for root in roots {
             let Some(&scc_id) = self.scc_of.get(root) else {
@@ -270,7 +271,11 @@ impl<'a> UniverseReachability<'a> {
             if self.bitset_words == 0 || self.row_or[scc_id] == 0 {
                 continue;
             }
-            any = true;
+            if !any {
+                scratch.clear();
+                scratch.resize(self.bitset_words, 0);
+                any = true;
+            }
             let start = scc_id * self.bitset_words;
             let src = &self.bitsets[start..start + self.bitset_words];
             for (d, &s) in scratch.iter_mut().zip(src.iter()) {
