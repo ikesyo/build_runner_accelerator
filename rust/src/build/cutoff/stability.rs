@@ -1,7 +1,7 @@
-use super::{GraphView, Obligation, forward_closure};
+use super::{Obligation, Reachability};
 use crate::builder::{BuildTo, BuilderKind};
 use crate::digest::bare_digest;
-use crate::graph::GraphState;
+use crate::graph::{ActionState, GraphState};
 use crate::plan::BuildSpec;
 use crate::snapshot::Snapshot;
 use crate::workspace::asset_matches_glob;
@@ -42,7 +42,7 @@ pub(super) fn unstable_generated_assets(
     specs: &[BuildSpec],
     inputs: &StabilityInputs<'_>,
     closure: &BTreeSet<String>,
-    recorded: &GraphView<'_>,
+    reachability: &mut Reachability<'_>,
 ) -> GeneratedStability {
     #[cfg(test)]
     STABILITY_CALLS.with(|calls| calls.set(calls.get() + 1));
@@ -78,7 +78,7 @@ pub(super) fn unstable_generated_assets(
     // ones entering a candidate's signature fold, require a bound
     // record, checked at the end.
     let index = ProducerIndex::build(state, specs);
-    let subgraph = discover_subgraph(state, &index, generated, recorded, &relevant);
+    let subgraph = discover_subgraph(state, &index, generated, reachability, &relevant);
     let seeded = seed_unstable_assets(&subgraph, inputs, &index);
     let (unstable_assets, dirty_producers) =
         propagate_instability(state, inputs, &index, &subgraph, seeded);
@@ -96,7 +96,7 @@ pub(super) fn unstable_generated_assets(
 /// The relevant generated assets that are blocked no matter how the
 /// stability fixpoint turns out, proven from recorded state alone.
 /// The only graph work is the restricted cycle check (producer
-/// discovery and resolver closure walks without glob matching);
+/// discovery and resolver reachability queries without glob matching);
 /// the seed, propagation and classification stages of the full
 /// proof do not run.
 /// An asset qualifies outright when a seed condition already makes
@@ -119,7 +119,7 @@ pub(super) fn certainly_blocked_assets(
     specs: &[BuildSpec],
     inputs: &StabilityInputs<'_>,
     closure: &BTreeSet<String>,
-    recorded: &GraphView<'_>,
+    reachability: &mut Reachability<'_>,
 ) -> BTreeSet<String> {
     let relevant: Vec<&String> = inputs
         .generated
@@ -134,7 +134,7 @@ pub(super) fn certainly_blocked_assets(
     }
     let index = ProducerIndex::build(state, specs);
     let cycle_producers =
-        direct_cycle_producers(state, &index, inputs.generated, recorded, &relevant);
+        direct_cycle_producers(state, &index, inputs.generated, reachability, &relevant);
     relevant
         .into_iter()
         .filter(|asset| certainly_blocked(state, inputs, &index, &cycle_producers, asset))
@@ -147,18 +147,17 @@ pub(super) fn certainly_blocked_assets(
 /// matches. A cycle here is a cycle in the full graph (glob matches
 /// only add edges), and producers on a full-graph cycle are seeded
 /// dirty with their obligations disqualified, so their outputs are
-/// blocked outright. The walk reuses one closure cache per root, as
-/// the full discovery does, but skips the glob scans, the seed and
-/// propagation fixpoints, and the classification pass.
+/// blocked outright. Reuses the shared reachability oracle, skipping
+/// the glob scans, the seed and propagation fixpoints, and the
+/// classification pass.
 fn direct_cycle_producers(
     state: &GraphState,
     index: &ProducerIndex<'_>,
     generated: &BTreeSet<String>,
-    recorded: &GraphView<'_>,
+    reachability: &mut Reachability<'_>,
     relevant: &[&String],
 ) -> BTreeSet<String> {
     let mut consumed_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut closure_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut stack: Vec<String> = relevant.iter().map(|asset| (*asset).clone()).collect();
     while let Some(asset) = stack.pop() {
@@ -172,8 +171,7 @@ fn direct_cycle_producers(
         if consumed_by.contains_key(&key) {
             continue;
         }
-        let consumed =
-            restricted_consumed_assets(state, spec, generated, recorded, &mut closure_cache);
+        let consumed = restricted_consumed_assets(state, spec, generated, reachability);
         stack.extend(consumed.iter().cloned());
         consumed_by.insert(key, consumed);
     }
@@ -187,36 +185,41 @@ fn restricted_consumed_assets(
     state: &GraphState,
     spec: &BuildSpec,
     universe: &BTreeSet<String>,
-    recorded: &GraphView<'_>,
-    closure_cache: &mut BTreeMap<String, BTreeSet<String>>,
+    reachability: &mut Reachability<'_>,
 ) -> Vec<String> {
     let Some(action) = state.actions.get(&spec.action_key()) else {
         return Vec::new();
     };
     let own_outputs: BTreeSet<&str> = action.outputs.iter().map(String::as_str).collect();
     let mut consumed: BTreeSet<String> = BTreeSet::new();
-    let mut candidates: Vec<String> = vec![action.input.clone()];
-    candidates.extend(action.reads.iter().cloned());
-    for root in action
-        .resolver_entrypoints
-        .iter()
-        .chain(action.resolver_reads.iter())
-    {
-        if !closure_cache.contains_key(root) {
-            let members: BTreeSet<String> = forward_closure(recorded, &[root.as_str()])
-                .into_iter()
-                .filter(|asset| universe.contains(asset))
-                .collect();
-            closure_cache.insert(root.clone(), members);
-        }
-        candidates.extend(closure_cache[root].iter().cloned());
-    }
-    for asset in candidates {
-        if universe.contains(&asset) && !own_outputs.contains(asset.as_str()) {
-            consumed.insert(asset);
-        }
-    }
+    collect_restricted_consumed(action, universe, &own_outputs, reachability, &mut consumed);
     consumed.into_iter().collect()
+}
+
+fn collect_restricted_consumed(
+    action: &ActionState,
+    universe: &BTreeSet<String>,
+    own_outputs: &BTreeSet<&str>,
+    reachability: &mut Reachability<'_>,
+    consumed: &mut BTreeSet<String>,
+) {
+    for asset in std::iter::once(&action.input).chain(&action.reads) {
+        if universe.contains(asset) && !own_outputs.contains(asset.as_str()) {
+            consumed.insert(asset.clone());
+        }
+    }
+    reachability.for_each_reachable(
+        action
+            .resolver_entrypoints
+            .iter()
+            .chain(&action.resolver_reads)
+            .map(String::as_str),
+        |asset| {
+            if !own_outputs.contains(asset) {
+                consumed.insert(asset.to_owned());
+            }
+        },
+    );
 }
 
 fn certainly_blocked(
@@ -357,11 +360,10 @@ fn discover_subgraph<'a>(
     state: &GraphState,
     index: &ProducerIndex<'a>,
     generated: &BTreeSet<String>,
-    recorded: &GraphView<'_>,
+    reachability: &mut Reachability<'_>,
     relevant: &[&String],
 ) -> ProducerSubgraph<'a> {
     let mut specs_by_key: BTreeMap<String, &BuildSpec> = BTreeMap::new();
-    let mut closure_cache: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut consumed_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut consumers_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut assets: BTreeSet<String> = BTreeSet::new();
@@ -378,14 +380,8 @@ fn discover_subgraph<'a>(
             continue;
         }
         specs_by_key.insert(key.clone(), spec);
-        let consumed = producer_consumed_assets(
-            state,
-            spec,
-            generated,
-            &index.phases,
-            recorded,
-            &mut closure_cache,
-        );
+        let consumed =
+            producer_consumed_assets(state, spec, generated, &index.phases, reachability);
         for member in &consumed {
             consumers_of
                 .entry(member.clone())
@@ -640,41 +636,14 @@ fn producer_consumed_assets(
     spec: &BuildSpec,
     universe: &BTreeSet<String>,
     phases: &BTreeMap<&str, u32>,
-    recorded: &GraphView<'_>,
-    closure_cache: &mut BTreeMap<String, BTreeSet<String>>,
+    reachability: &mut Reachability<'_>,
 ) -> Vec<String> {
     let Some(action) = state.actions.get(&spec.action_key()) else {
         return Vec::new();
     };
     let own_outputs: BTreeSet<&str> = action.outputs.iter().map(String::as_str).collect();
-    let roots: Vec<String> = action
-        .resolver_entrypoints
-        .iter()
-        .cloned()
-        .chain(action.resolver_reads.iter().cloned())
-        .collect();
-    let mut candidates: Vec<String> = vec![action.input.clone()];
-    candidates.extend(action.reads.iter().cloned());
-    // Only the universe members of a root's closure feed the
-    // cascade, so the cache retains those per root and producers
-    // sharing roots (a hub library many producers resolve) reuse
-    // the walk instead of repeating it.
-    for root in &roots {
-        if !closure_cache.contains_key(root) {
-            let members: BTreeSet<String> = forward_closure(recorded, &[root.as_str()])
-                .into_iter()
-                .filter(|asset| universe.contains(asset))
-                .collect();
-            closure_cache.insert(root.clone(), members);
-        }
-        candidates.extend(closure_cache[root].iter().cloned());
-    }
     let mut consumed: BTreeSet<String> = BTreeSet::new();
-    for asset in candidates {
-        if universe.contains(&asset) && !own_outputs.contains(asset.as_str()) {
-            consumed.insert(asset);
-        }
-    }
+    collect_restricted_consumed(action, universe, &own_outputs, reachability, &mut consumed);
     for glob in &action.glob_reads {
         for asset in universe {
             if asset_matches_glob(asset, &glob.package, &glob.pattern)

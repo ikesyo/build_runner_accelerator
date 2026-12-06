@@ -86,18 +86,288 @@ pub(super) fn forward_closure(graph: &GraphView<'_>, roots: &[&str]) -> BTreeSet
 }
 
 /// A dep graph view: recorded edges with per-asset overrides applied.
+#[derive(Clone, Copy)]
 pub(super) struct GraphView<'a> {
     pub(super) base: &'a BTreeMap<String, Vec<String>>,
     pub(super) overrides: Option<&'a BTreeMap<String, Vec<String>>>,
 }
 
-impl GraphView<'_> {
-    fn deps(&self, asset: &str) -> &[String] {
+impl<'a> GraphView<'a> {
+    fn deps(&self, asset: &str) -> &'a [String] {
         self.overrides
             .and_then(|overrides| overrides.get(asset))
             .or_else(|| self.base.get(asset))
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+}
+
+/// Maximum bitset table size for [`UniverseReachability`]: 8,388,608
+/// `u64` words (64 MiB). Larger graphs fall back to cached per-root
+/// walks via [`Reachability::Cached`].
+const MAX_REACHABILITY_BITSET_WORDS: usize = 8_388_608;
+
+/// Precomputed reachability from every node in a [`GraphView`] to a
+/// target universe, condensed by SCC and stored as one bitset per SCC.
+///
+/// Covers all graph keys and dependency targets so that any root
+/// query matches `forward_closure` filtered to `universe`. A universe
+/// asset outside the graph reaches only itself and is answered
+/// without a bitset entry.
+pub(super) struct UniverseReachability<'a> {
+    universe: Vec<&'a str>,
+    universe_set: &'a BTreeSet<String>,
+    bitset_words: usize,
+    scc_of: HashMap<&'a str, usize>,
+    bitsets: Vec<u64>,
+}
+
+impl<'a> UniverseReachability<'a> {
+    pub(super) fn build(graph: &GraphView<'a>, universe: &'a BTreeSet<String>) -> Option<Self> {
+        Self::build_with_word_limit(graph, universe, MAX_REACHABILITY_BITSET_WORDS)
+    }
+
+    pub(super) fn build_with_word_limit(
+        graph: &GraphView<'a>,
+        universe: &'a BTreeSet<String>,
+        max_bitset_words: usize,
+    ) -> Option<Self> {
+        if universe.is_empty() {
+            return Some(Self {
+                universe: Vec::new(),
+                universe_set: universe,
+                bitset_words: 0,
+                scc_of: HashMap::new(),
+                bitsets: Vec::new(),
+            });
+        }
+        // The node set is the graph itself: every key and every dep
+        // target. A universe asset outside the graph is not a node: no
+        // root can reach it except itself, and `for_each_reachable`
+        // answers that case directly. Only universe assets inside the
+        // graph need a bit, which keeps the bitset table proportional
+        // to the recorded graph rather than to the number of declared
+        // outputs (the universe also carries every planned output,
+        // most of which never appear in the resolver graph).
+        let mut nodes: BTreeSet<&'a str> = graph
+            .base
+            .keys()
+            .map(String::as_str)
+            .chain(
+                graph
+                    .overrides
+                    .into_iter()
+                    .flat_map(|overrides| overrides.keys().map(String::as_str)),
+            )
+            .collect();
+        for key in nodes.clone() {
+            for dep in graph.deps(key) {
+                nodes.insert(dep.as_str());
+            }
+        }
+        let universe_assets: Vec<&'a str> = universe
+            .iter()
+            .map(String::as_str)
+            .filter(|asset| nodes.contains(asset))
+            .collect();
+        let bitset_words = universe_assets.len().div_ceil(64);
+        if nodes.len().saturating_mul(bitset_words) > max_bitset_words {
+            return None;
+        }
+        let sccs =
+            strongly_connected_components(nodes.iter().copied(), |node| graph.deps(node), |_| true);
+        let node_count: usize = sccs.iter().map(Vec::len).sum();
+        debug_assert_eq!(node_count, nodes.len());
+        let universe_index: HashMap<&'a str, usize> = universe_assets
+            .iter()
+            .enumerate()
+            .map(|(idx, &asset)| (asset, idx))
+            .collect();
+        let mut scc_of: HashMap<&'a str, usize> = HashMap::with_capacity(node_count);
+        for (scc_id, members) in sccs.iter().enumerate() {
+            for &member in members {
+                scc_of.insert(member, scc_id);
+            }
+        }
+        let mut bitsets = vec![0u64; sccs.len() * bitset_words];
+        let mut dep_sccs: Vec<usize> = Vec::new();
+        for (scc_id, members) in sccs.iter().enumerate() {
+            let dst_start = scc_id * bitset_words;
+            for &member in members {
+                if let Some(&idx) = universe_index.get(member) {
+                    bitsets[dst_start + (idx / 64)] |= 1u64 << (idx % 64);
+                }
+            }
+            dep_sccs.clear();
+            for &member in members {
+                for dep in graph.deps(member) {
+                    let dep_scc = scc_of[dep.as_str()];
+                    if dep_scc != scc_id {
+                        debug_assert!(dep_scc < scc_id);
+                        dep_sccs.push(dep_scc);
+                    }
+                }
+            }
+            dep_sccs.sort_unstable();
+            dep_sccs.dedup();
+            if !dep_sccs.is_empty() {
+                // Tarjan emits SCCs in reverse topological order, so
+                // every `dep_scc < scc_id` lies strictly in `head` and
+                // its bitset is already complete.
+                let (head, tail) = bitsets.split_at_mut(dst_start);
+                let dst = &mut tail[..bitset_words];
+                for &dep_scc in &dep_sccs {
+                    let src_start = dep_scc * bitset_words;
+                    let src = &head[src_start..src_start + bitset_words];
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d |= s;
+                    }
+                }
+            }
+        }
+        Some(Self {
+            universe: universe_assets,
+            universe_set: universe,
+            bitset_words,
+            scc_of,
+            bitsets,
+        })
+    }
+
+    /// Unions the reachable universe assets for `roots` into `scratch`
+    /// and invokes `visit` for each reached asset. Indexed assets are
+    /// visited in universe order; a root outside the graph that is
+    /// itself in the universe is visited when it is queried, once per
+    /// occurrence, so callers collect into a set rather than rely on
+    /// visit order or uniqueness.
+    pub(super) fn for_each_reachable<'r>(
+        &self,
+        roots: impl IntoIterator<Item = &'r str>,
+        scratch: &mut Vec<u64>,
+        mut visit: impl FnMut(&str),
+    ) {
+        scratch.clear();
+        scratch.resize(self.bitset_words, 0);
+        let mut any = false;
+        for root in roots {
+            let Some(&scc_id) = self.scc_of.get(root) else {
+                // A root outside the graph has no recorded deps, so
+                // its closure is itself alone.
+                if self.universe_set.contains(root) {
+                    visit(root);
+                }
+                continue;
+            };
+            any = true;
+            if self.bitset_words == 0 {
+                continue;
+            }
+            let start = scc_id * self.bitset_words;
+            let src = &self.bitsets[start..start + self.bitset_words];
+            for (d, &s) in scratch.iter_mut().zip(src.iter()) {
+                *d |= s;
+            }
+        }
+        if !any {
+            return;
+        }
+        for (word_idx, &word) in scratch.iter().enumerate() {
+            let mut bits = word;
+            let base = word_idx * 64;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                visit(self.universe[base + tz]);
+                bits &= bits - 1;
+            }
+        }
+    }
+}
+
+/// Reachability oracle over a recorded graph and target universe: uses
+/// a precomputed [`UniverseReachability`] index with a reusable scratch
+/// buffer, or falls back to caching per-root forward closures when the
+/// bitset table would exceed the memory budget.
+pub(super) enum Reachability<'a> {
+    Indexed {
+        index: UniverseReachability<'a>,
+        scratch: Vec<u64>,
+    },
+    Cached {
+        graph: GraphView<'a>,
+        universe: &'a BTreeSet<String>,
+        cache: BTreeMap<String, BTreeSet<String>>,
+    },
+}
+
+impl<'a> Reachability<'a> {
+    pub(super) fn build(graph: &GraphView<'a>, universe: &'a BTreeSet<String>) -> Self {
+        match UniverseReachability::build(graph, universe) {
+            Some(index) => {
+                let scratch = vec![0u64; index.bitset_words];
+                Self::Indexed { index, scratch }
+            }
+            None => Self::cached(graph, universe),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_with_word_limit(
+        graph: &GraphView<'a>,
+        universe: &'a BTreeSet<String>,
+        max_bitset_words: usize,
+    ) -> Self {
+        match UniverseReachability::build_with_word_limit(graph, universe, max_bitset_words) {
+            Some(index) => {
+                let scratch = vec![0u64; index.bitset_words];
+                Self::Indexed { index, scratch }
+            }
+            None => Self::cached(graph, universe),
+        }
+    }
+
+    pub(super) fn cached(graph: &GraphView<'a>, universe: &'a BTreeSet<String>) -> Self {
+        Self::Cached {
+            graph: *graph,
+            universe,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_indexed(&self) -> bool {
+        matches!(self, Self::Indexed { .. })
+    }
+
+    /// Invokes `visit` for every universe asset reachable from any root
+    /// in `roots` over the recorded graph.
+    pub(super) fn for_each_reachable<'r>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'r str>,
+        mut visit: impl FnMut(&str),
+    ) {
+        match self {
+            Self::Indexed { index, scratch } => {
+                index.for_each_reachable(roots, scratch, visit);
+            }
+            Self::Cached {
+                graph,
+                universe,
+                cache,
+            } => {
+                for root in roots {
+                    if !cache.contains_key(root) {
+                        let members: BTreeSet<String> = forward_closure(graph, &[root])
+                            .into_iter()
+                            .filter(|asset| universe.contains(asset))
+                            .collect();
+                        cache.insert(root.to_owned(), members);
+                    }
+                    for asset in &cache[root] {
+                        visit(asset.as_str());
+                    }
+                }
+            }
+        }
     }
 }
 
