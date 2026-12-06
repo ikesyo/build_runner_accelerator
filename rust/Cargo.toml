@@ -31,3 +31,7 @@ yaml-rust2 = "0.13.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+anyhow = "1"
+quint-connect = "0.1.2"

@@ -14,6 +14,8 @@ mod workspace_execution;
 mod workspace_ready;
 
 #[cfg(test)]
+mod recovery_mbt;
+#[cfg(test)]
 mod tests;
 
 use crate::cli::Options;
