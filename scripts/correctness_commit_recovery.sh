@@ -22,4 +22,4 @@ PY
 )
 python3 "$script_dir/correctness_commit_recovery.py" \
   --test-binary "$test_binary" --native "$BUILD_RUNNER_ACCELERATOR_BIN" \
-  --dart "$worker_dart_bin"
+  --dart "$worker_dart_bin" "$@"
