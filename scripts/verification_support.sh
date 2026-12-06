@@ -528,19 +528,134 @@ watch_smoke_wait_initial() {
 
 watch_smoke_assert_worker_retained() {
   local expected_rebuilds=${1:-}
+  local target_log=${2:-$log_path}
   local starts_variants metrics_count final_metrics starts_total resets_total
   # The resident pool may scale out during the first build (--jobs defaults to
   # the CPU count); the invariant is that later builds never spawn again.
   if [[ -n "$expected_rebuilds" ]]; then
-    metrics_count=$(grep -Fc 'Rust metrics:' "$log_path" || true)
+    metrics_count=$(grep -Fc 'Rust metrics:' "$target_log" || true)
     ((metrics_count >= expected_rebuilds + 1)) ||       fail "watch emitted only $metrics_count metrics lines"
   fi
-  starts_variants=$(grep -o 'worker_starts_total=[0-9]*' "$log_path" | sort -u | wc -l || true)
+  starts_variants=$(grep -o 'worker_starts_total=[0-9]*' "$target_log" | sort -u | wc -l || true)
   ((starts_variants == 1)) || fail 'watch did not retain the initial worker'
   if [[ -n "$expected_rebuilds" ]]; then
-    final_metrics=$(grep -F 'Rust metrics:' "$log_path" | tail -n 1 || true)
+    final_metrics=$(grep -F 'Rust metrics:' "$target_log" | tail -n 1 || true)
     starts_total=$(grep -o 'worker_starts_total=[0-9]*' <<<"$final_metrics" | grep -o '[0-9]*')
     resets_total=$(grep -o 'worker_resets_total=[0-9]*' <<<"$final_metrics" | grep -o '[0-9]*')
     ((resets_total == starts_total * expected_rebuilds)) ||       fail 'watch did not reset the resident worker between builds'
   fi
+}
+
+paired_watch_init() {
+  paired_watch_label=$1
+  dart_bin=$(resolve_toolchain_dart)
+  pub_cache=$(resolve_toolchain_pub_cache)
+  fixture_dir=
+  if [[ -n "$2" ]]; then
+    fixture_dir="$repo_root/fixtures/$2"
+  fi
+  temporary_dir=$(mktemp -d)
+  workspace_root="$temporary_dir/workspace"
+  fixture_root="$workspace_root/fixtures"
+  stock_dir="$fixture_root/stock"
+  rust_dir="$fixture_root/rust"
+  stock_log="$temporary_dir/stock-watch.log"
+  rust_log="$temporary_dir/rust-watch.log"
+  stock_pid=
+  rust_pid=
+  pub_get_args=()
+  if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
+    pub_get_args+=(--offline)
+  fi
+  trap 'paired_watch_cleanup $?' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  [[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
+  worker_ensure_frontend || fail 'Rust frontend build failed'
+  mkdir -p "$fixture_root"
+  worker_attach "$workspace_root"
+}
+
+paired_watch_bind() {
+  paired_watch_label=$1
+  workspace_root=$2
+  stock_dir=$3
+  rust_dir=$4
+  stock_log=$5
+  rust_log=$6
+  stock_pid=
+  rust_pid=
+}
+
+paired_watch_fail() {
+  verification_paired_watch_fail "$paired_watch_label" "$workspace_root" \
+    "$stock_log" "$stock_pid" "$rust_log" "$rust_pid" "$@"
+}
+
+paired_watch_stop() {
+  worker_stop_process_group "$stock_pid"
+  worker_stop_process_group "$rust_pid"
+  stock_pid=
+  rust_pid=
+}
+
+paired_watch_cleanup() {
+  local cleanup_status=$1
+  paired_watch_stop
+  verification_cleanup_dirs "$cleanup_status" "${temporary_dir:-}"
+}
+
+paired_watch_start_stock() {
+  worker_start_process_group_in_dir "$stock_dir" "$stock_log" \
+    env PUB_CACHE="$pub_cache" \
+    "$dart_bin" --suppress-analytics run build_runner watch "$@"
+  stock_pid=$worker_last_pid
+}
+
+paired_watch_wait_stock_ready() {
+  local marker=${1:-'Built with build_runner'}
+  wait_for_text "$stock_log" "$marker" "$stock_pid"
+}
+
+paired_watch_start_rust() {
+  local -a environment=(
+    "PUB_CACHE=$pub_cache"
+    "BUILD_RUNNER_ACCELERATOR_BIN=$BUILD_RUNNER_ACCELERATOR_BIN"
+  )
+  if [[ -v BUILD_RUNNER_ACCELERATOR_METRICS ]]; then
+    environment+=("BUILD_RUNNER_ACCELERATOR_METRICS=$BUILD_RUNNER_ACCELERATOR_METRICS")
+  fi
+  worker_start_frontend_process_group "$rust_log" \
+    "${environment[@]}" -- \
+    watch --root "$rust_dir" --dart "$dart_bin" --interval-ms 200 "$@"
+  rust_pid=$worker_last_pid
+}
+
+paired_watch_start() {
+  paired_watch_start_stock --delete-conflicting-outputs
+  paired_watch_start_rust "$@"
+}
+
+paired_watch_wait_outputs() {
+  local rel
+  for rel in "$@"; do
+    wait_for_path "$stock_dir/$rel" "$stock_pid"
+    wait_for_path "$rust_dir/$rel" "$rust_pid"
+    assert_same_file "$stock_dir/$rel" "$rust_dir/$rel"
+  done
+}
+
+paired_watch_wait_native_ready() {
+  wait_for_text "$rust_log" "Watching $rust_dir (native filesystem events)" \
+    "$rust_pid"
+}
+
+paired_watch_atomic_write() {
+  local content=$1
+  shift
+  local path
+  for path in "$@"; do
+    printf '%b' "$content" >"$path.tmp"
+    mv -- "$path.tmp" "$path"
+  done
 }

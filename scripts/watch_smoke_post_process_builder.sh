@@ -7,36 +7,10 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
 source "$script_dir/verification_support.sh"
-dart_bin=$(resolve_toolchain_dart)
-pub_cache=$(resolve_toolchain_pub_cache)
-fixture_dir="$repo_root/fixtures/post_process_builder_app"
-temporary_dir=$(mktemp -d)
-workspace_root="$temporary_dir/workspace"
-fixture_root="$workspace_root/fixtures"
-stock_dir="$fixture_root/stock"
-rust_dir="$fixture_root/rust"
-stock_log="$temporary_dir/stock-watch.log"
-rust_log="$temporary_dir/rust-watch.log"
-stock_pid=
-rust_pid=
-pub_get_args=()
-if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
-  pub_get_args+=(--offline)
-fi
 
-cleanup() {
-  local cleanup_status=$?
-  worker_stop_process_group "$stock_pid"
-  worker_stop_process_group "$rust_pid"
-  verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
-}
-trap cleanup EXIT INT TERM
+fail() { paired_watch_fail "$@"; }
 
-fail() { verification_paired_watch_fail "post-process-builder-watch" "$workspace_root" "$stock_log" "$stock_pid" "$rust_log" "$rust_pid" "$@"; }
-
-[[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
-
-worker_ensure_frontend || fail 'Rust frontend build failed'
+paired_watch_init 'post-process-builder-watch' post_process_builder_app
 
 prepare_package() {
   local directory=$1
@@ -52,29 +26,10 @@ prepare_package() {
     fail "pub get failed for $directory"
 }
 
-mkdir -p "$fixture_root"
-worker_attach "$workspace_root"
 prepare_package "$stock_dir"
 prepare_package "$rust_dir"
 
-worker_start_process_group_in_dir "$stock_dir" "$stock_log" \
-  env PUB_CACHE="$pub_cache" \
-  "$dart_bin" --suppress-analytics run build_runner \
-  watch --delete-conflicting-outputs
-stock_pid=$worker_last_pid
-
-worker_start_frontend_process_group "$rust_log" \
-  BUILD_RUNNER_ACCELERATOR_BIN="$BUILD_RUNNER_ACCELERATOR_BIN" \
-  PUB_CACHE="$pub_cache" -- \
-  watch --root "$rust_dir" --dart "$dart_bin" --interval-ms 200
-rust_pid=$worker_last_pid
-
-atomic_write() {
-  local path=$1
-  local temporary_path="${path}.tmp"
-  printf 'changed\n' >"$temporary_path"
-  mv -- "$temporary_path" "$path"
-}
+paired_watch_start
 
 stock_post_output() {
   local directory=$1
@@ -86,18 +41,12 @@ rust_post_output() {
   printf '%s\n' "$directory/lib/input.gen.txt.post.txt"
 }
 
-wait_for_path "$stock_dir/lib/input.gen.txt" "$stock_pid"
-wait_for_path "$rust_dir/lib/input.gen.txt" "$rust_pid"
-wait_for_path "$(stock_post_output "$stock_dir")" "$stock_pid"
-wait_for_path "$(rust_post_output "$rust_dir")" "$rust_pid"
-assert_same_file "$stock_dir/lib/input.gen.txt" "$rust_dir/lib/input.gen.txt"
-assert_same_file "$(stock_post_output "$stock_dir")" "$(rust_post_output "$rust_dir")"
+paired_watch_wait_outputs lib/input.gen.txt lib/input.gen.txt.post.txt
 
 # Initial outputs can appear before the Rust filesystem watcher is registered.
-wait_for_text "$rust_log" "Watching $rust_dir (native filesystem events)" "$rust_pid"
+paired_watch_wait_native_ready
 
-atomic_write "$stock_dir/lib/input.txt"
-atomic_write "$rust_dir/lib/input.txt"
+paired_watch_atomic_write 'changed\n' "$stock_dir/lib/input.txt" "$rust_dir/lib/input.txt"
 wait_for_text "$stock_dir/lib/input.gen.txt" 'changed generated' "$stock_pid"
 wait_for_text "$rust_dir/lib/input.gen.txt" 'changed generated' "$rust_pid"
 wait_for_text "$(stock_post_output "$stock_dir")" 'changed generated' "$stock_pid"

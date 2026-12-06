@@ -7,30 +7,11 @@ repo_root=$(cd -- "$script_dir/.." && pwd)
 source "$script_dir/toolchain.sh"
 source "$script_dir/worker.sh"
 source "$script_dir/verification_support.sh"
-dart_bin=$(resolve_toolchain_dart)
-pub_cache=$(resolve_toolchain_pub_cache)
-fixture_dir="$repo_root/fixtures/empty_input_mapping_app"
-lockfile_source="$repo_root/pubspec.lock"
-temporary_dir=$(mktemp -d)
-workspace_root="$temporary_dir/workspace"
-stock_dir="$workspace_root/fixtures/stock"
-rust_dir="$workspace_root/fixtures/rust"
-stock_pid=
-rust_pid=
-pub_get_args=()
-if [[ "${PUB_GET_OFFLINE:-0}" == 1 ]]; then
-  pub_get_args+=(--offline)
-fi
-
-cleanup() {
-  local cleanup_status=$?
-  worker_stop_process_group "$stock_pid"
-  worker_stop_process_group "$rust_pid"
-  verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
-}
-trap cleanup EXIT INT TERM
 
 fail() { VERIFY_SCRIPT_LABEL=empty-input-mapping-watch VERIFY_FAIL_LOG_DIR="$temporary_dir" verification_fail "$@"; }
+
+paired_watch_init 'empty-input-mapping-watch' empty_input_mapping_app
+lockfile_source="$repo_root/pubspec.lock"
 
 write_package() {
   local directory=$1
@@ -75,23 +56,10 @@ wait_for_changed_output() {
   fail 'watch rebuild timed out'
 }
 
-[[ -x "$dart_bin" ]] || fail "Dart executable not found: $dart_bin"
-worker_ensure_frontend || fail 'Rust frontend build failed'
-mkdir -p "$workspace_root/fixtures"
-worker_attach "$workspace_root" || fail 'unable to attach repository package'
 write_package "$stock_dir"
 write_package "$rust_dir"
 
-stock_log="$temporary_dir/stock-watch.log"
-rust_log="$temporary_dir/rust-watch.log"
-worker_start_process_group_in_dir "$stock_dir" "$stock_log" env \
-  PUB_CACHE="$pub_cache" "$dart_bin" --suppress-analytics run build_runner watch \
-  --delete-conflicting-outputs
-stock_pid=$worker_last_pid
-worker_start_frontend_process_group "$rust_log" \
-  PUB_CACHE="$pub_cache" BUILD_RUNNER_ACCELERATOR_BIN="$BUILD_RUNNER_ACCELERATOR_BIN" -- \
-  watch --root "$rust_dir" --dart "$dart_bin" --interval-ms 200
-rust_pid=$worker_last_pid
+paired_watch_start
 
 wait_for_outputs
 assert_same_file "$stock_dir/lib/input.dart.empty_mapping.out" \
