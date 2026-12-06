@@ -671,14 +671,21 @@ if [[ -z "$selection" || "$selection" == all ]]; then
 fi
 case "$selection" in
   ,*|*,|*,,*) printf 'workspace: empty WORKSPACE_CASE_GROUP entry in: %s\n' "$selection" >&2; exit 2 ;;
+  *$'\n'*) printf 'workspace: WORKSPACE_CASE_GROUP must be a single line: %s\n' "$selection" >&2; exit 2 ;;
 esac
 IFS=',' read -r -a selected_groups <<< "$selection"
+if (( ${#selected_groups[@]} == 0 )); then
+  printf 'workspace: no groups selected\n' >&2; exit 2
+fi
 declare -A seen_groups=()
 for group in "${selected_groups[@]}"; do
-  case " ${known_groups[*]} " in
-    *" $group "*) ;;
-    *) printf 'workspace: unknown WORKSPACE_CASE_GROUP entry: %s\n' "$group" >&2; exit 2 ;;
-  esac
+  known=0
+  for candidate in "${known_groups[@]}"; do
+    if [[ "$group" == "$candidate" ]]; then known=1; break; fi
+  done
+  if (( known == 0 )); then
+    printf 'workspace: unknown WORKSPACE_CASE_GROUP entry: %s\n' "$group" >&2; exit 2
+  fi
   if [[ -n "${seen_groups[$group]:-}" ]]; then
     printf 'workspace: duplicate WORKSPACE_CASE_GROUP entry: %s\n' "$group" >&2; exit 2
   fi
@@ -709,4 +716,7 @@ for group in "${selected_groups[@]}"; do
   esac
   printf 'workspace: PASS group=%s elapsed=%ss\n' "$group" "$(( $(date +%s) - group_started ))"
 done
+if [[ -n "${VERIFY_GROUP_PROGRESS_FILE:-}" ]]; then
+  : >"$VERIFY_GROUP_PROGRESS_FILE"
+fi
 printf 'workspace: PASS elapsed=%ss groups=%s\n' "$(( $(date +%s) - overall_started ))" "$selection"

@@ -53,7 +53,9 @@ cleanup() {
   paired_watch_stop
   verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() {
   if ((watch_active == 1)); then
@@ -356,8 +358,8 @@ check_absent() {
 run_cleanup_config() {
   local config=$1
   CONFIG=$config
-  cleanup_dir="$temporary_dir/cleanup-${config%.yaml}"
-  cleanup_dir=${cleanup_dir//./-}
+  local config_name=${config%.yaml}
+  cleanup_dir="$temporary_dir/cleanup-${config_name//./-}"
   mkdir -p "$cleanup_dir"
   current_label=optional-cleanup
   current_log_dir=$cleanup_dir
@@ -662,6 +664,10 @@ printf 'optional-cleanup-watch: change=yes failure-recovery=yes rename=yes delet
 }
 
 if [[ "${STOCK_ONLY:-0}" == 1 ]]; then
+  case "${OPTIONAL_CASE_GROUP:-}" in
+    ''|all|cleanup) ;;
+    *) printf 'optional: STOCK_ONLY supports only the cleanup group, not: %s\n' "$OPTIONAL_CASE_GROUP" >&2; exit 2 ;;
+  esac
   mkdir -p "$fixture_root" "$builder_log_dir"
   run_cleanup_stock_only
   exit 0

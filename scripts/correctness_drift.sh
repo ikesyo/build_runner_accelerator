@@ -79,7 +79,9 @@ cleanup() {
   fi
   verification_cleanup_dirs "$cleanup_status" "$temporary_dir"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() {
   if ((watch_active == 1)); then
