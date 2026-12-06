@@ -90,7 +90,7 @@ cargo test --locked --manifest-path rust/Cargo.toml
 ```
 
 The Rust tests include a Quint model-based test for interrupted-commit
-recovery (see [ADR 0065](adr/0065-quint-model-based-testing-for-commit-recovery.md)),
+recovery (see [ADR 0065](adr/0065-quint-model-based-testing.md)),
 which needs the `quint` CLI on PATH (`mise install` provides it). Run the
 spec simulation or just the MBT through mise:
 
