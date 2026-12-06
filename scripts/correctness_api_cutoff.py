@@ -127,6 +127,16 @@ def run_logged(args, *, cwd, env, log_path, timeout):
                 pass
             proc.wait()
             returncode = 124
+        except BaseException:
+            # Interrupts and exits must not strand the command: it runs in
+            # its own session, so terminal signals never reach it.
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+            raise
     return CommandResult(returncode, log_path.read_text(errors='replace'))
 
 
@@ -307,6 +317,9 @@ class WatchHandle:
                 signature = (rebuilds, completed, len(raw))
                 stable_samples = stable_samples + 1 if signature == last_signature else 0
                 if stable_samples >= 8:
+                    assert self.proc.poll() is None, (
+                        f'watch process exited before the stable sample '
+                        f'(exit {self.proc.returncode}):\n{tail_text(text, 160)}')
                     return text
                 last_signature = signature
             else:
@@ -881,6 +894,7 @@ def run_generated_part(tmp):
     fail_code, fail_log = run_native(m_on, on_flags, logs / 'replay-failure.on.log',
                                      metrics=True, extra_env={'BRA_CUTOFF_FAIL_SUMMARY': '1'}, check=False)
     assert fail_code != 0, 'expected a failure when summaries run on the directive replay'
+    assert fail_code != 124, 'replay-failure build timed out instead of failing on its own'
     assert_contains(fail_log, 'requested cutoff replay failure', 'replay-failure.on.log')
     assert graph.read_bytes() == previous_graph, 'replay failure modified graph-v3.bin'
     assert snapshot_tree(m_on / 'lib') == previous_lib, 'replay failure published files'
