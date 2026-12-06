@@ -149,6 +149,7 @@ SHELL_GROUP_SUITES = (
     ('optional', 'scripts/correctness_optional.sh', 'OPTIONAL_CASE_GROUP'),
     ('arbitrary', 'scripts/correctness_arbitrary.sh', 'ARBITRARY_CASE_GROUP'),
     ('drift', 'scripts/correctness_drift.sh', 'DRIFT_CASE_GROUP'),
+    ('workspace', 'scripts/correctness_workspace.sh', 'WORKSPACE_CASE_GROUP'),
 )
 
 

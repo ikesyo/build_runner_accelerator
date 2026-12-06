@@ -443,7 +443,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_trigger_builder bash scripts/correctness_trigger_builder.sh
-              run_timed correctness_workspace_json bash scripts/correctness_workspace_json.sh
+              run_timed correctness_workspace@json env WORKSPACE_CASE_GROUP=json bash scripts/correctness_workspace.sh
           - name: Filtered source output policies
             shell: bash
             env:
@@ -493,7 +493,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_output_policies@failure,routing env OUTPUT_POLICY_CASE_GROUP=failure,routing bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
-              run_timed correctness_workspace_scheduler_reuse bash scripts/correctness_workspace_scheduler_reuse.sh
+              run_timed correctness_workspace@scheduler-reuse env WORKSPACE_CASE_GROUP=scheduler-reuse bash scripts/correctness_workspace.sh
           - name: Runner 2.16.1 / Analyzer 14.5 and config watches
             shell: bash
             run: |
@@ -530,7 +530,7 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_workspace_scheduler env SCHEDULER_SUBPROBES=0 bash scripts/correctness_workspace_scheduler.sh
+              run_timed correctness_workspace@scheduler env WORKSPACE_CASE_GROUP=scheduler bash scripts/correctness_workspace.sh
           - name: CLI compatibility
             shell: bash
             run: |
@@ -671,7 +671,7 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_workspace bash scripts/correctness_workspace.sh
+              run_timed correctness_workspace@option env WORKSPACE_CASE_GROUP=option bash scripts/correctness_workspace.sh
 
   integration-compilers:
     needs: changes

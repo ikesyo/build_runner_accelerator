@@ -121,6 +121,8 @@ COVERAGE_SUITES = {
         "known_groups=(\n  monolithic\n  analyzer-core\n"
         "  analyzer-rename-delete\n  analyzer-failure\n  not-shared\n"
         "  watch-analyzer\n  watch-not-shared\n)\n"),
+    'correctness_workspace.sh': (
+        "known_groups=(option json scheduler scheduler-reuse)\n"),
 }
 
 COVERAGE_LANES = [
@@ -160,6 +162,11 @@ COVERAGE_LANES = [
     'bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py',
     'API_CUTOFF_CASE_GROUP=generated-part,workspace '
     'bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py',
+    'WORKSPACE_CASE_GROUP=option bash scripts/correctness_workspace.sh',
+    'WORKSPACE_CASE_GROUP=json bash scripts/correctness_workspace.sh',
+    'WORKSPACE_CASE_GROUP=scheduler bash scripts/correctness_workspace.sh',
+    'WORKSPACE_CASE_GROUP=scheduler-reuse '
+    'bash scripts/correctness_workspace.sh',
 ]
 
 
