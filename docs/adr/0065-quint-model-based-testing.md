@@ -77,6 +77,10 @@ the real-process correctness script, not by this model.
   the process-level smoke script.
 - Running `cargo test` without Quint installed fails the MBT tests;
   `mise install` in the checkout provides every pinned tool.
-- Future stateful work (for example cache-generation or lease
-  protocols) starts from a specification rather than only from tests of
-  sampled interleavings.
+- Future stateful work starts from a specification rather than only
+  from tests of sampled interleavings. The next planned application is
+  the API-cutoff / dirty-analysis evidence lifecycle: learned
+  fingerprints persist in the graph, and the safety invariant is that an
+  action is waived only when its effective signature is proven
+  unchanged. Cache-generation and lease protocols are further
+  candidates of the same shape.
