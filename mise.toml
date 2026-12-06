@@ -5,7 +5,7 @@
 # rust-toolchain.toml, which CI's setup actions consume.
 [tools]
 dart = "3.13.3"
-rust = "1.98.1"
+rust = "1.100.1"
 node = "24.23.0"
 "npm:@informalsystems/quint" = "0.35.0"
 
