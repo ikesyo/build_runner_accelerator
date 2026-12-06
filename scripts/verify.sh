@@ -288,6 +288,8 @@ run_output_policies_suite() {
 }
 
 run_core_suite() {
+  local suite_timeout
+  suite_timeout=$(verification_timeout_seconds VERIFY_SUITE_TIMEOUT_SECONDS 1800) || return 2
   VERIFY_WATCH=0 run_quick
   run_script_probe compile-isolation correctness_compile_isolation.py 'compile-isolation: PASS'
   run_script_probe cli run_python_correctness.sh 'cli-compatibility: PASS' '' scripts/correctness_cli.py
@@ -295,10 +297,8 @@ run_core_suite() {
   run_script_probe build-filter run_python_correctness.sh 'build-filter stock/native comparisons passed' '' scripts/correctness_build_filter.py
   run_script_probe nested-packages run_python_correctness.sh 'nested-packages: PASS' '' scripts/correctness_nested_packages.py
   run_script_probe commit-recovery correctness_commit_recovery.sh 'commit-recovery: PASS'
-  run_script_probe api-cutoff-watch correctness_api_cutoff_watch.sh 'api-cutoff-watch: PASS'
-  run_script_probe api-cutoff-diff correctness_api_cutoff_diff.sh 'api-cutoff-diff: PASS'
-  run_script_probe api-cutoff-generated-part correctness_api_cutoff_generated_part.sh 'api-cutoff-generated-part: PASS'
-  run_script_probe workspace-api-cutoff correctness_workspace_api_cutoff.sh 'workspace-api-cutoff: PASS'
+  VERIFY_GROUP_PROGRESS_FILE="$results_dir/api-cutoff-group-start" \
+    run_script_probe api-cutoff run_python_correctness.sh 'api-cutoff: PASS' "$suite_timeout" scripts/correctness_api_cutoff.py
   run_script_probe watch watch_smoke.sh 'watch-smoke:'
   run_all_json_cases
   run_built_value_correctness

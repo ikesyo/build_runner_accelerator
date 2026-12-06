@@ -100,6 +100,9 @@ COVERAGE_SUITES = {
         "\n"
         "def recovery_cases(tmp, selected='all'):\n"
         "    cases = {'failure-cancel': None, 'builder-transition': None}\n"),
+    'correctness_api_cutoff.py': (
+        "GROUPS = {'diff': None, 'watch': None, "
+        "'generated-part': None, 'workspace': None}\n"),
     'correctness_dependency_window.py': (
         "CASES = (('2.15.3', '13.3.0', '2.15.3'),\n"
         "         ('2.16.1', '14.5.0', '2.16.2'))\n"),
@@ -151,6 +154,12 @@ COVERAGE_LANES = [
     'bash scripts/correctness_drift.sh',
     'DRIFT_CASE_GROUP=analyzer-failure,not-shared,watch-analyzer,'
     'watch-not-shared bash scripts/correctness_drift.sh',
+    'API_CUTOFF_CASE_GROUP=diff '
+    'bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py',
+    'API_CUTOFF_CASE_GROUP=watch '
+    'bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py',
+    'API_CUTOFF_CASE_GROUP=generated-part,workspace '
+    'bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py',
 ]
 
 

@@ -131,6 +131,8 @@ GROUP_SUITES = (
      'OUTPUT_POLICY_CASE_GROUP', 'local', 'groups'),
     ('nested-packages', 'scripts/correctness_nested_packages.py',
      'NESTED_PACKAGE_CASE_GROUP', 'function', 'case_groups'),
+    ('api-cutoff', 'scripts/correctness_api_cutoff.py',
+     'API_CUTOFF_CASE_GROUP', 'module', 'GROUPS'),
 )
 
 # Shell suites select cases with CASE_FILTER instead of group variables. Their

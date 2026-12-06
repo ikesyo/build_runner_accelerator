@@ -303,7 +303,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@watch-cache env BUILD_FILTER_CASE_GROUP=watch-cache bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
-              run_timed correctness_api_cutoff_watch env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_watch.sh
+              run_timed correctness_api_cutoff@watch env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=watch bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
           - name: Nested native watch and failure/cancel recovery
             shell: bash
             run: |
@@ -540,8 +540,7 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_api_cutoff_generated_part env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_generated_part.sh
-              run_timed correctness_workspace_api_cutoff env PUB_GET_OFFLINE=1 bash scripts/correctness_workspace_api_cutoff.sh
+              run_timed correctness_api_cutoff@generated-part,workspace env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=generated-part,workspace bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
           - name: Filtered cache output policies and baseline smoke
             shell: bash
             env:
@@ -704,7 +703,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_web_compilers bash scripts/correctness_web_compilers.sh
-              run_timed correctness_api_cutoff_diff env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_diff.sh
+              run_timed correctness_api_cutoff@diff env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=diff bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
           - name: dart2js watch
             shell: bash
             run: |
