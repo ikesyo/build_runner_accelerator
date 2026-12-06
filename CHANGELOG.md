@@ -1,5 +1,46 @@
 # Changelog
 
+## [v0.22.0](https://github.com/ikesyo/build_runner_accelerator/compare/v0.21.0...v0.22.0) - 2026-12-06
+
+### Features
+- feat: settle API cutoff decisions for generated parts after their producers run by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/270
+### Bug Fixes
+- fix: give two process-spawning tests a 2-minute timeout by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/276
+- fix(dart): key worker builder caches by (builder ID, instanceKey) by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/291
+- fix: reset dep-load drain phase on a preserved package switch by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/296
+### Performance
+- perf(ci): add per-script lane timings and rebalance parallel lanes by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/271
+- perf(ci): split monolithic correctness groups and rebalance lanes by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/273
+- perf(ci): cache the built frontend binary to shorten job setup by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/274
+- perf: widen CI parallel groups to six lanes and rebalance the longest jobs by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/275
+- perf: aggregate Dart test suites into generated entry points in CI by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/277
+- perf(ci): rebalance integration-core lanes and split the prewarm check by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/278
+- perf(ci): run shared-part AOT on the linux-x64 native leg instead of macOS by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/279
+- perf: reuse build-start sources in the commit snapshot by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/280
+- perf: retain worker state across workspace package switches by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/283
+- perf: extend two-stage API cutoff to workspace builds by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/284
+- perf: schedule workspace normal phases as a DAG by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/285
+- perf: add cache and cycle graph summaries to summary metrics mode by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/293
+- perf: add wall trace spans for API cutoff preflight and boundary checks by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/295
+- perf: skip the API cutoff stability proof when every candidate is provably blocked by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/297
+### Dependency Updates
+- chore(deps): update rust crate memchr to v2.8.4 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/305
+- chore(deps): update rust crate anyhow to v1.0.105 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/302
+### Other Changes
+- refactor: introduce AssetRpcContext by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/281
+- refactor: split Dart worker reset and manifest probe by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/282
+- refactor: reduce codebase size across fixtures, internal IPC v1, and Rust core by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/286
+- refactor(rust): unify DemandCtx, typed builder enums, and execution/pool helpers by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/287
+- refactor(dart): Wave 4 Dart production simplification (-1,085 lines) by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/288
+- refactor: consolidate verification scripts and Rust/Dart test harnesses (Wave 1c + 5) by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/289
+- refactor(rust): split long frontend, planning, validation, and cutoff functions by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/292
+- feat(scripts): add synthetic benchmark project generators by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/294
+- test: slim down Rust unit tests by merging redundant cases by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/298
+- ci: slim integration test scripts (phase 1) by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/299
+- ci: slim integration test scripts (phase 2) by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/300
+- test: Quint model-based testing for commit recovery by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/301
+- test: merge the grouped correctness suites (integration test slimming phase 3) by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/307
+
 ## [v0.21.0](https://github.com/ikesyo/build_runner_accelerator/compare/v0.20.0...v0.21.0) - 2026-12-01
 
 ### Performance
