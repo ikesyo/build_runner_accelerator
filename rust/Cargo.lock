@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "build_runner_accelerator"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "anyhow",
  "blake3",
