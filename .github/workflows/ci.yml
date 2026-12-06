@@ -89,6 +89,7 @@ jobs:
           dart-version: ${{ matrix.sdk }}
           dependency-resolution: ${{ matrix.resolution }}
           setup-rust: 'true'
+          setup-quint: ${{ matrix.resolution == 'upgrade' }}
           build-frontend: 'true'
       - name: Check fixture lockfiles
         if: matrix.resolution == 'upgrade'

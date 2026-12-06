@@ -16,6 +16,13 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--test-binary', type=Path, required=True)
 parser.add_argument('--native', type=Path, required=True)
 parser.add_argument('--dart', type=Path, required=True)
+parser.add_argument(
+    '--all-points',
+    action='store_true',
+    help='Run all 5 one-shot crash points instead of the default smoke point '
+         '(after_output); recovery-state transitions are covered by the '
+         'Rust Quint MBT and commit boundaries by the Rust process-kill tests.',
+)
 args = parser.parse_args()
 repo = Path(__file__).resolve().parents[1]
 env = dict(os.environ, PUB_CACHE=os.environ.get('PUB_CACHE', str(repo / '.pub-cache')),
@@ -168,7 +175,16 @@ post_process_builders:''').replace('      post_process_builder_app:echo_builder:
     (stock / 'lib/removed.txt').unlink()
     run([args.dart, 'run', 'build_runner', 'build'], stock, 'stock')
     expected = generated(stock, stock=True)
-    for point in ['after_deletions', 'output_temporary_created', 'after_output', 'after_graph', 'graph_io']:
+    # Recovery-state and double-crash transition coverage lives in
+    # rust/src/build/recovery_mbt.rs (Quint MBT), and the Rust process-kill
+    # tests cover the commit boundaries. Keep one real-process SIGKILL
+    # smoke point by default; pass --all-points to run the full 5-point matrix.
+    points = (
+        ['after_deletions', 'output_temporary_created', 'after_output', 'after_graph', 'graph_io']
+        if args.all_points
+        else ['after_output']
+    )
+    for point in points:
         workspace = root / point
         shutil.copytree(baseline, workspace)
         # Regenerate package_config root URI after copying the workspace.
