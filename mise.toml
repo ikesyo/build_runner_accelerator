@@ -9,11 +9,17 @@ rust = "1.98.1"
 node = "24.23.0"
 "npm:@informalsystems/quint" = "0.35.0"
 
-# Check the commit-recovery invariants by simulating the Quint spec.
+# Check all Quint specs' invariants by simulation.
 [tasks.quint-check]
-run = "quint run rust/specs/commit_recovery.qnt --invariant=inv_all --max-steps=25 --max-samples=2000"
+run = [
+  "quint run rust/specs/commit_recovery.qnt --invariant=inv_all --max-steps=25 --max-samples=2000",
+  "quint run rust/specs/api_cutoff.qnt --invariant=inv_all --max-steps=25 --max-samples=2000",
+]
 
-# Replay Quint traces against the real recovery code (requires the tools
+# Replay Quint traces against the real Rust implementations (requires the tools
 # above; quint-connect invokes the `quint` binary from PATH).
 [tasks.mbt]
-run = "cargo test --locked --manifest-path rust/Cargo.toml build::recovery_mbt::mbt_commit_recovery -- --nocapture"
+run = [
+  "cargo test --locked --manifest-path rust/Cargo.toml build::recovery_mbt::mbt_commit_recovery -- --nocapture",
+  "cargo test --locked --manifest-path rust/Cargo.toml build::cutoff::mbt::mbt_api_cutoff -- --nocapture",
+]
