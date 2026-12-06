@@ -303,7 +303,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@watch-cache env BUILD_FILTER_CASE_GROUP=watch-cache bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
-              run_timed correctness_api_cutoff_watch env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_watch.sh
+              run_timed correctness_api_cutoff@watch env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=watch bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
           - name: Nested native watch and failure/cancel recovery
             shell: bash
             run: |
@@ -373,7 +373,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@values,watch-default env SETTINGS_CASE_GROUP=values,watch-default bash scripts/correctness_settings.sh
-              run_timed correctness_arbitrary_builder env PUB_GET_OFFLINE=1 bash scripts/correctness_arbitrary_builder.sh
+              run_timed correctness_arbitrary@builder env PUB_GET_OFFLINE=1 ARBITRARY_CASE_GROUP=builder bash scripts/correctness_arbitrary.sh
           - name: Config files, nested watch, and obsolete state
             shell: bash
             run: |
@@ -385,7 +385,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@watch-dot,watch-package env SETTINGS_CASE_GROUP=watch-dot,watch-package bash scripts/correctness_settings.sh
-              run_timed correctness_arbitrary_package_target_builder env PUB_GET_OFFLINE=1 bash scripts/correctness_arbitrary_package_target_builder.sh
+              run_timed correctness_arbitrary@package-target env PUB_GET_OFFLINE=1 ARBITRARY_CASE_GROUP=package-target bash scripts/correctness_arbitrary.sh
           - name: Reserved/topology watch
             shell: bash
             run: |
@@ -429,7 +429,7 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_settings@precedence env SETTINGS_CASE_GROUP=precedence bash scripts/correctness_settings.sh
               run_timed correctness_post_process_builder bash scripts/correctness_post_process_builder.sh
-              run_timed watch_smoke_arbitrary_builder bash scripts/watch_smoke_arbitrary_builder.sh
+              run_timed correctness_arbitrary@watch env ARBITRARY_CASE_GROUP=watch bash scripts/correctness_arbitrary.sh
           - name: JIT/AOT compile and publication recovery
             shell: bash
             # Keep prewarm and compile coverage cold, independent of other lanes.
@@ -443,7 +443,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_trigger_builder bash scripts/correctness_trigger_builder.sh
-              run_timed correctness_workspace_json bash scripts/correctness_workspace_json.sh
+              run_timed correctness_workspace@json env WORKSPACE_CASE_GROUP=json bash scripts/correctness_workspace.sh
           - name: Filtered source output policies
             shell: bash
             env:
@@ -493,7 +493,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_output_policies@failure,routing env OUTPUT_POLICY_CASE_GROUP=failure,routing bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
-              run_timed correctness_workspace_scheduler_reuse bash scripts/correctness_workspace_scheduler_reuse.sh
+              run_timed correctness_workspace@scheduler-reuse env WORKSPACE_CASE_GROUP=scheduler-reuse bash scripts/correctness_workspace.sh
           - name: Runner 2.16.1 / Analyzer 14.5 and config watches
             shell: bash
             run: |
@@ -530,7 +530,7 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_workspace_scheduler env SCHEDULER_SUBPROBES=0 bash scripts/correctness_workspace_scheduler.sh
+              run_timed correctness_workspace@scheduler env WORKSPACE_CASE_GROUP=scheduler bash scripts/correctness_workspace.sh
           - name: CLI compatibility
             shell: bash
             run: |
@@ -540,8 +540,7 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_api_cutoff_generated_part env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_generated_part.sh
-              run_timed correctness_workspace_api_cutoff env PUB_GET_OFFLINE=1 bash scripts/correctness_workspace_api_cutoff.sh
+              run_timed correctness_api_cutoff@generated-part,workspace env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=generated-part,workspace bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
           - name: Filtered cache output policies and baseline smoke
             shell: bash
             env:
@@ -650,29 +649,29 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_optional_builder bash scripts/correctness_optional_builder.sh
+              run_timed correctness_optional@builder env OPTIONAL_CASE_GROUP=builder bash scripts/correctness_optional.sh
               run_timed correctness_lifetime_compatibility bash scripts/correctness_lifetime_compatibility.sh
-              run_timed watch_smoke_optional_builder bash scripts/watch_smoke_optional_builder.sh
+              run_timed correctness_optional@builder-watch env OPTIONAL_CASE_GROUP=builder-watch bash scripts/correctness_optional.sh
               run_timed watch_smoke_trigger_builder bash scripts/watch_smoke_trigger_builder.sh
           - name: Optional cleanup lifecycle
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_optional_cleanup bash scripts/correctness_optional_cleanup.sh
+              run_timed correctness_optional@cleanup env OPTIONAL_CASE_GROUP=cleanup bash scripts/correctness_optional.sh
           - name: Post-process watch and graph
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed watch_smoke_post_process_builder bash scripts/watch_smoke_post_process_builder.sh
-              run_timed watch_smoke_optional_cleanup bash scripts/watch_smoke_optional_cleanup.sh
+              run_timed correctness_optional@cleanup-watch env OPTIONAL_CASE_GROUP=cleanup-watch bash scripts/correctness_optional.sh
               run_timed correctness_target_cycle bash scripts/correctness_target_cycle.sh
-              run_timed correctness_arbitrary_dependency_target bash scripts/correctness_arbitrary_dependency_target.sh
+              run_timed correctness_arbitrary@dependency-target env ARBITRARY_CASE_GROUP=dependency-target bash scripts/correctness_arbitrary.sh
               run_timed correctness_applies_builder bash scripts/correctness_applies_builder.sh
           - name: Pub workspace
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_workspace bash scripts/correctness_workspace.sh
+              run_timed correctness_workspace@option env WORKSPACE_CASE_GROUP=option bash scripts/correctness_workspace.sh
 
   integration-compilers:
     needs: changes
@@ -704,7 +703,7 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_web_compilers bash scripts/correctness_web_compilers.sh
-              run_timed correctness_api_cutoff_diff env PUB_GET_OFFLINE=1 bash scripts/correctness_api_cutoff_diff.sh
+              run_timed correctness_api_cutoff@diff env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=diff bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
           - name: dart2js watch
             shell: bash
             run: |
@@ -753,21 +752,17 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_drift_analyzer@core env CASE_FILTER=core bash scripts/correctness_drift_analyzer.sh
-              run_timed correctness_drift_not_shared bash scripts/correctness_drift_not_shared.sh
+              run_timed correctness_drift@analyzer-core,not-shared env DRIFT_CASE_GROUP=analyzer-core,not-shared bash scripts/correctness_drift.sh
           - name: Drift rename and failure
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_drift_analyzer@rename-delete env CASE_FILTER=rename-delete bash scripts/correctness_drift_analyzer.sh
-              run_timed correctness_drift_analyzer@failure env CASE_FILTER=failure bash scripts/correctness_drift_analyzer.sh
+              run_timed correctness_drift@analyzer-rename-delete,analyzer-failure env DRIFT_CASE_GROUP=analyzer-rename-delete,analyzer-failure bash scripts/correctness_drift.sh
           - name: Drift watches and conventional generator
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed watch_smoke_drift_analyzer bash scripts/watch_smoke_drift_analyzer.sh
-              run_timed watch_smoke_drift_not_shared bash scripts/watch_smoke_drift_not_shared.sh
-              run_timed correctness_drift bash scripts/correctness_drift.sh
+              run_timed correctness_drift@watch-analyzer,watch-not-shared,monolithic env DRIFT_CASE_GROUP=watch-analyzer,watch-not-shared,monolithic bash scripts/correctness_drift.sh
           - name: Registry contracts and watch
             shell: bash
             run: |

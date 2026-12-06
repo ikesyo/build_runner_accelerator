@@ -143,18 +143,19 @@ Run the closest comparison script when changing a boundary:
 | Settings and config reload | `SETTINGS_CASE_GROUP=paths bash scripts/correctness_settings.sh` |
 | Output verification, retention, or policy routing | `bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py` |
 | CLI rejection, migration, or process signals | `bash scripts/run_python_correctness.sh scripts/correctness_cli.py` |
-| Optional producer and post-process demand | `scripts/correctness_optional_cleanup.sh`, `scripts/watch_smoke_optional_cleanup.sh`; see the [fixture guide](../fixtures/optional_cleanup_app/README.md) |
+| Optional producer and post-process demand | `scripts/correctness_optional.sh` (`OPTIONAL_CASE_GROUP` selects `builder`, `cleanup`, `builder-watch`, `cleanup-watch`); see the [fixture guide](../fixtures/optional_cleanup_app/README.md) |
 | Interrupted publication and recovery | `bash scripts/correctness_commit_recovery.sh` (test-only native adapter, forced process kill at the `after_output` point, stock equality and no-op; append `--all-points` for the full five-point matrix, and the Quint MBT in `cargo test` covers the recovery-state transitions) |
+| API signature early cutoff (diff, watch, generated parts, workspace) | `bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py` (`API_CUTOFF_CASE_GROUP` selects `diff`, `watch`, `generated-part`, `workspace`) |
 | Watch lifecycle | `bash scripts/watch_smoke.sh` |
 | Freezed/Riverpod compatibility | `scripts/correctness_freezed.sh`, `scripts/watch_smoke_freezed.sh`, `scripts/correctness_riverpod.sh`, `scripts/watch_smoke_riverpod.sh` |
-| Drift analyzer, modular, not_shared, and cleanup | `scripts/correctness_drift_analyzer.sh`, `scripts/watch_smoke_drift_analyzer.sh`, `scripts/correctness_drift_not_shared.sh`, `scripts/watch_smoke_drift_not_shared.sh` |
+| Drift analyzer, modular, not_shared, and cleanup | `scripts/correctness_drift.sh` (`DRIFT_CASE_GROUP` selects `monolithic`, `analyzer-core`, `analyzer-rename-delete`, `analyzer-failure`, `not-shared`, `watch-analyzer`, `watch-not-shared`) |
 | Conduit registry dependency boundary and older stock contract | `scripts/correctness_registry_builder.sh`; [stock-only fixture and native blocker](../fixtures/registry_builder_app/README.md) |
 | Conduit registry with a fixture-only Analyzer override | `scripts/correctness_registry_override.sh`, `scripts/watch_smoke_registry_override.sh`; [exact configuration and limits](../fixtures/registry_builder_override_app/README.md) |
 | Published dart2js compiler chain | `scripts/correctness_web_compilers.sh`, `scripts/watch_smoke_web_compilers.sh`; [versions, raw-byte boundary and configuration](../fixtures/build_web_compilers_app/README.md) |
 | Published DDC compiler chain, hot reload disabled | `WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/correctness_web_compilers.sh`, `WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/watch_smoke_web_compilers.sh`; [artifact contract and configuration](../fixtures/build_web_compilers_ddc_app/README.md) |
 | Nested path packages and source visibility | `bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py` |
-| Pub workspace output scope and state transitions | `bash scripts/correctness_workspace.sh` |
-| Workspace/single-package input overlap, jobs limits, isolation and resolver reuse | `bash scripts/correctness_workspace_scheduler.sh` (retains action intervals and stock/native logs) |
+| Pub workspace output scope and state transitions | `WORKSPACE_CASE_GROUP=option bash scripts/correctness_workspace.sh` |
+| Workspace/single-package input overlap, jobs limits, isolation and resolver reuse | `WORKSPACE_CASE_GROUP=scheduler,scheduler-reuse bash scripts/correctness_workspace.sh` (retains action intervals and stock/native logs); JSON workspace lifecycle: `WORKSPACE_CASE_GROUP=json bash scripts/correctness_workspace.sh` |
 | Manifest or builder output | The relevant fixture script; see the full verification groups. |
 | Literal filename suffix mapping and real Dart CLI adoption | `scripts/correctness_multi_mapping_builder.sh`; optional [pinned FVM replay](probes/fvm/README.md) |
 

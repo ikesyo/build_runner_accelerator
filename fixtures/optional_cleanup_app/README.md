@@ -12,8 +12,8 @@ reads, then activates the chain through a new secondary read.
 Run the stock build_runner 2.16.2 comparisons with the same SDK and pub cache:
 
 ```bash
-bash scripts/correctness_optional_cleanup.sh
-bash scripts/watch_smoke_optional_cleanup.sh
+OPTIONAL_CASE_GROUP=cleanup bash scripts/correctness_optional.sh
+OPTIONAL_CASE_GROUP=cleanup-watch bash scripts/correctness_optional.sh
 ```
 
 The correctness script compares source files, cache asset membership, and cache

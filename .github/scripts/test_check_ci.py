@@ -100,6 +100,9 @@ COVERAGE_SUITES = {
         "\n"
         "def recovery_cases(tmp, selected='all'):\n"
         "    cases = {'failure-cancel': None, 'builder-transition': None}\n"),
+    'correctness_api_cutoff.py': (
+        "GROUPS = {'diff': None, 'watch': None, "
+        "'generated-part': None, 'workspace': None}\n"),
     'correctness_dependency_window.py': (
         "CASES = (('2.15.3', '13.3.0', '2.15.3'),\n"
         "         ('2.16.1', '14.5.0', '2.16.2'))\n"),
@@ -108,6 +111,18 @@ COVERAGE_SUITES = {
         "if [[ \"$case_filter\" == shared-baseline ]]; then\n  :\nfi\n"),
     'correctness_drift_analyzer.sh': (
         "case \"$case_filter\" in\n  all | core | failure) ;;\nesac\n"),
+    'correctness_optional.sh': (
+        "known_groups=(\n  builder\n  cleanup\n"
+        "  builder-watch\n  cleanup-watch\n)\n"),
+    'correctness_arbitrary.sh': (
+        "known_groups=(\n  builder\n  dependency-target\n"
+        "  package-target\n  watch\n)\n"),
+    'correctness_drift.sh': (
+        "known_groups=(\n  monolithic\n  analyzer-core\n"
+        "  analyzer-rename-delete\n  analyzer-failure\n  not-shared\n"
+        "  watch-analyzer\n  watch-not-shared\n)\n"),
+    'correctness_workspace.sh': (
+        "known_groups=(option json scheduler scheduler-reuse)\n"),
 }
 
 COVERAGE_LANES = [
@@ -130,7 +145,28 @@ COVERAGE_LANES = [
     'python3 scripts/correctness_dependency_window.py '
     '--runner 2.16.1 --analyzer 14.5.0',
     'CASE_FILTER=shared-baseline bash scripts/correctness_json_serializable.sh',
-    'CASE_FILTER=core bash scripts/correctness_drift_analyzer.sh',
+    'OPTIONAL_CASE_GROUP=builder,cleanup bash scripts/correctness_optional.sh',
+    'OPTIONAL_CASE_GROUP=builder-watch,cleanup-watch '
+    'bash scripts/correctness_optional.sh',
+    'ARBITRARY_CASE_GROUP=builder,dependency-target '
+    'bash scripts/correctness_arbitrary.sh',
+    'ARBITRARY_CASE_GROUP=package-target,watch '
+    'bash scripts/correctness_arbitrary.sh',
+    'DRIFT_CASE_GROUP=monolithic,analyzer-core,analyzer-rename-delete '
+    'bash scripts/correctness_drift.sh',
+    'DRIFT_CASE_GROUP=analyzer-failure,not-shared,watch-analyzer,'
+    'watch-not-shared bash scripts/correctness_drift.sh',
+    'API_CUTOFF_CASE_GROUP=diff '
+    'bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py',
+    'API_CUTOFF_CASE_GROUP=watch '
+    'bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py',
+    'API_CUTOFF_CASE_GROUP=generated-part,workspace '
+    'bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py',
+    'WORKSPACE_CASE_GROUP=option bash scripts/correctness_workspace.sh',
+    'WORKSPACE_CASE_GROUP=json bash scripts/correctness_workspace.sh',
+    'WORKSPACE_CASE_GROUP=scheduler bash scripts/correctness_workspace.sh',
+    'WORKSPACE_CASE_GROUP=scheduler-reuse '
+    'bash scripts/correctness_workspace.sh',
 ]
 
 
@@ -193,7 +229,7 @@ class CheckCiCoverageTest(unittest.TestCase):
 
     def test_unrecognized_case_filter_fails(self):
         lanes = COVERAGE_LANES + [
-            'CASE_FILTER=typo bash scripts/correctness_drift_analyzer.sh']
+            'CASE_FILTER=typo bash scripts/correctness_json_serializable.sh']
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaisesRegex(ValueError, 'CASE_FILTER'):
                 check_group_coverage(coverage_workflow(lanes),

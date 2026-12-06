@@ -131,6 +131,8 @@ GROUP_SUITES = (
      'OUTPUT_POLICY_CASE_GROUP', 'local', 'groups'),
     ('nested-packages', 'scripts/correctness_nested_packages.py',
      'NESTED_PACKAGE_CASE_GROUP', 'function', 'case_groups'),
+    ('api-cutoff', 'scripts/correctness_api_cutoff.py',
+     'API_CUTOFF_CASE_GROUP', 'module', 'GROUPS'),
 )
 
 # Shell suites select cases with CASE_FILTER instead of group variables. Their
@@ -138,8 +140,31 @@ GROUP_SUITES = (
 # to be ones the script actually recognizes.
 CASE_FILTER_SUITES = (
     ('scripts/correctness_json_serializable.sh',),
-    ('scripts/correctness_drift_analyzer.sh',),
 )
+
+# Shell suites that select case groups with an environment variable, like the
+# Python GROUP_SUITES: the registry is the suite's static known_groups array,
+# and every group must be assigned by exactly one CI lane.
+SHELL_GROUP_SUITES = (
+    ('optional', 'scripts/correctness_optional.sh', 'OPTIONAL_CASE_GROUP'),
+    ('arbitrary', 'scripts/correctness_arbitrary.sh', 'ARBITRARY_CASE_GROUP'),
+    ('drift', 'scripts/correctness_drift.sh', 'DRIFT_CASE_GROUP'),
+    ('workspace', 'scripts/correctness_workspace.sh', 'WORKSPACE_CASE_GROUP'),
+)
+
+
+def shell_registry_names(path):
+    """Read a shell suite's known_groups array without executing it."""
+    source = Path(path).read_text()
+    match = re.search(r'known_groups=\((.*?)\)', source, re.S)
+    if not match:
+        raise ValueError(f'{path}: no known_groups registry found; '
+                         'update check_ci.py')
+    names = set(re.findall(r'[\w-]+', _strip_comment_lines(match.group(1))))
+    if not names:
+        raise ValueError(f'{path}: no known_groups registry found; '
+                         'update check_ci.py')
+    return names
 
 
 def _strip_comment_lines(text):
@@ -204,6 +229,15 @@ def check_group_coverage(workflow, repo):
                     f'{name}: CI assignment drifted from {script}: '
                     f'units={sorted(units)} expected={sorted(expected)}')
             continue
+        if sorted(assigned) != sorted(registry):
+            raise ValueError(
+                f'{name}: CI assignment drifted from {script}: '
+                f'unassigned={sorted(registry - set(assigned))} '
+                f'unknown={sorted(set(assigned) - registry)} '
+                f'duplicated={sorted(v for v in set(assigned) if assigned.count(v) > 1)}')
+    for name, script, variable in SHELL_GROUP_SUITES:
+        registry = shell_registry_names(repo / script)
+        assigned = assigned_values(texts, variable)
         if sorted(assigned) != sorted(registry):
             raise ValueError(
                 f'{name}: CI assignment drifted from {script}: '

@@ -86,7 +86,7 @@ class CiCachePolicyTest(unittest.TestCase):
         for job, config in workflow['jobs'].items():
             for step in config['steps']:
                 for lane in step.get('parallel', [step]):
-                    if 'bash scripts/correctness_workspace_json.sh' in lane.get('run', ''):
+                    if 'WORKSPACE_CASE_GROUP=json bash scripts/correctness_workspace.sh' in lane.get('run', ''):
                         owners.append((job, lane['name']))
         self.assertEqual(owners, [('integration-settings-watch', 'Trigger lifecycle and JSON workspace')])
 

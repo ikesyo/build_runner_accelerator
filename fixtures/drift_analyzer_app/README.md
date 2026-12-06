@@ -28,10 +28,10 @@ Run the stock/native lifecycle and native watch checks with one SDK and pub
 cache:
 
 ```bash
-bash scripts/correctness_drift_analyzer.sh
-bash scripts/watch_smoke_drift_analyzer.sh
-bash scripts/correctness_drift_not_shared.sh
-bash scripts/watch_smoke_drift_not_shared.sh
+DRIFT_CASE_GROUP=analyzer-core,analyzer-rename-delete,analyzer-failure bash scripts/correctness_drift.sh
+DRIFT_CASE_GROUP=watch-analyzer bash scripts/correctness_drift.sh
+DRIFT_CASE_GROUP=not-shared bash scripts/correctness_drift.sh
+DRIFT_CASE_GROUP=watch-not-shared bash scripts/correctness_drift.sh
 ```
 
 The not_shared correctness check compares source and cache bytes for clean and
