@@ -290,6 +290,10 @@ run_output_policies_suite() {
 run_core_suite() {
   local suite_timeout
   suite_timeout=$(verification_timeout_seconds VERIFY_SUITE_TIMEOUT_SECONDS 1800) || return 2
+  local cutoff_timeout
+  cutoff_timeout=$(verification_timeout_seconds VERIFY_API_CUTOFF_TIMEOUT_SECONDS 4800) || return 2
+  local progress_dir
+  progress_dir=$(mkdir -p -- "$results_dir" && cd -- "$results_dir" && pwd) || return 2
   VERIFY_WATCH=0 run_quick
   run_script_probe compile-isolation correctness_compile_isolation.py 'compile-isolation: PASS'
   run_script_probe cli run_python_correctness.sh 'cli-compatibility: PASS' '' scripts/correctness_cli.py
@@ -297,8 +301,9 @@ run_core_suite() {
   run_script_probe build-filter run_python_correctness.sh 'build-filter stock/native comparisons passed' '' scripts/correctness_build_filter.py
   run_script_probe nested-packages run_python_correctness.sh 'nested-packages: PASS' '' scripts/correctness_nested_packages.py
   run_script_probe commit-recovery correctness_commit_recovery.sh 'commit-recovery: PASS'
-  VERIFY_GROUP_PROGRESS_FILE="$results_dir/api-cutoff-group-start" \
-    run_script_probe api-cutoff run_python_correctness.sh 'api-cutoff: PASS' "$suite_timeout" scripts/correctness_api_cutoff.py
+  VERIFY_GROUP_PROGRESS_FILE="$progress_dir/api-cutoff-group-start" \
+    API_CUTOFF_CASE_GROUP=all \
+    run_script_probe api-cutoff run_python_correctness.sh 'api-cutoff: PASS' "$cutoff_timeout" scripts/correctness_api_cutoff.py
   run_script_probe watch watch_smoke.sh 'watch-smoke:'
   run_all_json_cases
   run_built_value_correctness
@@ -314,8 +319,11 @@ run_current_codegen_suite() {
 run_compatibility_lifecycle_suite() {
   local suite_timeout
   suite_timeout=$(verification_timeout_seconds VERIFY_SUITE_TIMEOUT_SECONDS 1800) || return 2
+  local progress_dir
+  progress_dir=$(mkdir -p -- "$results_dir" && cd -- "$results_dir" && pwd) || return 2
   run_script_probe lifetime correctness_lifetime_compatibility.sh 'lifetime-compatibility:'
-  VERIFY_GROUP_PROGRESS_FILE="$results_dir/optional-group-start" \
+  VERIFY_GROUP_PROGRESS_FILE="$progress_dir/optional-group-start" \
+    OPTIONAL_CASE_GROUP=all \
     run_script_probe optional correctness_optional.sh 'optional: PASS' "$suite_timeout"
   run_script_probe post-process correctness_post_process_builder.sh 'post-process-builder:'
   run_script_probe post-process-watch watch_smoke_post_process_builder.sh 'post-process-builder-watch:'
@@ -325,7 +333,10 @@ run_compatibility_lifecycle_suite() {
 run_compatibility_graph_suite() {
   local suite_timeout
   suite_timeout=$(verification_timeout_seconds VERIFY_SUITE_TIMEOUT_SECONDS 1800) || return 2
-  VERIFY_GROUP_PROGRESS_FILE="$results_dir/workspace-group-start" \
+  local progress_dir
+  progress_dir=$(mkdir -p -- "$results_dir" && cd -- "$results_dir" && pwd) || return 2
+  VERIFY_GROUP_PROGRESS_FILE="$progress_dir/workspace-group-start" \
+    WORKSPACE_CASE_GROUP=all \
     run_script_probe workspace correctness_workspace.sh 'workspace: PASS' "$suite_timeout"
   run_script_probe single-package-scheduler correctness_single_package_scheduler.sh 'single-scheduler: PASS stock/native=yes'
   run_script_probe target-cycle correctness_target_cycle.sh 'target-cycle:'
@@ -337,6 +348,8 @@ run_compatibility_graph_suite() {
 run_compatibility_mapping_suite() {
   local suite_timeout
   suite_timeout=$(verification_timeout_seconds VERIFY_SUITE_TIMEOUT_SECONDS 1800) || return 2
+  local progress_dir
+  progress_dir=$(mkdir -p -- "$results_dir" && cd -- "$results_dir" && pwd) || return 2
   run_script_probe registry-builder correctness_registry_builder.sh 'registry-builder: PASS stock-only='
   run_script_probe registry-override correctness_registry_override.sh 'registry-override: PASS'
   run_script_probe registry-override-watch watch_smoke_registry_override.sh 'registry-override-watch: PASS'
@@ -348,7 +361,8 @@ run_compatibility_mapping_suite() {
   WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc run_script_probe web-compilers-ddc-watch watch_smoke_web_compilers.sh 'web-compilers-watch: PASS'
   run_script_probe empty-input-mapping correctness_empty_input_mapping.sh 'empty-input-mapping:'
   run_script_probe empty-input-mapping-watch watch_smoke_empty_input_mapping.sh 'empty-input-mapping-watch:'
-  VERIFY_GROUP_PROGRESS_FILE="$results_dir/drift-group-start" \
+  VERIFY_GROUP_PROGRESS_FILE="$progress_dir/drift-group-start" \
+    DRIFT_CASE_GROUP=all \
     run_script_probe drift correctness_drift.sh 'drift: PASS' "$suite_timeout"
 }
 

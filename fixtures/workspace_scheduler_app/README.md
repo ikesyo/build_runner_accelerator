@@ -16,7 +16,8 @@ clean/no-op/edit/delete/rename/failure/recovery. No timing speedup is claimed.
 binaries on controlled skew and balanced inputs, retaining stock byte checks,
 exact commands, SDK/cache conditions and repeated clean/no-op/edit samples.
 
-The correctness script also creates fresh ordinary single-package builds with
+`bash scripts/correctness_single_package_scheduler.sh` creates fresh ordinary
+single-package builds with
 48 inputs, checks real input overlap, failure admission and rollback, and compares
 clean/no-op/edit/broad/delete/rename/recovery bytes with stock. The paired
 benchmark accepts `--baseline-bin` and `--candidate-bin` (legacy argument aliases
