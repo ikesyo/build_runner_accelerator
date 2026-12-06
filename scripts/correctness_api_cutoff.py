@@ -110,16 +110,22 @@ def run_logged(args, *, cwd, env, log_path, timeout):
         try:
             returncode = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            for sig in (signal.SIGTERM, signal.SIGKILL):
-                try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    break
-                try:
-                    proc.wait(timeout=5)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
+            # Terminate the whole group, not just the leader: a descendant
+            # that ignores SIGTERM must still receive SIGKILL, and the log
+            # is only final once every group member is gone.
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
             returncode = 124
     return CommandResult(returncode, log_path.read_text(errors='replace'))
 

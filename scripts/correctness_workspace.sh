@@ -669,6 +669,9 @@ selection=${WORKSPACE_CASE_GROUP:-}
 if [[ -z "$selection" || "$selection" == all ]]; then
   selection=$(IFS=','; printf '%s' "${known_groups[*]}")
 fi
+case "$selection" in
+  ,*|*,|*,,*) printf 'workspace: empty WORKSPACE_CASE_GROUP entry in: %s\n' "$selection" >&2; exit 2 ;;
+esac
 IFS=',' read -r -a selected_groups <<< "$selection"
 declare -A seen_groups=()
 for group in "${selected_groups[@]}"; do
