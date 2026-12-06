@@ -124,6 +124,7 @@ struct CutoffDriver {
 
 impl CutoffDriver {
     fn new() -> Self {
+        crate::build::mbt_support::warm_up_quint_evaluator();
         Self {
             specs: vec![
                 make_spec("summary", true),
