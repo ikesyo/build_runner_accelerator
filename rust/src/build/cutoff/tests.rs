@@ -670,14 +670,20 @@ fn reachability_index_matches_naive_on_seeded_random_graphs() {
 
 #[test]
 fn reachability_safety_valve_and_fallback_equivalence() {
-    // One graph key with 4 unkeyed dep targets; the second universe
-    // asset is isolated (outside the graph), so it is not a node and
-    // gets no bit: 5 nodes, 1 bitset word (1 in-graph universe asset).
-    // This exercises the exact node_count threshold and the Cached
-    // fallback path, plus the out-of-graph universe root query (u2
+    // One graph key with 4 unkeyed dep targets; the other universe
+    // assets are isolated (outside the graph), so they are not nodes
+    // and get no bit: 5 nodes, 1 bitset word (1 in-graph universe
+    // asset). The 65 absent assets pin that property at the word
+    // boundary: an index that reserved a bit per universe asset would
+    // need 2 words (66 assets) and fall back at the limit below. This
+    // also exercises the exact node_count threshold, the Cached
+    // fallback path, and the out-of-graph universe root query (u2
     // reaches only itself) on both paths.
     let edges = graph(&[("a", &["u1", "d1", "d2", "d3"])]);
-    let universe: BTreeSet<String> = ["u1", "u2"].into_iter().map(str::to_owned).collect();
+    let universe: BTreeSet<String> = ["u1".to_owned(), "u2".to_owned()]
+        .into_iter()
+        .chain((0..64).map(|i| format!("absent_{i:02}")))
+        .collect();
     let view = GraphView {
         base: &edges,
         overrides: None,
