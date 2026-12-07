@@ -19,8 +19,8 @@ runs:
         # Quint fetches the evaluator through the unauthenticated GitHub
         # API, which is rate-limited per IP and flakes on shared runner
         # IPs; it does not use GITHUB_TOKEN. Fetch the release asset
-        # directly instead and place it where Quint checks first, so the
-        # warm-up below skips the API fetch entirely.
+        # directly instead and place it where Quint checks first, so
+        # Quint skips the API fetch entirely.
         evaluator_version=$(sed -n "s/.*QUINT_EVALUATOR_VERSION = '\([^']*\)'.*/\1/p" "$(npm root -g)/@informalsystems/quint/dist/src/rust/binaryManager.js" | head -n 1)
         [[ -n "$evaluator_version" ]] || { echo 'Quint evaluator version is missing from the installed Quint package' >&2; exit 1; }
         case "$(uname -s)-$(uname -m)" in
@@ -36,13 +36,3 @@ runs:
           "https://github.com/quint-co/quint/releases/download/evaluator/$evaluator_version/quint_evaluator-$triple.tar.gz" \
           | tar -xzf - -C "$evaluator_dir"
         chmod +x "$evaluator_dir/quint_evaluator"
-    - name: Warm up the Quint Rust evaluator
-      shell: bash
-      run: |
-        set -euo pipefail
-        # The first `quint run` extracts the Rust evaluator into
-        # ~/.quint. Concurrent first runs (parallel cargo tests) race
-        # that extraction and fail, so extract it once here, serially.
-        warmup="$RUNNER_TEMP/quint-warmup.qnt"
-        printf 'module warmup {\n  var x: int\n  action init = all { x'"'"' = 0 }\n  action step = all { x'"'"' = x + 1 }\n}\n' > "$warmup"
-        quint run "$warmup" --max-samples=1 --max-steps=2
