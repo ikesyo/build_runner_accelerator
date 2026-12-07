@@ -13,6 +13,15 @@ publish = false
 lto = "thin"
 strip = "symbols"
 
+# Local development and measurement only: release optimizations without
+# Thin LTO, whose phase dominates rebuild time, and with incremental
+# compilation enabled. Distribution builds use the release profile.
+[profile.release-local]
+inherits = "release"
+lto = "off"
+strip = "none"
+incremental = true
+
 [dependencies]
 memchr = "2.8"
 blake3 = "1.8"

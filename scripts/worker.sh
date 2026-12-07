@@ -207,7 +207,13 @@ worker_build_frontend() {
     esac
   done
 
-  if [[ "$profile" != debug && "$profile" != release ]]; then
+  # Any Cargo profile name is accepted (debug, release, or a custom profile
+  # such as release-local); the name becomes the output directory under
+  # rust/target, so reject anything that is not a plain profile name. The
+  # built-in dev/test/bench profiles stay unsupported: Cargo writes their
+  # output to the debug/release directories, not to a directory of their
+  # own name, so the resolution below would not find the binary.
+  if [[ ! "$profile" =~ ^[A-Za-z0-9_-]+$ || "$profile" == dev || "$profile" == test || "$profile" == bench ]]; then
     worker_fail "unsupported frontend build profile: $profile"
     return 1
   fi
@@ -219,7 +225,11 @@ worker_build_frontend() {
   fi
 
   local -a cargo_args=(build --locked)
-  [[ "$profile" == release ]] && cargo_args+=(--release)
+  case "$profile" in
+    debug) ;;
+    release) cargo_args+=(--release) ;;
+    *) cargo_args+=(--profile="$profile") ;;
+  esac
   [[ "$quiet" == 1 ]] && cargo_args+=(--quiet)
   cargo_args+=(--manifest-path "$repo_root/rust/Cargo.toml")
   [[ -n "$target" ]] && cargo_args+=(--target "$target")
