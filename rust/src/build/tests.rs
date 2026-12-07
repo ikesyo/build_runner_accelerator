@@ -160,6 +160,81 @@ fn dirty_dependents_use_planned_outputs_and_primary_inputs() {
 }
 
 #[test]
+fn removed_output_rewalks_shared_ancestors_under_more_permissive_visibility() {
+    // Several consumers resolve through one shared entrypoint that depends
+    // on the same generated asset. The ancestor walk is memoized across
+    // seeds, so a later seed whose visibility is more permissive than the
+    // walk that first reached the shared ancestors must re-walk them
+    // instead of reusing the narrower result.
+    let entry = "app|lib/entry.dart";
+    let shared = "app|lib/shared.g.dart";
+    let phase3_builder = configured_builder("phase3", "app:root", 0, 3);
+    let phase7_builder = configured_builder("phase7", "app:root", 0, 7);
+    let mut post_builder = configured_builder("post", "app:root", 0, 3);
+    Arc::make_mut(&mut post_builder.definition).kind = BuilderKind::PostProcess;
+    let phase3 = build_spec(&phase3_builder, entry, &["app|lib/phase3.txt"]);
+    let phase7 = build_spec(&phase7_builder, entry, &["app|lib/phase7.txt"]);
+    let post = build_spec(&post_builder, entry, &["app|lib/post.txt"]);
+    let specs = vec![phase3.clone(), phase7.clone(), post.clone()];
+    let state = GraphState {
+        actions: specs
+            .iter()
+            .map(|spec| {
+                (
+                    spec.action_key(),
+                    ActionState {
+                        builder: spec.instance.builder.id.clone(),
+                        input: spec.input.clone(),
+                        outputs: spec.outputs.clone(),
+                        resolver_entrypoints: vec![entry.to_owned()],
+                        status: "success".to_owned(),
+                        ..ActionState::default()
+                    },
+                )
+            })
+            .collect(),
+        resolver_dep_graph: BTreeMap::from([(entry.to_owned(), vec![shared.to_owned()])]),
+        ..GraphState::default()
+    };
+    let run = |removed: &[(String, u32, BuilderKind)]| {
+        let mut dirty = Vec::new();
+        expand_dirty_dependents_with_removed(&mut dirty, &specs, &state, removed, None);
+        dirty
+            .iter()
+            .map(|spec| spec.action_key())
+            .collect::<BTreeSet<_>>()
+    };
+    let all = BTreeSet::from([phase3.action_key(), phase7.action_key(), post.action_key()]);
+    // After(5) reaches only the phase 7 and post-process consumers; the
+    // following After(1) seed must re-walk and add the phase 3 consumer.
+    assert_eq!(
+        run(&[
+            (shared.to_owned(), 5, BuilderKind::Normal),
+            (shared.to_owned(), 1, BuilderKind::Normal),
+        ]),
+        all
+    );
+    // A post-process-only walk reaches only the post-process consumer; the
+    // following After(1) seed must re-walk for the normal consumers.
+    assert_eq!(
+        run(&[
+            (shared.to_owned(), 0, BuilderKind::PostProcess),
+            (shared.to_owned(), 1, BuilderKind::Normal),
+        ]),
+        all
+    );
+    // The narrower walk alone stays narrow: no over-dirtying.
+    assert_eq!(
+        run(&[(shared.to_owned(), 5, BuilderKind::Normal)]),
+        BTreeSet::from([phase7.action_key(), post.action_key()])
+    );
+    assert_eq!(
+        run(&[(shared.to_owned(), 0, BuilderKind::PostProcess)]),
+        BTreeSet::from([post.action_key()])
+    );
+}
+
+#[test]
 fn undemanded_optional_chain_does_not_dirty_cleanup_without_normal_demand() {
     let mut first = configured_builder("first", "app:root", 0, 0);
     Arc::make_mut(&mut first.definition).is_optional = true;

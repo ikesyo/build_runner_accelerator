@@ -644,6 +644,38 @@ impl<'a> Dependents<'a> {
         }
         keys
     }
+
+    /// Like [`Self::entrypoint_consumers`], but shares one memo across seeds.
+    /// Each asset records the most permissive visibility threshold its
+    /// ancestors were walked under (`All = -1`, `After(p) = p`,
+    /// `PostProcessOnly = MAX`); an asset already walked at a threshold no
+    /// greater than the current one contributes nothing new, because every
+    /// action visible under `After(p)` is also visible under `After(q)` for
+    /// `q <= p` and under `All`, and `dirty_keys` deduplicates.
+    fn entrypoint_consumers_memo<'b>(
+        &self,
+        asset: &'b str,
+        parents: &BTreeMap<&'b str, Vec<&'b str>>,
+        memo: &mut std::collections::HashMap<String, i64>,
+        threshold: i64,
+    ) -> Vec<&'a str> {
+        let mut keys = Vec::new();
+        let mut stack = vec![asset];
+        while let Some(asset) = stack.pop() {
+            match memo.get_mut(asset) {
+                Some(seen) if *seen <= threshold => continue,
+                Some(seen) => *seen = threshold,
+                None => {
+                    memo.insert(asset.to_owned(), threshold);
+                }
+            }
+            keys.extend(self.entrypoints.get(asset).into_iter().flatten().copied());
+            if let Some(parents) = parents.get(asset) {
+                stack.extend(parents.iter().copied());
+            }
+        }
+        keys
+    }
 }
 
 pub(super) fn non_leaf_candidates(
@@ -768,6 +800,7 @@ fn expand_with_source_changes(
         .iter()
         .map(|spec| spec.action_key())
         .collect::<BTreeSet<_>>();
+    let mut ancestor_memo = std::collections::HashMap::<String, i64>::new();
     let mut cursor = 0;
     let mut removed_cursor = 0;
     let mut changed_sources = changed_sources.iter();
@@ -877,6 +910,9 @@ fn expand_with_source_changes(
         };
         // Impacts from one producer can have different resolver waivers.
         let mut ancestors_seen = BTreeSet::new();
+        let obligated = producer
+            .as_deref()
+            .is_some_and(|key| obligated_producers.contains(key));
         for impact in &impacts {
             let output = impact.asset.as_str();
             let mut dependent_keys = Vec::new();
@@ -909,17 +945,28 @@ fn expand_with_source_changes(
             // Ordinary expansion can reuse the walk across outputs. Exact
             // obligations require attribution to the current output, and
             // only for producers a deferred proof actually names.
-            if producer
-                .as_deref()
-                .is_some_and(|key| obligated_producers.contains(key))
-            {
+            if obligated {
                 ancestors_seen.clear();
             }
-            resolver_keys.extend(dependents.entrypoint_consumers(
-                output,
-                parents_by_asset,
-                &mut ancestors_seen,
-            ));
+            if api_keyed || obligated {
+                resolver_keys.extend(dependents.entrypoint_consumers(
+                    output,
+                    parents_by_asset,
+                    &mut ancestors_seen,
+                ));
+            } else {
+                let threshold = match impact.visibility {
+                    ChangeVisibility::All => -1,
+                    ChangeVisibility::After(phase) => i64::from(phase),
+                    ChangeVisibility::PostProcessOnly => i64::MAX,
+                };
+                resolver_keys.extend(dependents.entrypoint_consumers_memo(
+                    output,
+                    parents_by_asset,
+                    &mut ancestor_memo,
+                    threshold,
+                ));
+            }
             if let Some(evidence) = cutoff {
                 resolver_keys.retain(|key| {
                     !(api_keyed
