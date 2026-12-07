@@ -38,6 +38,15 @@ BUILD_RUNNER_ACCELERATOR_BIN="/path/to/checkout/rust/target/release/build_runner
   dart run build_runner_accelerator build
 ```
 
+For repeated local rebuilds, the `release-local` profile keeps the release
+optimizations but drops Thin LTO and enables incremental compilation, which
+rebuilds much faster; build it with
+`cargo build --profile release-local --manifest-path rust/Cargo.toml` (or
+`bash scripts/worker.sh build-frontend --profile release-local`) and point
+`BUILD_RUNNER_ACCELERATOR_BIN` at
+`rust/target/release-local/build_runner_accelerator`. Performance
+measurements and distribution builds use the `release` profile.
+
 Unsupported source setups fail explicitly. Use stock build_runner directly
 when its wider feature set is needed.
 

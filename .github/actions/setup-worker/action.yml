@@ -36,7 +36,7 @@ inputs:
     required: false
     default: 'false'
   frontend-profile:
-    description: Rust frontend profile, debug or release.
+    description: Cargo profile for the Rust frontend (debug, release, or a custom profile).
     required: false
     default: debug
   rust-target:
