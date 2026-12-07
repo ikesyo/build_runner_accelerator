@@ -12,6 +12,30 @@ runs:
         [[ -n "$version" ]] || { echo 'Quint version is missing from mise.toml' >&2; exit 1; }
         npm install -g "@informalsystems/quint@$version"
         quint --version
+    - name: Pre-download the Quint Rust evaluator
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Quint fetches the evaluator through the unauthenticated GitHub
+        # API, which is rate-limited per IP and flakes on shared runner
+        # IPs; it does not use GITHUB_TOKEN. Fetch the release asset
+        # directly instead and place it where Quint checks first, so the
+        # warm-up below skips the API fetch entirely.
+        evaluator_version=$(sed -n "s/.*QUINT_EVALUATOR_VERSION = '\([^']*\)'.*/\1/p" "$(npm root -g)/@informalsystems/quint/dist/src/rust/binaryManager.js" | head -n 1)
+        [[ -n "$evaluator_version" ]] || { echo 'Quint evaluator version is missing from the installed Quint package' >&2; exit 1; }
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64) triple=x86_64-unknown-linux-gnu ;;
+          Linux-aarch64|Linux-arm64) triple=aarch64-unknown-linux-gnu ;;
+          Darwin-arm64) triple=aarch64-apple-darwin ;;
+          Darwin-x86_64) triple=x86_64-apple-darwin ;;
+          *) echo "No pre-download for $(uname -s)-$(uname -m); Quint will fetch the evaluator itself" >&2; exit 0 ;;
+        esac
+        evaluator_dir="${QUINT_HOME:-$HOME/.quint}/rust-evaluator-$evaluator_version"
+        mkdir -p "$evaluator_dir"
+        curl -fsSL --retry 3 --retry-all-errors \
+          "https://github.com/quint-co/quint/releases/download/evaluator/$evaluator_version/quint_evaluator-$triple.tar.gz" \
+          | tar -xzf - -C "$evaluator_dir"
+        chmod +x "$evaluator_dir/quint_evaluator"
     - name: Warm up the Quint Rust evaluator
       shell: bash
       run: |
