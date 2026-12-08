@@ -307,6 +307,9 @@ The current mixed-application results were measured in PR #138.
 
 Set `BUILD_RUNNER_ACCELERATOR_OTEL_FILE` to a new file outside the watched
 workspace to enable OpenTelemetry build spans. Its parent directory must exist.
+The frontend binary must be built with the default `telemetry` Cargo feature;
+a `--no-default-features` build creates no trace file. Wall tracing does not
+depend on that feature.
 Each line is a standard OTLP JSON `ExportTraceServiceRequest`, one build, with
 `service.name=build_runner_accelerator`. Watch iterations share the file.
 

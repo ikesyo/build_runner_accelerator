@@ -364,7 +364,7 @@ fn push_changed(
 }
 
 pub(crate) struct WorkspaceLease {
-    pub(crate) trace_context: Option<opentelemetry::Context>,
+    pub(crate) trace_context: Option<crate::telemetry::CapturedContext>,
     pub(crate) queued: Option<std::time::Instant>,
     pub(crate) application: usize,
     pub(crate) package: String,
