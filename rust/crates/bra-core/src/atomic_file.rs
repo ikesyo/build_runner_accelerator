@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(crate) fn temporary_path(path: &Path) -> PathBuf {
+pub fn temporary_path(path: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     path.with_extension(format!(
         "{}.{}.tmp",
@@ -12,7 +12,7 @@ pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     ))
 }
 
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("output has no parent"))?;
@@ -34,7 +34,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Atomically writes `bytes` to `path` if different, tolerating concurrent
 /// writers that publish identical bytes (including Windows rename semantics).
-pub(crate) fn write_atomic_concurrent(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_atomic_concurrent(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("output has no parent"))?;

@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 
 /// An OS-held lock lives for the entire build or watch session. The lock file
 /// stays in place: unlinking it could let another process lock a different inode.
-pub(crate) struct WorkspaceLock {
+pub struct WorkspaceLock {
     _files: Vec<LockedFile>,
 }
 
 /// Coordinates workspace builds with prewarm while allowing prewarm to overlap
 /// ordinary single-package builds.
-pub(crate) struct WorkspaceCoordination {
+pub struct WorkspaceCoordination {
     _file: LockedFile,
 }
 
@@ -27,7 +27,7 @@ impl Drop for LockedFile {
 }
 
 impl WorkspaceCoordination {
-    pub(crate) fn acquire(root: &Path, exclusive: bool) -> io::Result<Self> {
+    pub fn acquire(root: &Path, exclusive: bool) -> io::Result<Self> {
         let directory = root
             .canonicalize()?
             .join(".dart_tool/build_runner_accelerator");
@@ -61,14 +61,14 @@ impl WorkspaceCoordination {
 }
 
 impl WorkspaceLock {
-    pub(crate) fn acquire(root: &Path) -> io::Result<Self> {
+    pub fn acquire(root: &Path) -> io::Result<Self> {
         Self::acquire_all(std::iter::once(root))
     }
 
     /// Lock every output package using the same files as individual builds.
     /// Non-blocking acquisition and RAII release prevent partial ownership
     /// from surviving a failure. Canonicalization also deduplicates aliases.
-    pub(crate) fn acquire_all<'a>(roots: impl IntoIterator<Item = &'a Path>) -> io::Result<Self> {
+    pub fn acquire_all<'a>(roots: impl IntoIterator<Item = &'a Path>) -> io::Result<Self> {
         let mut roots = roots
             .into_iter()
             .map(Path::canonicalize)

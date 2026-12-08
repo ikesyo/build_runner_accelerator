@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[workspace]
+members = [".", "crates/bra-core"]
+resolver = "3"
+
 # Thin LTO inlines across the blake3/memchr/serde crate boundaries without
 # the build-time cost of fat LTO; stripping symbols shrinks the five
 # distributed binaries. codegen-units stays at the default so per-crate
@@ -27,6 +31,7 @@ default = ["telemetry"]
 telemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-proto"]
 
 [dependencies]
+bra-core = { path = "crates/bra-core" }
 memchr = "2.8"
 blake3 = "1.8"
 notify = "8.2"

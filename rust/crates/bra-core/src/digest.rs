@@ -4,7 +4,7 @@ pub fn digest_bytes(bytes: &[u8]) -> String {
     format_blake3(&blake3::hash(bytes))
 }
 
-pub(crate) fn format_blake3(hash: &blake3::Hash) -> String {
+pub fn format_blake3(hash: &blake3::Hash) -> String {
     let hex = hash.to_hex();
     let mut digest = String::with_capacity(3 + hex.len());
     digest.push_str("b3-");
@@ -14,18 +14,18 @@ pub(crate) fn format_blake3(hash: &blake3::Hash) -> String {
 
 /// The bare BLAKE3 hex of a snapshot digest, which carries a `b3-`
 /// prefix unlike the digests workers report.
-pub(crate) fn bare_digest(digest: &str) -> &str {
+pub fn bare_digest(digest: &str) -> &str {
     digest.strip_prefix("b3-").unwrap_or(digest)
 }
 
 /// The manifest emitter's worker-source identity is a separate Rust/Dart
 /// contract, not an internal cache digest. Keep matching workerSourceDigest
 /// in lib/src/manifest/emitter.dart. This is not a security authenticator.
-pub(crate) fn worker_source_digest(bytes: &[u8]) -> String {
+pub fn worker_source_digest(bytes: &[u8]) -> String {
     fnv1a_64(bytes)
 }
 
-pub(crate) fn fnv1a_64(bytes: &[u8]) -> String {
+pub fn fnv1a_64(bytes: &[u8]) -> String {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in bytes {
         hash ^= u64::from(*byte);
