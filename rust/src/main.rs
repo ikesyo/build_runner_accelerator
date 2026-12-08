@@ -12,11 +12,9 @@ mod plan;
 mod process;
 mod runner_compatibility;
 mod snapshot;
-mod telemetry;
 #[cfg(test)]
 mod test_support;
 mod validated_digest;
-mod wall;
 mod watch;
 mod worker;
 mod worker_kernel;
@@ -28,12 +26,13 @@ pub(crate) use bra_core::atomic_file;
 pub(crate) use bra_core::digest;
 pub(crate) use bra_core::pattern;
 pub(crate) use bra_core::placeholders;
-pub(crate) use bra_core::trace_cap;
 pub(crate) use bra_core::workspace_lock;
 pub(crate) use bra_model::graph;
 pub(crate) use bra_model::protocol;
 pub(crate) use bra_model::shared_library;
 pub(crate) use bra_model::visibility;
+pub(crate) use bra_telemetry as telemetry;
+pub(crate) use bra_telemetry::wall;
 
 use std::env;
 use std::io;

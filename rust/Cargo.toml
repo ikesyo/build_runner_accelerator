@@ -29,13 +29,12 @@ incremental = true
 
 [features]
 default = ["telemetry"]
-telemetry = ["dep:bra-telemetry"]
+telemetry = ["bra-telemetry/otel"]
 
 [dependencies]
 bra-core = { path = "crates/bra-core" }
 bra-model = { path = "crates/bra-model" }
-# Optional OpenTelemetry tracing behind the default `telemetry` feature.
-bra-telemetry = { path = "crates/bra-telemetry", optional = true }
+bra-telemetry = { path = "crates/bra-telemetry" }
 memchr = "2.8"
 blake3 = "1.8"
 notify = "8.2"

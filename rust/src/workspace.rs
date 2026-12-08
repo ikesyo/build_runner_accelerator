@@ -576,7 +576,6 @@ impl Workspace {
     }
 }
 
-#[cfg(feature = "telemetry")]
 impl bra_telemetry::WorkspaceReadSource for Workspace {
     fn read_metrics(&self) -> bra_telemetry::WorkspaceReadMetrics {
         let metrics = Workspace::read_metrics(self);
