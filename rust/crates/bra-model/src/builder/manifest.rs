@@ -8,82 +8,82 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct BuilderManifestFile {
-    pub(crate) asset_sources: crate::workspace::AssetSources,
-    pub(crate) version: u32,
-    pub(crate) fingerprint: String,
-    pub(crate) worker_entrypoint: String,
+pub struct BuilderManifestFile {
+    pub asset_sources: crate::asset_sources::AssetSources,
+    pub version: u32,
+    pub fingerprint: String,
+    pub worker_entrypoint: String,
     #[serde(default)]
-    pub(crate) worker_source_digest: Option<String>,
-    pub(crate) trigger_digest: String,
-    pub(crate) builders: Vec<BuilderManifestDefinition>,
-    pub(crate) definitions: Vec<BuilderManifestDefinition>,
+    pub worker_source_digest: Option<String>,
+    pub trigger_digest: String,
+    pub builders: Vec<BuilderManifestDefinition>,
+    pub definitions: Vec<BuilderManifestDefinition>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct BuilderManifestExtension {
-    pub(crate) input_suffix: String,
-    pub(crate) input_match: String,
-    pub(crate) input_anchored: bool,
-    pub(crate) output_suffixes: Vec<String>,
+pub struct BuilderManifestExtension {
+    pub input_suffix: String,
+    pub input_match: String,
+    pub input_anchored: bool,
+    pub output_suffixes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct BuilderManifestRuntime {
+pub struct BuilderManifestRuntime {
     #[serde(default)]
-    pub(crate) extensions: Option<Vec<BuilderManifestExtension>>,
+    pub extensions: Option<Vec<BuilderManifestExtension>>,
     #[serde(default)]
-    pub(crate) input_extensions: Option<Vec<String>>,
+    pub input_extensions: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub(crate) struct BuilderManifestDefinition {
+pub struct BuilderManifestDefinition {
     #[serde(default)]
-    pub(crate) adds_to_library: bool,
-    pub(crate) id: String,
-    pub(crate) kind: BuilderKind,
+    pub adds_to_library: bool,
+    pub id: String,
+    pub kind: BuilderKind,
     #[serde(default)]
-    pub(crate) extensions: Vec<BuilderManifestExtension>,
+    pub extensions: Vec<BuilderManifestExtension>,
     #[serde(default)]
-    pub(crate) input_extensions: Vec<String>,
+    pub input_extensions: Vec<String>,
     /// Runtime mapping captured from the factory with the resolved options.
     ///
     /// build.yaml controls ordering, but build_runner plans expected outputs
     /// from the instantiated Builder. Keep that distinction explicit at the
     /// manifest boundary so Rust never guesses package-specific behavior.
     #[serde(default)]
-    pub(crate) runtime_mapping: Option<BuilderManifestRuntime>,
-    pub(crate) build_to: BuildTo,
-    pub(crate) phase: u32,
-    pub(crate) is_optional: bool,
-    pub(crate) output_is_optional: bool,
-    pub(crate) required_input_suffixes: Vec<String>,
-    pub(crate) excluded_input_suffixes: Vec<String>,
+    pub runtime_mapping: Option<BuilderManifestRuntime>,
+    pub build_to: BuildTo,
+    pub phase: u32,
+    pub is_optional: bool,
+    pub output_is_optional: bool,
+    pub required_input_suffixes: Vec<String>,
+    pub excluded_input_suffixes: Vec<String>,
     #[serde(default)]
-    pub(crate) applies_builder: Option<String>,
-    pub(crate) generate_for: Vec<String>,
-    pub(crate) generate_for_exclude: Vec<String>,
-    pub(crate) target_sources: Vec<String>,
-    pub(crate) target_sources_exclude: Vec<String>,
-    pub(crate) options: serde_json::Map<String, Value>,
+    pub applies_builder: Option<String>,
+    pub generate_for: Vec<String>,
+    pub generate_for_exclude: Vec<String>,
+    pub target_sources: Vec<String>,
+    pub target_sources_exclude: Vec<String>,
+    pub options: serde_json::Map<String, Value>,
     #[serde(default)]
-    pub(crate) target: String,
+    pub target: String,
     #[serde(default)]
-    pub(crate) package: String,
+    pub package: String,
     #[serde(default)]
-    pub(crate) is_root: Option<bool>,
+    pub is_root: Option<bool>,
     #[serde(default)]
-    pub(crate) target_order: Option<u32>,
+    pub target_order: Option<u32>,
     #[serde(default)]
-    pub(crate) target_dependencies: Option<std::collections::BTreeSet<String>>,
+    pub target_dependencies: Option<std::collections::BTreeSet<String>>,
     #[serde(default)]
-    pub(crate) package_dependencies: Option<std::collections::BTreeSet<String>>,
-    pub(crate) triggers: Vec<BuilderTrigger>,
+    pub package_dependencies: Option<std::collections::BTreeSet<String>>,
+    pub triggers: Vec<BuilderTrigger>,
     #[serde(default)]
-    pub(crate) part_directive_suffix: Option<String>,
+    pub part_directive_suffix: Option<String>,
 }
 
-pub(crate) fn rust_build_config_from_manifest(
+pub fn rust_build_config_from_manifest(
     manifest: BuilderManifestFile,
 ) -> io::Result<RustBuildConfig> {
     if manifest.version != 11 {

@@ -2,7 +2,7 @@ use super::manifest::{BuilderManifestDefinition, BuilderManifestRuntime};
 use super::model::{
     BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, BuilderTrigger, InputMatch,
 };
-use crate::pattern::{capture_names, validate_capture_output};
+use bra_core::pattern::{capture_names, validate_capture_output};
 use std::io;
 
 fn invalid_data(message: impl Into<String>) -> io::Error {

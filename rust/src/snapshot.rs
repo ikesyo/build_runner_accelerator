@@ -1,5 +1,4 @@
-use crate::digest::{bare_digest, digest_bytes};
-use crate::protocol::GlobRead;
+use crate::digest::digest_bytes;
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -10,48 +9,10 @@ const PARALLEL_SCAN_THRESHOLD: usize = 64;
 const MIN_FILES_PER_WORKER: usize = 32;
 const MAX_SCAN_WORKERS: usize = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AssetSnapshot {
-    pub exists: bool,
-    pub digest: String,
-    pub size: u64,
-}
-pub type Snapshot = BTreeMap<String, AssetSnapshot>;
-pub(crate) type SnapshotLookup<'a> = &'a dyn Fn(&str) -> Option<&'a AssetSnapshot>;
-
-/// The per-build digest map staged for workers under `asset-digests-v1`
-/// (ADR 0054): bare BLAKE3 hex for every existing snapshot asset that is
-/// not a declared build output. Glob keys and placeholder primaries are not
-/// readable assets and are excluded; declared outputs are excluded because
-/// their current content is overlay state, not snapshot state.
-pub fn asset_digests(
-    snapshot: &Snapshot,
-    declared_outputs: &BTreeSet<String>,
-) -> BTreeMap<String, String> {
-    snapshot
-        .iter()
-        .filter(|(asset, entry)| {
-            entry.exists
-                && !asset.starts_with("__glob__|")
-                && !declared_outputs.contains(*asset)
-                && !crate::placeholders::is_placeholder_asset(asset)
-        })
-        .map(|(asset, entry)| (asset.clone(), bare_digest(&entry.digest).to_owned()))
-        .collect()
-}
-
-/// A stable internal snapshot key for a `findAssets` query.
-///
-/// This is intentionally not an `AssetId`: build_runner represents globs as
-/// graph nodes, while the accelerator stores the node alongside ordinary asset
-/// snapshots.
-pub fn glob_asset_key(glob: &GlobRead) -> String {
-    format!("__glob__|{}|{}", glob.package, glob.pattern)
-}
-
-pub fn glob_digest(matches: &[String]) -> String {
-    digest_bytes(matches.join(" ").as_bytes())
-}
+pub(crate) use bra_model::snapshot::SnapshotLookup;
+pub use bra_model::snapshot::{
+    AssetSnapshot, Snapshot, asset_digests, glob_asset_key, glob_digest,
+};
 
 #[allow(dead_code)]
 #[cfg(test)]
