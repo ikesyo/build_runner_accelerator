@@ -105,7 +105,7 @@ def main():
             for directory in ['lib', 'tool'] for path in sorted((repo / directory).rglob('*.dart'))}, sort_keys=True).encode()),
         'source_head': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip(),
         'source_rust_sha256': digest(json.dumps({str(path.relative_to(repo)): digest(path.read_bytes())
-            for path in sorted((repo / 'rust/src').rglob('*.rs'))}, sort_keys=True).encode()),
+            for directory in ['rust/src', 'rust/crates'] for path in sorted((repo / directory).rglob('*.rs'))}, sort_keys=True).encode()),
         'aot_artifacts': {},
     }
     (results / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')

@@ -2,9 +2,8 @@ mod codec;
 mod dirty_context;
 mod fingerprints;
 
-pub use dirty_context::DirtyContext;
-pub(crate) use dirty_context::reverse_resolver_deps;
-use fingerprints::FingerprintTracker;
+pub use dirty_context::{DirtyContext, reverse_resolver_deps};
+pub use fingerprints::FingerprintTracker;
 
 use crate::protocol::GlobRead;
 use crate::snapshot::Snapshot;
@@ -41,7 +40,7 @@ pub struct ActionState {
 /// never serialized and ignored by `PartialEq` so logical graph comparisons
 /// stay independent of disk state.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct VerifiedGraphHash(Option<[u8; 32]>);
+pub struct VerifiedGraphHash(Option<[u8; 32]>);
 
 impl VerifiedGraphHash {
     pub(super) fn from_bytes(bytes: &[u8]) -> Self {
@@ -83,13 +82,15 @@ pub struct GraphState {
     pub asset_fingerprints: BTreeMap<String, crate::protocol::ApiFingerprintRecord>,
     /// Runtime-only per-build API fingerprint report and conflict tracking;
     /// never saved.
+    #[doc(hidden)]
     #[serde(skip)]
-    pub(crate) fingerprint_tracker: FingerprintTracker,
+    pub fingerprint_tracker: FingerprintTracker,
     /// Runtime-only BLAKE3 hash of the on-disk bytes last validated or saved
     /// by this graph; lets undo-journal preparation skip re-decoding the same
     /// file. Never saved.
+    #[doc(hidden)]
     #[serde(skip)]
-    pub(super) verified_disk_hash: VerifiedGraphHash,
+    pub verified_disk_hash: VerifiedGraphHash,
     /// Actual output location at the successful commit (true means cache).
     pub output_locations: BTreeMap<String, bool>,
     /// Stock InputTracker input order, distinct from broader observed reads.
@@ -106,14 +107,14 @@ pub struct GraphState {
 }
 
 impl GraphState {
-    pub(crate) fn verified_disk_hash(&self) -> Option<&[u8; 32]> {
+    pub fn verified_disk_hash(&self) -> Option<&[u8; 32]> {
         self.verified_disk_hash.as_bytes()
     }
 
     /// Reports a cycle in the recorded resolver dependency edges.
     /// Missing leaf nodes are included as ordinary vertices; the check is
     /// based on recorded resolver evidence, not action-graph dependencies.
-    pub(crate) fn has_resolver_cycle(&self) -> bool {
+    pub fn has_resolver_cycle(&self) -> bool {
         let mut degrees = BTreeMap::new();
         for (asset, edges) in &self.resolver_dep_graph {
             degrees.entry(asset.as_str()).or_insert(0usize);
@@ -171,7 +172,7 @@ impl GraphState {
     /// Assets recorded as generated outputs in `output_locations` or `actions`.
     /// Intentionally excludes `watch_generated_sources`, which callers that
     /// also track watch-session reclassifications append themselves.
-    pub(crate) fn recorded_generated_assets(&self) -> BTreeSet<String> {
+    pub fn recorded_generated_assets(&self) -> BTreeSet<String> {
         self.output_locations
             .keys()
             .cloned()

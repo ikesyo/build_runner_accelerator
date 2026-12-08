@@ -15,7 +15,7 @@ impl GraphState {
     ///
     /// Caller must have run `build::recovery::recover(path)` under the
     /// workspace lock first.
-    pub(crate) fn load_without_recovery(path: &Path) -> io::Result<Self> {
+    pub fn load_without_recovery(path: &Path) -> io::Result<Self> {
         match Self::load_checked(path) {
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 eprintln!(
@@ -52,7 +52,7 @@ impl GraphState {
     /// Recovery validates the recorded binary layout without changing its
     /// bytes or dropping ownership evidence. Ordinary loading may invalidate
     /// an obsolete cache schema only after file rollback has completed.
-    pub(crate) fn decode_checked(contents: &[u8], invalidate_obsolete: bool) -> io::Result<Self> {
+    pub fn decode_checked(contents: &[u8], invalidate_obsolete: bool) -> io::Result<Self> {
         if contents.len() < GRAPH_HEADER_LENGTH {
             return Err(invalid_graph("graph file is truncated"));
         }

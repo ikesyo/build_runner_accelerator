@@ -6,8 +6,8 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = [".", "crates/bra-core", "crates/bra-telemetry"]
-default-members = [".", "crates/bra-core", "crates/bra-telemetry"]
+members = [".", "crates/bra-core", "crates/bra-model", "crates/bra-telemetry"]
+default-members = [".", "crates/bra-core", "crates/bra-model", "crates/bra-telemetry"]
 resolver = "3"
 
 # Thin LTO inlines across the blake3/memchr/serde crate boundaries without
@@ -33,12 +33,12 @@ telemetry = ["dep:bra-telemetry"]
 
 [dependencies]
 bra-core = { path = "crates/bra-core" }
+bra-model = { path = "crates/bra-model" }
 # Optional OpenTelemetry tracing behind the default `telemetry` feature.
 bra-telemetry = { path = "crates/bra-telemetry", optional = true }
 memchr = "2.8"
 blake3 = "1.8"
 notify = "8.2"
-postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 # BuilderOptions exposes Dart Map insertion order, including nested JSON.
 serde_json = { version = "1.0", features = ["preserve_order"] }

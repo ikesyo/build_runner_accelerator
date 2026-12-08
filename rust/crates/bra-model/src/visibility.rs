@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// is never written at the package path, and a stale output can remain on
 /// disk while being hidden by the transaction overlay.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AssetVisibility {
+pub struct AssetVisibility {
     locations: BTreeMap<String, BuildTo>,
     normal_output_phases: BTreeMap<u32, BTreeSet<String>>,
     post_process_outputs: BTreeSet<String>,
@@ -19,11 +19,7 @@ pub(crate) struct AssetVisibility {
 impl AssetVisibility {
     /// Builds the visibility index for the current action plan and restores
     /// the physical location of post-process outputs from the previous graph.
-    pub(crate) fn from_specs(
-        specs: &[BuildSpec],
-        state: &GraphState,
-        config: &RustBuildConfig,
-    ) -> Self {
+    pub fn from_specs(specs: &[BuildSpec], state: &GraphState, config: &RustBuildConfig) -> Self {
         let mut visibility = Self::default();
 
         // The current plan is authoritative for normal outputs. State is
@@ -74,7 +70,7 @@ impl AssetVisibility {
             .iter()
             .filter(|spec| spec.instance.builder.adds_to_library)
         {
-            if let Some(id) = crate::build::shared_parts::part_id(&spec.input) {
+            if let Some(id) = crate::shared_library::part_id(&spec.input) {
                 shared
                     .entry(id)
                     .and_modify(|phase| *phase = (*phase).min(spec.instance.phase))
@@ -95,7 +91,7 @@ impl AssetVisibility {
         visibility
     }
 
-    pub(crate) fn summary(&self) -> (usize, usize, usize) {
+    pub fn summary(&self) -> (usize, usize, usize) {
         let normal_phase_outputs = self.normal_output_phases.values().map(BTreeSet::len).sum();
         (
             self.locations.len(),
@@ -104,21 +100,21 @@ impl AssetVisibility {
         )
     }
 
-    pub(crate) fn location(&self, asset: &str) -> Option<BuildTo> {
+    pub fn location(&self, asset: &str) -> Option<BuildTo> {
         self.locations.get(asset).copied()
     }
 
-    pub(crate) fn generated_assets<'a>(
+    pub fn generated_assets<'a>(
         &'a self,
         package: &'a str,
         pattern: &'a str,
     ) -> impl Iterator<Item = &'a String> {
-        crate::workspace::glob_candidates(&self.locations, package, pattern)
-            .filter(move |asset| crate::workspace::asset_matches_glob(asset, package, pattern))
+        bra_core::glob::glob_candidates(&self.locations, package, pattern)
+            .filter(move |asset| bra_core::glob::asset_matches_glob(asset, package, pattern))
     }
 
     /// Returns the logical assets hidden from an action at [phase].
-    pub(crate) fn blocked_assets(
+    pub fn blocked_assets(
         &self,
         phase: u32,
         kind: BuilderKind,
@@ -145,7 +141,7 @@ impl AssetVisibility {
     /// allocations are the merge bookkeeping, proportional to the number of
     /// source sets rather than the number of assets. Lets the batch
     /// dispatcher verify a reuse candidate cheaply.
-    pub(crate) fn blocked_assets_eq(
+    pub fn blocked_assets_eq(
         &self,
         phase: u32,
         kind: BuilderKind,
@@ -188,14 +184,14 @@ impl AssetVisibility {
         expected.next().is_none()
     }
 
-    pub(crate) fn is_blocked(
+    pub fn is_blocked(
         &self,
         asset: &str,
         phase: u32,
         kind: BuilderKind,
         deleted: &BTreeSet<String>,
     ) -> bool {
-        if crate::placeholders::is_placeholder_asset(asset)
+        if bra_core::placeholders::is_placeholder_asset(asset)
             || deleted.contains(asset)
             || self.post_process_outputs.contains(asset)
         {

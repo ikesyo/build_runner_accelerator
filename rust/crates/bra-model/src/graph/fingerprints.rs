@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Runtime-only per-build API fingerprint report and conflict tracking
 /// (ADR 0056). Never saved.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(crate) struct FingerprintTracker {
+pub struct FingerprintTracker {
     /// Assets whose fingerprint the current build reported, used by
     /// [`GraphState::update_assets`] to tell fresh evidence apart from
     /// records the previous build left. Runtime-only: never saved.

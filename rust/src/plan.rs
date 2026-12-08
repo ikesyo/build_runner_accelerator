@@ -6,50 +6,13 @@ use crate::digest::digest_bytes;
 use crate::pattern::{expand_capture_template, match_capture_pattern};
 use crate::snapshot::Snapshot;
 use crate::workspace::{Workspace, matches_glob};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// An immutable action shared by the plan, dirty sets and optional-output index.
-/// Handles survive vector reordering without relying on an index. All owners
-/// are local to one build transaction; resident workers never retain a plan.
-pub(crate) type BuildSpec = Arc<BuildAction>;
-
-pub(crate) struct BuildAction {
-    pub(crate) instance: Arc<BuilderInstance>,
-    pub(crate) input: String,
-    pub(crate) outputs: Vec<String>,
-}
-
-/// Resolved metadata for exactly one configured builder entry, not a factory.
-/// Created once per entry during planning, with no global or watch cache.
-pub(crate) struct BuilderInstance {
-    pub(crate) builder: Arc<BuilderDefinition>,
-    pub(crate) target: String,
-    pub(crate) package: String,
-    pub(crate) is_root: bool,
-    pub(crate) phase: u32,
-    pub(crate) instance_key: String,
-    pub(crate) options: serde_json::Map<String, Value>,
-    /// `part` directive suffix required by this configured builder.
-    pub(crate) part_directive_suffix: Option<String>,
-    /// Whether this builder opted into API-signature early cutoff
-    /// (ADR 0056) via `--api-cutoff`.
-    pub(crate) api_cutoff: bool,
-}
-
-impl BuildAction {
-    /// Preserve the graph identity of the configured target/phase/package.
-    pub(crate) fn action_key(&self) -> String {
-        format!(
-            "{}|{}|{}",
-            self.instance.target, self.instance.instance_key, self.input
-        )
-    }
-}
+pub(crate) use bra_model::plan::{BuildAction, BuildSpec, BuilderInstance};
 
 fn primary_input_for<'a>(asset: &'a str, primary_inputs: &'a BTreeMap<String, String>) -> &'a str {
     let mut current = asset;
