@@ -14,10 +14,14 @@ env RUSTUP_HOME="$worker_rustup_home" CARGO_HOME="$worker_cargo_home" \
   --no-run --message-format=json >"$artifacts"
 test_binary=$(python3 - "$artifacts" <<'PY'
 import json, sys
+matches = []
 for line in open(sys.argv[1]):
     item = json.loads(line)
-    if item.get('reason') == 'compiler-artifact' and item.get('profile', {}).get('test') and item.get('executable'):
-        print(item['executable'])
+    if item.get('reason') == 'compiler-artifact' and item.get('profile', {}).get('test') and item.get('executable') and item.get('target', {}).get('name') == 'build_runner_accelerator':
+        matches.append(item['executable'])
+if len(matches) != 1:
+    sys.exit(f'expected exactly one build_runner_accelerator test binary, found {len(matches)}')
+print(matches[0])
 PY
 )
 python3 "$script_dir/correctness_commit_recovery.py" \
