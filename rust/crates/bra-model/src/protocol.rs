@@ -107,6 +107,30 @@ pub struct BuildResult {
     pub error: Option<String>,
 }
 
+impl BuildResult {
+    pub fn empty(spec: &crate::plan::BuildSpec) -> Self {
+        Self {
+            execution_us: None,
+            shared_part: None,
+            stock_inputs: Some(Vec::new()),
+            stock_globs: Some(BTreeMap::new()),
+            message_type: "build_result".to_owned(),
+            id: 0,
+            status: "success".to_owned(),
+            outputs: Vec::new(),
+            deleted: Vec::new(),
+            reads: vec![spec.input.clone()],
+            resolver_reads: Vec::new(),
+            resolver_content_reads: Vec::new(),
+            resolver_entrypoints: Vec::new(),
+            resolver_used: false,
+            glob_reads: Vec::new(),
+            diagnostics: Vec::new(),
+            error: None,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SharedPart {
     pub header: String,
