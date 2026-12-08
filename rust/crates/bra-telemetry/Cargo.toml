@@ -6,7 +6,7 @@ license = "MIT"
 publish = false
 
 [features]
-default = []
+default = ["otel"]
 otel = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-proto"]
 
 [dependencies]

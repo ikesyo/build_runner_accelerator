@@ -34,7 +34,7 @@ telemetry = ["bra-telemetry/otel"]
 [dependencies]
 bra-core = { path = "crates/bra-core" }
 bra-model = { path = "crates/bra-model" }
-bra-telemetry = { path = "crates/bra-telemetry" }
+bra-telemetry = { path = "crates/bra-telemetry", default-features = false }
 memchr = "2.8"
 blake3 = "1.8"
 notify = "8.2"
