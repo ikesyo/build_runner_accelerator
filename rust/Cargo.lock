@@ -74,6 +74,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bra-model"
+version = "0.1.0"
+dependencies = [
+ "bra-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bra-telemetry"
 version = "0.1.0"
 dependencies = [
@@ -100,6 +109,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "bra-core",
+ "bra-model",
  "bra-telemetry",
  "libc",
  "memchr",

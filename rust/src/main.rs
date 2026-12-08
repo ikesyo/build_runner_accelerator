@@ -11,9 +11,7 @@ mod manifest_generator;
 mod metrics;
 mod plan;
 mod process;
-mod protocol;
 mod runner_compatibility;
-mod shared_library;
 mod snapshot;
 mod telemetry;
 #[cfg(test)]
@@ -34,6 +32,8 @@ pub(crate) use bra_core::pattern;
 pub(crate) use bra_core::placeholders;
 pub(crate) use bra_core::trace_cap;
 pub(crate) use bra_core::workspace_lock;
+pub(crate) use bra_model::protocol;
+pub(crate) use bra_model::shared_library;
 
 use std::env;
 use std::io;

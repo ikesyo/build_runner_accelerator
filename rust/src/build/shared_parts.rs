@@ -9,18 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
-pub(crate) fn part_id(input: &str) -> Option<String> {
-    let (package, path) = input.split_once('|')?;
-    let stem = path.strip_suffix(".dart")?;
-    if path.starts_with("_br_/") || path.starts_with("lib/_br_/") {
-        return None;
-    }
-    Some(if let Some(rest) = stem.strip_prefix("lib/") {
-        format!("{package}|lib/_br_/{rest}.part.dart")
-    } else {
-        format!("{package}|_br_/{stem}.part.dart")
-    })
-}
+pub(crate) use bra_model::shared_library::part_id;
 
 pub(crate) fn owns_part(spec: &BuildSpec, asset: &str) -> bool {
     spec.instance.builder.adds_to_library && part_id(&spec.input).as_deref() == Some(asset)

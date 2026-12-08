@@ -120,7 +120,7 @@ pub struct SharedPart {
 impl SharedPart {
     /// Move transport fields into their distinct domain lifetimes; no source
     /// strings are cloned or retained in the persisted contribution.
-    pub(crate) fn into_parts(
+    pub fn into_parts(
         self,
     ) -> (
         crate::shared_library::SharedContribution,
@@ -156,12 +156,12 @@ pub enum IncomingFrame {
     Binary(BinaryFrame),
 }
 
-pub(crate) enum IncomingRawFrame<'a> {
+pub enum IncomingRawFrame<'a> {
     Json(&'a [u8]),
     Binary(BinaryFrame),
 }
 
-pub(crate) fn reset_retained_buffer(buffer: &mut Vec<u8>) {
+pub fn reset_retained_buffer(buffer: &mut Vec<u8>) {
     if buffer.capacity() > IPC_BUFFER_CAPACITY {
         *buffer = Vec::new();
     } else {
@@ -169,7 +169,6 @@ pub(crate) fn reset_retained_buffer(buffer: &mut Vec<u8>) {
     }
 }
 
-#[cfg(test)]
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, message: &T) -> io::Result<usize> {
     let mut buffer = Vec::new();
     write_frame_buffered(writer, message, &mut buffer)
@@ -192,7 +191,7 @@ pub fn write_frame_buffered<W: Write, T: Serialize>(
 /// complete frame (4-byte big-endian length header + JSON payload) in `buffer`
 /// on success. On error, `buffer` is reset so partial or oversized allocations
 /// are not retained.
-pub(crate) fn encode_frame_into_buffer<T: Serialize>(
+pub fn encode_frame_into_buffer<T: Serialize>(
     message: &T,
     buffer: &mut Vec<u8>,
 ) -> io::Result<usize> {
@@ -244,7 +243,6 @@ pub fn write_binary_frame_buffered<W: Write, T: Serialize>(
     )
 }
 
-#[cfg(test)]
 pub fn write_binary_frame_with_magic<W: Write, T: Serialize>(
     writer: &mut W,
     magic: &[u8; 4],
@@ -332,7 +330,7 @@ pub fn read_message_with_size_buffered<R: Read>(
 
 /// Borrows JSON payload bytes from the receive buffer for caller-side decoding.
 /// The caller resets the buffer after decoding JSON.
-pub(crate) fn read_raw_message_with_size_buffered<'a, R: Read>(
+pub fn read_raw_message_with_size_buffered<'a, R: Read>(
     reader: &mut R,
     buffer: &'a mut Vec<u8>,
 ) -> io::Result<Option<(IncomingRawFrame<'a>, usize)>> {
