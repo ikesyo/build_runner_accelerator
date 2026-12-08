@@ -49,13 +49,14 @@ Publishing the same final worker source preserves the stamp so build execution
 can reuse the kernel. A changed entrypoint or failed compile uses the normal
 probe and worker fallbacks.
 
-Rust publishes an invocation-specific readiness file only after AOT preparation
-succeeds and the source still matches the source captured before compilation.
+Rust publishes an invocation-specific readiness file only after worker
+preparation (AOT or kernel) succeeds and the source still matches the source
+captured before compilation.
 The generator independently compares the published source with its current
 entrypoint before launching the executable. Readiness waiting is bounded to
 90 seconds; actual factory execution retains the existing 30-second timeout
 and termination handling. Missing/invalid/mismatched readiness, failed execution,
-or invalid JSON uses the source probe. A panic in the AOT thread is caught and
+or invalid JSON uses the source probe. A panic in the compile thread is caught and
 publishes an unavailable state immediately. Later manifest regeneration removes
 readiness files older than seven days while leaving recent markers for concurrent
 builds untouched. Separate result files prevent a
