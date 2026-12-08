@@ -73,11 +73,10 @@ impl Build {
 }
 
 pub struct Session(Option<(Arc<Build>, ContextGuard)>);
-impl Default for Session {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[expect(
+    clippy::new_without_default,
+    reason = "Session::new may start the process-global build session; a Default impl would hide that side effect"
+)]
 impl Session {
     pub fn new() -> Self {
         if !enabled() {

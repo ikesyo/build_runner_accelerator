@@ -313,6 +313,10 @@ mod tests {
             let session = Session::new();
             let span = Span::new("wall_bridge_test");
             assert!(span.is_recording());
+            // The exported span must cover this whole interval: if the OTel
+            // interval ended before the wall span was dropped, its exported
+            // duration would fall short of the sleep below.
+            std::thread::sleep(std::time::Duration::from_millis(50));
             drop(span);
             session.finish(true);
             drop(session);
@@ -345,5 +349,24 @@ mod tests {
             .unwrap();
         assert!(spans.iter().any(|span| span["name"] == "wall_bridge_test"));
         assert!(spans.iter().any(|span| span["name"] == "native_build"));
+        let wall_span = spans
+            .iter()
+            .find(|span| span["name"] == "wall_bridge_test")
+            .unwrap();
+        let start: u64 = wall_span["startTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let end: u64 = wall_span["endTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            end - start >= 40_000_000,
+            "wall span exported before drop: duration {}ns",
+            end - start
+        );
     }
 }

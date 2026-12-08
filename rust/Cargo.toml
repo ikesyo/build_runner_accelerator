@@ -7,6 +7,7 @@ publish = false
 
 [workspace]
 members = [".", "crates/bra-core", "crates/bra-telemetry"]
+default-members = [".", "crates/bra-core", "crates/bra-telemetry"]
 resolver = "3"
 
 # Thin LTO inlines across the blake3/memchr/serde crate boundaries without
