@@ -246,7 +246,7 @@ runs:
           .dart_tool/ci-compiled-cache/byte_store
           .dart_tool/ci-compiled-cache/worker-aot
           .dart_tool/ci-compiled-cache/manifest-kernel
-        key: compiled-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiled.outputs.identity }}-${{ steps.versions.outputs.digest }}-${{ hashFiles('lib/**', 'tool/**', 'rust/src/**', 'rust/patches/**', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust-toolchain.toml', 'pubspec.yaml', 'pubspec.lock') }}
+        key: compiled-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiled.outputs.identity }}-${{ steps.versions.outputs.digest }}-${{ hashFiles('lib/**', 'tool/**', 'rust/src/**', 'rust/crates/**', 'rust/patches/**', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust-toolchain.toml', 'pubspec.yaml', 'pubspec.lock') }}
     - name: Restore validated compiled assets
       if: inputs.integration-cache == 'true' && github.ref != 'refs/heads/main'
       uses: actions/cache/restore@v6.1.0
@@ -255,7 +255,7 @@ runs:
           .dart_tool/ci-compiled-cache/byte_store
           .dart_tool/ci-compiled-cache/worker-aot
           .dart_tool/ci-compiled-cache/manifest-kernel
-        key: compiled-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiled.outputs.identity }}-${{ steps.versions.outputs.digest }}-${{ hashFiles('lib/**', 'tool/**', 'rust/src/**', 'rust/patches/**', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust-toolchain.toml', 'pubspec.yaml', 'pubspec.lock') }}
+        key: compiled-${{ inputs.cache-scope }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiled.outputs.identity }}-${{ steps.versions.outputs.digest }}-${{ hashFiles('lib/**', 'tool/**', 'rust/src/**', 'rust/crates/**', 'rust/patches/**', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust-toolchain.toml', 'pubspec.yaml', 'pubspec.lock') }}
 
     - name: Discard restored byte-store leases before starting workers
       if: inputs.integration-cache == 'true'

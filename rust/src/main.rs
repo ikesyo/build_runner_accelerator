@@ -1,18 +1,14 @@
-mod atomic_file;
 mod build;
 mod build_filter;
 mod builder;
 mod cli;
 mod compile_isolation;
 mod dependency_patches;
-mod digest;
 mod file_stamp;
 mod frontend;
 mod graph;
 mod manifest_generator;
 mod metrics;
-mod pattern;
-mod placeholders;
 mod plan;
 mod process;
 mod protocol;
@@ -22,7 +18,6 @@ mod snapshot;
 mod telemetry;
 #[cfg(test)]
 mod test_support;
-mod trace_cap;
 mod validated_digest;
 mod visibility;
 mod wall;
@@ -31,8 +26,14 @@ mod worker;
 mod worker_kernel;
 mod workspace;
 mod workspace_discovery;
-mod workspace_lock;
 mod workspace_mode;
+
+pub(crate) use bra_core::atomic_file;
+pub(crate) use bra_core::digest;
+pub(crate) use bra_core::pattern;
+pub(crate) use bra_core::placeholders;
+pub(crate) use bra_core::trace_cap;
+pub(crate) use bra_core::workspace_lock;
 
 use std::env;
 use std::io;

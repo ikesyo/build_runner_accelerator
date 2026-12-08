@@ -303,4 +303,70 @@ mod tests {
         }
         assert!(write_trace(BrokenSink, &[], 0, 10).is_err());
     }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn wall_span_retains_interval_until_drop() {
+        const CHILD: &str = "BUILD_RUNNER_ACCELERATOR_TEST_WALL_BRIDGE";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(crate::telemetry::enabled());
+            let session = Session::new();
+            let span = Span::new("wall_bridge_test");
+            assert!(span.is_recording());
+            // The exported span must cover this whole interval: if the OTel
+            // interval ended before the wall span was dropped, its exported
+            // duration would fall short of the sleep below.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(span);
+            session.finish(true);
+            drop(session);
+            return;
+        }
+        // Isolate cached opt-in state without mutating the multi-threaded test environment.
+        let path = std::env::temp_dir().join(format!(
+            "otel-wall-{}-{}.ndjson",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wall::tests::wall_span_retains_interval_until_drop",
+            ])
+            .env(CHILD, "1")
+            .env("BUILD_RUNNER_ACCELERATOR_OTEL_FILE", &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let spans = request["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        assert!(spans.iter().any(|span| span["name"] == "wall_bridge_test"));
+        assert!(spans.iter().any(|span| span["name"] == "native_build"));
+        let wall_span = spans
+            .iter()
+            .find(|span| span["name"] == "wall_bridge_test")
+            .unwrap();
+        let start: u64 = wall_span["startTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let end: u64 = wall_span["endTimeUnixNano"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            end - start >= 40_000_000,
+            "wall span exported before drop: duration {}ns",
+            end - start
+        );
+    }
 }

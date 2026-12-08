@@ -37,7 +37,7 @@ fn parse_cap(raw: Option<&str>, default: usize, ceiling: usize) -> (usize, Optio
     }
 }
 
-pub(crate) fn configured_cap(name: &str, default: usize, ceiling: usize) -> usize {
+pub fn configured_cap(name: &str, default: usize, ceiling: usize) -> usize {
     let raw = std::env::var_os(name);
     let (cap, warning) = parse_cap(
         raw.as_deref().map(|s| s.to_str().unwrap_or("")),

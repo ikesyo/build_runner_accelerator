@@ -8,13 +8,13 @@ enum CapturePart {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CaptureMatch {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) values: Vec<String>,
+pub struct CaptureMatch {
+    pub start: usize,
+    pub end: usize,
+    pub values: Vec<String>,
 }
 
-pub(crate) fn capture_names(pattern: &str) -> io::Result<Vec<String>> {
+pub fn capture_names(pattern: &str) -> io::Result<Vec<String>> {
     let parts = parse_parts(pattern)?;
     let mut names = Vec::new();
     let mut seen = BTreeSet::new();
@@ -39,7 +39,7 @@ pub(crate) fn capture_names(pattern: &str) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-pub(crate) fn validate_capture_output(names: &[String], output: &str) -> io::Result<()> {
+pub fn validate_capture_output(names: &[String], output: &str) -> io::Result<()> {
     let parts = parse_parts(output)?;
     let expected = names.iter().collect::<BTreeSet<_>>();
     let mut used = BTreeSet::new();
@@ -63,11 +63,7 @@ pub(crate) fn validate_capture_output(names: &[String], output: &str) -> io::Res
     Ok(())
 }
 
-pub(crate) fn match_capture_pattern(
-    path: &str,
-    pattern: &str,
-    anchored: bool,
-) -> Option<CaptureMatch> {
+pub fn match_capture_pattern(path: &str, pattern: &str, anchored: bool) -> Option<CaptureMatch> {
     let parts = parse_parts(pattern).ok()?;
     if !parts
         .iter()
@@ -91,7 +87,7 @@ pub(crate) fn match_capture_pattern(
     None
 }
 
-pub(crate) fn expand_capture_template(
+pub fn expand_capture_template(
     template: &str,
     names: &[String],
     values: &[String],
