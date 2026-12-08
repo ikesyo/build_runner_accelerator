@@ -6,7 +6,6 @@ mod compile_isolation;
 mod dependency_patches;
 mod file_stamp;
 mod frontend;
-mod graph;
 mod manifest_generator;
 mod metrics;
 mod plan;
@@ -17,7 +16,6 @@ mod telemetry;
 #[cfg(test)]
 mod test_support;
 mod validated_digest;
-mod visibility;
 mod wall;
 mod watch;
 mod worker;
@@ -32,8 +30,10 @@ pub(crate) use bra_core::pattern;
 pub(crate) use bra_core::placeholders;
 pub(crate) use bra_core::trace_cap;
 pub(crate) use bra_core::workspace_lock;
+pub(crate) use bra_model::graph;
 pub(crate) use bra_model::protocol;
 pub(crate) use bra_model::shared_library;
+pub(crate) use bra_model::visibility;
 
 use std::env;
 use std::io;

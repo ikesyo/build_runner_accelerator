@@ -77,7 +77,9 @@ dependencies = [
 name = "bra-model"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bra-core",
+ "postcard",
  "serde",
  "serde_json",
 ]
@@ -114,7 +116,6 @@ dependencies = [
  "libc",
  "memchr",
  "notify",
- "postcard",
  "quint-connect",
  "serde",
  "serde_json",

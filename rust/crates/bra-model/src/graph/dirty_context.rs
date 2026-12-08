@@ -2,7 +2,7 @@ use super::{ActionState, GraphState};
 use crate::snapshot::{Snapshot, glob_asset_key};
 use std::collections::BTreeMap;
 
-pub(crate) fn reverse_resolver_deps(
+pub fn reverse_resolver_deps(
     dep_graph: &BTreeMap<String, Vec<String>>,
 ) -> BTreeMap<&str, Vec<&str>> {
     let mut parents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
