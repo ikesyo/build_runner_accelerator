@@ -5,7 +5,11 @@ pub fn enabled() -> bool {
     false
 }
 
-pub struct Session;
+pub struct Session {
+    // Matches the real type, whose OpenTelemetry ContextGuard is neither
+    // Send nor Sync and whose state is not constructible by dependents.
+    _not_send: PhantomData<*mut ()>,
+}
 
 #[expect(
     clippy::new_without_default,
@@ -13,13 +17,17 @@ pub struct Session;
 )]
 impl Session {
     pub fn new() -> Self {
-        Self
+        Self {
+            _not_send: PhantomData,
+        }
     }
 
     pub fn finish(&self, _success: bool) {}
 }
 
-pub struct Interval;
+pub struct Interval {
+    _not_send: PhantomData<*mut ()>,
+}
 
 impl Interval {
     pub fn new(_stage: &'static str) -> Option<Self> {
@@ -34,9 +42,11 @@ impl Interval {
 }
 
 #[derive(Clone)]
-pub struct CapturedContext;
+pub struct CapturedContext(());
 
-pub struct AttachGuard;
+pub struct AttachGuard {
+    _not_send: PhantomData<*mut ()>,
+}
 
 pub fn capture() -> Option<CapturedContext> {
     None
@@ -64,10 +74,19 @@ pub trait WorkspaceReadSource {
 
 pub struct WorkspaceReads<'a> {
     _marker: PhantomData<&'a ()>,
+    // The real type borrows the source through a trait object and holds an
+    // OpenTelemetry Context, so it is neither Send nor Sync.
+    _not_send: PhantomData<*mut ()>,
 }
 
 impl<'a> WorkspaceReads<'a> {
     pub fn new<S: WorkspaceReadSource>(_source: &'a S) -> Option<Self> {
         None
     }
+}
+
+// The real type reads the source again on drop, which keeps the caller's
+// borrow of the source live until the guard goes out of scope.
+impl Drop for WorkspaceReads<'_> {
+    fn drop(&mut self) {}
 }
