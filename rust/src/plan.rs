@@ -2,16 +2,15 @@ use crate::builder::{
     BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, ConfiguredBuilder, InputMatch,
     RustBuildConfig,
 };
-use crate::digest::digest_bytes;
 use crate::pattern::{expand_capture_template, match_capture_pattern};
 use crate::snapshot::Snapshot;
 use crate::workspace::{Workspace, matches_glob};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub(crate) use bra_core::digest::output_digest;
 pub(crate) use bra_model::plan::{BuildAction, BuildSpec, BuilderInstance};
 
 fn primary_input_for<'a>(asset: &'a str, primary_inputs: &'a BTreeMap<String, String>) -> &'a str {
@@ -412,15 +411,6 @@ pub(crate) fn output_path(
     match builder.build_to {
         BuildTo::Cache => workspace.cache_path_for_asset(asset),
         BuildTo::Source => workspace.path_for_asset(asset),
-    }
-}
-
-/// Digest a resolved output path without changing missing-file/error semantics.
-pub(crate) fn output_digest(path: &std::path::Path) -> io::Result<Option<String>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(digest_bytes(&bytes))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
     }
 }
 
