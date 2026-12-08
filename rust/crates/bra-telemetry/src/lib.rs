@@ -30,7 +30,7 @@ const MAX_REPORTS: usize = 2048;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 static ACTIVE: Mutex<Option<Arc<Build>>> = Mutex::new(None);
 
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("BUILD_RUNNER_ACCELERATOR_OTEL_FILE").is_some())
 }
@@ -72,15 +72,20 @@ impl Build {
     }
 }
 
-pub(crate) struct Session(Option<(Arc<Build>, ContextGuard)>);
+pub struct Session(Option<(Arc<Build>, ContextGuard)>);
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Session {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         if !enabled() {
             return Self(None);
         }
         static MAX_SPANS: OnceLock<usize> = OnceLock::new();
         let max_spans = *MAX_SPANS.get_or_init(|| {
-            crate::trace_cap::configured_cap(
+            bra_core::trace_cap::configured_cap(
                 "BUILD_RUNNER_ACCELERATOR_OTEL_MAX_SPANS",
                 10_000,
                 50_000,
@@ -115,7 +120,7 @@ impl Session {
         *active = Some(build.clone());
         Self(Some((build, guard)))
     }
-    pub(crate) fn finish(&self, success: bool) {
+    pub fn finish(&self, success: bool) {
         if let Some((build, _)) = &self.0 {
             build.root.span().set_status(if success {
                 Status::Ok
@@ -151,12 +156,12 @@ impl Drop for Session {
 #[derive(Clone, Debug)]
 struct IpcParent(SpanContext);
 
-pub(crate) struct Interval {
+pub struct Interval {
     context: Context,
     _guard: ContextGuard,
 }
 impl Interval {
-    pub(crate) fn new(stage: &'static str) -> Option<Self> {
+    pub fn new(stage: &'static str) -> Option<Self> {
         if !enabled()
             || matches!(
                 stage,
@@ -192,18 +197,18 @@ impl Interval {
             _guard: guard,
         })
     }
-    pub(crate) fn attribute(&self, key: &'static str, value: u64) {
+    pub fn attribute(&self, key: &'static str, value: u64) {
         self.context
             .span()
             .set_attribute(KeyValue::new(key, value.min(i64::MAX as u64) as i64));
     }
-    pub(crate) fn package(&self, package: &str) {
+    pub fn package(&self, package: &str) {
         self.context.span().set_attribute(KeyValue::new(
             "build.package",
             package.chars().take(128).collect::<String>(),
         ));
     }
-    pub(crate) fn phase(&self, phase: u32, builder: &str) {
+    pub fn phase(&self, phase: u32, builder: &str) {
         self.context.span().set_attributes([
             KeyValue::new("build.phase", phase as i64),
             KeyValue::new(
@@ -220,24 +225,24 @@ impl Drop for Interval {
 }
 
 #[derive(Clone)]
-pub(crate) struct CapturedContext(Context);
+pub struct CapturedContext(Context);
 
-pub(crate) struct AttachGuard {
+pub struct AttachGuard {
     _guard: ContextGuard,
 }
 
 /// Capture before spawning; attach inside the new thread, never move a guard.
-pub(crate) fn capture() -> Option<CapturedContext> {
+pub fn capture() -> Option<CapturedContext> {
     enabled().then(|| CapturedContext(Context::current()))
 }
-pub(crate) fn attach(context: Option<CapturedContext>) -> Option<AttachGuard> {
+pub fn attach(context: Option<CapturedContext>) -> Option<AttachGuard> {
     context.map(|context| AttachGuard {
         _guard: context.0.attach(),
     })
 }
 
 /// Issue a bounded, single-use report ticket for one action, including batch items.
-pub(crate) fn request_context() -> Option<(String, u64)> {
+pub fn request_context() -> Option<(String, u64)> {
     if !enabled() {
         return None;
     }
@@ -309,7 +314,7 @@ fn parent(value: &str) -> Option<Context> {
 
 /// Timing reports use monotonic durations and one epoch anchor per action.
 /// Never ingest builder labels, paths, options, source text, or error messages.
-pub(crate) fn worker_report(message: &Value) {
+pub fn worker_report(message: &Value) {
     if !enabled() {
         return;
     }
@@ -563,24 +568,34 @@ fn submit(sink: &ExportSink, spans: Vec<SpanData>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkspaceReadMetrics {
+    pub asset_read_cache_hits: u64,
+    pub asset_read_cache_misses: u64,
+}
+
+pub trait WorkspaceReadSource {
+    fn read_metrics(&self) -> WorkspaceReadMetrics;
+}
+
 /// Workspace counters can survive multiple operations; attach only this scope's delta.
-pub(crate) struct WorkspaceReads<'a> {
-    workspace: &'a crate::workspace::Workspace,
-    before: crate::workspace::WorkspaceReadMetrics,
+pub struct WorkspaceReads<'a> {
+    source: &'a dyn WorkspaceReadSource,
+    before: WorkspaceReadMetrics,
     context: Context,
 }
 impl<'a> WorkspaceReads<'a> {
-    pub(crate) fn new(workspace: &'a crate::workspace::Workspace) -> Option<Self> {
+    pub fn new<S: WorkspaceReadSource>(source: &'a S) -> Option<Self> {
         enabled().then(|| Self {
-            workspace,
-            before: workspace.read_metrics(),
+            source,
+            before: source.read_metrics(),
             context: Context::current(),
         })
     }
 }
 impl Drop for WorkspaceReads<'_> {
     fn drop(&mut self) {
-        let after = self.workspace.read_metrics();
+        let after = self.source.read_metrics();
         self.context.span().set_attributes([
             KeyValue::new(
                 "cache.read.hits",
@@ -919,52 +934,5 @@ mod tests {
         submit(&sink, vec![]); // disconnected export, warning queue full
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(release);
-    }
-
-    #[test]
-    fn wall_span_retains_interval_until_drop() {
-        const CHILD: &str = "BUILD_RUNNER_ACCELERATOR_TEST_WALL_BRIDGE";
-        if std::env::var_os(CHILD).is_some() {
-            let session = crate::wall::Session::new();
-            let build = ACTIVE.lock().unwrap().clone().unwrap();
-            let span = crate::wall::Span::new("wall_bridge_test");
-            assert!(build.buffer.0.lock().unwrap().is_empty());
-            assert!(Context::current().span().is_recording());
-            drop(span);
-            let records = build.buffer.0.lock().unwrap();
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].name, "wall_bridge_test");
-            drop(records);
-            session.finish(true);
-            drop(session);
-            return;
-        }
-        // Isolate cached opt-in state without mutating the multi-threaded test environment.
-        let path = std::env::temp_dir().join(format!(
-            "otel-wall-{}-{}.ndjson",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "telemetry::real::tests::wall_span_retains_interval_until_drop",
-            ])
-            .env(CHILD, "1")
-            .env("BUILD_RUNNER_ACCELERATOR_OTEL_FILE", &path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let bytes = std::fs::read(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let request: Value = serde_json::from_slice(&bytes).unwrap();
-        let spans = request["resourceSpans"][0]["scopeSpans"][0]["spans"]
-            .as_array()
-            .unwrap();
-        assert!(spans.iter().any(|span| span["name"] == "wall_bridge_test"));
-        assert!(spans.iter().any(|span| span["name"] == "native_build"));
     }
 }

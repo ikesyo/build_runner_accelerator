@@ -3,9 +3,7 @@
 //! Compiled out when the default `telemetry` feature is disabled.
 
 #[cfg(feature = "telemetry")]
-mod real;
-#[cfg(feature = "telemetry")]
-pub(crate) use real::*;
+pub(crate) use bra_telemetry::*;
 
 #[cfg(not(feature = "telemetry"))]
 mod stub {

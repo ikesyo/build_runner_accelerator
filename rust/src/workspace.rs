@@ -644,6 +644,17 @@ impl Workspace {
     }
 }
 
+#[cfg(feature = "telemetry")]
+impl bra_telemetry::WorkspaceReadSource for Workspace {
+    fn read_metrics(&self) -> bra_telemetry::WorkspaceReadMetrics {
+        let metrics = Workspace::read_metrics(self);
+        bra_telemetry::WorkspaceReadMetrics {
+            asset_read_cache_hits: metrics.asset_read_cache_hits,
+            asset_read_cache_misses: metrics.asset_read_cache_misses,
+        }
+    }
+}
+
 fn stable_package_config_identity(config: &PackageConfigFile) -> String {
     let mut entries = config
         .packages

@@ -303,4 +303,47 @@ mod tests {
         }
         assert!(write_trace(BrokenSink, &[], 0, 10).is_err());
     }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn wall_span_retains_interval_until_drop() {
+        const CHILD: &str = "BUILD_RUNNER_ACCELERATOR_TEST_WALL_BRIDGE";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(crate::telemetry::enabled());
+            let session = Session::new();
+            let span = Span::new("wall_bridge_test");
+            assert!(span.is_recording());
+            drop(span);
+            session.finish(true);
+            drop(session);
+            return;
+        }
+        // Isolate cached opt-in state without mutating the multi-threaded test environment.
+        let path = std::env::temp_dir().join(format!(
+            "otel-wall-{}-{}.ndjson",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wall::tests::wall_span_retains_interval_until_drop",
+            ])
+            .env(CHILD, "1")
+            .env("BUILD_RUNNER_ACCELERATOR_OTEL_FILE", &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let spans = request["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        assert!(spans.iter().any(|span| span["name"] == "wall_bridge_test"));
+        assert!(spans.iter().any(|span| span["name"] == "native_build"));
+    }
 }

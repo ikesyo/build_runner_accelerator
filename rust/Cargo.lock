@@ -74,6 +74,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bra-telemetry"
+version = "0.1.0"
+dependencies = [
+ "bra-core",
+ "opentelemetry",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "serde_json",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -89,12 +100,10 @@ dependencies = [
  "anyhow",
  "blake3",
  "bra-core",
+ "bra-telemetry",
  "libc",
  "memchr",
  "notify",
- "opentelemetry",
- "opentelemetry-proto",
- "opentelemetry_sdk",
  "postcard",
  "quint-connect",
  "serde",

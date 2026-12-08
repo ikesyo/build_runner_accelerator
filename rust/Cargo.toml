@@ -6,7 +6,7 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = [".", "crates/bra-core"]
+members = [".", "crates/bra-core", "crates/bra-telemetry"]
 resolver = "3"
 
 # Thin LTO inlines across the blake3/memchr/serde crate boundaries without
@@ -28,10 +28,12 @@ incremental = true
 
 [features]
 default = ["telemetry"]
-telemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-proto"]
+telemetry = ["dep:bra-telemetry"]
 
 [dependencies]
 bra-core = { path = "crates/bra-core" }
+# Optional OpenTelemetry tracing behind the default `telemetry` feature.
+bra-telemetry = { path = "crates/bra-telemetry", optional = true }
 memchr = "2.8"
 blake3 = "1.8"
 notify = "8.2"
@@ -39,12 +41,6 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 # BuilderOptions exposes Dart Map insertion order, including nested JSON.
 serde_json = { version = "1.0", features = ["preserve_order"] }
-
-# Optional OpenTelemetry tracing behind the default `telemetry` feature.
-opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"], optional = true }
-# Official OTLP JSON messages bring generated tonic/prost dependencies, without transport features.
-opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "with-serde"], optional = true }
 yaml-rust2 = "0.13.0"
 
 [target.'cfg(unix)'.dependencies]
