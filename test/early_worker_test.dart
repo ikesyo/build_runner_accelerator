@@ -9,7 +9,7 @@ void main() {
   late Directory temporary;
   late File source, marker, executable;
   setUp(() {
-    temporary = Directory.systemTemp.createTempSync('early-worker-aot-');
+    temporary = Directory.systemTemp.createTempSync('early-worker-');
     source = File('${temporary.path}/worker.dart')..writeAsStringSync('worker');
     executable = File('${temporary.path}/worker')
       ..writeAsStringSync('executable');
@@ -17,7 +17,7 @@ void main() {
   });
   tearDown(() => temporary.deleteSync(recursive: true));
 
-  void ready() {
+  void ready({String kind = 'aot', File? config}) {
     // Match the real publisher: readers must see complete pending/ready JSON,
     // never a truncated file while an asynchronous read is in flight.
     final next = File('${marker.path}.tmp')
@@ -26,6 +26,10 @@ void main() {
           'state': 'ready',
           'source': 'worker',
           'path': executable.path,
+          'kind': kind,
+          if (config != null) 'package_config': config.path,
+          if (config != null)
+            'package_config_source': config.readAsStringSync(),
         }),
       );
     next.renameSync(marker.path);
@@ -38,7 +42,7 @@ void main() {
       final timer = Timer(const Duration(milliseconds: 10), ready);
       try {
         expect(
-          await waitForEarlyWorkerAot(marker.path, source.path),
+          (await waitForEarlyWorker(marker.path, source.path))?.executable,
           executable.path,
         );
       } finally {
@@ -47,26 +51,56 @@ void main() {
       final timestamp = source.lastModifiedSync();
       source.writeAsStringSync('different');
       source.setLastModifiedSync(timestamp);
-      expect(await waitForEarlyWorkerAot(marker.path, source.path), isNull);
+      expect(await waitForEarlyWorker(marker.path, source.path), isNull);
     },
   );
 
   test('declines malformed, unavailable and missing artifacts', () async {
     for (final contents in ['bad JSON', '[]', '{"state":"unavailable"}']) {
       marker.writeAsStringSync(contents);
-      expect(await waitForEarlyWorkerAot(marker.path, source.path), isNull);
+      expect(await waitForEarlyWorker(marker.path, source.path), isNull);
     }
     ready();
     executable.deleteSync();
-    expect(await waitForEarlyWorkerAot(marker.path, source.path), isNull);
+    expect(await waitForEarlyWorker(marker.path, source.path), isNull);
     marker.deleteSync();
-    expect(await waitForEarlyWorkerAot(marker.path, source.path), isNull);
+    expect(await waitForEarlyWorker(marker.path, source.path), isNull);
   });
+
+  test(
+    'launches a kernel only with the package configuration it used',
+    () async {
+      final config = File('${temporary.path}/package_config.json')
+        ..writeAsStringSync('original');
+      ready(kind: 'kernel', config: config);
+      final command = await waitForEarlyWorker(
+        marker.path,
+        source.path,
+        packageConfig: config.path,
+      );
+      expect(command?.kind, 'kernel');
+      expect(command?.executable, Platform.resolvedExecutable);
+      expect(command?.arguments, [
+        '--packages=${config.path}',
+        executable.path,
+      ]);
+
+      config.writeAsStringSync('changed');
+      expect(
+        await waitForEarlyWorker(
+          marker.path,
+          source.path,
+          packageConfig: config.path,
+        ),
+        isNull,
+      );
+    },
+  );
 
   test('never waits indefinitely for compilation readiness', () async {
     marker.writeAsStringSync('{"state":"pending"}');
     expect(
-      await waitForEarlyWorkerAot(
+      await waitForEarlyWorker(
         marker.path,
         source.path,
         timeout: Duration.zero,

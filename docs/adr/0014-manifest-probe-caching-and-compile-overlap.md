@@ -82,7 +82,7 @@ Two facts make most of it redundant:
   construction.
 - `generate_manifest` spawns the generator and polls `try_wait`; the first
   poll that observes the entrypoint file starts
-  `early_worker_aot_compile`, which runs the synchronous compile on a
+  `early_worker_compile`, which runs the synchronous AOT compile on a
   background thread. The handle is always joined before returning, because
   `prepare_worker_aot` names its temp files after the process id and two
   in-process compiles would clobber each other. The compile only starts

@@ -42,7 +42,11 @@ Future<void> emitManifestArtifacts({
   await manifestFile.parent.create(recursive: true);
   await workerFile.parent.create(recursive: true);
   final source = workerSource(catalogEntries, experiments: experiments);
-  await _writeAtomically(workerFile, source);
+  // Keep the worker's dependency stamp valid when the finalized catalog
+  // produces the same source as the entrypoint used for the manifest probes.
+  if (!await _hasWorkerSource(workerFile, source)) {
+    await _writeAtomically(workerFile, source);
+  }
   final manifest = <String, dynamic>{
     'version': _manifestVersion,
     'fingerprint': fingerprint,
@@ -54,6 +58,14 @@ Future<void> emitManifestArtifacts({
     'asset_sources': assetSources,
   };
   await _writeAtomically(manifestFile, jsonEncode(manifest) + '\n');
+}
+
+Future<bool> _hasWorkerSource(File file, String source) async {
+  try {
+    return await file.readAsString() == source;
+  } on FileSystemException {
+    return false;
+  }
 }
 
 /// FNV-1a over UTF-8, matching Rust's manifest `worker_source_digest` identity.

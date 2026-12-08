@@ -77,7 +77,7 @@ Future<void> main(List<String> args) async {
         environment: {
           'BUILD_RUNNER_ACCELERATOR_CACHE': cache.path,
           'BUILD_RUNNER_ACCELERATOR_METRICS': '1',
-          'BUILD_RUNNER_ACCELERATOR_MANIFEST_WORKER_AOT': '',
+          'BUILD_RUNNER_ACCELERATOR_MANIFEST_WORKER_READY': '',
         },
       );
       List<FileSystemEntity> responses() =>

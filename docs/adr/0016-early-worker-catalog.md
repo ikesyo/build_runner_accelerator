@@ -31,7 +31,7 @@ can then overlap worker compilation. A snapshot hit skips the extra helper;
 the full generator emits the early entrypoint as in ADR 0014. JIT, background
 AOT and internal explicit worker-artifact overrides skip the helper as well.
 `BUILD_RUNNER_ACCELERATOR_EARLY_CATALOG=0` disables this earlier selection pass
-and the compiled-worker probe described below.
+and compiled-worker probes.
 
 On a probe cache miss, the full generator can run the already compiled worker
 in a separate `--factory-probe <requests.json> <result.json>` process. This
@@ -40,6 +40,14 @@ root flags, returning mappings and runtime types in the existing probe result
 format. It starts neither the worker build runtime nor IPC. Normal worker
 startup still reserves stdout for IPC; the probe process's output pipes are
 drained, as with the existing source probe.
+
+For `build --force-jit`, the full generator emits the early entrypoint and
+the frontend prepares a kernel using the normal configuration and dependency
+stamp. Both manifest probes can use that kernel through the Dart VM. The
+readiness record binds the worker source and compiler package configuration.
+Publishing the same final worker source preserves the stamp so build execution
+can reuse the kernel. A changed entrypoint or failed compile uses the normal
+probe and worker fallbacks.
 
 Rust publishes an invocation-specific readiness file only after AOT preparation
 succeeds and the source still matches the source captured before compilation.

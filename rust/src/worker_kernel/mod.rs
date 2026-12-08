@@ -247,27 +247,34 @@ fn pub_workspace_participant(root: &Path) -> bool {
     crate::workspace_discovery::pubspec_opts_into_workspace(&pubspec).unwrap_or(true)
 }
 
-/// Starts the synchronous worker AOT compile on a background thread while the
-/// manifest generator is still running (the generator emits the worker
-/// entrypoint early, before its factory probe). `None` means the AOT policy
-/// would not compile synchronously anyway — the build path then stays on the
-/// kernel/script or background branches exactly as before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlyWorkerKind {
+    Aot,
+    Kernel,
+}
+
+impl EarlyWorkerKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Aot => "AOT",
+            Self::Kernel => "kernel",
+        }
+    }
+}
+
+/// Compiles the worker for manifest probes and normal build execution once
+/// the manifest generator publishes the initial entrypoint.
 ///
 /// The caller MUST join the returned handle before any other
-/// `prepare_worker_aot` invocation: temp files are named after the process id
+/// worker compilation: temp files are named after the process id
 /// and two concurrent compiles in one process would clobber each other.
-pub(crate) fn early_worker_aot_compile(
+pub(crate) fn early_worker_compile(
+    kind: EarlyWorkerKind,
     workspace: &Workspace,
     dart_binary: &str,
     worker_executable: &str,
     readiness: Option<&Path>,
-) -> Option<thread::JoinHandle<io::Result<PathBuf>>> {
-    if !is_dart_source(worker_executable) {
-        return None;
-    }
-    if !early_worker_aot_enabled() {
-        return None;
-    }
+) -> thread::JoinHandle<io::Result<PathBuf>> {
     // The thread is joined by frontend preparation before this unit ends.
     // Clone the validated workspace, never carry it into the detached helper.
     let workspace = workspace.clone();
@@ -275,19 +282,39 @@ pub(crate) fn early_worker_aot_compile(
     let worker_executable = worker_executable.to_string();
     let readiness = readiness.map(Path::to_path_buf);
     let source = fs::read_to_string(&worker_executable).ok();
-    Some(thread::spawn(move || {
+    thread::spawn(move || {
         // A panic must also settle the invocation-local readiness marker.
         // Otherwise the Dart generator can wait the full readiness timeout
         // before it falls back to the source probe.
-        let result = catch_worker_aot_panic(|| {
-            prepare_worker_aot(&workspace, &dart_binary, &worker_executable)
+        let result = catch_worker_compile_panic(|| match kind {
+            EarlyWorkerKind::Aot => {
+                prepare_worker_aot(&workspace, &dart_binary, &worker_executable)
+            }
+            EarlyWorkerKind::Kernel => {
+                let (config_path, config_source) = workspace.compiler_package_config();
+                if fs::read_to_string(config_path)? != config_source {
+                    return Err(io::Error::other("worker package configuration changed"));
+                }
+                prepare_worker_kernel(&workspace.root, &dart_binary, &worker_executable)
+            }
         });
         if let Some(readiness) = readiness {
             let message = match (&result, &source) {
                 (Ok(path), Some(source))
                     if fs::read_to_string(&worker_executable).ok().as_ref() == Some(source) =>
                 {
-                    serde_json::json!({"state": "ready", "path": path, "source": source})
+                    match kind {
+                        EarlyWorkerKind::Aot => serde_json::json!({
+                            "state": "ready", "path": path, "source": source, "kind": "aot"
+                        }),
+                        EarlyWorkerKind::Kernel => {
+                            let (config_path, config_source) = workspace.compiler_package_config();
+                            serde_json::json!({
+                                "state": "ready", "path": path, "source": source, "kind": "kernel",
+                                "package_config": config_path, "package_config_source": config_source
+                            })
+                        }
+                    }
                 }
                 _ => serde_json::json!({"state": "unavailable"}),
             };
@@ -298,28 +325,29 @@ pub(crate) fn early_worker_aot_compile(
             }
         }
         result
-    }))
+    })
 }
 
-fn catch_worker_aot_panic<F>(compile: F) -> io::Result<PathBuf>
+fn catch_worker_compile_panic<F>(compile: F) -> io::Result<PathBuf>
 where
     F: FnOnce() -> io::Result<PathBuf>,
 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(compile))
-        .unwrap_or_else(|_| Err(io::Error::other("worker AOT compilation panicked")))
+        .unwrap_or_else(|_| Err(io::Error::other("worker compilation panicked")))
 }
 
-/// Whether the manifest-generation window starts the worker AOT compile
-/// early (see [`early_worker_aot_compile`]): the synchronous and force
-/// policies, unless an explicit AOT or kernel artifact is configured.
-/// The compile serves the manifest probe; when it produces an artifact,
-/// the build reuses it. When it does not (no manifest generation ran, or
-/// the compile was unavailable), `resolve_worker_artifact` starts the
-/// build on a kernel worker instead of compiling synchronously.
-pub(crate) fn early_worker_aot_enabled() -> bool {
-    matches!(aot_request(), AotRequest::Synchronous | AotRequest::Force)
-        && configured_worker_aot().ok().flatten().is_none()
-        && configured_worker_kernel().ok().flatten().is_none()
+/// Keep explicit artifacts and background AOT on their normal launch paths.
+pub(crate) fn early_worker_kind(force_jit: bool) -> Option<EarlyWorkerKind> {
+    if !matches!(configured_worker_aot(), Ok(None))
+        || !matches!(configured_worker_kernel(), Ok(None))
+    {
+        return None;
+    }
+    match aot_request() {
+        AotRequest::Synchronous | AotRequest::Force => Some(EarlyWorkerKind::Aot),
+        AotRequest::Disabled if force_jit => Some(EarlyWorkerKind::Kernel),
+        _ => None,
+    }
 }
 
 /// Spawn JIT `AnalysisDriver` processes that resolve the workspace package's
