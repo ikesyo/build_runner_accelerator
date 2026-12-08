@@ -79,18 +79,13 @@ Future<Map<String, List<FactoryMapping>>> probeFactoryMappings(
     final resultFile = File(p.join(temporary.path, 'result.json'));
     String? responseText;
     FactoryProbeFailure? workerFailure;
-    final readiness =
-        Platform.environment['BUILD_RUNNER_ACCELERATOR_MANIFEST_WORKER_AOT'];
-    if (readiness != null && workerEntrypoint != null) {
-      final executable = await waitForEarlyWorkerAot(
-        readiness,
-        workerEntrypoint,
-      );
-      if (executable != null) {
+    if (workerEntrypoint != null) {
+      final worker = await _earlyWorkerCommand(root, workerEntrypoint);
+      if (worker != null) {
         try {
-          responseText = await _probeWithWorkerAot(
+          responseText = await _probeWithWorker(
             root,
-            executable,
+            worker,
             probeRequests,
             temporary,
           );

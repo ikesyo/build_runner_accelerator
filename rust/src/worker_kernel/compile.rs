@@ -799,6 +799,12 @@ pub(super) fn prepare_worker_kernel(
     replace_file(&temp_depfile, &depfile_path)?;
     replace_file(&temp_kernel, &kernel_path)?;
     replace_file(&temp_config, &config_stamp)?;
+    if crate::metrics::full_enabled() {
+        eprintln!(
+            "Rust worker kernel compile: elapsed_us={}",
+            compile_started.elapsed().unwrap_or_default().as_micros()
+        );
+    }
     canonicalize(kernel_path)
 }
 

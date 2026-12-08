@@ -2,7 +2,7 @@ use super::compile::link_sdk_bin;
 use super::lock::background_aot_lock_is_stale;
 use super::{
     ANALYSIS_PREWARM_ACTIVE, WorkerArtifact, acquire_background_aot_lock, analysis_prewarm_enabled,
-    catch_worker_aot_panic, parse_depfile_dependencies, pinned_worker_artifact_is_current,
+    catch_worker_compile_panic, parse_depfile_dependencies, pinned_worker_artifact_is_current,
     spawn_analysis_prewarm,
 };
 use std::fs::{self, OpenOptions};
@@ -612,9 +612,9 @@ fn prewarm_helper_uses_original_package_even_when_compiler_copies_only_lib() {
 }
 
 #[test]
-fn early_worker_aot_panics_are_caught() {
-    let result = catch_worker_aot_panic(|| -> std::io::Result<PathBuf> {
-        panic!("injected AOT panic");
+fn early_worker_compile_panics_are_caught() {
+    let result = catch_worker_compile_panic(|| -> std::io::Result<PathBuf> {
+        panic!("injected worker compile panic");
     });
     assert!(result.is_err());
 }

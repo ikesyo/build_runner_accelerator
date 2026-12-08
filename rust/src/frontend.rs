@@ -1,10 +1,9 @@
 use crate::builder::{BuilderManifestFile, RustBuildConfig, rust_build_config_from_manifest};
 use crate::cli::Options;
 use crate::worker_kernel::{
-    AOT_COMPILE_LOCK_NAME, BACKGROUND_AOT_LOCK_ENV, acquire_background_aot_lock,
-    analysis_prewarm_enabled, early_worker_aot_compile, early_worker_aot_enabled,
-    manifest_prewarm_enabled, prewarm_worker_aot, start_analysis_prewarm,
-    start_manifest_analysis_prewarm,
+    AOT_COMPILE_LOCK_NAME, BACKGROUND_AOT_LOCK_ENV, EarlyWorkerKind, acquire_background_aot_lock,
+    analysis_prewarm_enabled, early_worker_compile, early_worker_kind, manifest_prewarm_enabled,
+    prewarm_worker_aot, start_analysis_prewarm, start_manifest_analysis_prewarm,
 };
 use crate::workspace::Workspace;
 use std::fs;
@@ -20,6 +19,7 @@ const MANIFEST_PATH: &str = ".dart_tool/build_runner_accelerator/builder-manifes
 pub(crate) const WORKER_ENTRYPOINT_PATH: &str =
     ".dart_tool/build_runner_accelerator/dynamic_worker.dart";
 const EARLY_WORKER_MARKER_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MANIFEST_WORKER_READY: &str = "BUILD_RUNNER_ACCELERATOR_MANIFEST_WORKER_READY";
 
 pub(crate) struct NativeFrontend {
     pub config: RustBuildConfig,
@@ -410,7 +410,7 @@ fn generate_manifest(
     };
     let package_root = workspace.package_root("build_runner_accelerator")?;
     let generator = find_manifest_generator(package_root)?;
-    let mut early = EarlyWorkerAot::prepare(options, worker_entrypoint);
+    let mut early = EarlyWorker::prepare(options, worker_entrypoint);
     let generation_start = std::time::Instant::now();
     let artifact =
         crate::manifest_generator::resolve(&workspace.root, dart_binary, &generator, || {
@@ -429,11 +429,11 @@ fn generate_manifest(
             workspace.compiler_package_config().0.display()
         ))
         .arg(artifact);
-    command.env_remove("BUILD_RUNNER_ACCELERATOR_MANIFEST_WORKER_AOT");
+    command.env_remove(MANIFEST_WORKER_READY);
     if let Some(path) = &early.readiness
         && early.ready
     {
-        command.env("BUILD_RUNNER_ACCELERATOR_MANIFEST_WORKER_AOT", path);
+        command.env(MANIFEST_WORKER_READY, path);
     }
     let child_result = command
         .arg("--root")
@@ -479,12 +479,12 @@ fn find_manifest_generator(package_root: &Path) -> io::Result<std::path::PathBuf
     })
 }
 
-/// State for the worker AOT compile that overlaps manifest generation.
+/// State for the worker compile that overlaps manifest generation.
 ///
 /// The generator writes the worker entrypoint early (before its factory
 /// probe), so the compile can start while the generator is still running
 /// instead of serializing after it on a cold build.
-struct EarlyWorkerAot {
+struct EarlyWorker {
     /// Whether the early path is usable: a stale entrypoint was removed
     /// (or never existed) and no later cleanup failure disabled it.
     ready: bool,
@@ -495,33 +495,38 @@ struct EarlyWorkerAot {
     /// against the final entrypoint before the artifact is kept.
     source: Option<Vec<u8>>,
     entrypoint: std::path::PathBuf,
-    /// Whether a worker was explicitly configured, which disables the
-    /// early path (captured at prepare time from the options).
-    worker_configured: bool,
+    kind: Option<EarlyWorkerKind>,
 }
 
-impl EarlyWorkerAot {
+impl EarlyWorker {
     fn prepare(options: &Options, worker_entrypoint: &Path) -> Self {
         cleanup_stale_worker_readiness_markers(worker_entrypoint);
         // Remove any stale copy first so its appearance marks the moment
-        // the synchronous worker AOT compile can start. When the removal
+        // the worker compile can start. When the removal
         // fails, a lingering stale entrypoint could trigger a compile of
         // the old script, so the early path is disabled entirely.
         let ready = match fs::remove_file(worker_entrypoint) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,
             Err(error) => {
-                eprintln!("Rust worker entrypoint cleanup failed; disabling early AOT ({error})");
+                eprintln!(
+                    "Rust worker entrypoint cleanup failed; skipping early compile ({error})"
+                );
                 false
             }
         };
         // Readiness belongs to this generator invocation, never a restored cache.
         static NEXT_PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let readiness = if ready
-            && options.worker.is_none()
-            && early_worker_aot_enabled()
-            && std::env::var("BUILD_RUNNER_ACCELERATOR_EARLY_CATALOG").as_deref() != Ok("0")
-        {
+        let kind = if options.worker.is_none() {
+            early_worker_kind(
+                options.command == "build"
+                    && options.settings.force_jit
+                    && !crate::metrics::plan_only_enabled(),
+            )
+        } else {
+            None
+        };
+        let readiness = if ready && kind.is_some() && early_catalog_enabled() {
             let path = worker_entrypoint.with_file_name(format!(
                 ".early-worker-{}-{}.json",
                 std::process::id(),
@@ -534,21 +539,16 @@ impl EarlyWorkerAot {
         } else {
             None
         };
+        // In JIT mode the early compile is useful only when the probes can use it.
+        let kind = kind.filter(|kind| *kind == EarlyWorkerKind::Aot || readiness.is_some());
         Self {
             ready,
             readiness,
             compile: None,
             source: None,
             entrypoint: worker_entrypoint.to_path_buf(),
-            worker_configured: options.worker.is_some(),
+            kind,
         }
-    }
-
-    fn enabled(&self) -> bool {
-        self.ready
-            && !self.worker_configured
-            && early_worker_aot_enabled()
-            && std::env::var("BUILD_RUNNER_ACCELERATOR_EARLY_CATALOG").as_deref() != Ok("0")
     }
 
     /// Runs the early catalog helper inside the generator snapshot window.
@@ -562,7 +562,7 @@ impl EarlyWorkerAot {
         settings_json: &str,
         generation_start: std::time::Instant,
     ) {
-        if !self.enabled() {
+        if !self.ready || self.kind != Some(EarlyWorkerKind::Aot) || !early_catalog_enabled() {
             return;
         }
         let helper = package_root.join("tool/generate_worker_catalog.dart");
@@ -582,15 +582,7 @@ impl EarlyWorkerAot {
             .status();
         match result {
             Ok(status) if status.success() && self.entrypoint.is_file() => {
-                if let Ok(source) = fs::read(&self.entrypoint) {
-                    self.source = Some(source);
-                    self.compile = early_worker_aot_compile(
-                        workspace,
-                        dart_binary,
-                        &self.entrypoint.to_string_lossy(),
-                        self.readiness.as_deref(),
-                    );
-                }
+                self.maybe_start(workspace, dart_binary);
                 if crate::metrics::full_enabled() {
                     eprintln!(
                         "Rust manifest early catalog: elapsed_us={} aot_started={}",
@@ -615,24 +607,30 @@ impl EarlyWorkerAot {
     /// Starts the overlapped compile from the polling loop once the
     /// generator has written the worker entrypoint.
     fn maybe_start(&mut self, workspace: &Workspace, dart_binary: &str) {
-        if self.ready && self.compile.is_none() && self.entrypoint.is_file() {
-            self.source = fs::read(&self.entrypoint).ok();
-            self.compile = early_worker_aot_compile(
+        if self.ready
+            && self.compile.is_none()
+            && let Some(kind) = self.kind
+            && let Ok(source) = fs::read(&self.entrypoint)
+        {
+            self.source = Some(source);
+            self.compile = Some(early_worker_compile(
+                kind,
                 workspace,
                 dart_binary,
                 &self.entrypoint.to_string_lossy(),
                 self.readiness.as_deref(),
-            );
+            ));
         }
     }
 
     /// Joins the overlapped compile and removes the readiness marker.
     ///
-    /// Always joins before returning: `prepare_worker_aot` uses pid-named
+    /// Always joins before returning: the compilers use pid-named
     /// temp files, so it must not overlap a later invocation in this
     /// process — even when polling the generator itself failed.
     fn finish(&mut self) {
-        if let Some(handle) = self.compile.take() {
+        if let (Some(kind), Some(handle)) = (self.kind, self.compile.take()) {
+            let label = kind.label();
             match handle.join() {
                 Ok(Ok(artifact)) => {
                     if self.source.as_ref().is_some_and(|source| {
@@ -640,14 +638,14 @@ impl EarlyWorkerAot {
                     }) {
                         let _ = fs::remove_file(artifact);
                         eprintln!(
-                            "Rust early catalog differed from final worker; discarding early AOT"
+                            "Rust early catalog differed from final worker; discarding early {label}"
                         );
                     }
                 }
                 Ok(Err(error)) => {
-                    eprintln!("Rust worker early AOT compile failed; will retry ({error})")
+                    eprintln!("Rust worker early {label} compile failed; will retry ({error})")
                 }
-                Err(_) => eprintln!("Rust worker early AOT compile panicked; will retry"),
+                Err(_) => eprintln!("Rust worker early {label} compile panicked; will retry"),
             }
         }
         if let Some(path) = self.readiness.take() {
@@ -656,13 +654,17 @@ impl EarlyWorkerAot {
     }
 }
 
+fn early_catalog_enabled() -> bool {
+    std::env::var("BUILD_RUNNER_ACCELERATOR_EARLY_CATALOG").as_deref() != Ok("0")
+}
+
 /// Spawns are already done by the caller; this waits for the generator,
 /// drains its stderr (forwarding it and keeping a bounded tail for the
 /// error message), and starts the early compile when the entrypoint
 /// appears.
 fn run_manifest_generator(
     child_result: io::Result<std::process::Child>,
-    early: &mut EarlyWorkerAot,
+    early: &mut EarlyWorker,
     workspace: &Workspace,
     dart_binary: &str,
 ) -> (

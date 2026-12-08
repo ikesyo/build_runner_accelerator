@@ -44,9 +44,10 @@ cp "$helper" "$temporary_dir/helper.before"
 
 generate() {
   local label=$1
+  shift
   rm -f -- "$manifest" "$entrypoint"
   VERIFY_COMMAND_LOG="$temporary_dir/$label.log" VERIFY_WORKSPACE="$fixture" \
-    worker_run_frontend build --root "$fixture" --dart "$dart_bin" --jobs 1
+    worker_run_frontend build --root "$fixture" --dart "$dart_bin" --jobs 1 "$@"
 }
 no_early_catalog() {
   ! grep -Fq 'Rust manifest early catalog:' "$temporary_dir/$1.log"
@@ -78,6 +79,21 @@ cmp "$entrypoint" "$temporary_dir/expected.dart"
 BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 generate jit
 no_early_catalog jit
 cmp "$entrypoint" "$temporary_dir/expected.dart"
+
+# Explicit JIT compiles the worker once, then shares it with both manifest
+# probes and the build. Regenerate an output so worker launch is exercised.
+rm -rf -- "$temporary_dir/cache/probe"
+rm -f -- "$state"/dynamic_worker.dill* "$state/graph-v3.bin"
+find "$fixture/lib" -name '*.g.dart' -delete
+generate force-jit --force-jit
+no_early_catalog force-jit
+grep -Fq 'Dart manifest triggers: executor=worker-kernel' "$temporary_dir/force-jit.log"
+grep -Fq 'Dart manifest probe: executor=worker-kernel' "$temporary_dir/force-jit.log"
+[[ $(grep -Fc 'Rust worker kernel compile:' "$temporary_dir/force-jit.log") -eq 1 ]]
+cmp "$manifest" "$temporary_dir/expected.json"
+cmp "$entrypoint" "$temporary_dir/expected.dart"
+diff -r "$fixture/lib" "$temporary_dir/expected-lib"
+
 BUILD_RUNNER_ACCELERATOR_WORKER_AOT=background generate background
 no_early_catalog background
 cmp "$entrypoint" "$temporary_dir/expected.dart"
@@ -128,4 +144,4 @@ fi
 grep -Fq 'aot_started=true' "$temporary_dir/generator-failure.log"
 [[ ! -e "$manifest" && ! -e "$state/graph-v3.bin" ]]
 [[ -z $(find "$fixture/lib" -name '*.g.dart' -print -quit) ]]
-printf 'early-catalog: PASS cold/hit/disabled/jit/background/explicit-aot/helper-failure/mismatch/generator-failure\n'
+printf 'early-catalog: PASS cold/hit/disabled/jit/force-jit/background/explicit-aot/helper-failure/mismatch/generator-failure\n'

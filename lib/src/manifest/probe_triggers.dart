@@ -12,7 +12,7 @@ class ManifestTriggers {
 }
 
 /// Use the official parser without compiling Analyzer into the generator.
-/// The source helper preserves internal worker overrides and non-AOT paths.
+/// The source helper covers builds without an early worker artifact.
 Future<ManifestTriggers> loadManifestTriggers(
   String root,
   String workerEntrypoint, {
@@ -25,12 +25,7 @@ Future<ManifestTriggers> loadManifestTriggers(
   final workerResult = File(p.join(temporary.path, 'worker-result.json'));
   final sourceResult = File(p.join(temporary.path, 'source-result.json'));
   try {
-    final readiness =
-        Platform.environment['BUILD_RUNNER_ACCELERATOR_MANIFEST_WORKER_AOT'];
-    String? executable;
-    if (readiness != null && File(workerEntrypoint).existsSync()) {
-      executable = await waitForEarlyWorkerAot(readiness, workerEntrypoint);
-    }
+    final worker = await _earlyWorkerCommand(root, workerEntrypoint);
     Future<ManifestTriggers?> run(
       String command,
       List<String> arguments,
@@ -44,19 +39,20 @@ Future<ManifestTriggers> loadManifestTriggers(
       timeout: timeout,
     );
 
-    var usedWorker = false;
+    var executor = 'source';
     final parsed = await resolveManifestTriggerAttempts(
       worker: () async {
-        if (executable == null) return null;
+        if (worker == null) return null;
         try {
-          final parsed = await run(executable, [
+          final parsed = await run(worker.executable, [
+            ...worker.arguments,
             '--manifest-triggers',
             root,
             workerResult.path,
             jsonEncode(configKey),
             if (buildWorkspace) 'true',
           ], workerResult);
-          usedWorker = parsed != null;
+          if (parsed != null) executor = 'worker-${worker.kind}';
           return parsed;
         } on ProcessException {
           return null;
@@ -86,9 +82,7 @@ Future<ManifestTriggers> loadManifestTriggers(
       },
     );
     if (fullMetricsEnabled) {
-      stderr.writeln(
-        'Dart manifest triggers: executor=${usedWorker ? 'worker-aot' : 'source'}',
-      );
+      stderr.writeln('Dart manifest triggers: executor=$executor');
     }
     return parsed;
   } finally {

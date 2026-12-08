@@ -205,11 +205,32 @@ Future<void> compileFactoryProbeKernel({
   }
 }
 
-/// An invocation-local readiness marker is useful only for identical source.
+typedef EarlyWorkerCommand = ({
+  String executable,
+  List<String> arguments,
+  String kind,
+});
+
+Future<EarlyWorkerCommand?> _earlyWorkerCommand(
+  String root,
+  String workerEntrypoint,
+) async {
+  final readiness =
+      Platform.environment['BUILD_RUNNER_ACCELERATOR_MANIFEST_WORKER_READY'];
+  if (readiness == null || !File(workerEntrypoint).existsSync()) return null;
+  return waitForEarlyWorker(
+    readiness,
+    workerEntrypoint,
+    packageConfig: compilerPackageConfigPath(root),
+  );
+}
+
+/// An invocation-local readiness marker is useful only for identical inputs.
 /// Waiting for compilation is bounded separately from factory execution.
-Future<String?> waitForEarlyWorkerAot(
+Future<EarlyWorkerCommand?> waitForEarlyWorker(
   String readinessPath,
   String workerEntrypoint, {
+  String? packageConfig,
   Duration timeout = const Duration(seconds: 90),
 }) async {
   final timer = Stopwatch()..start();
@@ -218,12 +239,27 @@ Future<String?> waitForEarlyWorkerAot(
       final ready = jsonDecode(await File(readinessPath).readAsString());
       if (ready is! Map) return null;
       if (ready['state'] == 'ready') {
-        final executable = ready['path'];
-        return executable is String &&
-                File(executable).existsSync() &&
-                ready['source'] == await File(workerEntrypoint).readAsString()
-            ? executable
-            : null;
+        final path = ready['path'];
+        if (path is! String ||
+            !File(path).existsSync() ||
+            ready['source'] != await File(workerEntrypoint).readAsString()) {
+          return null;
+        }
+        if (ready['kind'] == 'aot') {
+          return (executable: path, arguments: const <String>[], kind: 'aot');
+        }
+        if (ready['kind'] == 'kernel' &&
+            packageConfig != null &&
+            ready['package_config'] == packageConfig &&
+            ready['package_config_source'] ==
+                await File(packageConfig).readAsString()) {
+          return (
+            executable: Platform.resolvedExecutable,
+            arguments: ['--packages=$packageConfig', path],
+            kind: 'kernel',
+          );
+        }
+        return null;
       }
       if (ready['state'] != 'pending') return null;
     } on Object {
@@ -234,9 +270,9 @@ Future<String?> waitForEarlyWorkerAot(
   }
 }
 
-Future<String?> _probeWithWorkerAot(
+Future<String?> _probeWithWorker(
   String root,
-  String executable,
+  EarlyWorkerCommand worker,
   List<FactoryProbeRequest> requests,
   Directory temporary,
 ) async {
@@ -278,14 +314,14 @@ Future<String?> _probeWithWorkerAot(
       ]),
     );
     final text = await runFactoryProbeProcess(
-      executable,
-      ['--factory-probe', input.path, resultFile.path],
+      worker.executable,
+      [...worker.arguments, '--factory-probe', input.path, resultFile.path],
       root: root,
       result: resultFile,
       requests: requests,
     );
     if (fullMetricsEnabled) {
-      stderr.writeln('Dart manifest probe: executor=worker-aot');
+      stderr.writeln('Dart manifest probe: executor=worker-${worker.kind}');
     }
     return text;
   } finally {
