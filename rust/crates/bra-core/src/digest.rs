@@ -34,6 +34,15 @@ pub fn fnv1a_64(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+/// Digest a resolved output path without changing missing-file/error semantics.
+pub fn output_digest(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(digest_bytes(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{bare_digest, digest_bytes};

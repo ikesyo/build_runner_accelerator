@@ -5,8 +5,8 @@ use std::io::{self, BufWriter, Write};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-pub(crate) fn tracing_enabled() -> bool {
-    enabled() || crate::telemetry::enabled()
+pub fn tracing_enabled() -> bool {
+    enabled() || crate::enabled()
 }
 static ACTIVE: Mutex<Option<Arc<Recorder>>> = Mutex::new(None);
 
@@ -42,20 +42,24 @@ struct Event {
 
 /// One session per native build (including no-op/error), or watch iteration.
 /// A nested session shares the outer recorder and does not flush it.
-pub(crate) struct Session(Option<Arc<Recorder>>, crate::telemetry::Session);
+pub struct Session(Option<Arc<Recorder>>, crate::Session);
 
+#[expect(
+    clippy::new_without_default,
+    reason = "Session::new may start the process-global wall/OTel session; a Default impl would hide that side effect"
+)]
 impl Session {
-    pub(crate) fn finish(&self, success: bool) {
+    pub fn finish(&self, success: bool) {
         self.1.finish(success);
     }
-    pub(crate) fn new() -> Self {
-        let otel = crate::telemetry::Session::new();
+    pub fn new() -> Self {
+        let otel = crate::Session::new();
         if !enabled() {
             return Self(None, otel);
         }
         static MAX_EVENTS: OnceLock<usize> = OnceLock::new();
         let max_events = *MAX_EVENTS.get_or_init(|| {
-            crate::trace_cap::configured_cap(
+            bra_core::trace_cap::configured_cap(
                 "BUILD_RUNNER_ACCELERATOR_WALL_TRACE_MAX_EVENTS",
                 100_000,
                 1_000_000,
@@ -114,14 +118,11 @@ fn write_trace(
     writer.flush()
 }
 
-pub(crate) struct Span(
-    Option<(Arc<Recorder>, Event)>,
-    Option<crate::telemetry::Interval>,
-);
+pub struct Span(Option<(Arc<Recorder>, Event)>, Option<crate::Interval>);
 
 impl Span {
-    pub(crate) fn new(stage: &'static str) -> Self {
-        let otel = crate::telemetry::Interval::new(stage);
+    pub fn new(stage: &'static str) -> Self {
+        let otel = crate::Interval::new(stage);
         if !enabled() {
             return Self(None, otel);
         }
@@ -145,12 +146,12 @@ impl Span {
         )
     }
 
-    pub(crate) fn attribute(&self, key: &'static str, value: u64) {
+    pub fn attribute(&self, key: &'static str, value: u64) {
         if let Some(span) = &self.1 {
             span.attribute(key, value);
         }
     }
-    pub(crate) fn phase(mut self, phase: u32, builder: &str) -> Self {
+    pub fn phase(mut self, phase: u32, builder: &str) -> Self {
         if let Some(span) = &self.1 {
             span.phase(phase, builder);
         }
@@ -161,11 +162,11 @@ impl Span {
         self
     }
 
-    pub(crate) fn is_recording(&self) -> bool {
+    pub fn is_recording(&self) -> bool {
         self.0.is_some() || self.1.is_some()
     }
 
-    pub(crate) fn package(mut self, package: &str) -> Self {
+    pub fn package(mut self, package: &str) -> Self {
         if let Some(interval) = &self.1 {
             interval.package(package);
         }
@@ -175,7 +176,7 @@ impl Span {
         self
     }
 
-    pub(crate) fn worker(mut self, pid: u32, batch_id: Option<u64>) -> Self {
+    pub fn worker(mut self, pid: u32, batch_id: Option<u64>) -> Self {
         if let Some((_, event)) = &mut self.0 {
             event.worker_pid = Some(pid);
             event.batch_id = batch_id;
@@ -304,12 +305,12 @@ mod tests {
         assert!(write_trace(BrokenSink, &[], 0, 10).is_err());
     }
 
-    #[cfg(feature = "telemetry")]
+    #[cfg(feature = "otel")]
     #[test]
     fn wall_span_retains_interval_until_drop() {
         const CHILD: &str = "BUILD_RUNNER_ACCELERATOR_TEST_WALL_BRIDGE";
         if std::env::var_os(CHILD).is_some() {
-            assert!(crate::telemetry::enabled());
+            assert!(crate::enabled());
             let session = Session::new();
             let span = Span::new("wall_bridge_test");
             assert!(span.is_recording());

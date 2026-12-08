@@ -168,23 +168,5 @@ fn is_ident_byte(byte: u8) -> bool {
 mod bench;
 
 pub(super) fn empty_build_result(spec: &BuildSpec) -> BuildResult {
-    BuildResult {
-        execution_us: None,
-        shared_part: None,
-        stock_inputs: Some(Vec::new()),
-        stock_globs: Some(BTreeMap::new()),
-        message_type: "build_result".to_owned(),
-        id: 0,
-        status: "success".to_owned(),
-        outputs: Vec::new(),
-        deleted: Vec::new(),
-        reads: vec![spec.input.clone()],
-        resolver_reads: Vec::new(),
-        resolver_content_reads: Vec::new(),
-        resolver_entrypoints: Vec::new(),
-        resolver_used: false,
-        glob_reads: Vec::new(),
-        diagnostics: Vec::new(),
-        error: None,
-    }
+    bra_model::protocol::BuildResult::empty(spec)
 }

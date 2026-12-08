@@ -92,6 +92,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "serde",
  "serde_json",
 ]
 

@@ -1308,15 +1308,7 @@ pub(super) fn remember_resolver_usage(
         .or_insert(used);
 }
 
-/// Whether workers share the on-disk analyzer byte store. The Dart worker
-/// reads the same variable for its driver setup; keep the disabled values in
-/// sync with `lib/src/worker_resolvers.dart`.
-pub(crate) fn shared_analysis_cache_enabled() -> bool {
-    match std::env::var("BUILD_RUNNER_ACCELERATOR_BYTE_STORE") {
-        Ok(value) => !matches!(value.to_lowercase().as_str(), "0" | "false" | "off"),
-        Err(_) => true,
-    }
-}
+pub(crate) use bra_core::flags::shared_analysis_cache_enabled;
 
 /// `BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP` overrides how many workers may
 /// join a resolver-backed batch: `1..=n` clamps the participants, `0` lifts
