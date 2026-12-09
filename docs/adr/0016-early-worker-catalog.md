@@ -56,9 +56,10 @@ matches the source captured before compilation; a failed compile, a mismatch
 at that point, or a panic in the compile thread settles it as `unavailable`.
 That update is best-effort: if writing or replacing the file fails, it can
 remain `pending` and the generator falls back after the bounded wait below.
-If the source changes after `ready` was published, the generator rejects it
-by comparing the published source with its current entrypoint, and Rust
-removes the marker when it joins the compile thread.
+If the source has changed by the time a probe reads the marker, the probe
+rejects it by comparing the published source with its current entrypoint.
+Rust separately compares the final source when it joins the compile thread,
+discards the artifact on a mismatch, and removes the marker.
 Readiness waiting is bounded to 90 seconds; actual factory execution retains
 the existing 30-second timeout and termination handling.
 Missing/invalid/mismatched readiness, failed execution,
