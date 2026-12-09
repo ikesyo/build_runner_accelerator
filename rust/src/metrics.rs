@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 
 pub(crate) use bra_core::metrics::{
-    define_counter_metrics, full_enabled, plan_metrics_enabled, plan_only_enabled, summary_enabled,
+    full_enabled, plan_metrics_enabled, plan_only_enabled, summary_enabled,
 };
 
 pub(crate) fn print_plan_stage(stage: &str, details: impl Display) {

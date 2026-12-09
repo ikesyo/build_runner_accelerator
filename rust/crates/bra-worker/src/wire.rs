@@ -1,7 +1,7 @@
 use super::overlay_blob::{OverlayBlobEntry, OverlayBlobMetadata};
 use super::request::{BuildRequest, batch_blocked_assets, batch_context};
-use crate::protocol::{encode_frame_into_buffer, write_frame_buffered};
-use crate::visibility::AssetVisibility;
+use bra_model::protocol::{encode_frame_into_buffer, write_frame_buffered};
+use bra_model::visibility::AssetVisibility;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -154,7 +154,7 @@ pub(super) struct BatchSharedRequestWire<'a> {
     input: u32,
     allowed_outputs: Vec<u32>,
     options: &'a serde_json::Map<String, Value>,
-    triggers: &'a [crate::builder::BuilderTrigger],
+    triggers: &'a [bra_model::builder::BuilderTrigger],
     #[serde(skip_serializing_if = "Option::is_none")]
     traceparent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -197,7 +197,7 @@ pub(super) struct BuildWire<'a> {
     #[serde(skip_serializing_if = "is_false")]
     pub(super) api_cutoff: bool,
     pub(super) blocked_assets: &'a [String],
-    pub(super) triggers: &'a [crate::builder::BuilderTrigger],
+    pub(super) triggers: &'a [bra_model::builder::BuilderTrigger],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) traceparent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -366,7 +366,7 @@ pub(super) fn build_wire<'a>(
     request: &'a BuildRequest,
     blocked_assets: &'a [String],
 ) -> BuildWire<'a> {
-    let (traceparent, otel_report_id) = match crate::telemetry::request_context() {
+    let (traceparent, otel_report_id) = match bra_telemetry::request_context() {
         Some((parent, report_id)) => (Some(parent), Some(report_id)),
         None => (None, None),
     };
@@ -415,8 +415,7 @@ pub(super) fn emit_batch_frame<W: io::Write>(
             .map(|(asset, digest)| (interner.intern(asset).to_string(), digest.clone()))
             .collect::<BTreeMap<_, _>>()
     });
-    let wires =
-        batch_shared_request_wires_with(requests, interner, crate::telemetry::request_context);
+    let wires = batch_shared_request_wires_with(requests, interner, bra_telemetry::request_context);
     let wire = BatchWire {
         v: 1,
         message_type: "build_batch",

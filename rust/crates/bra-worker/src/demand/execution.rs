@@ -7,11 +7,12 @@ use super::super::client::{AssetRpcFrame, protocol_error};
 use super::super::request::{BuildRequest, build_request_kind};
 use super::coordinator::DemandClaim;
 use super::state::{LazyBuildResult, LazyBuildState};
-use crate::builder::BuilderKind;
-use crate::plan::BuildSpec;
-use crate::protocol::{BuildResult, decode_build_result_frame};
-use crate::visibility::AssetVisibility;
-use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
+use crate::WorkerWorkspace;
+use bra_core::glob::{asset_matches_glob, glob_candidates};
+use bra_model::builder::{BuildTo, BuilderKind};
+use bra_model::plan::BuildSpec;
+use bra_model::protocol::{BuildResult, decode_build_result_frame};
+use bra_model::visibility::AssetVisibility;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -19,7 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 struct DemandCtx<'a> {
-    workspace: &'a Workspace,
+    workspace: &'a dyn WorkerWorkspace,
     overlay: &'a mut BTreeMap<String, Arc<[u8]>>,
     deleted_overlay: &'a mut BTreeSet<String>,
     visibility: &'a AssetVisibility,
@@ -56,9 +57,7 @@ impl DemandCtx<'_> {
                 }
                 self.workspace.asset_exists_at(
                     asset,
-                    self.visibility
-                        .location(asset)
-                        .unwrap_or(crate::builder::BuildTo::Source),
+                    self.visibility.location(asset).unwrap_or(BuildTo::Source),
                 )
             },
         )
@@ -77,7 +76,7 @@ impl DemandCtx<'_> {
                             .unwrap_or(spec.instance.builder.build_to),
                     )?))
         {
-            let result = crate::build::empty_filtered_result(spec);
+            let result = BuildResult::empty(spec);
             for output in &spec.outputs {
                 self.deleted_overlay.insert(output.clone());
                 self.overlay.remove(output);
@@ -109,9 +108,9 @@ enum FilteredExecution<'a> {
 }
 
 impl LazyBuildState {
-    pub(crate) fn probe_filtered_roots(
+    pub fn probe_filtered_roots(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         roots: &[String],
         overlay: &mut BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &mut BTreeSet<String>,
@@ -219,10 +218,10 @@ impl WorkerClient {
                     if let Some(fingerprints) = frame.metadata.get("api_fingerprints") {
                         let learned: BTreeMap<
                             String,
-                            Option<crate::protocol::ApiFingerprintRecord>,
+                            Option<bra_model::protocol::ApiFingerprintRecord>,
                         > = serde_json::from_value(fingerprints.clone())
                             .map_err(io::Error::other)?;
-                        crate::protocol::merge_fingerprint_reports(
+                        bra_model::protocol::merge_fingerprint_reports(
                             &mut self.api_fingerprints,
                             learned,
                         );
@@ -254,9 +253,9 @@ impl WorkerClient {
         clippy::too_many_arguments,
         reason = "Public worker entry point passes workspace, visibility, and transaction state"
     )]
-    pub(in crate::worker) fn build_batch_lazy(
+    pub(crate) fn build_batch_lazy(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         requests: &[BuildRequest],
         overlay: &mut BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &mut BTreeSet<String>,
@@ -321,7 +320,7 @@ impl WorkerClient {
                 }
             }
             AssetOp::FindAssets { package, pattern } => {
-                let package = package.unwrap_or(&ctx.workspace.root_package);
+                let package = package.unwrap_or(ctx.workspace.root_package());
                 let pattern = pattern.unwrap_or("**");
                 let candidates = glob_candidates(ctx.lazy_specs, package, pattern)
                     .filter(|asset| asset_matches_glob(asset, package, pattern))
@@ -399,9 +398,9 @@ impl WorkerClient {
         clippy::too_many_arguments,
         reason = "Public worker entry point passes workspace, visibility, and transaction state"
     )]
-    pub(in crate::worker) fn ensure_optional_output(
+    pub(crate) fn ensure_optional_output(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         asset: &str,
         overlay: &mut BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &mut BTreeSet<String>,
@@ -633,11 +632,11 @@ impl FilteredExecution<'_> {
         };
         if let Some(previous) = &previous {
             for output in &previous.outputs {
-                let current = crate::plan::output_digest(&crate::plan::output_path(
-                    ctx.workspace,
-                    &spec.instance.builder,
-                    output,
-                )?)?;
+                let output_path = match spec.instance.builder.build_to {
+                    BuildTo::Cache => ctx.workspace.cache_path_for_asset(output)?,
+                    BuildTo::Source => ctx.workspace.path_for_asset(output)?,
+                };
+                let current = bra_core::digest::output_digest(&output_path)?;
                 if current.is_none()
                     || (!keep_modified_outputs
                         && previous.output_digests.get(output) != current.as_ref())
@@ -832,11 +831,11 @@ impl FilteredExecution<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::{
-        BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, RustBuildConfig,
+    use bra_model::builder::{
+        BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, InputMatch, RustBuildConfig,
     };
-    use crate::graph::GraphState;
-    use crate::plan::{BuildAction, BuilderInstance};
+    use bra_model::graph::GraphState;
+    use bra_model::plan::{BuildAction, BuilderInstance};
 
     fn test_spec(id: &str, kind: BuilderKind, phase: u32, output: &str) -> BuildSpec {
         Arc::new(BuildAction {
@@ -847,7 +846,7 @@ mod tests {
                     kind,
                     extensions: vec![BuilderExtension {
                         input_suffix: ".txt".to_owned(),
-                        input_match: crate::builder::InputMatch::Suffix,
+                        input_match: InputMatch::Suffix,
                         input_is_anchored: false,
                         output_suffixes: vec![".out".to_owned()],
                     }],

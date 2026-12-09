@@ -16,7 +16,6 @@ mod snapshot;
 mod test_support;
 mod validated_digest;
 mod watch;
-mod worker;
 mod worker_kernel;
 mod workspace;
 mod workspace_discovery;
@@ -33,6 +32,7 @@ pub(crate) use bra_model::shared_library;
 pub(crate) use bra_model::visibility;
 pub(crate) use bra_telemetry as telemetry;
 pub(crate) use bra_telemetry::wall;
+pub(crate) use bra_worker as worker;
 
 use std::env;
 use std::io;

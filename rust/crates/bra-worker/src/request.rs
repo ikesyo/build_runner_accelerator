@@ -1,6 +1,6 @@
-use crate::builder::BuilderKind;
-use crate::protocol::BuildResult;
-use crate::visibility::AssetVisibility;
+use bra_model::builder::BuilderKind;
+use bra_model::protocol::BuildResult;
+use bra_model::visibility::AssetVisibility;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io;
@@ -22,12 +22,12 @@ pub struct BuildRequest {
     /// (ADR 0056); carried to the worker with the request.
     pub api_cutoff: bool,
     pub post_process: bool,
-    pub triggers: Vec<crate::builder::BuilderTrigger>,
+    pub triggers: Vec<bra_model::builder::BuilderTrigger>,
 }
 
 impl BuildRequest {
-    pub(crate) fn from_spec(
-        spec: &crate::plan::BuildSpec,
+    pub fn from_spec(
+        spec: &bra_model::plan::BuildSpec,
         part_phase_index: Option<u32>,
         outputs: Vec<String>,
     ) -> Self {
@@ -63,10 +63,10 @@ pub(super) fn common_phase_builder(requests: &[BuildRequest]) -> Option<(u32, &s
 }
 
 pub(super) fn annotate_batch(
-    mut span: crate::wall::Span,
+    mut span: bra_telemetry::wall::Span,
     requests: &[BuildRequest],
     package: Option<&str>,
-) -> crate::wall::Span {
+) -> bra_telemetry::wall::Span {
     if span.is_recording() {
         if let Some((phase, builder)) = common_phase_builder(requests) {
             span = span.phase(phase, builder);

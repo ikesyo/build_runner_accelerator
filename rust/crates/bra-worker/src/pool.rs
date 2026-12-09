@@ -3,14 +3,11 @@ use super::demand::{FilteredDemandCoordinator, LazyBuildState};
 use super::request::BuildRequest;
 use super::wire::ApiUnitEvidence;
 use super::workspace::WorkspaceResetMetrics;
-use crate::plan::BuildSpec;
-use crate::protocol::BuildResult;
-use crate::visibility::AssetVisibility;
-use crate::worker_kernel::{
-    WorkerArtifact, background_worker_aot_if_ready, pinned_worker_artifact_is_current,
-    resolve_worker_artifact,
-};
-use crate::workspace::Workspace;
+use crate::{WorkerRuntime, WorkerWorkspace};
+use bra_model::plan::BuildSpec;
+use bra_model::protocol::BuildResult;
+use bra_model::visibility::AssetVisibility;
+use bra_model::worker_artifact::WorkerArtifact;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::io;
@@ -88,12 +85,12 @@ pub struct PoolMetrics {
     pub worker_resets: u64,
     pub resolver_resets: u64,
     pub workspace_reset: WorkspaceResetMetrics,
-    pub(crate) client: WorkerClientMetrics,
+    pub client: WorkerClientMetrics,
 }
 
 impl WorkerPool {
     pub fn start(
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         dart_binary: &str,
         worker_executable: &str,
         jobs: usize,
@@ -112,7 +109,7 @@ impl WorkerPool {
     /// Creates a pool descriptor without starting a Dart process. Filtered
     /// watch uses this so an initial no-op can avoid worker startup entirely.
     pub fn start_deferred(
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         dart_binary: &str,
         worker_executable: &str,
         jobs: usize,
@@ -129,20 +126,18 @@ impl WorkerPool {
     }
 
     fn start_with_initial_worker(
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         dart_binary: &str,
         worker_executable: &str,
         jobs: usize,
         auto_worker_artifact: bool,
         start_worker: bool,
     ) -> io::Result<Self> {
-        let root = &workspace.root;
-        let _wall = crate::wall::Span::new("pool_start");
+        let _wall = bra_telemetry::wall::Span::new("pool_start");
         let dart_binary = dart_binary.to_owned();
         let worker_executable = worker_executable.to_owned();
         let worker_artifact = if start_worker {
-            Some(resolve_worker_artifact(
-                workspace,
+            Some(workspace.resolve_worker_artifact(
                 &dart_binary,
                 &worker_executable,
                 auto_worker_artifact,
@@ -155,7 +150,7 @@ impl WorkerPool {
         // a phase actually has enough independent actions to use them.
         let workers = if start_worker {
             vec![WorkerClient::start(
-                root,
+                workspace,
                 &dart_binary,
                 &worker_executable,
                 worker_artifact
@@ -198,7 +193,7 @@ impl WorkerPool {
     /// with no evidence, which the caller treats as content-keyed.
     pub fn api_fingerprint_query(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         entries: &[(String, String)],
         visibility: &AssetVisibility,
     ) -> io::Result<BTreeMap<String, ApiUnitEvidence>> {
@@ -222,14 +217,14 @@ impl WorkerPool {
 
     fn signature(
         &self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         package: &str,
         config_digest: &str,
         phase_count: usize,
         api_cutoff: &BTreeSet<String>,
     ) -> PoolSignature {
         PoolSignature {
-            root: workspace.root.clone(),
+            root: workspace.root().to_path_buf(),
             package: package.to_owned(),
             config_digest: config_digest.to_owned(),
             phase_count,
@@ -270,7 +265,7 @@ impl WorkerPool {
     /// the worker resets it performs).
     pub fn take_preflight_initialization(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         package: &str,
         config_digest: &str,
         phase_count: usize,
@@ -295,10 +290,10 @@ impl WorkerPool {
     /// (ADR 0056); a `None` value marks an unavailable fingerprint.
     pub fn take_api_fingerprints(
         &mut self,
-    ) -> BTreeMap<String, Option<crate::protocol::ApiFingerprintRecord>> {
+    ) -> BTreeMap<String, Option<bra_model::protocol::ApiFingerprintRecord>> {
         let mut api_fingerprints = BTreeMap::new();
         for worker in &mut self.workers {
-            crate::protocol::merge_fingerprint_reports(
+            bra_model::protocol::merge_fingerprint_reports(
                 &mut api_fingerprints,
                 std::mem::take(&mut worker.api_fingerprints),
             );
@@ -313,11 +308,11 @@ impl WorkerPool {
         self.allow_worker_artifact_upgrade = false;
     }
 
-    pub(crate) fn set_retained_output_guard(&mut self, enabled: bool) {
+    pub fn set_retained_output_guard(&mut self, enabled: bool) {
         self.retained_output_guard = enabled;
     }
 
-    pub(crate) fn set_native_overlay(&mut self, enabled: bool) {
+    pub fn set_native_overlay(&mut self, enabled: bool) {
         self.native_overlay = enabled;
     }
 
@@ -336,14 +331,14 @@ impl WorkerPool {
     /// processes; each newly admitted process must pass worker IPC checks.
     pub fn initialize(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         package: &str,
         config_digest: &str,
         phase_count: usize,
         api_cutoff: &BTreeSet<String>,
     ) -> io::Result<()> {
         self.preflight_initialization = None;
-        let root = &workspace.root;
+        let root = workspace.root();
         // Deferred filtered-watch pools materialize only when a build actually
         // reaches worker initialization. Ordinary callers retain eager start.
         if self.workers.is_empty() {
@@ -353,15 +348,13 @@ impl WorkerPool {
         if self.initialized.as_ref() == Some(&signature) {
             self.ensure_shared_parts_capable(self.initialized_workers)?;
             if self.auto_worker_artifact && self.allow_worker_artifact_upgrade {
-                match background_worker_aot_if_ready(
-                    workspace,
-                    &self.dart_binary,
-                    &self.worker_executable,
-                ) {
+                match workspace
+                    .background_worker_aot_if_ready(&self.dart_binary, &self.worker_executable)
+                {
                     Ok(Some(aot)) => {
                         let artifact = WorkerArtifact::Aot(aot);
                         if self.worker_artifact.as_ref() != Some(&artifact) {
-                            self.restart_workers(root, artifact)?;
+                            self.restart_workers(workspace, artifact)?;
                             self.initialize_pending_workers(root, package, phase_count)?;
                             return Ok(());
                         }
@@ -406,39 +399,38 @@ impl WorkerPool {
                 return Ok(());
             }
             let worker_artifact = if self.allow_worker_artifact_upgrade {
-                resolve_worker_artifact(
-                    workspace,
+                workspace.resolve_worker_artifact(
                     &self.dart_binary,
                     &self.worker_executable,
                     self.auto_worker_artifact,
                 )?
-            } else if pinned_worker_artifact_is_current(
-                workspace,
-                &self.dart_binary,
-                &self.worker_executable,
-                self.worker_artifact
-                    .as_ref()
-                    .expect("initialized pool has a worker artifact"),
-            )
-            .unwrap_or_else(|error| {
-                eprintln!(
-                    "Rust pinned worker artifact could not be validated; resolving it again ({error})"
-                );
-                false
-            }) {
+            } else if workspace
+                .pinned_worker_artifact_is_current(
+                    &self.dart_binary,
+                    &self.worker_executable,
+                    self.worker_artifact
+                        .as_ref()
+                        .expect("initialized pool has a worker artifact"),
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "Rust pinned worker artifact could not be validated; resolving it again ({error})"
+                    );
+                    false
+                })
+            {
                 self.worker_artifact
                     .as_ref()
                     .expect("initialized pool has a worker artifact")
                     .clone()
             } else {
-                resolve_worker_artifact(
-                    workspace,
+                workspace.resolve_worker_artifact(
                     &self.dart_binary,
                     &self.worker_executable,
                     self.auto_worker_artifact,
                 )?
             };
-            self.restart_workers(root, worker_artifact)?;
+            self.restart_workers(workspace, worker_artifact)?;
         }
         self.initialized_workers = 0;
         self.input_restrictions = workspace.input_restrictions();
@@ -449,13 +441,17 @@ impl WorkerPool {
 
     /// Replaces the resident process set while preserving its current width.
     /// Old worker metrics are collected before their children are dropped.
-    fn restart_workers(&mut self, root: &Path, worker_artifact: WorkerArtifact) -> io::Result<()> {
+    fn restart_workers(
+        &mut self,
+        workspace: &dyn WorkerRuntime,
+        worker_artifact: WorkerArtifact,
+    ) -> io::Result<()> {
         let worker_count = self.workers.len().max(1);
         self.retire_workers(0);
         self.workers = (0..worker_count)
             .map(|_| {
                 WorkerClient::start(
-                    root,
+                    workspace,
                     &self.dart_binary,
                     &self.worker_executable,
                     &worker_artifact,
@@ -475,15 +471,13 @@ impl WorkerPool {
     /// shrinks a resident pool during ordinary request preparation.
     pub fn prepare_for_requests(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         request_count: usize,
     ) -> io::Result<()> {
-        let root = &workspace.root;
-        let _wall = crate::wall::Span::new("pool_expand");
+        let _wall = bra_telemetry::wall::Span::new("pool_expand");
         let target = target_worker_count(self.max_jobs, request_count);
         if target > self.workers.len() && self.worker_artifact.is_none() {
-            self.worker_artifact = Some(resolve_worker_artifact(
-                workspace,
+            self.worker_artifact = Some(workspace.resolve_worker_artifact(
                 &self.dart_binary,
                 &self.worker_executable,
                 self.auto_worker_artifact,
@@ -498,7 +492,7 @@ impl WorkerPool {
         // restart (artifact upgrade or signature change).
         while self.workers.len() < target {
             let mut worker = WorkerClient::start(
-                root,
+                workspace,
                 &self.dart_binary,
                 &self.worker_executable,
                 worker_artifact,
@@ -513,9 +507,9 @@ impl WorkerPool {
     /// Chooses the number of filtered root workers from shared-store evidence.
     /// Without the shared Analyzer byte store, roots stay on one process because
     /// resolver state may otherwise be process-local.
-    pub(crate) fn prepare_for_filtered_roots(
+    pub fn prepare_for_filtered_roots(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         root_count: usize,
     ) -> io::Result<()> {
         let request_count = if shared_analysis_cache_enabled() {
@@ -535,7 +529,7 @@ impl WorkerPool {
         package: &str,
         phase_count: usize,
     ) -> io::Result<()> {
-        let _wall = crate::wall::Span::new("pool_initialize_pending");
+        let _wall = bra_telemetry::wall::Span::new("pool_initialize_pending");
         let pending = self.workers.len().saturating_sub(self.initialized_workers);
         for worker in self.workers.iter_mut().skip(self.initialized_workers) {
             worker.initialize(
@@ -586,7 +580,7 @@ impl WorkerPool {
     /// batch starts on one worker before the pool trusts any resolver-use hint.
     pub fn build_parallel(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         requests: &[BuildRequest],
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &BTreeSet<String>,
@@ -655,7 +649,7 @@ impl WorkerPool {
 
     fn take_workspace_preflight_worker(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         phase_count: usize,
     ) -> io::Result<Option<(WorkerClient, String)>> {
         if self.initialized.is_none() && self.workers.is_empty() {
@@ -666,7 +660,7 @@ impl WorkerPool {
             && self.initialized_workers == 1
             && self.initialized.as_ref().is_some_and(|signature| {
                 self.preflight_initialization.as_ref() == Some(signature)
-                    && signature.root == workspace.root
+                    && signature.root == workspace.root()
                     && signature.phase_count == phase_count
                     && signature.retained_output_guard == self.retained_output_guard
             });
@@ -688,9 +682,9 @@ impl WorkerPool {
     /// Runs a bounded set of lease consumers. Dropping the controller closes
     /// all input queues, then every running worker is joined before returning,
     /// including on a failed build or a controller panic.
-    pub(crate) fn with_workspace_dispatch<R>(
+    pub fn with_workspace_dispatch<R>(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         phase_count: usize,
         width: usize,
         visibility: &AssetVisibility,
@@ -733,9 +727,9 @@ impl WorkerPool {
                 } else {
                     None
                 };
-                let context = crate::telemetry::capture();
+                let context = bra_telemetry::capture();
                 handles.push(scope.spawn(move || {
-                    let _context = crate::telemetry::attach(context);
+                    let _context = bra_telemetry::attach(context);
                     run_worker(index, factory, receiver, completed, seed)
                 }));
             }
@@ -790,14 +784,14 @@ impl WorkerPool {
     /// return an error; callers must not commit any staged output on that path.
     fn build_parallel_on_current_workers(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         requests: &[BuildRequest],
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &BTreeSet<String>,
         visibility: &AssetVisibility,
         worker_limit: usize,
     ) -> io::Result<Vec<BuildResult>> {
-        let _wall = crate::wall::Span::new("dispatch_join");
+        let _wall = bra_telemetry::wall::Span::new("dispatch_join");
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -832,12 +826,12 @@ impl WorkerPool {
                     mpsc::sync_channel::<(std::ops::Range<usize>, Option<Instant>)>(1);
                 senders.push(sender);
                 let completed = completed.clone();
-                let context = crate::telemetry::capture();
+                let context = bra_telemetry::capture();
                 handles.push(scope.spawn(move || {
-                    let _context = crate::telemetry::attach(context);
+                    let _context = bra_telemetry::attach(context);
                     while let Ok((range, queued)) = receiver.recv() {
                         let lease = super::request::annotate_batch(
-                            crate::wall::Span::new("worker_lease"),
+                            bra_telemetry::wall::Span::new("worker_lease"),
                             &requests[range.clone()],
                             package,
                         );
@@ -880,16 +874,13 @@ impl WorkerPool {
                             && let Some(range) = inputs.take(worker_count)
                         {
                             senders[worker]
-                                .send((
-                                    range.clone(),
-                                    crate::telemetry::enabled().then(Instant::now),
-                                ))
+                                .send((range.clone(), bra_telemetry::enabled().then(Instant::now)))
                                 .map_err(|_| io::Error::other("input worker disconnected"))?;
                             running[worker] = Some(range);
                         }
                     }
                     let (worker, range, elapsed, batch) = {
-                        let _wait = crate::wall::Span::new("controller_wait");
+                        let _wait = bra_telemetry::wall::Span::new("controller_wait");
                         completions.recv().map_err(|_| {
                             io::Error::other("input completion channel disconnected")
                         })?
@@ -970,7 +961,7 @@ impl WorkerPool {
     /// failure returns to the transaction owner, which must abort publication.
     pub fn build_parallel_lazy(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         requests: &[BuildRequest],
         overlay: &mut BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &mut BTreeSet<String>,
@@ -1001,9 +992,9 @@ impl WorkerPool {
     )]
     /// Materializes an optional primary before deciding whether its normal
     /// consumer exists. Post-process selection must never call this method.
-    pub(crate) fn materialize_optional_primary(
+    pub fn materialize_optional_primary(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         spec: &BuildSpec,
         overlay: &mut BTreeMap<String, Arc<[u8]>>,
         deleted: &mut BTreeSet<String>,
@@ -1019,7 +1010,7 @@ impl WorkerPool {
             deleted,
             visibility,
             spec.instance.phase,
-            crate::builder::BuilderKind::Normal,
+            bra_model::builder::BuilderKind::Normal,
             lazy_specs,
             lazy,
         )
@@ -1035,9 +1026,9 @@ impl WorkerPool {
     /// transaction overlay. On any latched failure all workers are joined and
     /// the error propagates; staged memory may have changed, so the caller must
     /// discard the transaction instead of calling filesystem commit.
-    pub(crate) fn build_filtered(
+    pub fn build_filtered(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerRuntime,
         roots: &[String],
         overlay: &mut BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &mut BTreeSet<String>,
@@ -1078,9 +1069,9 @@ impl WorkerPool {
                     let mut worker_deleted = initial_deleted.clone();
                     let coordinator = coordinator.clone();
                     let next_root = &next_root;
-                    let context = crate::telemetry::capture();
+                    let context = bra_telemetry::capture();
                     scope.spawn(move || {
-                        let _context = crate::telemetry::attach(context);
+                        let _context = bra_telemetry::attach(context);
                         let result = (|| {
                             loop {
                                 if let Some(error) = coordinator.failure() {
@@ -1097,7 +1088,7 @@ impl WorkerPool {
                                     &mut worker_deleted,
                                     visibility,
                                     u32::MAX,
-                                    crate::builder::BuilderKind::Normal,
+                                    bra_model::builder::BuilderKind::Normal,
                                     specs,
                                     &mut worker_lazy,
                                 ) {
@@ -1181,7 +1172,7 @@ impl WorkerPool {
         deleted_cache: BTreeSet<String>,
         incremental: bool,
     ) -> io::Result<()> {
-        let _wall = crate::wall::Span::new("pool_resolver_reset");
+        let _wall = bra_telemetry::wall::Span::new("pool_resolver_reset");
         let count = self.initialized_workers.min(self.workers.len());
         if count == 0 {
             return Ok(());
@@ -1189,7 +1180,7 @@ impl WorkerPool {
         if count == 1 && !self.native_overlay {
             validate_memory_overlay(overlay, &updated_sources, &updated_cache)?;
         }
-        let spool = crate::wall::Span::new("reset_overlay_spool");
+        let spool = bra_telemetry::wall::Span::new("reset_overlay_spool");
         let blob = if count > 1 || self.native_overlay {
             let updated_assets = updated_sources.union(&updated_cache).cloned().collect();
             Some(super::overlay_blob::OverlayBlob::create(
@@ -1203,7 +1194,7 @@ impl WorkerPool {
         // null means single-worker memory transport; legacy spool is never read.
         let blob_metadata = blob.as_ref().map(|blob| &blob.metadata);
         drop(spool);
-        let delta = crate::wall::Span::new("reset_delta_encode");
+        let delta = bra_telemetry::wall::Span::new("reset_delta_encode");
         let updated: Vec<String> = updated_sources.into_iter().collect();
         let deleted: Vec<String> = deleted_sources.into_iter().collect();
         let updated_cache: Vec<String> = updated_cache.into_iter().collect();
@@ -1231,9 +1222,9 @@ impl WorkerPool {
                         let deleted = deleted.as_slice();
                         let updated_cache = updated_cache.as_slice();
                         let deleted_cache = deleted_cache.as_slice();
-                        let context = crate::telemetry::capture();
+                        let context = bra_telemetry::capture();
                         scope.spawn(move || {
-                            let _context = crate::telemetry::attach(context);
+                            let _context = bra_telemetry::attach(context);
                             worker.reset_resolver(
                                 updated,
                                 deleted,
@@ -1308,7 +1299,7 @@ pub(super) fn remember_resolver_usage(
         .or_insert(used);
 }
 
-pub(crate) use bra_core::flags::shared_analysis_cache_enabled;
+pub use bra_core::flags::shared_analysis_cache_enabled;
 
 /// `BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP` overrides how many workers may
 /// join a resolver-backed batch: `1..=n` clamps the participants, `0` lifts
@@ -1403,7 +1394,7 @@ mod tests {
             // Echoing a request is a deterministic protocol failure. Seed edges
             // as if earlier leases in this build had reported dependencies.
             let mut worker = WorkerClient::start(
-                &workspace.root,
+                &workspace,
                 "unused",
                 "unused",
                 &WorkerArtifact::Aot(PathBuf::from("/bin/cat")),
@@ -1448,10 +1439,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pool_initialize_switches_package_and_recovers_after_switch_failure() -> io::Result<()> {
-        use crate::protocol::write_frame;
+        use bra_model::protocol::write_frame;
         use std::os::unix::fs::PermissionsExt;
 
-        let (root, _workspace) =
+        let (root, workspace) =
             crate::test_support::TempDir::workspace("pool-package-switch", "app")?;
         let executable = root.0.join("worker.sh");
         std::fs::write(
@@ -1476,7 +1467,7 @@ done
             "v": 1,
             "type": "initialized",
             "id": 1,
-            "accelerator_version": env!("CARGO_PKG_VERSION"),
+            "accelerator_version": crate::ACCELERATOR_VERSION,
             "capabilities": [
                 "asset-rpc-binary-read-v1",
                 "build-result-binary-v1",
@@ -1504,7 +1495,6 @@ done
             &initialized_reply,
         )?;
 
-        let workspace = Workspace::load(root.0.clone())?;
         let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, false)?;
         pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
         let cutoff = BTreeSet::new();
@@ -1558,10 +1548,10 @@ done
     #[cfg(unix)]
     #[test]
     fn pool_retires_all_workers_after_partial_package_switch_failure() -> io::Result<()> {
-        use crate::protocol::write_frame;
+        use bra_model::protocol::write_frame;
         use std::os::unix::fs::PermissionsExt;
 
-        let (root, _workspace) =
+        let (root, workspace) =
             crate::test_support::TempDir::workspace("pool-partial-package-switch", "app")?;
         let executable = root.0.join("worker.sh");
         std::fs::write(
@@ -1589,7 +1579,7 @@ done
             "v": 1,
             "type": "initialized",
             "id": 1,
-            "accelerator_version": env!("CARGO_PKG_VERSION"),
+            "accelerator_version": crate::ACCELERATOR_VERSION,
             "capabilities": []
         });
         for spawn in 1..=4 {
@@ -1607,7 +1597,6 @@ done
             &json!({"v": 1, "type": "error", "id": 2, "error": "second worker rejected switch"}),
         )?;
 
-        let workspace = Workspace::load(root.0.clone())?;
         let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
         pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
         let cutoff = BTreeSet::new();

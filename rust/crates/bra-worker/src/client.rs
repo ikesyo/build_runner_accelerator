@@ -9,15 +9,15 @@ use super::wire::{
     compute_asset_digest_delta, decode_api_unit_evidence, emit_batch_frame,
     rollback_asset_dictionary, write_reset_frame,
 };
-use crate::protocol::{
+use crate::{ACCELERATOR_VERSION, WorkerRuntime, WorkerWorkspace};
+use bra_model::protocol::{
     BINARY_BUILD_RESULT_MAGIC, BinaryFrame, BuildBatchResultCollector, BuildResult,
     IPC_BUFFER_CAPACITY, IncomingRawFrame, decode_build_batch_result_frame,
     read_raw_message_with_size_buffered, reset_retained_buffer, write_binary_frame_buffered,
     write_frame_buffered,
 };
-use crate::visibility::AssetVisibility;
-use crate::worker_kernel::WorkerArtifact;
-use crate::workspace::Workspace;
+use bra_model::visibility::AssetVisibility;
+use bra_model::worker_artifact::WorkerArtifact;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufReader, BufWriter, Write};
@@ -48,7 +48,7 @@ pub(super) struct PendingReset {
     epoch: u64,
     target: u64,
     started: Instant,
-    _wall: crate::wall::Span,
+    _wall: bra_telemetry::wall::Span,
 }
 
 /// A serialized `build_batch` IPC frame held in memory until the preceding
@@ -59,7 +59,7 @@ pub(super) struct PreparedBatchFrame {
     bytes: Vec<u8>,
     digest_delta: Vec<(String, Option<String>)>,
     dictionary_checkpoint: usize,
-    wall: Option<crate::wall::Span>,
+    wall: Option<bra_telemetry::wall::Span>,
 }
 
 #[cfg(test)]
@@ -112,39 +112,40 @@ pub struct WorkerClient {
     /// non-preserved set_package so every fresh package context starts from base 0.
     pub(super) reset_epoch: u64,
     /// Unit API fingerprints reported with this client's results (ADR 0056).
-    pub(super) api_fingerprints: BTreeMap<String, Option<crate::protocol::ApiFingerprintRecord>>,
+    pub(super) api_fingerprints:
+        BTreeMap<String, Option<bra_model::protocol::ApiFingerprintRecord>>,
 }
 
-crate::metrics::define_counter_metrics! {
-    pub(crate) struct WorkerClientMetrics {
-        pub(crate) worker_start_us,
-        pub(crate) worker_initialize_us,
-        pub(crate) worker_package_switch_us,
-        pub(crate) worker_reset_us,
-        pub(crate) resolver_reset_us,
-        pub(crate) build_us,
-        pub(crate) asset_rpc_us,
-        pub(crate) ipc_frames_sent,
-        pub(crate) ipc_frames_received,
-        pub(crate) ipc_bytes_sent,
-        pub(crate) ipc_bytes_received,
-        pub(crate) build_result_frames,
-        pub(crate) build_result_bytes,
-        pub(crate) build_result_json_bytes,
-        pub(crate) batch_pre_encoded,
-        pub(crate) batch_pre_encode_us,
-        pub(crate) asset_requests,
-        pub(crate) read_requests,
-        pub(crate) read_bytes,
-        pub(crate) binary_read_responses,
-        pub(crate) path_read_responses,
-        pub(crate) can_read_requests,
-        pub(crate) find_assets_requests,
-        pub(crate) find_assets_results,
-        pub(crate) list_visible_assets_requests,
-        pub(crate) list_visible_assets_results,
-        pub(crate) resolve_assets_requests,
-        pub(crate) resolve_assets_results,
+bra_core::metrics::define_counter_metrics! {
+    pub struct WorkerClientMetrics {
+        pub worker_start_us,
+        pub worker_initialize_us,
+        pub worker_package_switch_us,
+        pub worker_reset_us,
+        pub resolver_reset_us,
+        pub build_us,
+        pub asset_rpc_us,
+        pub ipc_frames_sent,
+        pub ipc_frames_received,
+        pub ipc_bytes_sent,
+        pub ipc_bytes_received,
+        pub build_result_frames,
+        pub build_result_bytes,
+        pub build_result_json_bytes,
+        pub batch_pre_encoded,
+        pub batch_pre_encode_us,
+        pub asset_requests,
+        pub read_requests,
+        pub read_bytes,
+        pub binary_read_responses,
+        pub path_read_responses,
+        pub can_read_requests,
+        pub find_assets_requests,
+        pub find_assets_results,
+        pub list_visible_assets_requests,
+        pub list_visible_assets_results,
+        pub resolve_assets_requests,
+        pub resolve_assets_results,
     }
 }
 
@@ -153,18 +154,18 @@ impl WorkerClient {
     /// diagnostics. Spawn and pipe setup errors propagate before a client is
     /// returned; dropping a returned client terminates and reaps its child.
     pub fn start(
-        root: &Path,
+        workspace: &dyn WorkerRuntime,
         dart_binary: &str,
         worker_executable: &str,
         worker_artifact: &WorkerArtifact,
     ) -> io::Result<Self> {
-        let _wall = crate::wall::Span::new("worker_spawn");
+        let _wall = bra_telemetry::wall::Span::new("worker_spawn");
         let started = Instant::now();
         let mut command = match worker_artifact {
             WorkerArtifact::Aot(executable) => Command::new(executable),
             WorkerArtifact::Kernel(kernel) => {
                 let mut command = Command::new(dart_binary);
-                let package_config = crate::runner_compatibility::package_config(root)?;
+                let package_config = workspace.package_config()?;
                 command
                     .arg(format!("--packages={}", package_config.display()))
                     .arg(kernel);
@@ -176,7 +177,7 @@ impl WorkerClient {
                     command
                         .arg(format!(
                             "--packages={}",
-                            crate::runner_compatibility::package_config(root)?.display()
+                            workspace.package_config()?.display()
                         ))
                         .arg(worker_executable);
                 } else {
@@ -186,7 +187,7 @@ impl WorkerClient {
             }
         };
         let mut child = command
-            .current_dir(root)
+            .current_dir(workspace.root())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -244,7 +245,7 @@ impl WorkerClient {
         self.send(&json!({
             "v": 1,
             "type": "initialize",
-            "accelerator_version": env!("CARGO_PKG_VERSION"),
+            "accelerator_version": ACCELERATOR_VERSION,
             "id": id,
             "root": root,
             "package": package,
@@ -264,7 +265,7 @@ impl WorkerClient {
         self.asset_dictionary_index.clear();
         self.sent_asset_digests.clear();
         self.reset_epoch += 1;
-        self.trace_package = crate::wall::tracing_enabled().then(|| package.to_owned());
+        self.trace_package = bra_telemetry::wall::tracing_enabled().then(|| package.to_owned());
         self.metrics.worker_initialize_us += started.elapsed().as_micros() as u64;
         Ok(())
     }
@@ -307,7 +308,7 @@ impl WorkerClient {
                 ));
             }
         };
-        self.trace_package = crate::wall::tracing_enabled().then(|| package.to_owned());
+        self.trace_package = bra_telemetry::wall::tracing_enabled().then(|| package.to_owned());
         self.apply_asset_digest_delta(&delta);
         if !preserved {
             self.reset_epoch += 1;
@@ -448,7 +449,7 @@ impl WorkerClient {
     /// phase, where every committed source is visible.
     pub fn api_fingerprint_query(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         entries: &[(String, String)],
         phase_count: u32,
         visibility: &AssetVisibility,
@@ -537,7 +538,7 @@ impl WorkerClient {
     /// and result-count mismatches fail the request.
     pub fn build_batch(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         requests: &[BuildRequest],
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &BTreeSet<String>,
@@ -565,7 +566,7 @@ impl WorkerClient {
     /// asset RPCs until a validated binary result arrives.
     pub(super) fn build_batch_prepared(
         &mut self,
-        workspace: &Workspace,
+        workspace: &dyn WorkerWorkspace,
         requests: &[BuildRequest],
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &BTreeSet<String>,
@@ -726,7 +727,7 @@ impl WorkerClient {
                         continue;
                     };
                     self.dep_graph.extend(decoded.dep_graph);
-                    crate::protocol::merge_fingerprint_reports(
+                    bra_model::protocol::merge_fingerprint_reports(
                         &mut self.api_fingerprints,
                         decoded.api_fingerprints,
                     );
@@ -739,7 +740,11 @@ impl WorkerClient {
         }
     }
 
-    pub(super) fn trace_metrics(&self, span: &crate::wall::Span, before: WorkerClientMetrics) {
+    pub(super) fn trace_metrics(
+        &self,
+        span: &bra_telemetry::wall::Span,
+        before: WorkerClientMetrics,
+    ) {
         for (key, after, before) in [
             (
                 "ipc.sent.bytes",
@@ -771,8 +776,12 @@ impl WorkerClient {
         }
     }
 
-    pub(super) fn wall_span(&self, stage: &'static str, id: Option<u64>) -> crate::wall::Span {
-        crate::wall::Span::new(stage).worker(self.child.id(), id)
+    pub(super) fn wall_span(
+        &self,
+        stage: &'static str,
+        id: Option<u64>,
+    ) -> bra_telemetry::wall::Span {
+        bra_telemetry::wall::Span::new(stage).worker(self.child.id(), id)
     }
 
     pub(super) fn next_id(&mut self) -> u64 {
@@ -1097,7 +1106,7 @@ impl WorkerClient {
                     ));
                 }
                 if metadata.get("type").and_then(Value::as_str) == Some("otel_action") {
-                    crate::telemetry::worker_report(metadata);
+                    bra_telemetry::worker_report(metadata);
                     continue;
                 }
             }
@@ -1123,7 +1132,7 @@ impl WorkerClient {
     }
 
     pub(super) fn record_json_build_result_size(&mut self, result: &BuildResult) -> io::Result<()> {
-        if crate::metrics::full_enabled() {
+        if bra_core::metrics::full_enabled() {
             let _wall = self.wall_span("diagnostic_json_size", None);
             self.metrics.build_result_json_bytes += json_build_result_frame_size(result)?;
         }
@@ -1135,7 +1144,7 @@ impl WorkerClient {
         id: u64,
         results: &[BuildResult],
     ) -> io::Result<()> {
-        if crate::metrics::full_enabled() {
+        if bra_core::metrics::full_enabled() {
             let _wall = self.wall_span("diagnostic_json_size", None);
             self.metrics.build_result_json_bytes +=
                 json_build_batch_result_frame_size(id, results)?;
@@ -1246,9 +1255,7 @@ fn validate_initialized(response: &Value, id: u64) -> io::Result<()> {
             response,
         ));
     }
-    if response.get("accelerator_version").and_then(Value::as_str)
-        != Some(env!("CARGO_PKG_VERSION"))
-    {
+    if response.get("accelerator_version").and_then(Value::as_str) != Some(ACCELERATOR_VERSION) {
         return Err(protocol_error(
             "worker accelerator_version mismatch",
             response,
@@ -1263,12 +1270,12 @@ mod version_tests {
 
     #[test]
     fn initialization_requires_matching_version_and_id() {
-        let valid = json!({"id": 1, "accelerator_version": env!("CARGO_PKG_VERSION")});
+        let valid = json!({"id": 1, "accelerator_version": ACCELERATOR_VERSION});
         assert!(validate_initialized(&valid, 1).is_ok());
         for invalid in [
             json!({"id": 1}),
             json!({"id": 1, "accelerator_version": "0.0.0"}),
-            json!({"id": 2, "accelerator_version": env!("CARGO_PKG_VERSION")}),
+            json!({"id": 2, "accelerator_version": ACCELERATOR_VERSION}),
         ] {
             assert!(validate_initialized(&invalid, 1).is_err());
         }

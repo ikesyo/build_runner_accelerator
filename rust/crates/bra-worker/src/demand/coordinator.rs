@@ -20,7 +20,7 @@ pub(crate) enum FilteredSourceContent {
 #[derive(Clone)]
 pub(crate) struct FilteredSourceObservation {
     pub(crate) content: FilteredSourceContent,
-    pub(crate) snapshot: crate::snapshot::AssetSnapshot,
+    pub(crate) snapshot: bra_model::snapshot::AssetSnapshot,
 }
 
 /// Keeps a large filtered-source snapshot available to the worker by path.
@@ -51,7 +51,7 @@ impl Drop for FilteredSourceSpool {
 #[derive(Clone, Default)]
 pub(super) struct ActionPublication {
     pub(super) outputs: BTreeMap<String, PublishedOutput>,
-    pub(super) snapshots: BTreeMap<String, crate::snapshot::AssetSnapshot>,
+    pub(super) snapshots: BTreeMap<String, bra_model::snapshot::AssetSnapshot>,
 }
 
 #[derive(Clone)]

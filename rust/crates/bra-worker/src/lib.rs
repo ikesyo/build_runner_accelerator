@@ -1,6 +1,24 @@
+mod asset_request;
+mod asset_rpc;
+mod client;
+mod demand;
+mod overlay_blob;
+mod pool;
+mod request;
+mod scheduling;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod tests;
+mod wire;
+mod workspace;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// Root accelerator package version used in the worker `initialize` handshake.
+pub const ACCELERATOR_VERSION: &str = env!("BRA_ACCELERATOR_VERSION");
 
 pub trait WorkerWorkspace: Sync {
     fn root(&self) -> &Path;
@@ -37,3 +55,16 @@ pub trait WorkerRuntime: WorkerWorkspace {
     ) -> io::Result<Option<PathBuf>>;
     fn package_config(&self) -> io::Result<PathBuf>;
 }
+
+pub use client::{WorkerClient, WorkerClientMetrics};
+#[allow(unused_imports)] // Preserve the existing crate::worker::LazyBuildResult path.
+pub use demand::LazyBuildResult;
+pub use demand::LazyBuildState;
+pub use pool::{PoolMetrics, WorkerPool, shared_analysis_cache_enabled};
+pub use request::BuildRequest;
+pub use scheduling::InputQueue;
+pub use wire::ApiUnitEvidence;
+pub use workspace::{
+    WorkspaceBaseline, WorkspaceCompletion, WorkspaceDispatch, WorkspaceLease,
+    WorkspaceResetMetrics,
+};
