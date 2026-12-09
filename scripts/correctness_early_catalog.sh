@@ -94,6 +94,26 @@ cmp "$manifest" "$temporary_dir/expected.json"
 cmp "$entrypoint" "$temporary_dir/expected.dart"
 diff -r "$fixture/lib" "$temporary_dir/expected-lib"
 
+# A failed early kernel compile must not break the build: both probes fall
+# back to the source helper and execution falls back to the Dart script.
+# A directory at the kernel path makes publication of the compiled kernel
+# fail deterministically after compilation succeeds.
+rm -rf -- "$temporary_dir/cache/probe"
+rm -f -- "$state/graph-v3.bin"
+find "$fixture/lib" -name '*.g.dart' -delete
+rm -rf -- "$state/dynamic_worker.dill"
+mkdir -p "$state/dynamic_worker.dill"
+generate force-jit-fallback --force-jit
+no_early_catalog force-jit-fallback
+grep -Fq 'Rust worker early kernel compile failed; will retry' "$temporary_dir/force-jit-fallback.log"
+grep -Fq 'Dart manifest triggers: executor=source' "$temporary_dir/force-jit-fallback.log"
+grep -Fq 'Dart manifest probe: executor=source' "$temporary_dir/force-jit-fallback.log"
+grep -Fq 'Rust worker kernel cache unavailable; using Dart script' "$temporary_dir/force-jit-fallback.log"
+cmp "$manifest" "$temporary_dir/expected.json"
+cmp "$entrypoint" "$temporary_dir/expected.dart"
+diff -r "$fixture/lib" "$temporary_dir/expected-lib"
+rm -rf -- "$state/dynamic_worker.dill" "$state/dynamic_worker.dill.d" "$state/dynamic_worker.dill.config"
+
 BUILD_RUNNER_ACCELERATOR_WORKER_AOT=background generate background
 no_early_catalog background
 cmp "$entrypoint" "$temporary_dir/expected.dart"
@@ -144,4 +164,4 @@ fi
 grep -Fq 'aot_started=true' "$temporary_dir/generator-failure.log"
 [[ ! -e "$manifest" && ! -e "$state/graph-v3.bin" ]]
 [[ -z $(find "$fixture/lib" -name '*.g.dart' -print -quit) ]]
-printf 'early-catalog: PASS cold/hit/disabled/jit/force-jit/background/explicit-aot/helper-failure/mismatch/generator-failure\n'
+printf 'early-catalog: PASS cold/hit/disabled/jit/force-jit/force-jit-fallback/background/explicit-aot/helper-failure/mismatch/generator-failure\n'
