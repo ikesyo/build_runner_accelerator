@@ -4,6 +4,8 @@
 - Date: 2026-10-03
 - Amends: ADR 0009 (cold resolver fan-out), ADR 0021 (reader visibility)
 - Default changed to opt-in on 2026-10-04 after a large-workspace comparison.
+- Amended by: [ADR 0066](0066-closure-aware-analysis-single-flight.md), which
+  enables a closure-aware variant of the gate by default.
 
 ## Context
 
