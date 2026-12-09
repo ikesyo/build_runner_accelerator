@@ -7,6 +7,7 @@ mod tests;
 #[cfg(windows)]
 mod windows;
 
+pub(crate) use bra_model::worker_artifact::WorkerArtifact;
 pub(crate) use compile::dart_sdk_root_for_binary;
 #[allow(unused_imports)] // Preserve the existing crate::worker_kernel::BackgroundAotLock path.
 pub(crate) use lock::BackgroundAotLock;
@@ -43,13 +44,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum WorkerArtifact {
-    Script,
-    Kernel(PathBuf),
-    Aot(PathBuf),
-}
 
 /// Select the worker launch artifact using this build's prepared resolution.
 /// Callers load a fresh Workspace at command/watch configuration boundaries;

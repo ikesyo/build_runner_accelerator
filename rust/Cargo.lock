@@ -97,6 +97,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bra-worker"
+version = "0.1.0"
+dependencies = [
+ "bra-core",
+ "bra-model",
+ "bra-telemetry",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bs58"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -114,6 +125,7 @@ dependencies = [
  "bra-core",
  "bra-model",
  "bra-telemetry",
+ "bra-worker",
  "libc",
  "memchr",
  "notify",

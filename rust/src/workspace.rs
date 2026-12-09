@@ -586,6 +586,77 @@ impl bra_telemetry::WorkspaceReadSource for Workspace {
     }
 }
 
+impl bra_worker::WorkerWorkspace for Workspace {
+    fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn root_package(&self) -> &str {
+        &self.root_package
+    }
+
+    fn input_restrictions(&self) -> BTreeMap<String, Vec<String>> {
+        Workspace::input_restrictions(self)
+    }
+
+    fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Vec<String>> {
+        Workspace::find_assets(self, package, pattern)
+    }
+
+    fn asset_exists_at(&self, asset: &str, build_to: BuildTo) -> io::Result<bool> {
+        Workspace::asset_exists_at(self, asset, build_to)
+    }
+
+    fn cache_path_for_asset(&self, asset: &str) -> io::Result<PathBuf> {
+        Workspace::cache_path_for_asset(self, asset)
+    }
+
+    fn path_for_asset(&self, asset: &str) -> io::Result<PathBuf> {
+        Workspace::path_for_asset(self, asset)
+    }
+
+    fn source_path_for_asset(&self, asset: &str) -> io::Result<PathBuf> {
+        Workspace::source_path_for_asset(self, asset)
+    }
+}
+
+impl bra_worker::WorkerRuntime for Workspace {
+    fn resolve_worker_artifact(
+        &self,
+        dart_binary: &str,
+        worker_executable: &str,
+        auto: bool,
+    ) -> io::Result<bra_model::worker_artifact::WorkerArtifact> {
+        crate::worker_kernel::resolve_worker_artifact(self, dart_binary, worker_executable, auto)
+    }
+
+    fn pinned_worker_artifact_is_current(
+        &self,
+        dart_binary: &str,
+        worker_executable: &str,
+        artifact: &bra_model::worker_artifact::WorkerArtifact,
+    ) -> io::Result<bool> {
+        crate::worker_kernel::pinned_worker_artifact_is_current(
+            self,
+            dart_binary,
+            worker_executable,
+            artifact,
+        )
+    }
+
+    fn background_worker_aot_if_ready(
+        &self,
+        dart_binary: &str,
+        worker_executable: &str,
+    ) -> io::Result<Option<PathBuf>> {
+        crate::worker_kernel::background_worker_aot_if_ready(self, dart_binary, worker_executable)
+    }
+
+    fn package_config(&self) -> io::Result<PathBuf> {
+        crate::runner_compatibility::package_config(&self.root)
+    }
+}
+
 fn stable_package_config_identity(config: &PackageConfigFile) -> String {
     let mut entries = config
         .packages

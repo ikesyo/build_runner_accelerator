@@ -6,3 +6,4 @@ pub mod protocol;
 pub mod shared_library;
 pub mod snapshot;
 pub mod visibility;
+pub mod worker_artifact;
