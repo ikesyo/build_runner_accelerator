@@ -49,9 +49,11 @@ Publishing the same final worker source preserves the stamp so build execution
 can reuse the kernel. A changed entrypoint or failed compile uses the normal
 probe and worker fallbacks.
 
-Rust publishes an invocation-specific readiness file only after worker
-preparation (AOT or kernel) succeeds and the source still matches the source
-captured before compilation.
+Rust creates an invocation-specific readiness file in a `pending` state
+before compilation starts, and marks it `ready` only after worker preparation
+(AOT or kernel) succeeds and the source still matches the source captured
+before compilation; a failed compile or a source mismatch leaves it
+`unavailable`.
 The generator independently compares the published source with its current
 entrypoint before launching the executable. Readiness waiting is bounded to
 90 seconds; actual factory execution retains the existing 30-second timeout
