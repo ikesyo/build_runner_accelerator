@@ -112,15 +112,26 @@ class ApiFingerprintLedger {
   /// [learned] for the same content is not relearned: the worker
   /// clears this ledger at each build start, so a cleared entry is
   /// relearned (and re-reported) once per build, never once per walk
-  /// visit.
+  /// visit. [contentDigest], when given, must be the BLAKE3 of this
+  /// exact [content] as computed by the caller; it is trusted as
+  /// such and shared by every digest use below.
   void record(
     AssetId id,
     String content, {
     required ApiFingerprintCache cache,
     ParseStringResult? parsed,
     String? frontendDigest,
+    String? contentDigest,
   }) {
     final key = id.toString();
+    // The BLAKE3 of [content], computed at most once per call: a
+    // caller that already hashed this exact content instance for its
+    // own keying or verification passes the result as [contentDigest]
+    // and every use below shares it, instead of each branch
+    // re-encoding and re-hashing the full content.
+    String? computedDigest = contentDigest;
+    String digestOfContent() =>
+        computedDigest ??= blake3Hex(utf8.encode(content));
     // The AST-model gate can close mid-process (a misbehaving walk
     // latches it shut), after which every fingerprint is
     // unavailable. A memo hit must not serve a value learned before
@@ -131,7 +142,7 @@ class ApiFingerprintLedger {
           learned[key]?.fingerprint == null) {
         return;
       }
-      final digest = blake3Hex(utf8.encode(content));
+      final digest = digestOfContent();
       _learnedContents[key] = content;
       _learnedDigests[key] = digest;
       learned[key] = (digest: digest, fingerprint: null);
@@ -166,9 +177,9 @@ class ApiFingerprintLedger {
         // the snapshot the digest describes (a mid-build edit), and
         // reporting the digest for those bytes would let a later
         // preflight treat the fingerprint as evidence about content
-        // it was never computed from. The verification hash runs once
+        // it was never computed from. The verification runs once
         // per asset per build; the memo above covers later visits.
-        if (blake3Hex(utf8.encode(content)) == frontendDigest) {
+        if (digestOfContent() == frontendDigest) {
           _learnedContents[key] = content;
           _learnedDigests[key] = frontendDigest;
           learned[key] = (
@@ -179,7 +190,7 @@ class ApiFingerprintLedger {
         }
       }
     }
-    final digest = blake3Hex(utf8.encode(content));
+    final digest = digestOfContent();
     _learnedContents[key] = content;
     if (_learnedDigests[key] == digest && learned.containsKey(key)) {
       return;
@@ -437,6 +448,7 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
     String content, {
     ParseStringResult? parsed,
     String? frontendDigest,
+    String? contentDigest,
   }) {
     if (!_fingerprintLedger.learningEnabled) return;
     final cache = _fingerprintCache;
@@ -447,6 +459,7 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       cache: cache,
       parsed: parsed,
       frontendDigest: frontendDigest,
+      contentDigest: contentDigest,
     );
   }
 
@@ -518,6 +531,16 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       }
       return PhasedValue.fixed(digestHit);
     }
+    // The warm-up check below hashes the last value's content either
+    // way, so compute that digest once here and share it with the
+    // `_depsFor` call for that same value (its cache key and its
+    // fingerprint learning) instead of letting each consumer
+    // re-encode and re-hash the full content. Without a frontend
+    // digest nothing here needs the BLAKE3, so it stays uncomputed
+    // and `_depsFor` keeps its cheaper key paths.
+    final lastDigest = frontendDigest != null && content.isComplete
+        ? blake3Hex(utf8.encode(content.values.last.value))
+        : null;
     final result = PhasedValue<AssetDeps>((b) {
       for (final expiring in content.values) {
         b.values.add(
@@ -531,6 +554,10 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
               id,
               expiring.value,
               frontendDigest: content.isComplete ? frontendDigest : null,
+              contentDigest:
+                  identical(expiring.value, content.values.last.value)
+                  ? lastDigest
+                  : null,
             ),
             expiresAfter: expiring.expiresAfter,
           ),
@@ -540,10 +567,13 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
     // Warm the frontend-digest key so later workers and builds can take
     // the fast path above: store only when the digest computed here over
     // the content actually read equals the frontend's, keeping every
-    // stored entry bound to bytes a worker hashed itself.
+    // stored entry bound to bytes a worker hashed itself. A nonempty
+    // last value needs no store here: `_depsFor` already stored its
+    // deps under that same digest key (or found them there). Only an
+    // empty last value, whose `_depsFor` early-returns without
+    // storing, is warmed here.
     if (frontendDigest != null && cache != null && result.isComplete) {
-      final contentDigest = blake3Hex(utf8.encode(content.values.last.value));
-      if (contentDigest == frontendDigest) {
+      if (lastDigest == frontendDigest && content.values.last.value.isEmpty) {
         cache.store(cache.keyForDigest(id, frontendDigest), result.lastValue);
       }
     }
@@ -564,12 +594,22 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
   List<AssetId> depsForContent(AssetId id, String content) =>
       _depsFor(id, content).deps.toList();
 
-  AssetDeps _depsFor(AssetId id, String content, {String? frontendDigest}) {
+  AssetDeps _depsFor(
+    AssetId id,
+    String content, {
+    String? frontendDigest,
+    String? contentDigest,
+  }) {
     if (content.isEmpty) {
       // A unit that became empty still has a current fingerprint (or
       // an unavailable marker); learning it replaces the fingerprint
       // of its previous, nonempty content.
-      _learnApiFingerprint(id, content, frontendDigest: frontendDigest);
+      _learnApiFingerprint(
+        id,
+        content,
+        frontendDigest: frontendDigest,
+        contentDigest: contentDigest,
+      );
       return AssetDeps.empty;
     }
     final cache = _cache;
@@ -580,16 +620,23 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
         content,
         parsed: parsed,
         frontendDigest: frontendDigest,
+        contentDigest: contentDigest,
       );
       return deps;
     }
     final timer = resolverActionMetrics.startTimer();
-    // `readPhased` just stored this exact `content` string instance in the
-    // driver filesystem's `_data` along with its md5 `contentHash`; when the
-    // FileContent lookup provably returns that same instance, the digest key
-    // skips re-hashing ~8KB of source. Otherwise fall back to hashing.
+    // A caller-supplied [contentDigest] (the BLAKE3 of this exact
+    // content, computed by `load` for its frontend-digest check)
+    // forms the digest key directly. Otherwise, `readPhased` just
+    // stored this exact `content` string instance in the driver
+    // filesystem's `_data` along with its md5 `contentHash`; when the
+    // FileContent lookup provably returns that same instance, the
+    // digest key skips re-hashing ~8KB of source. Otherwise fall back
+    // to hashing.
     final fc = _contentCache?.get(id.asPath);
-    final key = fc != null && fc.exists && identical(fc.content, content)
+    final key = contentDigest != null
+        ? cache.keyForDigest(id, contentDigest)
+        : fc != null && fc.exists && identical(fc.content, content)
         ? cache.keyForDigest(id, fc.contentHash)
         : cache.keyFor(id, content);
     final hit = cache.lookup(key);
@@ -597,7 +644,12 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       resolverActionMetrics
         ..add(ActionMetric.depParseCacheHits)
         ..stopTimer(ActionMetric.depParseCacheUs, timer);
-      _learnApiFingerprint(id, content, frontendDigest: frontendDigest);
+      _learnApiFingerprint(
+        id,
+        content,
+        frontendDigest: frontendDigest,
+        contentDigest: contentDigest,
+      );
       return hit;
     }
     resolverActionMetrics.add(ActionMetric.depParseCacheMisses);
@@ -610,6 +662,7 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       content,
       parsed: parsed,
       frontendDigest: frontendDigest,
+      contentDigest: contentDigest,
     );
     resolverActionMetrics.stopTimer(ActionMetric.depParseCacheUs, timer);
     return deps;

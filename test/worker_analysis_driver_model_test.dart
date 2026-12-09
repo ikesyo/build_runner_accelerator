@@ -149,6 +149,68 @@ void main() {
       ));
     });
 
+    test('record trusts a caller-supplied content digest', () {
+      final ledger = ApiFingerprintLedger();
+      final keyA = idA.toString();
+      final expectedFingerprintA = apiFingerprintForContent(
+        sourceA,
+        package: 'app',
+      );
+
+      // A digest the caller computed over this content is used as
+      // given, not recomputed: the learned entry carries it verbatim.
+      ledger.record(idA, sourceA, cache: cache, contentDigest: 'caller');
+      expect(ledger.learned[keyA], (
+        digest: 'caller',
+        fingerprint: expectedFingerprintA,
+      ));
+    });
+
+    test('frontendDigest verification uses the caller-supplied digest', () {
+      final ledger = ApiFingerprintLedger();
+      final keyA = idA.toString();
+      final digestA = blake3Hex(utf8.encode(sourceA));
+      final digestB = blake3Hex(utf8.encode(sourceB));
+      final fingerprintA = cache.fingerprintFor(
+        digestA,
+        sourceA,
+        package: 'app',
+      );
+      final fingerprintB = apiFingerprintForContent(sourceB, package: 'app');
+      expect(fingerprintA, isNotNull);
+      expect(fingerprintB, isNotNull);
+
+      // The supplied digest of the actual bytes (sourceB) does not
+      // match the frontend digest (sourceA's), so the cached
+      // fingerprint for digestA must not be bound to sourceB.
+      ledger.record(
+        idA,
+        sourceB,
+        cache: cache,
+        frontendDigest: digestA,
+        contentDigest: digestB,
+      );
+      expect(ledger.learned[keyA], (
+        digest: digestB,
+        fingerprint: fingerprintB,
+      ));
+
+      // When the supplied digest matches the frontend digest, the
+      // cached fingerprint is bound exactly as the hashing path does.
+      final ledger2 = ApiFingerprintLedger();
+      ledger2.record(
+        idA,
+        sourceA,
+        cache: cache,
+        frontendDigest: digestA,
+        contentDigest: digestA,
+      );
+      expect(ledger2.learned[keyA], (
+        digest: digestA,
+        fingerprint: fingerprintA,
+      ));
+    });
+
     test('closing AST model gate replaces memoized value with unavailable', () {
       final ledger = ApiFingerprintLedger();
       final keyA = idA.toString();
