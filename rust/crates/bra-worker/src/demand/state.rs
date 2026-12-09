@@ -2,8 +2,8 @@ use super::coordinator::{
     ActionClaimGuard, ActionPublication, FilteredDemandCoordinator, FilteredSourceObservation,
     PublishedOutput, apply_published_output,
 };
-use crate::plan::BuildSpec;
-use crate::protocol::BuildResult;
+use bra_model::plan::BuildSpec;
+use bra_model::protocol::BuildResult;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
@@ -23,9 +23,9 @@ pub(super) struct FilteredWorkerContext {
 }
 
 pub(super) struct FilteredDemandState {
-    pub(super) previous: Arc<crate::graph::GraphState>,
-    pub(super) snapshot: Arc<crate::snapshot::Snapshot>,
-    pub(super) snapshot_delta: BTreeMap<String, crate::snapshot::AssetSnapshot>,
+    pub(super) previous: Arc<bra_model::graph::GraphState>,
+    pub(super) snapshot: Arc<bra_model::snapshot::Snapshot>,
+    pub(super) snapshot_delta: BTreeMap<String, bra_model::snapshot::AssetSnapshot>,
     unconfirmed_outputs: BTreeSet<String>,
     pub(super) dirty_keys: BTreeSet<String>,
     pub(super) probe_root_dirty: bool,
@@ -76,20 +76,20 @@ pub struct LazyBuildState {
 impl LazyBuildState {
     /// Whether an ordinary optional action is invalidated but has no result
     /// from a normal consumer in this transaction.
-    pub(crate) fn is_undemanded(&self, spec: &BuildSpec) -> bool {
+    pub fn is_undemanded(&self, spec: &BuildSpec) -> bool {
         let key = spec.action_key();
         self.force_keys.contains(&key) && !self.built_keys.contains(&key)
     }
 
     /// Whether this transaction has evaluated the optional action, including
     /// a successful result with no outputs.
-    pub(crate) fn has_built(&self, spec: &BuildSpec) -> bool {
+    pub fn has_built(&self, spec: &BuildSpec) -> bool {
         self.built_keys.contains(&spec.action_key())
     }
 
     /// Source-overlay replay invalidates only affected optional producers.
     /// Unaffected demand results remain reusable within the transaction.
-    pub(crate) fn invalidate_optional(&mut self, keys: &BTreeSet<String>) {
+    pub fn invalidate_optional(&mut self, keys: &BTreeSet<String>) {
         self.force_keys.extend(keys.iter().cloned());
         self.built_keys.retain(|key| !keys.contains(key));
         self.demanded_keys.retain(|key| !keys.contains(key));
@@ -108,9 +108,9 @@ impl LazyBuildState {
         }
     }
 
-    pub(crate) fn filtered(
-        previous: crate::graph::GraphState,
-        current: crate::snapshot::Snapshot,
+    pub fn filtered(
+        previous: bra_model::graph::GraphState,
+        current: bra_model::snapshot::Snapshot,
         compatible: bool,
         keep_modified_outputs: bool,
     ) -> Self {
@@ -175,7 +175,7 @@ impl LazyBuildState {
         }
     }
 
-    pub(in crate::worker) fn is_untracked_filtered_source(
+    pub(crate) fn is_untracked_filtered_source(
         &self,
         asset: &str,
         lazy_specs: &BTreeMap<String, BuildSpec>,
@@ -195,7 +195,7 @@ impl LazyBuildState {
                 .any(|action| action.outputs.iter().any(|output| output == asset))
     }
 
-    pub(in crate::worker) fn shared_source_observation(
+    pub(crate) fn shared_source_observation(
         &self,
         asset: &str,
     ) -> Option<FilteredSourceObservation> {
@@ -205,7 +205,7 @@ impl LazyBuildState {
             .source_observation(asset)
     }
 
-    pub(in crate::worker) fn publish_source_observation(
+    pub(crate) fn publish_source_observation(
         &mut self,
         asset: &str,
         observed: FilteredSourceObservation,
@@ -224,10 +224,8 @@ impl LazyBuildState {
         published
     }
 
-    pub(crate) fn filtered_snapshot_delta(
-        &self,
-    ) -> &BTreeMap<String, crate::snapshot::AssetSnapshot> {
-        static EMPTY: BTreeMap<String, crate::snapshot::AssetSnapshot> = BTreeMap::new();
+    pub fn filtered_snapshot_delta(&self) -> &BTreeMap<String, bra_model::snapshot::AssetSnapshot> {
+        static EMPTY: BTreeMap<String, bra_model::snapshot::AssetSnapshot> = BTreeMap::new();
         self.filtered
             .as_ref()
             .map_or(&EMPTY, |filtered| &filtered.snapshot_delta)
@@ -245,15 +243,15 @@ impl LazyBuildState {
         for output in &spec.outputs {
             filtered.unconfirmed_outputs.remove(output);
             let entry = if let Some(bytes) = overlay.get(output) {
-                Some(crate::snapshot::AssetSnapshot {
+                Some(bra_model::snapshot::AssetSnapshot {
                     exists: true,
-                    digest: crate::digest::digest_bytes(bytes),
+                    digest: bra_core::digest::digest_bytes(bytes),
                     size: bytes.len() as u64,
                 })
             } else if deleted.contains(output) {
-                Some(crate::snapshot::AssetSnapshot {
+                Some(bra_model::snapshot::AssetSnapshot {
                     exists: false,
-                    digest: crate::digest::digest_bytes(b"<missing>"),
+                    digest: bra_core::digest::digest_bytes(b"<missing>"),
                     size: 0,
                 })
             } else {
@@ -376,7 +374,7 @@ impl LazyBuildState {
         }
     }
 
-    pub(crate) fn demanded_keys(&self) -> &BTreeSet<String> {
+    pub fn demanded_keys(&self) -> &BTreeSet<String> {
         &self.demanded_keys
     }
 
@@ -399,7 +397,7 @@ impl LazyBuildState {
         }
     }
 
-    pub(crate) fn failed_demand(&self) -> Option<&str> {
+    pub fn failed_demand(&self) -> Option<&str> {
         self.failed_demand.as_deref()
     }
 
@@ -417,16 +415,16 @@ mod tests {
     fn source_observations_are_shared_across_workers_and_committed_consistently() {
         let coordinator = FilteredDemandCoordinator::default();
         let mut merged = LazyBuildState::filtered(
-            crate::graph::GraphState::default(),
+            bra_model::graph::GraphState::default(),
             BTreeMap::new(),
             false,
             false,
         );
         let asset = "external|lib/shared.txt";
         let first_bytes: Arc<[u8]> = Arc::from(&b"first version"[..]);
-        let first_snapshot = crate::snapshot::AssetSnapshot {
+        let first_snapshot = bra_model::snapshot::AssetSnapshot {
             exists: true,
-            digest: crate::digest::digest_bytes(&first_bytes),
+            digest: bra_core::digest::digest_bytes(&first_bytes),
             size: first_bytes.len() as u64,
         };
         for (worker, value) in [(0, b"first version".as_slice()), (1, b"edited version")] {
@@ -435,9 +433,9 @@ mod tests {
                 asset,
                 FilteredSourceObservation {
                     content: FilteredSourceContent::Bytes(Arc::from(value)),
-                    snapshot: crate::snapshot::AssetSnapshot {
+                    snapshot: bra_model::snapshot::AssetSnapshot {
                         exists: true,
-                        digest: crate::digest::digest_bytes(value),
+                        digest: bra_core::digest::digest_bytes(value),
                         size: value.len() as u64,
                     },
                 },

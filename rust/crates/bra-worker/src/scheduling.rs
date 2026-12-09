@@ -6,25 +6,25 @@ use std::time::Duration;
 const LEASE_WORK_TARGET: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
-pub(crate) struct InputQueue {
+pub struct InputQueue {
     next: usize,
     total: usize,
     batch: AdaptiveBatch,
 }
 
 impl InputQueue {
-    pub(crate) fn new(total: usize) -> Self {
+    pub fn new(total: usize) -> Self {
         Self {
             total,
             ..Self::default()
         }
     }
 
-    pub(crate) fn remaining(&self) -> usize {
+    pub fn remaining(&self) -> usize {
         self.total - self.next
     }
 
-    pub(crate) fn take(&mut self, workers: usize) -> Option<Range<usize>> {
+    pub fn take(&mut self, workers: usize) -> Option<Range<usize>> {
         let size = self.batch.size(self.remaining(), workers);
         if size == 0 {
             return None;
@@ -34,14 +34,14 @@ impl InputQueue {
         Some(range)
     }
 
-    pub(crate) fn observe(&mut self, elapsed: Duration, inputs: usize) {
+    pub fn observe(&mut self, elapsed: Duration, inputs: usize) {
         self.batch.observe(elapsed, inputs);
     }
 
-    pub(crate) fn observe_results(
+    pub fn observe_results(
         &mut self,
         elapsed: Duration,
-        results: &[crate::protocol::BuildResult],
+        results: &[bra_model::protocol::BuildResult],
     ) {
         // Use the slowest action, rather than hiding an outlier in a batch
         // average. Legacy diagnostic workers may omit timing; remain
@@ -93,7 +93,7 @@ impl AdaptiveBatch {
 mod tests {
     use super::*;
 
-    fn result(micros: Option<u64>) -> crate::protocol::BuildResult {
+    fn result(micros: Option<u64>) -> bra_model::protocol::BuildResult {
         serde_json::from_value(serde_json::json!({
             "type": "build_result", "id": 0, "status": "success",
             "resolver_used": false, "execution_us": micros

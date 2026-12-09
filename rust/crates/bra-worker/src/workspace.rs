@@ -2,11 +2,11 @@
 use super::client::{WorkerClient, WorkspaceResetDeltaRequest};
 use super::overlay_blob::{OverlayBlob, empty_overlay_blob_metadata};
 use super::request::BuildRequest;
-use crate::builder::BuildTo;
-use crate::protocol::BuildResult;
-use crate::visibility::AssetVisibility;
-use crate::worker_kernel::{WorkerArtifact, resolve_worker_artifact};
-use crate::workspace::Workspace;
+use crate::WorkerRuntime;
+use bra_model::builder::BuildTo;
+use bra_model::protocol::BuildResult;
+use bra_model::visibility::AssetVisibility;
+use bra_model::worker_artifact::WorkerArtifact;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::iter::Peekable;
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 static NEXT_BASELINE_ID: AtomicU64 = AtomicU64::new(1);
 
-crate::metrics::define_counter_metrics! {
+bra_core::metrics::define_counter_metrics! {
     /// Per-reset transfer aggregates for the workspace delta path.
     pub struct WorkspaceResetMetrics {
         pub full_overlay_entries => "workspace_reset_full_overlay_entries",
@@ -146,7 +146,7 @@ impl<'a> Iterator for BaselineResetEntries<'a> {
 
 /// A logical baseline of the phase-visible asset view. Assets already hidden
 /// by the phase guard need not be transported or invalidate a resident view.
-pub(crate) struct WorkspaceBaseline {
+pub struct WorkspaceBaseline {
     id: u64,
     overlay: BTreeMap<String, Arc<[u8]>>,
     deleted: BTreeSet<String>,
@@ -174,7 +174,7 @@ impl WorkspaceBaseline {
         self.id
     }
 
-    pub(crate) fn matches(
+    pub fn matches(
         &self,
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted: &BTreeSet<String>,
@@ -200,7 +200,7 @@ impl WorkspaceBaseline {
         self.overlay.is_empty() && self.deleted.is_empty()
     }
 
-    pub(crate) fn new(
+    pub fn new(
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted: &BTreeSet<String>,
         deleted_notify: &BTreeSet<String>,
@@ -363,38 +363,38 @@ fn push_changed(
     }
 }
 
-pub(crate) struct WorkspaceLease {
-    pub(crate) trace_context: Option<crate::telemetry::CapturedContext>,
-    pub(crate) queued: Option<std::time::Instant>,
-    pub(crate) application: usize,
-    pub(crate) package: String,
-    pub(crate) requests: Arc<Vec<BuildRequest>>,
-    pub(crate) range: Range<usize>,
-    pub(crate) baseline: Arc<WorkspaceBaseline>,
+pub struct WorkspaceLease {
+    pub trace_context: Option<bra_telemetry::CapturedContext>,
+    pub queued: Option<std::time::Instant>,
+    pub application: usize,
+    pub package: String,
+    pub requests: Arc<Vec<BuildRequest>>,
+    pub range: Range<usize>,
+    pub baseline: Arc<WorkspaceBaseline>,
 }
 
-pub(crate) struct WorkspaceCompletion {
-    pub(crate) worker: usize,
-    pub(crate) application: usize,
-    pub(crate) range: Range<usize>,
-    pub(crate) results: io::Result<Vec<BuildResult>>,
-    pub(crate) dep_graph: BTreeMap<String, Vec<String>>,
-    pub(crate) api_fingerprints: BTreeMap<String, Option<crate::protocol::ApiFingerprintRecord>>,
-    pub(crate) elapsed: Duration,
+pub struct WorkspaceCompletion {
+    pub worker: usize,
+    pub application: usize,
+    pub range: Range<usize>,
+    pub results: io::Result<Vec<BuildResult>>,
+    pub dep_graph: BTreeMap<String, Vec<String>>,
+    pub api_fingerprints: BTreeMap<String, Option<bra_model::protocol::ApiFingerprintRecord>>,
+    pub elapsed: Duration,
 }
 
-pub(crate) struct WorkspaceDispatch {
+pub struct WorkspaceDispatch {
     pub(super) leases: Vec<mpsc::SyncSender<WorkspaceLease>>,
     pub(super) completions: mpsc::Receiver<WorkspaceCompletion>,
     pub(super) seeded_package: Option<String>,
 }
 
 impl WorkspaceDispatch {
-    pub(crate) fn worker_count(&self) -> usize {
+    pub fn worker_count(&self) -> usize {
         self.leases.len()
     }
 
-    pub(crate) fn initial_packages(&self) -> Vec<Option<String>> {
+    pub fn initial_packages(&self) -> Vec<Option<String>> {
         let mut packages = vec![None; self.leases.len()];
         if let (Some(slot), Some(package)) = (packages.first_mut(), &self.seeded_package) {
             *slot = Some(package.clone());
@@ -402,15 +402,15 @@ impl WorkspaceDispatch {
         packages
     }
 
-    pub(crate) fn send(&self, worker: usize, mut lease: WorkspaceLease) -> io::Result<()> {
-        lease.queued = crate::telemetry::enabled().then(std::time::Instant::now);
+    pub fn send(&self, worker: usize, mut lease: WorkspaceLease) -> io::Result<()> {
+        lease.queued = bra_telemetry::enabled().then(std::time::Instant::now);
         self.leases[worker]
             .send(lease)
             .map_err(|_| io::Error::other("workspace worker disconnected"))
     }
 
-    pub(crate) fn receive(&self) -> io::Result<WorkspaceCompletion> {
-        let _wait = crate::wall::Span::new("controller_wait");
+    pub fn receive(&self) -> io::Result<WorkspaceCompletion> {
+        let _wait = bra_telemetry::wall::Span::new("controller_wait");
         self.completions
             .recv()
             .map_err(|_| io::Error::other("workspace completion channel disconnected"))
@@ -459,7 +459,7 @@ impl ResetBlobCache {
 
 pub(super) struct WorkspaceWorkerFactory<'a> {
     pub(super) reset_blobs: ResetBlobCache,
-    pub(super) workspace: &'a Workspace,
+    pub(super) workspace: &'a dyn WorkerRuntime,
     pub(super) dart_binary: &'a str,
     pub(super) worker_executable: &'a str,
     pub(super) auto_worker_artifact: bool,
@@ -525,9 +525,9 @@ pub(super) fn run_worker(
     let mut synchronized_empty: Option<Arc<WorkspaceBaseline>> = None;
     let mut retire_worker = false;
     while let Ok(lease) = leases.recv() {
-        let _context = crate::telemetry::attach(lease.trace_context.clone());
+        let _context = bra_telemetry::attach(lease.trace_context.clone());
         let interval = super::request::annotate_batch(
-            crate::wall::Span::new("worker_lease"),
+            bra_telemetry::wall::Span::new("worker_lease"),
             lease.requests.get(lease.range.clone()).unwrap_or_default(),
             Some(&lease.package),
         );
@@ -540,8 +540,7 @@ pub(super) fn run_worker(
                 let artifact = factory
                     .artifact
                     .get_or_init(|| {
-                        resolve_worker_artifact(
-                            factory.workspace,
+                        factory.workspace.resolve_worker_artifact(
                             factory.dart_binary,
                             factory.worker_executable,
                             factory.auto_worker_artifact,
@@ -550,7 +549,7 @@ pub(super) fn run_worker(
                     .as_ref()
                     .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
                 let mut worker = WorkerClient::start(
-                    &factory.workspace.root,
+                    factory.workspace,
                     factory.dart_binary,
                     factory.worker_executable,
                     artifact,
@@ -577,7 +576,7 @@ pub(super) fn run_worker(
                     preserved
                 } else {
                     if let Err(error) = worker.initialize(
-                        &factory.workspace.root,
+                        factory.workspace.root(),
                         &lease.package,
                         factory.phase_count,
                         &factory.restrictions,
@@ -632,7 +631,7 @@ pub(super) fn run_worker(
                             (diff.base_id, diff.target_id),
                             || {
                                 OverlayBlob::create(
-                                    &factory.workspace.root,
+                                    factory.workspace.root(),
                                     &target.overlay,
                                     &put_keys,
                                 )
@@ -809,8 +808,8 @@ mod tests {
 
     #[test]
     fn baseline_filters_notifications_and_compares_the_sent_deletions() -> io::Result<()> {
-        use crate::builder::{BuilderDefinition, BuilderKind, RustBuildConfig};
-        use crate::graph::{ActionState, GraphState};
+        use bra_model::builder::{BuilderDefinition, BuilderKind, RustBuildConfig};
+        use bra_model::graph::{ActionState, GraphState};
 
         let updated = "app|lib/updated.dart";
         let source = "app|lib/source.dart";
@@ -903,8 +902,8 @@ mod tests {
 
     #[test]
     fn diff_round_trips_all_transitions_and_preserves_batch_deletions() {
-        use crate::builder::{BuilderDefinition, BuilderKind, RustBuildConfig};
-        use crate::graph::{ActionState, GraphState};
+        use bra_model::builder::{BuilderDefinition, BuilderKind, RustBuildConfig};
+        use bra_model::graph::{ActionState, GraphState};
 
         let same_arc_src = "app|lib/same_arc.dart";
         let same_bytes_src = "app|lib/same_bytes.dart";

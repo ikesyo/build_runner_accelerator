@@ -2,12 +2,12 @@ use super::WorkerClient;
 use super::asset_request::{AssetOp, AssetRequest};
 use super::demand::{FilteredSourceContent, FilteredSourceObservation, FilteredSourceSpool};
 use super::request::{BuildRequest, build_request_kind};
-use crate::builder::{BuildTo, BuilderKind};
-use crate::plan::BuildSpec;
-use crate::protocol::{BINARY_ASSET_RESPONSE_MAGIC, MAX_FRAME_LENGTH};
-use crate::visibility::AssetVisibility;
-use crate::worker::LazyBuildState;
-use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
+use crate::{LazyBuildState, WorkerWorkspace};
+use bra_core::glob::{asset_matches_glob, glob_candidates};
+use bra_model::builder::{BuildTo, BuilderKind};
+use bra_model::plan::BuildSpec;
+use bra_model::protocol::{BINARY_ASSET_RESPONSE_MAGIC, MAX_FRAME_LENGTH};
+use bra_model::visibility::AssetVisibility;
 use serde::Serialize;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,7 +136,7 @@ impl<'a> AssetResponse<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct AssetRpcContext<'a> {
-    pub(super) workspace: &'a Workspace,
+    pub(super) workspace: &'a dyn WorkerWorkspace,
     pub(super) overlay: &'a BTreeMap<String, Arc<[u8]>>,
     pub(super) deleted_overlay: &'a BTreeSet<String>,
     pub(super) visibility: &'a AssetVisibility,
@@ -146,7 +146,7 @@ pub(super) struct AssetRpcContext<'a> {
 
 impl<'a> AssetRpcContext<'a> {
     pub(super) fn for_request(
-        workspace: &'a Workspace,
+        workspace: &'a dyn WorkerWorkspace,
         overlay: &'a BTreeMap<String, Arc<[u8]>>,
         deleted_overlay: &'a BTreeSet<String>,
         visibility: &'a AssetVisibility,
@@ -317,7 +317,7 @@ impl WorkerClient {
             }
             AssetOp::FindAssets { package, pattern } => {
                 self.metrics.find_assets_requests += 1;
-                let package = package.unwrap_or(&context.workspace.root_package);
+                let package = package.unwrap_or(context.workspace.root_package());
                 let pattern = pattern.unwrap_or("**");
                 // Preserve stock glob membership order in ordinary results as
                 // well, so an unfiltered -> filtered build can reuse them.
@@ -340,7 +340,7 @@ impl WorkerClient {
             }
             AssetOp::ListVisibleAssets(package) => {
                 self.metrics.list_visible_assets_requests += 1;
-                let package = package.unwrap_or(&context.workspace.root_package);
+                let package = package.unwrap_or(context.workspace.root_package());
                 let (sources, generated) = collect_visible_package_paths(context, package)?;
                 let response = AssetResponse::list_visible(id, &sources, &generated);
                 if !list_visible_assets_response_fits(&response, MAX_FRAME_LENGTH)? {
@@ -369,7 +369,7 @@ impl WorkerClient {
 /// observation, matching stock build-step source caching; filesystem I/O stays
 /// outside the coordinator lock.
 fn observe_filtered_source(
-    workspace: &Workspace,
+    workspace: &dyn WorkerWorkspace,
     asset: &str,
     visibility: &AssetVisibility,
     lazy: &mut LazyBuildState,
@@ -386,9 +386,9 @@ fn observe_filtered_source(
                 }
                 Err(error) => return Err(error),
             };
-            let snapshot = crate::snapshot::AssetSnapshot {
+            let snapshot = bra_model::snapshot::AssetSnapshot {
                 exists: true,
-                digest: crate::digest::digest_bytes(&bytes),
+                digest: bra_core::digest::digest_bytes(&bytes),
                 size: bytes.len() as u64,
             };
             let content = if asset_response_fits(bytes.len())? {
@@ -407,9 +407,9 @@ fn observe_filtered_source(
 fn missing_source_observation() -> FilteredSourceObservation {
     FilteredSourceObservation {
         content: FilteredSourceContent::Missing,
-        snapshot: crate::snapshot::AssetSnapshot {
+        snapshot: bra_model::snapshot::AssetSnapshot {
             exists: false,
-            digest: crate::digest::digest_bytes(b"<missing>"),
+            digest: bra_core::digest::digest_bytes(b"<missing>"),
             size: 0,
         },
     }
@@ -604,7 +604,7 @@ fn collect_visible_package_paths(
 }
 
 fn asset_exists(
-    workspace: &Workspace,
+    workspace: &dyn WorkerWorkspace,
     asset: &str,
     overlay: &BTreeMap<String, Arc<[u8]>>,
     visibility: &AssetVisibility,
@@ -784,7 +784,7 @@ fn can_read_response(id: u64, result: &CanReadResult) -> AssetResponse<'_> {
 
 /// Resolve a declared generated asset or an eligible package source.
 fn asset_disk_path(
-    workspace: &Workspace,
+    workspace: &dyn WorkerWorkspace,
     asset: &str,
     visibility: &AssetVisibility,
 ) -> io::Result<PathBuf> {
@@ -1012,43 +1012,22 @@ mod batch_response_tests {
     }
 
     struct TempWorkspace {
+        _dir: crate::test_support::TempDir,
         root: PathBuf,
-        workspace: Workspace,
+        workspace: crate::test_support::TestWorkspace,
     }
 
     impl TempWorkspace {
         fn new(name: &str) -> Self {
-            static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
-            // Claim the root with create_dir so a stale directory left by an
-            // earlier process with a recycled ID is never reused or removed.
-            let root = loop {
-                let candidate = std::env::temp_dir().join(format!(
-                    "build-runner-accelerator-asset-rpc-{name}-{}-{}",
-                    std::process::id(),
-                    NEXT_DIR.fetch_add(1, Ordering::Relaxed),
-                ));
-                match fs::create_dir(&candidate) {
-                    Ok(()) => break candidate,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => panic!("failed to create {}: {error}", candidate.display()),
-                }
-            };
-            fs::create_dir_all(root.join(".dart_tool")).unwrap();
-            fs::create_dir_all(root.join("lib")).unwrap();
-            fs::write(root.join("pubspec.yaml"), "name: app\n").unwrap();
-            fs::write(
-                root.join(".dart_tool/package_config.json"),
-                r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../"}]}"#,
-            )
-            .unwrap();
-            let workspace = Workspace::load(root.clone()).unwrap();
-            Self { root, workspace }
-        }
-    }
-
-    impl Drop for TempWorkspace {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
+            let (dir, workspace) =
+                crate::test_support::TempDir::workspace(&format!("asset-rpc-{name}"), "app")
+                    .unwrap();
+            let root = dir.path().to_path_buf();
+            Self {
+                _dir: dir,
+                root,
+                workspace,
+            }
         }
     }
 
@@ -1056,14 +1035,14 @@ mod batch_response_tests {
         id: &str,
         build_to: BuildTo,
         phase: u32,
-    ) -> crate::builder::BuilderDefinition {
-        crate::builder::BuilderDefinition {
+    ) -> bra_model::builder::BuilderDefinition {
+        bra_model::builder::BuilderDefinition {
             adds_to_library: false,
             id: id.to_owned(),
             kind: BuilderKind::Normal,
-            extensions: vec![crate::builder::BuilderExtension {
+            extensions: vec![bra_model::builder::BuilderExtension {
                 input_suffix: ".in".to_owned(),
-                input_match: crate::builder::InputMatch::Suffix,
+                input_match: bra_model::builder::InputMatch::Suffix,
                 input_is_anchored: false,
                 output_suffixes: vec![".txt".to_owned()],
             }],
@@ -1080,8 +1059,8 @@ mod batch_response_tests {
     }
 
     fn test_build_spec(id: &str, build_to: BuildTo, phase: u32, output: &str) -> BuildSpec {
-        Arc::new(crate::plan::BuildAction {
-            instance: Arc::new(crate::plan::BuilderInstance {
+        Arc::new(bra_model::plan::BuildAction {
+            instance: Arc::new(bra_model::plan::BuilderInstance {
                 builder: Arc::new(test_builder_definition(id, build_to, phase)),
                 target: "app:app".to_owned(),
                 package: "app".to_owned(),
@@ -1164,13 +1143,13 @@ mod batch_response_tests {
         let curr_spec = test_build_spec("app:curr", BuildTo::Source, 0, curr_output);
         let specs = BTreeMap::from([(curr_output.to_owned(), curr_spec.clone())]);
 
-        let mut prev_state = crate::graph::GraphState::default();
+        let mut prev_state = bra_model::graph::GraphState::default();
         prev_state.actions.insert(
             "app:app|app:prev|app|lib/old.in".to_owned(),
-            crate::graph::ActionState {
+            bra_model::graph::ActionState {
                 builder: "app:prev".to_owned(),
                 outputs: vec![prev_output.to_owned()],
-                ..crate::graph::ActionState::default()
+                ..bra_model::graph::ActionState::default()
             },
         );
         let mut definitions = BTreeMap::new();
@@ -1178,7 +1157,7 @@ mod batch_response_tests {
             "app:prev".to_owned(),
             Arc::new(test_builder_definition("app:prev", BuildTo::Source, 0)),
         );
-        let config = crate::builder::RustBuildConfig {
+        let config = bra_model::builder::RustBuildConfig {
             asset_sources: None,
             builders: Vec::new(),
             worker_entrypoint: None,
@@ -1248,7 +1227,7 @@ mod batch_response_tests {
         fs::write(&cache_path, b"// cached").unwrap();
 
         let cache_spec = test_build_spec("app:cache", BuildTo::Cache, 0, cache_asset);
-        let config = crate::builder::RustBuildConfig {
+        let config = bra_model::builder::RustBuildConfig {
             asset_sources: None,
             builders: Vec::new(),
             worker_entrypoint: None,
@@ -1258,7 +1237,7 @@ mod batch_response_tests {
         };
         let visibility = AssetVisibility::from_specs(
             &[cache_spec],
-            &crate::graph::GraphState::default(),
+            &bra_model::graph::GraphState::default(),
             &config,
         );
         let overlay = BTreeMap::from([(
@@ -1308,7 +1287,7 @@ mod batch_response_tests {
         // Untracked filtered source pinned in memory omits path so reads fetch
         // the frozen bytes rather than live disk.
         let mut lazy = LazyBuildState::filtered(
-            crate::graph::GraphState::default(),
+            bra_model::graph::GraphState::default(),
             BTreeMap::new(),
             true,
             false,
@@ -1368,7 +1347,7 @@ mod batch_response_tests {
             test_build_spec("app:p0_source", BuildTo::Source, 0, phase0_overlay),
             test_build_spec("app:p1_source", BuildTo::Source, 1, phase1_future),
         ];
-        let config = crate::builder::RustBuildConfig {
+        let config = bra_model::builder::RustBuildConfig {
             asset_sources: None,
             builders: Vec::new(),
             worker_entrypoint: None,
@@ -1377,7 +1356,7 @@ mod batch_response_tests {
             definitions: BTreeMap::new(),
         };
         let visibility =
-            AssetVisibility::from_specs(&specs, &crate::graph::GraphState::default(), &config);
+            AssetVisibility::from_specs(&specs, &bra_model::graph::GraphState::default(), &config);
         let overlay = BTreeMap::from([(phase0_overlay.to_owned(), Arc::from(&b"// freezed"[..]))]);
         let deleted = BTreeSet::from(["app|lib/deleted.dart".to_owned()]);
 

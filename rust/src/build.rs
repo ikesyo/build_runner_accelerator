@@ -705,10 +705,6 @@ fn prepare_cutoff(
     Ok((Some(evidence), active_pool.into_owned()))
 }
 
-pub(crate) fn empty_filtered_result(spec: &crate::plan::BuildSpec) -> crate::protocol::BuildResult {
-    part_directive::empty_build_result(spec)
-}
-
 /// Old private state cannot supply output locations after a configuration change.
 /// Removing previous declarations exceeds the supported source reclassification.
 pub(crate) fn filtered_transition_reason(

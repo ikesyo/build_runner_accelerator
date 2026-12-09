@@ -6,8 +6,8 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = [".", "crates/bra-core", "crates/bra-model", "crates/bra-telemetry"]
-default-members = [".", "crates/bra-core", "crates/bra-model", "crates/bra-telemetry"]
+members = [".", "crates/bra-core", "crates/bra-model", "crates/bra-telemetry", "crates/bra-worker"]
+default-members = [".", "crates/bra-core", "crates/bra-model", "crates/bra-telemetry", "crates/bra-worker"]
 resolver = "3"
 
 # Thin LTO inlines across the blake3/memchr/serde crate boundaries without
@@ -35,6 +35,7 @@ telemetry = ["bra-telemetry/otel"]
 bra-core = { path = "crates/bra-core" }
 bra-model = { path = "crates/bra-model" }
 bra-telemetry = { path = "crates/bra-telemetry", default-features = false }
+bra-worker = { path = "crates/bra-worker" }
 memchr = "2.8"
 blake3 = "1.8"
 notify = "8.2"

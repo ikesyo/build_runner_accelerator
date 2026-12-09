@@ -12,7 +12,7 @@ use super::wire::{
     batch_shared_request_wires_with, build_wire, compute_asset_digest_delta, emit_batch_frame,
     reset_resolver_wire, rollback_asset_dictionary, write_reset_frame,
 };
-use crate::visibility::AssetVisibility;
+use bra_model::visibility::AssetVisibility;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -20,23 +20,22 @@ use std::sync::Arc;
 #[cfg(unix)]
 mod batch_transport {
     use super::*;
-    use crate::protocol::{BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic, write_frame};
-    use crate::worker::{LazyBuildState, WorkerClient};
-    use crate::worker_kernel::WorkerArtifact;
-    use crate::workspace::Workspace;
+    use crate::test_support::{TempDir, TestWorkspace};
+    use crate::{ACCELERATOR_VERSION, LazyBuildState, WorkerClient};
+    use bra_model::protocol::{
+        BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic, write_frame,
+    };
+    use bra_model::worker_artifact::WorkerArtifact;
     use serde_json::Value;
     use std::io;
     use std::os::unix::fs::PermissionsExt;
 
-    use crate::test_support::TempDir;
-
     struct TemporaryRoot(TempDir);
 
     impl TemporaryRoot {
-        fn workspace() -> io::Result<(Self, Workspace)> {
-            let (dir, _) = TempDir::workspace("batch-transport", "example")?;
+        fn workspace() -> io::Result<(Self, TestWorkspace)> {
+            let (dir, workspace) = TempDir::workspace("batch-transport", "example")?;
             std::fs::write(dir.path().join("lib/input.txt"), "input\n")?;
-            let workspace = Workspace::load(dir.0.clone())?;
             Ok((Self(dir), workspace))
         }
 
@@ -49,8 +48,9 @@ mod batch_transport {
             let executable = self.path().join("worker.sh");
             std::fs::write(&executable, script)?;
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+            let workspace = TestWorkspace::new(self.path().to_path_buf(), "example");
             WorkerClient::start(
-                self.path(),
+                &workspace,
                 "unused",
                 "unused",
                 &WorkerArtifact::Aot(executable),
@@ -269,7 +269,7 @@ mod batch_transport {
         // Isolate the process-cached sink settings and capture the real wall stream.
         const CHILD: &str = "BRA_TEST_BATCH_TRACE_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let _session = crate::wall::Session::new();
+            let _session = bra_telemetry::wall::Session::new();
             run_workspace_package_switch(false)?;
             discarded_prepared_batch_frame_rolls_back_dictionary_and_preserves_digest_delta()?;
             return check_response(true, BatchReply::Complete);
@@ -677,7 +677,7 @@ fi
                                 "v": 1,
                                 "type": "initialized",
                                 "id": id,
-                                "accelerator_version": env!("CARGO_PKG_VERSION"),
+                                "accelerator_version": ACCELERATOR_VERSION,
                                 "capabilities": extra,
                             }),
                         )?;
@@ -1485,7 +1485,7 @@ exit 0
                 &mut fs::File::create(root.path().join("response-1.bin"))?,
                 &json!({
                     "v": 1, "type": "initialized", "id": 1,
-                    "accelerator_version": env!("CARGO_PKG_VERSION"),
+                    "accelerator_version": ACCELERATOR_VERSION,
                     "capabilities": [
                         "asset-rpc-binary-read-v1",
                         "build-result-binary-v1",
@@ -1717,7 +1717,7 @@ exit 0
                 BTreeMap::from([
                     (
                         "example|entry0.dart".to_owned(),
-                        Some(crate::protocol::ApiFingerprintRecord {
+                        Some(bra_model::protocol::ApiFingerprintRecord {
                             digest: "d0".to_owned(),
                             fingerprint: "fp0".to_owned(),
                         }),
@@ -2069,7 +2069,7 @@ fn batch_blocked_assets_requires_one_visibility_context() {
 fn typed_build_wires_match_the_json_message_shape() {
     // Telemetry injection adds fields to the typed wires only while a
     // session is active; unit tests run without one.
-    if crate::telemetry::request_context().is_some() {
+    if bra_telemetry::request_context().is_some() {
         return;
     }
     let mut normal = build_request(2, false);
@@ -2815,7 +2815,7 @@ fn interned_reset_wire_reuses_list_indexes_and_preserves_overlay_order() {
 
 #[test]
 fn emit_batch_frame_writes_interned_shared_envelope_and_reuses_dictionary() {
-    if crate::telemetry::request_context().is_some() {
+    if bra_telemetry::request_context().is_some() {
         return;
     }
     let mut first = build_request(2, false);
