@@ -652,6 +652,9 @@ fn prepare_cutoff(
                 diagnostics.print_evaluate();
             }
         }
+        if let Some(notice) = diagnostics.blocked_notice() {
+            eprintln!("{notice}");
+        }
         return Ok((None, None));
     };
     if diagnostics.enabled {
@@ -701,6 +704,9 @@ fn prepare_cutoff(
     );
     if diagnostics.enabled {
         diagnostics.print_evaluate();
+    }
+    if let Some(notice) = diagnostics.blocked_notice() {
+        eprintln!("{notice}");
     }
     Ok((Some(evidence), active_pool.into_owned()))
 }
