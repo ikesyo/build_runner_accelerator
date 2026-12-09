@@ -21,15 +21,26 @@ Future<void> main(List<String> args) async {
   AnalysisStartupLease? lease;
   try {
     await for (final command in commands) {
-      switch (command) {
+      // `acquire` waits like a caller without a closure; `acquire a,b`
+      // supplies the libraries the linking call would load.
+      final [name, ...rest] = command.split(' ');
+      switch (name) {
         case 'acquire':
+          final closure = rest.isEmpty ? null : rest.single.split(',');
           stdout.writeln('waiting');
           lease = await gate.acquire(
             timeout: args.contains('timeout')
                 ? const Duration(milliseconds: 100)
                 : const Duration(seconds: 30),
+            closure: closure == null ? null : () async => closure,
           );
-          stdout.writeln(lease == null ? 'warm' : 'owner');
+          stdout.writeln(
+            lease != null
+                ? 'owner'
+                : gate.linksIndependently
+                ? 'independent'
+                : 'warm',
+          );
         case 'write':
           store.putGet('library.linked', Uint8List.fromList([42]));
           stdout.writeln('written');

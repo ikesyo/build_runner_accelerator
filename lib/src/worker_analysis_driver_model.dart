@@ -328,6 +328,40 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
     return loader.depsForContent(id, content);
   }
 
+  /// The transitive library closure of [entrypoint] at [buildStep]'s phase,
+  /// for the cold-analysis startup gate (ADR 0066).
+  ///
+  /// This is the same walk [updateDriver] performs for a transitive resolve,
+  /// with the same loader, so moving it before the gate neither changes the
+  /// action's observed reads nor its fingerprint learning; the following
+  /// [updateDriver] walk is then served from the loaded graph. Callers must
+  /// hold the driver pool: the graph loader admits concurrent walks only at
+  /// earlier phases.
+  Future<Iterable<AssetId>> resolverClosureOf(
+    BuildStepImpl buildStep,
+    AssetId entrypoint,
+  ) => TimedActivity.resolve.runAsync(() async {
+    final nodeLoader = _CachingAssetDepsLoader(
+      buildStep.buildFilesystem,
+      buildStep.phase,
+      filesystem,
+      _fingerprintLedger,
+    );
+    final walkTimer = resolverActionMetrics.startTimer();
+    final summaryWalkTimer = workerSummaryMetrics.startTimer();
+    final deps = await _workerGraphLoader.transitiveDepsOf(
+      nodeLoader,
+      entrypoint,
+    );
+    resolverActionMetrics.stopTimer(ActionMetric.cycleGraphWalkUs, walkTimer);
+    if (summaryWalkTimer != null) {
+      workerSummaryMetrics.recordCycleGraphWalk(
+        summaryWalkTimer.elapsedMicroseconds,
+      );
+    }
+    return deps;
+  });
+
   @override
   Future<void> updateDriver({
     required Future<void> Function(

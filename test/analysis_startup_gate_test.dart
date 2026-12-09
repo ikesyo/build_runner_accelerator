@@ -99,6 +99,71 @@ void main() {
     expect(await later.$2.next, 'warm');
   });
 
+  test('a waiter covered by the owner closure waits for it', () async {
+    final owner = await start();
+    final waiter = await start();
+    await command(owner, 'acquire a,b,c,d,e,f,g,h,i,j', 'waiting');
+    expect(await owner.$2.next, 'owner');
+    // Nine of ten libraries are covered: exactly the wait threshold.
+    await command(waiter, 'acquire a,b,c,d,e,f,g,h,i,x', 'waiting');
+    expect(
+      await waiter.$2.hasNext.timeout(
+        const Duration(milliseconds: 200),
+        onTimeout: () => false,
+      ),
+      isFalse,
+    );
+    await command(owner, 'write', 'written');
+    await command(owner, 'release', 'released');
+    expect(await waiter.$2.next.timeout(const Duration(seconds: 30)), 'warm');
+    await command(waiter, 'read', 'hit');
+  });
+
+  test(
+    'a waiter mostly outside the owner closure links independently',
+    () async {
+      final owner = await start();
+      await command(owner, 'acquire a,b', 'waiting');
+      expect(await owner.$2.next, 'owner');
+      final waiter = await start();
+      await command(waiter, 'acquire a,b,c,d,e,f,g,h,i,j', 'waiting');
+      // No wait for the owner's release, and no later acquisition waits either.
+      expect(
+        await waiter.$2.next.timeout(const Duration(seconds: 5)),
+        'independent',
+      );
+      await command(waiter, 'acquire a,b', 'waiting');
+      expect(await waiter.$2.next, 'independent');
+      await command(owner, 'release', 'released');
+    },
+  );
+
+  test('a waiter without a closure or publication keeps waiting', () async {
+    final owner = await start();
+    final withoutClosure = await start();
+    final withClosure = await start();
+    // An owner without a closure removes any stale publication.
+    File('${dir.path}/.analysis-startup.lock.closure').writeAsStringSync('z');
+    await command(owner, 'acquire', 'waiting');
+    expect(await owner.$2.next, 'owner');
+    await command(withoutClosure, 'acquire', 'waiting');
+    await command(withClosure, 'acquire x,y', 'waiting');
+    for (final waiter in [withoutClosure, withClosure]) {
+      expect(
+        await waiter.$2.hasNext.timeout(
+          const Duration(milliseconds: 200),
+          onTimeout: () => false,
+        ),
+        isFalse,
+      );
+    }
+    await command(owner, 'write', 'written');
+    await command(owner, 'release', 'released');
+    for (final waiter in [withoutClosure, withClosure]) {
+      expect(await waiter.$2.next.timeout(const Duration(seconds: 30)), 'warm');
+    }
+  });
+
   test('nested leases share ownership until the last release', () async {
     final store = PackedAnalysisByteStore(dir.path);
     addTearDown(store.close);

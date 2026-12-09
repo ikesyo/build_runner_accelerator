@@ -18,6 +18,7 @@ class WorkerStepResolver implements ReleasableResolver {
   WorkerStepResolver(
     this._delegate, {
     this.startupGate,
+    this.closureOf,
     required this.timingEnabled,
     required this.primaryInput,
     this.readerWriter,
@@ -25,6 +26,10 @@ class WorkerStepResolver implements ReleasableResolver {
 
   final ReleasableResolver _delegate;
   final AnalysisStartupGate? startupGate;
+
+  /// Computes the transitive library closure of a linking entrypoint, so the
+  /// startup gate waits only for an owner that covers it (ADR 0066).
+  final Future<Iterable<AssetId>> Function(AssetId entrypoint)? closureOf;
   final bool timingEnabled;
 
   /// The action's reader/writer, used to attribute the delegate's
@@ -66,18 +71,43 @@ class WorkerStepResolver implements ReleasableResolver {
   Future<void>? _analysisStarted;
   int _linkingCalls = 0;
 
-  Future<void> _ensureAnalysisStarted() => _analysisStarted ??= () async {
-    final timer =
-        startupGate != null && (timingEnabled || workerSummaryMetrics.enabled)
-        ? (Stopwatch()..start())
-        : null;
-    _lease = await startupGate?.acquire();
-    if (timer != null) {
-      final us = timer.elapsedMicroseconds;
-      resolverActionMetrics.add(ActionMetric.analysisStartupWaitUs, us);
-      workerSummaryMetrics.recordAnalysisStartupWait(us);
+  Future<void> _ensureAnalysisStarted({AssetId? entrypoint}) =>
+      _analysisStarted ??= () async {
+        // The closure walk is resolver work the delegate would otherwise do
+        // inside its own call; keep it out of the startup wait.
+        final closure = closureOf;
+        final keys = entrypoint == null || closure == null
+            ? null
+            : await _closureKeys(closure, entrypoint);
+        final timer =
+            startupGate != null &&
+                (timingEnabled || workerSummaryMetrics.enabled)
+            ? (Stopwatch()..start())
+            : null;
+        _lease = await startupGate?.acquire(
+          closure: keys == null ? null : () async => keys,
+        );
+        if (timer != null) {
+          final us = timer.elapsedMicroseconds;
+          resolverActionMetrics.add(ActionMetric.analysisStartupWaitUs, us);
+          workerSummaryMetrics.recordAnalysisStartupWait(us);
+        }
+      }();
+
+  /// The entrypoint's closure as published keys, read through the resolver
+  /// channel like the delegate's own walk. A failed walk yields null, which
+  /// keeps the conservative wait; the delegate surfaces the real error.
+  Future<Iterable<String>?> _closureKeys(
+    Future<Iterable<AssetId>> Function(AssetId) closure,
+    AssetId entrypoint,
+  ) async {
+    try {
+      final deps = await _scoped(() => closure(entrypoint));
+      return [for (final id in deps) id.toString()];
+    } on Object {
+      return null;
     }
-  }();
+  }
 
   void _finishLinking() {
     if (--_linkingCalls != 0) return;
@@ -93,12 +123,13 @@ class WorkerStepResolver implements ReleasableResolver {
     String name,
     Future<T> Function() call, {
     bool links = false,
+    AssetId? entrypoint,
   }) async {
     final timer = timingEnabled ? (Stopwatch()..start()) : null;
     if (links) _linkingCalls++;
     try {
       if (links && startupGate?.isReady == false) {
-        await _ensureAnalysisStarted();
+        await _ensureAnalysisStarted(entrypoint: entrypoint);
       }
       return await call();
     } finally {
@@ -242,6 +273,7 @@ class WorkerStepResolver implements ReleasableResolver {
       () => _delegate.libraryFor(assetId, allowSyntaxErrors: allowSyntaxErrors),
     ),
     links: true,
+    entrypoint: assetId,
   );
 
   @override
