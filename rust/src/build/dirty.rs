@@ -39,6 +39,7 @@ pub(super) fn analyze(
     filesystem_metrics: &mut FilesystemMetrics,
     cutoff: Option<&CutoffEvidence>,
     dirty_context: &crate::graph::DirtyContext<'_>,
+    schedule_observation: Option<&DigestObservation>,
 ) -> io::Result<DirtyPlan> {
     analyze_with_metrics(
         workspace,
@@ -52,6 +53,7 @@ pub(super) fn analyze(
         cutoff,
         dirty_context,
         crate::metrics::full_enabled(),
+        schedule_observation,
     )
 }
 
@@ -68,6 +70,7 @@ pub(super) fn analyze_with_metrics(
     cutoff: Option<&CutoffEvidence>,
     dirty_context: &crate::graph::DirtyContext<'_>,
     record_other_dirty: bool,
+    schedule_observation: Option<&DigestObservation>,
 ) -> io::Result<DirtyPlan> {
     let dirty_check_started = Instant::now();
     let specs = &plan.specs;
@@ -94,109 +97,36 @@ pub(super) fn analyze_with_metrics(
             deleted_actions: Vec::new(),
         });
     }
-    let (mut recorded_output_digests, mut spec_output_digests) =
-        collect_output_digests(workspace, state, build_config, specs, output_digest)?;
-    // The snapshot already retains logical digests for legacy kept outputs.
-    // Apply the same policy to the disk digests used by output reuse checks.
-    // A missing file remains missing and must still trigger its producer.
-    if !retained_outputs.is_empty() {
-        let retained_digests: BTreeMap<_, _> = state
-            .actions
-            .values()
-            .flat_map(|action| &action.output_digests)
-            .filter(|(asset, _)| retained_outputs.contains(*asset))
-            .map(|(asset, digest)| (asset.clone(), digest.clone()))
-            .collect();
-        for (asset, digest) in recorded_output_digests
-            .iter_mut()
-            .chain(spec_output_digests.iter_mut().flatten())
-        {
-            if digest.is_some()
-                && let Some(previous) = retained_digests.get(*asset)
-            {
-                *digest = Some(previous.clone());
-            }
-        }
-    }
-    let mut current_output_digests = BTreeMap::new();
-    apply_output_digests(&mut current_output_digests, recorded_output_digests);
-    let mut dirty = Vec::new();
-    let mut dirty_roots = Vec::new();
-    let compatible = state.is_compatible(config_digest);
-    for (spec, digests) in specs.iter().zip(spec_output_digests) {
-        let key = spec.action_key();
-        // A file at a declared but previously omitted output is a conflict,
-        // including after verify deliberately left it untouched. An otherwise
-        // unchanged action must get a chance to remove that unexpected file.
-        let has_unrecorded_output = state.actions.get(&key).is_some_and(|action| {
-            digests.iter().any(|(output, digest)| {
-                digest.is_some() && !action.outputs.iter().any(|actual| actual == output)
-            })
-        });
-        apply_output_digests(&mut current_output_digests, digests);
-
-        let needs_build = match state.actions.get(&key) {
-            Some(action) if spec.instance.builder.is_optional && action.status == "undemanded" => {
-                true
-            }
-            Some(action) if compatible => state.changed_since_previous_with(
-                action,
-                dirty_context,
-                current_snapshot,
-                &current_output_digests,
-                cutoff.is_some_and(|evidence| {
-                    spec.instance.api_cutoff && evidence.waives_source(&key)
-                }),
-            ),
-            _ => true,
-        };
-        if needs_build || has_unrecorded_output {
-            dirty_roots.push(spec.clone());
-            if !spec.instance.builder.is_optional {
-                dirty.push(spec.clone());
-            }
-        }
-    }
-    let expected_keys: BTreeSet<String> = specs.iter().map(|spec| spec.action_key()).collect();
-    let deleted_actions: Vec<(String, ActionState)> = state
-        .actions
+    let (recorded_digests, spec_digests, observation) =
+        sample_output_digests(workspace, state, build_config, specs)?;
+    // Cutoff evidence computed against an earlier digest sample (the
+    // conservative schedule) is only sound while both computations
+    // observe the same files. If the outputs changed between the
+    // samples, drop the evidence and plan exactly as without cutoff.
+    let cutoff = match schedule_observation {
+        Some(expected) if *expected != observation => None,
+        _ => cutoff,
+    };
+    let roots = roots_from_sample(
+        state,
+        build_config,
+        config_digest,
+        current_snapshot,
+        specs,
+        retained_outputs,
+        cutoff,
+        dirty_context,
+        recorded_digests,
+        spec_digests,
+    );
+    let mut dirty_roots = roots.roots;
+    let deleted_actions = roots.deleted_actions;
+    let removed_outputs = roots.removed_outputs;
+    let mut dirty: Vec<BuildSpec> = dirty_roots
         .iter()
-        .filter(|(key, action)| {
-            build_config.definition(&action.builder).is_some() && !expected_keys.contains(*key)
-        })
-        .map(|(key, action)| (key.clone(), action.clone()))
+        .filter(|spec| !spec.instance.builder.is_optional)
+        .cloned()
         .collect();
-    let mut removed_outputs = deleted_actions
-        .iter()
-        // A changed configuration already invalidates every retained action.
-        // Only compatible graphs need phase-aware removal edges; their target,
-        // configured phase and builder kind still match the current manifest.
-        // Never reconstruct an old target's phase from a factory definition.
-        .filter(|_| compatible)
-        .flat_map(|(key, action)| {
-            let producer = build_config.builders.iter().find(|builder| {
-                builder.definition.id == action.builder
-                    && key.starts_with(&format!("{}|", builder.target))
-            });
-            action.outputs.iter().filter_map(move |asset| {
-                producer.map(|producer| (asset.clone(), producer.phase, producer.definition.kind))
-            })
-        })
-        .collect::<Vec<_>>();
-    // Removing a contribution changes the resolved library as well as its part.
-    for (key, action) in deleted_actions
-        .iter()
-        .filter(|(_, action)| action.shared_part.is_some())
-    {
-        if compatible
-            && let Some(producer) = build_config.builders.iter().find(|builder| {
-                builder.definition.id == action.builder
-                    && key.starts_with(&format!("{}|", builder.target))
-            })
-        {
-            removed_outputs.push((action.input.clone(), producer.phase, BuilderKind::Normal));
-        }
-    }
     expand_with_source_changes(
         &mut dirty_roots,
         specs,
@@ -242,6 +172,220 @@ pub(super) fn analyze_with_metrics(
         lazy_force_keys,
         deleted_actions,
     })
+}
+
+/// The content-keyed dirty roots of a build before dependent
+/// expansion: per-action evidence from sampled output digests, the
+/// recorded-state predicate and unexpected files at declared
+/// outputs, plus the deleted actions and the removed outputs their
+/// expansion must start from.
+struct DirtyRoots {
+    roots: Vec<BuildSpec>,
+    deleted_actions: Vec<(String, ActionState)>,
+    removed_outputs: Vec<(String, u32, BuilderKind)>,
+}
+
+/// An owned copy of one output-digest sample, in replay order
+/// (recorded outputs first, then each spec's declarations). Two
+/// computations that must rest on the same view of the disk — the
+/// conservative schedule and the dirty analysis that follows it —
+/// compare observations: if the files changed between the samples,
+/// the schedule evidence is discarded rather than trusted.
+#[derive(PartialEq, Eq)]
+pub(super) struct DigestObservation(pub(super) Vec<(String, Option<String>)>);
+
+/// Samples the current output digests once and records the
+/// observation for later comparison.
+fn sample_output_digests<'a>(
+    workspace: &Workspace,
+    state: &'a GraphState,
+    build_config: &RustBuildConfig,
+    specs: &'a [BuildSpec],
+) -> io::Result<(OutputDigests<'a>, Vec<OutputDigests<'a>>, DigestObservation)> {
+    let (recorded, declared) =
+        collect_output_digests(workspace, state, build_config, specs, output_digest)?;
+    let observation = DigestObservation(
+        recorded
+            .iter()
+            .chain(declared.iter().flatten())
+            .map(|(asset, digest)| (asset.to_string(), digest.clone()))
+            .collect(),
+    );
+    Ok((recorded, declared, observation))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn roots_from_sample(
+    state: &GraphState,
+    build_config: &RustBuildConfig,
+    config_digest: &str,
+    current_snapshot: &BTreeMap<String, crate::snapshot::AssetSnapshot>,
+    specs: &[BuildSpec],
+    retained_outputs: &BTreeSet<String>,
+    cutoff: Option<&CutoffEvidence>,
+    dirty_context: &crate::graph::DirtyContext<'_>,
+    recorded_output_digests: OutputDigests<'_>,
+    spec_output_digests: Vec<OutputDigests<'_>>,
+) -> DirtyRoots {
+    let (mut recorded_output_digests, mut spec_output_digests) =
+        (recorded_output_digests, spec_output_digests);
+    // The snapshot already retains logical digests for legacy kept outputs.
+    // Apply the same policy to the disk digests used by output reuse checks.
+    // A missing file remains missing and must still trigger its producer.
+    if !retained_outputs.is_empty() {
+        let retained_digests: BTreeMap<_, _> = state
+            .actions
+            .values()
+            .flat_map(|action| &action.output_digests)
+            .filter(|(asset, _)| retained_outputs.contains(*asset))
+            .map(|(asset, digest)| (asset.clone(), digest.clone()))
+            .collect();
+        for (asset, digest) in recorded_output_digests
+            .iter_mut()
+            .chain(spec_output_digests.iter_mut().flatten())
+        {
+            if digest.is_some()
+                && let Some(previous) = retained_digests.get(*asset)
+            {
+                *digest = Some(previous.clone());
+            }
+        }
+    }
+    let mut current_output_digests = BTreeMap::new();
+    apply_output_digests(&mut current_output_digests, recorded_output_digests);
+    let mut dirty_roots = Vec::new();
+    let compatible = state.is_compatible(config_digest);
+    for (spec, digests) in specs.iter().zip(spec_output_digests) {
+        let key = spec.action_key();
+        // A file at a declared but previously omitted output is a conflict,
+        // including after verify deliberately left it untouched. An otherwise
+        // unchanged action must get a chance to remove that unexpected file.
+        let has_unrecorded_output = state.actions.get(&key).is_some_and(|action| {
+            digests.iter().any(|(output, digest)| {
+                digest.is_some() && !action.outputs.iter().any(|actual| actual == output)
+            })
+        });
+        apply_output_digests(&mut current_output_digests, digests);
+
+        let needs_build = match state.actions.get(&key) {
+            Some(action) if spec.instance.builder.is_optional && action.status == "undemanded" => {
+                true
+            }
+            Some(action) if compatible => state.changed_since_previous_with(
+                action,
+                dirty_context,
+                current_snapshot,
+                &current_output_digests,
+                cutoff.is_some_and(|evidence| {
+                    spec.instance.api_cutoff && evidence.waives_source(&key)
+                }),
+            ),
+            _ => true,
+        };
+        if needs_build || has_unrecorded_output {
+            dirty_roots.push(spec.clone());
+        }
+    }
+    let expected_keys: BTreeSet<String> = specs.iter().map(|spec| spec.action_key()).collect();
+    let deleted_actions: Vec<(String, ActionState)> = state
+        .actions
+        .iter()
+        .filter(|(key, action)| {
+            build_config.definition(&action.builder).is_some() && !expected_keys.contains(*key)
+        })
+        .map(|(key, action)| (key.clone(), action.clone()))
+        .collect();
+    let mut removed_outputs = deleted_actions
+        .iter()
+        // A changed configuration already invalidates every retained action.
+        // Only compatible graphs need phase-aware removal edges; their target,
+        // configured phase and builder kind still match the current manifest.
+        // Never reconstruct an old target's phase from a factory definition.
+        .filter(|_| compatible)
+        .flat_map(|(key, action)| {
+            let producer = build_config.builders.iter().find(|builder| {
+                builder.definition.id == action.builder
+                    && key.starts_with(&format!("{}|", builder.target))
+            });
+            action.outputs.iter().filter_map(move |asset| {
+                producer.map(|producer| (asset.clone(), producer.phase, producer.definition.kind))
+            })
+        })
+        .collect::<Vec<_>>();
+    // Removing a contribution changes the resolved library as well as its part.
+    for (key, action) in deleted_actions
+        .iter()
+        .filter(|(_, action)| action.shared_part.is_some())
+    {
+        if compatible
+            && let Some(producer) = build_config.builders.iter().find(|builder| {
+                builder.definition.id == action.builder
+                    && key.starts_with(&format!("{}|", builder.target))
+            })
+        {
+            removed_outputs.push((action.input.clone(), producer.phase, BuilderKind::Normal));
+        }
+    }
+    DirtyRoots {
+        roots: dirty_roots,
+        deleted_actions,
+        removed_outputs,
+    }
+}
+
+/// An upper bound on the action keys the first pass of this build
+/// may schedule, computed with the same roots and expansion as
+/// [`analyze_with_metrics`] but with cutoff evidence disabled: no
+/// source waivers, no obligation exemptions. The API-cutoff
+/// stability proof uses it as an independent idleness witness for
+/// producers on a consumption cycle (ADR 0056).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn conservative_schedule(
+    workspace: &Workspace,
+    state: &GraphState,
+    build_config: &RustBuildConfig,
+    config_digest: &str,
+    current_snapshot: &BTreeMap<String, crate::snapshot::AssetSnapshot>,
+    plan: &PlannedActions,
+    retained_outputs: &BTreeSet<String>,
+    dirty_context: &crate::graph::DirtyContext<'_>,
+) -> io::Result<(BTreeSet<String>, DigestObservation)> {
+    let specs = &plan.specs;
+    if state.actions.is_empty() {
+        return Ok((
+            specs.iter().map(|spec| spec.action_key()).collect(),
+            DigestObservation(Vec::new()),
+        ));
+    }
+    let (recorded_digests, spec_digests, observation) =
+        sample_output_digests(workspace, state, build_config, specs)?;
+    let roots = roots_from_sample(
+        state,
+        build_config,
+        config_digest,
+        current_snapshot,
+        specs,
+        retained_outputs,
+        None,
+        dirty_context,
+        recorded_digests,
+        spec_digests,
+    );
+    let mut dirty_roots = roots.roots;
+    expand_with_source_changes(
+        &mut dirty_roots,
+        specs,
+        state,
+        &roots.removed_outputs,
+        &BTreeSet::new(),
+        None,
+        None,
+        dirty_context.reverse_deps(),
+    );
+    Ok((
+        dirty_roots.iter().map(|spec| spec.action_key()).collect(),
+        observation,
+    ))
 }
 
 type OutputDigests<'a> = Vec<(&'a str, Option<String>)>;

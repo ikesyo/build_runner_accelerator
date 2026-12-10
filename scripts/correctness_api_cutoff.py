@@ -380,7 +380,9 @@ class Templates:
         self.api_cutoff_app = PreparedFixture(self.root / 'api_cutoff_app')
         self.generated_part_ordinary = PreparedFixture(self.root / 'generated_part_ordinary')
         self.generated_part_mixed = PreparedFixture(self.root / 'generated_part_mixed')
+        self.combining_part = PreparedFixture(self.root / 'combining_part')
         self.workspace = PreparedFixture(self.root / 'workspace')
+        self._combining_src = None
 
     def fanout_src(self):
         if self._fanout_src is None:
@@ -392,6 +394,17 @@ class Templates:
             assert result.returncode == 0, f'fanout fixture generation failed:\n{tail_text(result.stdout)}'
             self._fanout_src = dest
         return self._fanout_src
+
+    def combining_src(self):
+        if self._combining_src is None:
+            dest = self.root / 'combining_src'
+            result = subprocess.run(['bash', str(FANOUT_GENERATOR), '3', str(dest)],
+                                    cwd=REPO, env=base_env({'COMBINING_PART': '1'}),
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+            (self.root / 'generate-combining.log').write_text(result.stdout)
+            assert result.returncode == 0, f'combining fixture generation failed:\n{tail_text(result.stdout)}'
+            self._combining_src = dest
+        return self._combining_src
 
     def copy(self, fixture, dest, prepare_fn):
         if self.use_prepared:
@@ -428,6 +441,35 @@ def prepare_generated_part_ordinary(dest):
     dest = Path(dest)
     shutil.copytree(_templates.fanout_src(), dest)
     apply_generated_part_ordinary_mutations(dest)
+    shutil.copy2(LOCKFILE_SOURCE, dest / 'pubspec.lock')
+    pub_get(dest)
+
+
+def apply_combining_part_mutations(dest):
+    dest = Path(dest)
+    edit_unique(dest / 'lib/shared.dart', '  int compute',
+                "  String partMethod() => 'method-v1';\n  String partBody() => 'part-body-v1';\n\n  int compute")
+    builder = dest / 'lib/builder.dart'
+    write_anchor = "    await buildStep.writeAsString(\n      buildStep.inputId.changeExtension('.one.g.part'),"
+    edit_unique(builder, write_anchor,
+                "    final method = source.contains(\"'method-v2'\") ? 'partUpdated' : 'partGreeting';\n"
+                "    final body = source.contains(\"'part-body-v2'\") ? 'changed body' : 'generated part';\n"
+                + write_anchor)
+    edit_unique(builder,
+                "buildStep.inputId.changeExtension('.one.g.part'),\n"
+                "      '/// Part generated for the shared library.\\n'\n"
+                "      'mixin _SharedParts {\\n'\n"
+                "      \"  String partGreeting() => 'generated part';\\n\"",
+                "buildStep.inputId.changeExtension('.one.g.part'),\n"
+                "      '/// Part generated for the shared library.\\n'\n"
+                "      'mixin _SharedParts {\\n'\n"
+                "      \"  String $method() => '$body';\\n\"")
+
+
+def prepare_combining_part(dest):
+    dest = Path(dest)
+    shutil.copytree(_templates.combining_src(), dest)
+    apply_combining_part_mutations(dest)
     shutil.copy2(LOCKFILE_SOURCE, dest / 'pubspec.lock')
     pub_get(dest)
 
@@ -933,6 +975,106 @@ def run_generated_part(tmp):
     print('api-cutoff-generated-part: PASS', flush=True)
 
 
+def run_combining_part(tmp):
+    logs = tmp / 'logs'
+    pkg = 'api_cutoff_fanout_app'
+    summary_builder = f'{pkg}:summary'
+    stock_flags = ['build', '--force-jit', '--delete-conflicting-outputs']
+    on_flags = ['--jobs', '2', '--force-jit', '--api-cutoff', summary_builder]
+    off_flags = ['--jobs', '2', '--force-jit']
+
+    stock_dir, on_dir, off_dir = tmp / 'app-stock', tmp / 'app-on', tmp / 'app-off'
+    for directory in (stock_dir, on_dir, off_dir):
+        _templates.copy(_templates.combining_part, directory, prepare_combining_part)
+
+    def compare(left, right, label):
+        for index in ('001', '002', '003'):
+            assert_same_file(left / f'lib/consumer_{index}.summary.txt',
+                             right / f'lib/consumer_{index}.summary.txt', label=label)
+        assert_same_file(left / 'lib/shared.g.dart', right / 'lib/shared.g.dart', label=label)
+
+    def edit_shared_all(old, new):
+        for directory in (stock_dir, off_dir, on_dir):
+            edit_literal(directory / 'lib/shared.dart', old, new)
+
+    run_stock(stock_dir, stock_flags, logs / 'initial.stock.log')
+    _, initial_on = run_native(on_dir, on_flags, logs / 'initial.on.log', metrics=False)
+    run_native(off_dir, off_flags, logs / 'initial.off.log', metrics=False)
+    assert_contains(initial_on, 'Rust frontend: 6 build action(s)', 'initial.on.log')
+    assert_contains(on_dir / 'lib/consumer_001.summary.txt', '_SharedParts [partGreeting]')
+    assert_contains(on_dir / 'lib/consumer_001.summary.txt', '_SharedPartsTwo [secondGreeting]')
+    assert_contains(on_dir / 'lib/shared.g.dart', "part of 'shared.dart';")
+    compare(stock_dir, on_dir, 'initial stock vs on')
+    compare(stock_dir, off_dir, 'initial stock vs off')
+
+    _, noop_on = run_native(on_dir, on_flags, logs / 'noop.on.log', metrics=False)
+    assert_contains(noop_on, 'No work to do (Rust frontend)', 'noop.on.log')
+
+    # Body-only edit: both part builders and the combiner rerun and
+    # reproduce identical bytes, so the summaries are deferred on the
+    # combiner's obligation and waived at the boundary. The combiner
+    # sits on a consumption cycle (its contributors resolve the
+    # library whose part it assembles), which blocked this lane
+    # outright before published outputs could carry obligations.
+    edit_shared_all('shared-v1', 'shared-v2')
+    run_stock(stock_dir, stock_flags, logs / 'body.stock.log')
+    _, body_on = run_native(on_dir, on_flags, logs / 'body.on.log', metrics=True)
+    _, body_off = run_native(off_dir, off_flags, logs / 'body.off.log', metrics=True)
+    assert_cutoff_metrics(body_on, summary_builder, 'assess', 'candidates=3', 'body.on.log')
+    assert_cutoff_metrics(body_on, summary_builder, 'evaluate', 'deferred=3', 'body.on.log')
+    assert_cutoff_metrics(body_on, summary_builder, 'boundary', 'waived_identical=3', 'body.on.log')
+    assert re.search(r'^Rust cutoff metrics: changed_units=.* baseline_units=1($| )', body_on, re.M), (
+        f'body.on.log expected baseline_units=1 in cutoff metrics:\n{tail_text(body_on)}')
+    assert_dispatch(body_on, pkg, 'partgen_one', 1, label='body.on.log')
+    assert_dispatch(body_on, pkg, 'partgen_two', 1, label='body.on.log')
+    assert_dispatch(body_on, pkg, 'combiner', 1, label='body.on.log')
+    assert_dispatch(body_on, pkg, 'summary', 0, label='body.on.log')
+    assert_dispatch(body_off, pkg, 'summary', 3, label='body.off.log')
+    compare(on_dir, off_dir, 'body on vs off')
+    compare(stock_dir, on_dir, 'body stock vs on')
+
+    # An edit only the summaries observe, through a utility library:
+    # the combiner is idle and its output is stable, but the priming
+    # builds wrote it, so no fingerprint is bound to its bytes. The
+    # baseline query over the committed bytes rescues the waiver
+    # instead of blocking on the generated asset.
+    for directory in (stock_dir, on_dir, off_dir):
+        edit_literal(directory / 'lib/util.dart', 'util-v1', 'util-v2')
+    run_stock(stock_dir, stock_flags, logs / 'util.stock.log')
+    _, util_on = run_native(on_dir, on_flags, logs / 'util.on.log', metrics=True)
+    assert_contains(util_on, 'No work to do (Rust frontend)', 'util.on.log')
+    assert_cutoff_metrics(util_on, summary_builder, 'assess', 'candidates=3', 'util.on.log')
+    assert_cutoff_metrics(util_on, summary_builder, 'evaluate', 'signature_unchanged=3', 'util.on.log')
+    assert_cutoff_metrics(util_on, summary_builder, 'evaluate', 'generated_asset=0', 'util.on.log')
+    assert re.search(r'^Rust cutoff metrics: changed_units=.* baseline_units=1($| )', util_on, re.M), (
+        f'util.on.log expected baseline_units=1 in cutoff metrics:\n{tail_text(util_on)}')
+    run_native(off_dir, off_flags, logs / 'util.off.log', metrics=False)
+    compare(stock_dir, on_dir, 'util stock vs on')
+    compare(off_dir, on_dir, 'util off vs on')
+
+    # Edits that change a contributor's generated bytes change the
+    # combined output: the boundary runs the summaries.
+    def changed_generated(lane, old, new):
+        edit_shared_all(old, new)
+        run_stock(stock_dir, stock_flags, logs / f'{lane}.stock.log')
+        run_native(off_dir, off_flags, logs / f'{lane}.off.log', metrics=False)
+        _, lane_on = run_native(on_dir, on_flags, logs / f'{lane}.on.log', metrics=True)
+        assert_cutoff_metrics(lane_on, summary_builder, 'evaluate', 'deferred=3', f'{lane}.on.log')
+        assert_cutoff_metrics(lane_on, summary_builder, 'boundary', 'ran_changed_bytes=3', f'{lane}.on.log')
+        assert_dispatch(lane_on, pkg, 'combiner', 1, label=f'{lane}.on.log')
+        assert_dispatch(lane_on, pkg, 'summary', 3, label=f'{lane}.on.log')
+        compare(stock_dir, on_dir, f'{lane} stock vs on')
+        compare(off_dir, on_dir, f'{lane} off vs on')
+
+    changed_generated('method', 'method-v1', 'method-v2')
+    for index in ('001', '002', '003'):
+        assert_contains(on_dir / f'lib/consumer_{index}.summary.txt', '_SharedParts [partUpdated]')
+    changed_generated('generated-body', 'part-body-v1', 'part-body-v2')
+    assert_contains(on_dir / 'lib/shared.g.dart', "String partUpdated() => 'changed body';")
+
+    print('combining-part-api-cutoff: PASS', flush=True)
+
+
 def run_workspace(tmp):
     logs = tmp / 'logs'
     stock_dir, off_dir, on_dir = tmp / 'ws-stock', tmp / 'ws-off', tmp / 'ws-on'
@@ -1050,6 +1192,7 @@ GROUPS = {
     'diff': run_diff,
     'watch': run_watch,
     'generated-part': run_generated_part,
+    'combining-part': run_combining_part,
     'workspace': run_workspace,
 }
 

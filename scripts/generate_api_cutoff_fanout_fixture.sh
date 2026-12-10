@@ -21,6 +21,20 @@ if [[ "$generated_part" != 0 && "$generated_part" != 1 ]]; then
   printf 'GENERATED_PART must be 0 or 1: %s\n' "$generated_part" >&2
   exit 2
 fi
+# With COMBINING_PART=1 the shared library's generated part is
+# assembled by a combining builder from two part builders'
+# `.g.part` intermediates (the source_gen shape), instead of being
+# written directly by one part generator. The part builders resolve
+# the library they generate for, so the combined output and its
+# contributors form a consumption cycle in the producer graph.
+combining_part=${COMBINING_PART:-0}
+if [[ "$combining_part" != 0 && "$combining_part" != 1 ]]; then
+  printf 'COMBINING_PART must be 0 or 1: %s\n' "$combining_part" >&2
+  exit 2
+fi
+if [[ "$combining_part" == 1 ]]; then
+  generated_part=1
+fi
 
 if [[ ! "$count" =~ ^[1-9][0-9]*$ ]]; then
   printf 'COUNT must be a positive integer: %s\n' "$count" >&2
@@ -77,7 +91,68 @@ open(path, "w").write("".join(out))
 PY
 fi
 
-if [[ "$generated_part" == 1 ]]; then
+if [[ "$combining_part" == 1 ]]; then
+  cat >"$destination/build.yaml" <<'YAML'
+targets:
+  $default:
+    builders:
+      api_cutoff_fanout_app:summary:
+        generate_for:
+          - lib/consumer_*.dart
+      api_cutoff_fanout_app:partgen_one:
+        generate_for:
+          - lib/shared.dart
+      api_cutoff_fanout_app:partgen_two:
+        generate_for:
+          - lib/shared.dart
+      api_cutoff_fanout_app:combiner:
+        generate_for:
+          - lib/shared.dart
+builders:
+  summary:
+    import: "package:api_cutoff_fanout_app/builder.dart"
+    builder_factories:
+      - summaryBuilder
+    build_extensions:
+      ".dart":
+        - ".summary.txt"
+    auto_apply: none
+    build_to: source
+  partgen_one:
+    import: "package:api_cutoff_fanout_app/builder.dart"
+    builder_factories:
+      - partgenOneBuilder
+    build_extensions:
+      ".dart":
+        - ".one.g.part"
+    auto_apply: none
+    build_to: cache
+    runs_before:
+      - api_cutoff_fanout_app:combiner
+  partgen_two:
+    import: "package:api_cutoff_fanout_app/builder.dart"
+    builder_factories:
+      - partgenTwoBuilder
+    build_extensions:
+      ".dart":
+        - ".two.g.part"
+    auto_apply: none
+    build_to: cache
+    runs_before:
+      - api_cutoff_fanout_app:combiner
+  combiner:
+    import: "package:api_cutoff_fanout_app/builder.dart"
+    builder_factories:
+      - combinerBuilder
+    build_extensions:
+      ".dart":
+        - ".g.dart"
+    auto_apply: none
+    build_to: source
+    runs_before:
+      - api_cutoff_fanout_app:summary
+YAML
+elif [[ "$generated_part" == 1 ]]; then
   cat >"$destination/build.yaml" <<'YAML'
 targets:
   $default:
@@ -250,6 +325,101 @@ class _PartgenBuilder implements Builder {
 DART
 fi
 
+if [[ "$combining_part" == 1 ]]; then
+  cat >>"$destination/lib/builder.dart" <<'DART'
+
+Builder partgenOneBuilder(BuilderOptions options) => _PartgenOneBuilder();
+
+/// A source_gen-style shared part builder: it resolves the library
+/// it generates for and emits one `.g.part` intermediate, which only
+/// reaches the source tree through the combining builder.
+class _PartgenOneBuilder implements Builder {
+  @override
+  Map<String, List<String>> get buildExtensions => const {
+    '.dart': ['.one.g.part'],
+  };
+
+  @override
+  Future<void> build(BuildStep buildStep) async {
+    final source = await buildStep.readAsString(buildStep.inputId);
+    if (!source.contains('class Shared')) {
+      return;
+    }
+    await buildStep.resolver.libraryFor(buildStep.inputId);
+    await buildStep.writeAsString(
+      buildStep.inputId.changeExtension('.one.g.part'),
+      '/// Part generated for the shared library.\n'
+      'mixin _SharedParts {\n'
+      "  String partGreeting() => 'generated part';\n"
+      '}\n',
+    );
+  }
+}
+
+Builder partgenTwoBuilder(BuilderOptions options) => _PartgenTwoBuilder();
+
+/// The second contributor to the combined part.
+class _PartgenTwoBuilder implements Builder {
+  @override
+  Map<String, List<String>> get buildExtensions => const {
+    '.dart': ['.two.g.part'],
+  };
+
+  @override
+  Future<void> build(BuildStep buildStep) async {
+    final source = await buildStep.readAsString(buildStep.inputId);
+    if (!source.contains('class Shared')) {
+      return;
+    }
+    await buildStep.resolver.libraryFor(buildStep.inputId);
+    await buildStep.writeAsString(
+      buildStep.inputId.changeExtension('.two.g.part'),
+      '/// Second part generated for the shared library.\n'
+      'mixin _SharedPartsTwo {\n'
+      "  String secondGreeting() => 'second part';\n"
+      '}\n',
+    );
+  }
+}
+
+Builder combinerBuilder(BuilderOptions options) => _CombinerBuilder();
+
+/// Assembles the library's `.g.dart` from its `.g.part`
+/// intermediates, in sorted contributor order, under a `part of`
+/// header: the source_gen combining shape.
+class _CombinerBuilder implements Builder {
+  @override
+  Map<String, List<String>> get buildExtensions => const {
+    '.dart': ['.g.dart'],
+  };
+
+  @override
+  Future<void> build(BuildStep buildStep) async {
+    final source = await buildStep.readAsString(buildStep.inputId);
+    if (!source.contains('class Shared')) {
+      return;
+    }
+    final buffer = StringBuffer("part of 'shared.dart';\n\n");
+    var found = false;
+    for (final extension in const ['.one.g.part', '.two.g.part']) {
+      final partId = buildStep.inputId.changeExtension(extension);
+      if (await buildStep.canRead(partId)) {
+        buffer.write(await buildStep.readAsString(partId));
+        found = true;
+      }
+    }
+    if (!found) {
+      return;
+    }
+    await buildStep.writeAsString(
+      buildStep.inputId.changeExtension('.g.dart'),
+      buffer.toString(),
+    );
+  }
+}
+DART
+fi
+
 python3 - "$destination/lib/builder.dart" "$generated_part" <<'PYEOF'
 import sys
 
@@ -266,7 +436,19 @@ if source.count("      // MIXIN_VISIT\n") != 1:
 open(path, "w").write(source.replace("      // MIXIN_VISIT\n", loop))
 PYEOF
 
-if [[ "$generated_part" == 1 ]]; then
+if [[ "$combining_part" == 1 ]]; then
+  cat >"$destination/lib/shared.dart" <<'DART'
+part 'shared.g.dart';
+
+/// Shared library v1.
+class Shared with _SharedParts, _SharedPartsTwo {
+  /// Greets with the current revision.
+  String greet() => 'shared-v1';
+
+  int compute(int input) => input * 2;
+}
+DART
+elif [[ "$generated_part" == 1 ]]; then
   cat >"$destination/lib/shared.dart" <<'DART'
 part 'shared.g.dart';
 

@@ -30,6 +30,12 @@ the workspace graph. Phase barriers and the phase-visible overlay control
 access to staged results. Publication and undo recovery use the all-success
 transaction.
 
+The published-output obligation for producers on a consumption cycle and
+the baseline rescue for stable generated assets (ADR 0061 and ADR 0056)
+apply unchanged in workspace builds; the controller settles them against
+the central transaction after the obligated producer's application
+completes.
+
 In workspace execution, the read-only preflight worker hands off into one
 workspace dispatch slot within the configured `--jobs` worker budget. Other
 multi-package preflight paths initialize in the first candidate action's

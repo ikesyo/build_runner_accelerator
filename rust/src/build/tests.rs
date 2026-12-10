@@ -1265,6 +1265,7 @@ fn removing_target_with_shared_builder_invalidates_glob_consumer() -> io::Result
             &mut FilesystemMetrics::default(),
             None,
             &state.dirty_context(snapshot),
+            None,
         )
     };
     assert!(
@@ -1563,6 +1564,7 @@ fn dirty_analysis_preserves_logical_id_replay_and_recorded_outputs() -> io::Resu
             &mut FilesystemMetrics::default(),
             None,
             &state.dirty_context(&snapshot),
+            None,
         )
     };
     let result = check()?;
@@ -1623,6 +1625,7 @@ fn dirty_analysis_preserves_logical_id_replay_and_recorded_outputs() -> io::Resu
             &mut FilesystemMetrics::default(),
             None,
             &retained_state.dirty_context(&snapshot),
+            None,
         )
     };
     assert!(retained_check()?.dirty.is_empty());
@@ -1660,6 +1663,7 @@ fn dirty_analysis_preserves_logical_id_replay_and_recorded_outputs() -> io::Resu
         &mut FilesystemMetrics::default(),
         None,
         &empty_state.dirty_context(&snapshot),
+        None,
     )?;
     assert_eq!(
         fresh
@@ -1925,6 +1929,7 @@ fn api_cutoff_evidence_waives_resolver_only_dirtiness() -> io::Result<()> {
             &mut FilesystemMetrics::default(),
             cutoff,
             &case.state.dirty_context(&current_snapshot),
+            None,
         )
     };
     let without = analyze(&case.plan, None)?;
@@ -1954,6 +1959,28 @@ fn api_cutoff_evidence_waives_resolver_only_dirtiness() -> io::Result<()> {
     assert!(
         plain.dirty.iter().any(|d| d.action_key() == case.key),
         "evidence must not waive actions that did not opt in"
+    );
+    // Evidence computed against a different digest observation (the
+    // outputs changed between the schedule sample and this analysis)
+    // is dropped: the action is planned exactly as without cutoff.
+    let stale_observation = dirty::DigestObservation(vec![("app|lib/entry.dart".into(), None)]);
+    let mismatched = dirty::analyze_with_metrics(
+        &case.workspace,
+        &case.state,
+        &case.config,
+        "config",
+        &current_snapshot,
+        &case.plan,
+        &BTreeSet::new(),
+        &mut FilesystemMetrics::default(),
+        Some(&evidence),
+        &case.state.dirty_context(&current_snapshot),
+        false,
+        Some(&stale_observation),
+    )?;
+    assert!(
+        mismatched.dirty.iter().any(|d| d.action_key() == case.key),
+        "evidence from a stale observation must not waive the action"
     );
     Ok(())
 }
@@ -2359,6 +2386,146 @@ fn api_cutoff_assess_falls_through_when_generated_asset_may_be_stable() -> io::R
     assert!(assessment.is_some());
     assert!(!diagnostics.preflight_skipped);
     assert_eq!(cutoff::stability_call_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_assess_baseline_query_rescues_stable_unbound_generated_unit() -> io::Result<()> {
+    use super::cutoff;
+    use crate::plan::BuildAction;
+    use crate::protocol::ApiFingerprintRecord;
+    use crate::worker::ApiUnitEvidence;
+    use std::sync::Arc;
+    let entry = "app|lib/entry.dart";
+    let gen_unit = "app|lib/gen_unit.dart";
+    let lib2 = "app|lib/lib2.dart";
+    let src = "app|lib/src.dart";
+    let mut case = CutoffCase::new(entry, &[gen_unit, lib2, src], &[gen_unit, lib2])?;
+    // Every unit in the candidate's closure except the generated one
+    // has a bound fingerprint. The generated unit's producer is idle
+    // (its input did not change), but no fingerprint was ever bound
+    // to its bytes, so before this change the candidate blocked.
+    for (unit, fingerprint) in [(entry, "f-entry"), (lib2, "f-lib2")] {
+        case.state.asset_fingerprints.insert(
+            unit.into(),
+            ApiFingerprintRecord {
+                digest: "v1".into(),
+                fingerprint: fingerprint.into(),
+            },
+        );
+    }
+    let base = &case.spec.instance;
+    let producer = Arc::new(BuildAction {
+        instance: Arc::new(crate::plan::BuilderInstance {
+            builder: base.builder.clone(),
+            target: base.target.clone(),
+            package: base.package.clone(),
+            is_root: base.is_root,
+            phase: base.phase,
+            instance_key: base.instance_key.clone(),
+            options: base.options.clone(),
+            part_directive_suffix: base.part_directive_suffix.clone(),
+            api_cutoff: false,
+        }),
+        input: src.into(),
+        outputs: vec![gen_unit.into()],
+    });
+    case.state.actions.insert(
+        producer.action_key(),
+        ActionState {
+            builder: producer.instance.builder.id.clone(),
+            input: src.into(),
+            outputs: vec![gen_unit.into()],
+            output_digests: BTreeMap::from([(gen_unit.to_owned(), "v1".to_owned())]),
+            resolver_entrypoints: vec![src.into()],
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    let mut specs = case.plan.specs.clone();
+    specs.push(producer);
+    let generated = BTreeSet::from([gen_unit.to_owned()]);
+    let mut changed_snapshot = case.old_snapshot.clone();
+    changed_snapshot.get_mut(lib2).unwrap().digest = "v2".into();
+    let context = case.state.dirty_context(&changed_snapshot);
+    let mut diagnostics = cutoff::CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = cutoff::assess(
+        &case.state,
+        &specs,
+        &context,
+        &changed_snapshot,
+        &generated,
+        &cutoff::DeferralScope::default(),
+        &mut diagnostics,
+    )
+    .expect("a stable unbound unit no longer blocks preflight");
+    assert!(!diagnostics.preflight_skipped);
+    assert_eq!(diagnostics.baseline_units, 1);
+    assert!(
+        assessment
+            .query
+            .contains(&(gen_unit.to_owned(), "v1".to_owned()))
+    );
+    assert!(
+        assessment
+            .query
+            .contains(&(lib2.to_owned(), "v2".to_owned()))
+    );
+
+    // A baseline answer whose fingerprint matches the recorded API
+    // and whose direct edges match the recorded edges waives the
+    // candidate and teaches the graph the generated unit's record.
+    let answers = BTreeMap::from([
+        (
+            lib2.to_owned(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-lib2".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            gen_unit.to_owned(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-gen".into()),
+                deps: Some(vec![]),
+            },
+        ),
+    ]);
+    let mut diagnostics = cutoff::CutoffDiagnostics::default();
+    let evidence = cutoff::evaluate(
+        &case.state,
+        &assessment,
+        &answers,
+        "config",
+        &mut diagnostics,
+    );
+    assert!(evidence.clean_actions.contains(&case.key));
+    assert_eq!(
+        evidence
+            .learned
+            .get(gen_unit)
+            .and_then(|record| record.as_ref())
+            .map(|record| record.fingerprint.as_str()),
+        Some("f-gen")
+    );
+
+    // A baseline answer whose edges disagree with the recorded ones
+    // is not evidence: the candidate stays content-keyed.
+    let mut mismatched = answers.clone();
+    mismatched.get_mut(gen_unit).unwrap().deps = Some(vec![src.into()]);
+    let mut diagnostics = cutoff::CutoffDiagnostics::default();
+    let evidence = cutoff::evaluate(
+        &case.state,
+        &assessment,
+        &mismatched,
+        "config",
+        &mut diagnostics,
+    );
+    assert!(evidence.clean_actions.is_empty());
+    assert!(evidence.deferred.is_empty());
     Ok(())
 }
 
@@ -3128,6 +3295,7 @@ impl DeferredCutoffFixture {
             Some(evidence),
             &self.state.dirty_context(&self.snapshot),
             true,
+            None,
         )
     }
 }
@@ -4905,6 +5073,7 @@ fn undemanded_optional_stays_demandable_without_changing_successful_empty_reuse(
             &mut FilesystemMetrics::default(),
             None,
             &state.dirty_context(&snapshot),
+            None,
         )
     };
     let dirty = analyze(&state)?;
@@ -5010,6 +5179,7 @@ fn planned_actions_share_only_their_configured_instance_and_release_with_the_bui
         &mut FilesystemMetrics::default(),
         None,
         &state.dirty_context(&snapshot),
+        None,
     )?;
     assert_eq!(dirty.dirty.len(), 6);
     assert_eq!(dirty.lazy_force_keys.len(), 2);
@@ -5063,6 +5233,7 @@ fn planning_retention_benchmark() -> io::Result<()> {
         &mut FilesystemMetrics::default(),
         None,
         &state.dirty_context(&snapshot),
+        None,
     )?;
     let index = execution::optional_specs_by_output(&plan.specs);
     let retained_us = started.elapsed().as_micros();

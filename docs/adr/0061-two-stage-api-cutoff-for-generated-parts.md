@@ -36,6 +36,22 @@ finalization edits a directive, replay explicitly seeds all first-pass
 boundary waivers before dirty expansion. Every replay uses content-keyed
 scheduling and the original set of waived action keys.
 
+A consumption cycle defeats the recursive byte-stability proof that
+a producer stays idle (an independently computed conservative
+schedule can still prove a whole cycle idle; see ADR 0056), but
+does not by itself disqualify an obligation for a published output.
+When the obligated asset is positively recorded in the source tree,
+has exactly one recorded owner matching the planned producer, and its
+recorded, current, and output digests agree, the producer may carry
+an obligation that settlement verifies against its actual staged
+output in this pass. A cycle member recorded in the build cache, or
+without that recorded evidence, keeps blocking. This admits outputs
+assembled by a single ordinary producer, such as a combining
+builder's published part, whose contributors resolve the library
+they generate for. Shared-library contributions under ADR 0043 stay
+ineligible: their bytes are assembled per phase, so no single staged
+output can witness them.
+
 ## Accepted limitation
 
 If staged bytes change, the consumer runs even when the generated API
