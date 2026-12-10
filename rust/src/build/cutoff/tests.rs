@@ -881,3 +881,362 @@ fn stability_proof_matches_between_indexed_and_cached_reachability() {
     );
     assert!(full_indexed.may_run.is_empty());
 }
+
+#[test]
+fn blocked_notice_boundary_conditions() {
+    let notice_for = |candidates, blocked, waived| {
+        CutoffDiagnostics {
+            total_candidates: candidates,
+            total_generated_blocked: blocked,
+            total_waived: waived,
+            ..Default::default()
+        }
+        .blocked_notice()
+    };
+
+    // No candidates: never fires.
+    assert_eq!(notice_for(0, 0, 0), None);
+
+    // Exactly half (blocked * 2 == candidates) must NOT fire.
+    assert_eq!(notice_for(2, 1, 0), None);
+    assert_eq!(notice_for(4, 2, 0), None);
+
+    // Below half must NOT fire.
+    assert_eq!(notice_for(1, 0, 0), None);
+    assert_eq!(notice_for(3, 1, 0), None);
+
+    // Strict majority (blocked * 2 > candidates) with waived == 0 fires with verbatim wording.
+    assert_eq!(
+        notice_for(1, 1, 0),
+        Some(
+            "Rust cutoff: --api-cutoff skipped 0 actions: 1 of 1 candidates were blocked by generated assets, which cannot be proven unchanged. Re-run without --api-cutoff to compare, or set BUILD_RUNNER_ACCELERATOR_METRICS=1 for the per-builder breakdown.".to_string()
+        )
+    );
+    assert_eq!(
+        notice_for(3, 2, 0),
+        Some(
+            "Rust cutoff: --api-cutoff skipped 0 actions: 2 of 3 candidates were blocked by generated assets, which cannot be proven unchanged. Re-run without --api-cutoff to compare, or set BUILD_RUNNER_ACCELERATOR_METRICS=1 for the per-builder breakdown.".to_string()
+        )
+    );
+    assert!(notice_for(4, 3, 0).is_some());
+
+    // Any waived candidate suppresses the notice even if blocked is a strict majority.
+    assert_eq!(notice_for(3, 2, 1), None);
+    assert_eq!(notice_for(5, 4, 1), None);
+}
+
+#[test]
+fn evaluate_blocked_notice_fires_when_majority_blocked_and_none_waived() {
+    let action = ActionState {
+        builder: "app:consumer".into(),
+        input: "app|lib/c1.dart".into(),
+        resolver_entrypoints: vec!["app|lib/c1.dart".into()],
+        ..ActionState::default()
+    };
+    let state = state_with(
+        &[
+            ("app|lib/c1.dart", &["app|lib/gen.dart"]),
+            ("app|lib/c2.dart", &["app|lib/gen.dart"]),
+            ("app|lib/c3.dart", &["app|lib/dep.dart"]),
+        ],
+        &[
+            ("app|lib/c1.dart", "f-c1"),
+            ("app|lib/c2.dart", "f-c2"),
+            ("app|lib/c3.dart", "f-c3"),
+            ("app|lib/dep.dart", "f-dep"),
+        ],
+        action,
+    );
+    let candidates = vec![
+        Candidate {
+            key: "app|c1:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c1.dart".into()],
+            blocked_generated: true,
+            ..Default::default()
+        },
+        Candidate {
+            key: "app|c2:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c2.dart".into()],
+            blocked_generated: true,
+            ..Default::default()
+        },
+        Candidate {
+            key: "app|c3:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c3.dart".into()],
+            ..Default::default()
+        },
+    ];
+    let assessment = Assessment {
+        query: vec![("app|lib/dep.dart".into(), "d2".into())],
+        first_package: "app".into(),
+        recorded_closure: recorded_closure(&state, &candidates),
+        candidates,
+        unstable_generated: BTreeSet::from(["app|lib/gen.dart".to_string()]),
+        ..Default::default()
+    };
+    let changed_dep = BTreeMap::from([(
+        "app|lib/dep.dart".to_string(),
+        ApiUnitEvidence {
+            fingerprint: Some("f-dep-changed".into()),
+            deps: Some(vec![]),
+        },
+    )]);
+    let mut diagnostics = CutoffDiagnostics::default();
+    assert!(!diagnostics.enabled);
+    let evidence = evaluate(&state, &assessment, &changed_dep, "seed", &mut diagnostics);
+    assert!(evidence.clean_actions.is_empty());
+    assert!(evidence.deferred.is_empty());
+    assert!(diagnostics.evaluate.is_empty());
+    assert_eq!(diagnostics.total_candidates, 3);
+    assert_eq!(diagnostics.total_generated_blocked, 2);
+    assert_eq!(diagnostics.total_waived, 0);
+    assert_eq!(
+        diagnostics.blocked_notice(),
+        Some(
+            "Rust cutoff: --api-cutoff skipped 0 actions: 2 of 3 candidates were blocked by generated assets, which cannot be proven unchanged. Re-run without --api-cutoff to compare, or set BUILD_RUNNER_ACCELERATOR_METRICS=1 for the per-builder breakdown.".to_string()
+        )
+    );
+}
+
+#[test]
+fn evaluate_blocked_notice_silent_when_any_candidate_waived() {
+    use crate::builder::{BuildTo, BuilderDefinition};
+    use crate::plan::{BuildAction, BuilderInstance};
+    use std::sync::Arc;
+
+    let action = ActionState {
+        builder: "app:consumer".into(),
+        input: "app|lib/c1.dart".into(),
+        resolver_entrypoints: vec!["app|lib/c1.dart".into()],
+        ..ActionState::default()
+    };
+    let state = state_with(
+        &[
+            ("app|lib/c1.dart", &["app|lib/gen.dart"]),
+            ("app|lib/c2.dart", &["app|lib/gen.dart"]),
+            ("app|lib/c3.dart", &["app|lib/dep.dart"]),
+        ],
+        &[
+            ("app|lib/c1.dart", "f-c1"),
+            ("app|lib/c2.dart", "f-c2"),
+            ("app|lib/c3.dart", "f-c3"),
+            ("app|lib/dep.dart", "f-dep"),
+        ],
+        action,
+    );
+    let unchanged_dep = BTreeMap::from([(
+        "app|lib/dep.dart".to_string(),
+        ApiUnitEvidence {
+            fingerprint: Some("f-dep".into()),
+            deps: Some(vec![]),
+        },
+    )]);
+
+    // Case 1: one candidate waived via signature_unchanged while 2 of 3 are generated-blocked.
+    let candidates = vec![
+        Candidate {
+            key: "app|c1:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c1.dart".into()],
+            blocked_generated: true,
+            ..Default::default()
+        },
+        Candidate {
+            key: "app|c2:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c2.dart".into()],
+            blocked_generated: true,
+            ..Default::default()
+        },
+        Candidate {
+            key: "app|c3:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c3.dart".into()],
+            ..Default::default()
+        },
+    ];
+    let assessment = Assessment {
+        query: vec![("app|lib/dep.dart".into(), "d2".into())],
+        first_package: "app".into(),
+        recorded_closure: recorded_closure(&state, &candidates),
+        candidates,
+        unstable_generated: BTreeSet::from(["app|lib/gen.dart".to_string()]),
+        ..Default::default()
+    };
+    let mut diagnostics = CutoffDiagnostics::default();
+    let evidence = evaluate(
+        &state,
+        &assessment,
+        &unchanged_dep,
+        "seed",
+        &mut diagnostics,
+    );
+    assert_eq!(evidence.clean_actions.len(), 1);
+    assert!(diagnostics.evaluate.is_empty());
+    assert_eq!(diagnostics.total_candidates, 3);
+    assert_eq!(diagnostics.total_generated_blocked, 2);
+    assert_eq!(diagnostics.total_waived, 1);
+    assert_eq!(diagnostics.blocked_notice(), None);
+
+    // Case 2: one candidate waived via deferred while 2 of 3 are generated-blocked.
+    let dummy_spec = Arc::new(BuildAction {
+        instance: Arc::new(BuilderInstance {
+            builder: Arc::new(BuilderDefinition {
+                adds_to_library: false,
+                id: "app:consumer".into(),
+                kind: BuilderKind::Normal,
+                extensions: vec![],
+                post_process_input_extensions: vec![],
+                build_to: BuildTo::Cache,
+                phase: 1,
+                is_optional: false,
+                output_is_optional: false,
+                required_input_suffixes: vec![],
+                excluded_input_suffixes: vec![],
+                applies_builder: None,
+                triggers: vec![],
+            }),
+            target: "app:app".into(),
+            package: "app".into(),
+            is_root: true,
+            phase: 1,
+            instance_key: "app:app:app:consumer".into(),
+            options: serde_json::Map::new(),
+            part_directive_suffix: None,
+            api_cutoff: true,
+        }),
+        input: "app|lib/c3.dart".into(),
+        outputs: vec![],
+    });
+    let deferred_candidates = vec![
+        Candidate {
+            key: "app|c1:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c1.dart".into()],
+            blocked_generated: true,
+            ..Default::default()
+        },
+        Candidate {
+            key: "app|c2:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c2.dart".into()],
+            blocked_generated: true,
+            ..Default::default()
+        },
+        Candidate {
+            key: "app|c3:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c3.dart".into()],
+            deferred: Some(DeferredAction {
+                spec: dummy_spec,
+                obligations: vec![],
+            }),
+            ..Default::default()
+        },
+    ];
+    let deferred_assessment = Assessment {
+        query: vec![("app|lib/dep.dart".into(), "d2".into())],
+        first_package: "app".into(),
+        recorded_closure: recorded_closure(&state, &deferred_candidates),
+        candidates: deferred_candidates,
+        unstable_generated: BTreeSet::from(["app|lib/gen.dart".to_string()]),
+        ..Default::default()
+    };
+    let mut diagnostics = CutoffDiagnostics::default();
+    let evidence = evaluate(
+        &state,
+        &deferred_assessment,
+        &unchanged_dep,
+        "seed",
+        &mut diagnostics,
+    );
+    assert_eq!(evidence.deferred.len(), 1);
+    assert!(diagnostics.evaluate.is_empty());
+    assert_eq!(diagnostics.total_candidates, 3);
+    assert_eq!(diagnostics.total_generated_blocked, 2);
+    assert_eq!(diagnostics.total_waived, 1);
+    assert_eq!(diagnostics.blocked_notice(), None);
+}
+
+#[test]
+fn evaluate_blocked_notice_silent_when_not_strict_majority_or_empty() {
+    let action = ActionState {
+        builder: "app:consumer".into(),
+        input: "app|lib/c1.dart".into(),
+        resolver_entrypoints: vec!["app|lib/c1.dart".into()],
+        ..ActionState::default()
+    };
+    let state = state_with(
+        &[
+            ("app|lib/c1.dart", &["app|lib/gen.dart"]),
+            ("app|lib/c2.dart", &["app|lib/dep.dart"]),
+            ("app|lib/c3.dart", &["app|lib/dep.dart"]),
+        ],
+        &[
+            ("app|lib/c1.dart", "f-c1"),
+            ("app|lib/c2.dart", "f-c2"),
+            ("app|lib/c3.dart", "f-c3"),
+            ("app|lib/dep.dart", "f-dep"),
+        ],
+        action,
+    );
+    let candidates = vec![
+        Candidate {
+            key: "app|c1:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c1.dart".into()],
+            blocked_generated: true,
+            ..Default::default()
+        },
+        Candidate {
+            key: "app|c2:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c2.dart".into()],
+            ..Default::default()
+        },
+        Candidate {
+            key: "app|c3:app:consumer".into(),
+            builder: "app:consumer".into(),
+            roots: vec!["app|lib/c3.dart".into()],
+            ..Default::default()
+        },
+    ];
+    let assessment = Assessment {
+        query: vec![("app|lib/dep.dart".into(), "d2".into())],
+        first_package: "app".into(),
+        recorded_closure: recorded_closure(&state, &candidates),
+        candidates,
+        unstable_generated: BTreeSet::from(["app|lib/gen.dart".to_string()]),
+        ..Default::default()
+    };
+    let changed_dep = BTreeMap::from([(
+        "app|lib/dep.dart".to_string(),
+        ApiUnitEvidence {
+            fingerprint: Some("f-dep-changed".into()),
+            deps: Some(vec![]),
+        },
+    )]);
+    let mut diagnostics = CutoffDiagnostics::default();
+    let evidence = evaluate(&state, &assessment, &changed_dep, "seed", &mut diagnostics);
+    assert!(evidence.clean_actions.is_empty());
+    assert_eq!(diagnostics.total_candidates, 3);
+    assert_eq!(diagnostics.total_generated_blocked, 1);
+    assert_eq!(diagnostics.total_waived, 0);
+    assert_eq!(diagnostics.blocked_notice(), None);
+
+    // No candidates at all.
+    let empty_assessment = Assessment::default();
+    let mut empty_diagnostics = CutoffDiagnostics::default();
+    evaluate(
+        &state,
+        &empty_assessment,
+        &BTreeMap::new(),
+        "seed",
+        &mut empty_diagnostics,
+    );
+    assert_eq!(empty_diagnostics.total_candidates, 0);
+    assert_eq!(empty_diagnostics.blocked_notice(), None);
+}

@@ -277,6 +277,7 @@ pub(super) fn assess(
     if candidates.is_empty() {
         return None;
     }
+    diagnostics.total_candidates = candidates.len();
     let closure_span = crate::wall::Span::new("cutoff_assess_closure");
     // Every changed unit in the candidates' recorded closures needs
     // a current fingerprint and refreshed edges for the comparison.
@@ -306,31 +307,31 @@ pub(super) fn assess(
     drop(closure_span);
     if query.is_empty() {
         let _reverse_span = crate::wall::Span::new("cutoff_assess_reverse");
-        if diagnostics.enabled {
-            // No unit in the changed closures can be queried, so
-            // evaluate never runs; attribute each candidate here
-            // instead. Every changed unit in a candidate's recorded
-            // closure is generated or absent from the current
-            // snapshot (anything else would have been queried), so
-            // one shared reverse walk over the candidates' roots
-            // classifies them all.
-            let changed_generated: BTreeSet<&str> = changed_set
-                .iter()
-                .copied()
-                .filter(|asset| generated.contains(*asset))
-                .collect();
-            let [generated_reached] =
-                reverse_reachable_sets(&recorded, &all_roots, &closure, [&changed_generated]);
-            for candidate in &candidates {
+        // No unit in the changed closures can be queried, so
+        // evaluate never runs; attribute each candidate here
+        // instead. Every changed unit in a candidate's recorded
+        // closure is generated or absent from the current
+        // snapshot (anything else would have been queried), so
+        // one shared reverse walk over the candidates' roots
+        // classifies them all.
+        let changed_generated: BTreeSet<&str> = changed_set
+            .iter()
+            .copied()
+            .filter(|asset| generated.contains(*asset))
+            .collect();
+        let [generated_reached] =
+            reverse_reachable_sets(&recorded, &all_roots, &closure, [&changed_generated]);
+        for candidate in &candidates {
+            let reaches_generated = candidate.reaches(&generated_reached);
+            if reaches_generated {
+                diagnostics.total_generated_blocked += 1;
+            }
+            if diagnostics.enabled {
                 let counts = diagnostics
                     .assess
                     .entry(candidate.builder.clone())
                     .or_default();
-                if candidate
-                    .roots
-                    .iter()
-                    .any(|root| generated_reached.contains(root))
-                {
+                if reaches_generated {
                     counts.no_query_generated_asset += 1;
                 } else {
                     counts.no_query_deleted_or_appeared += 1;
@@ -403,38 +404,37 @@ pub(super) fn assess(
                     [&blocked_targets, &lifecycle],
                 )
             };
-            // With diagnostics on, attribution must match the full
-            // path exactly: a candidate covered only by lifecycle
-            // reach is attributed to generated assets there when it
-            // also reaches a generated asset the proof classifies as
-            // blocked or conditional. Such a candidate's generated
-            // reach is unresolved here when it touches a relevant
-            // generated asset outside the certainly blocked set, so
-            // fall through rather than attribute it to lifecycle.
-            let attribution_exact = !diagnostics.enabled
-                || candidates.iter().all(|candidate| {
-                    candidate.reaches(&early_blocked_roots)
-                        || !candidate.reaches(&early_lifecycle_roots)
-                })
-                || {
-                    let unresolved: BTreeSet<&str> = generated
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|asset| {
-                            closure.contains(*asset) && !certainly_blocked.contains(*asset)
-                        })
-                        .collect();
-                    if unresolved.is_empty() {
-                        true
-                    } else {
-                        let [unresolved_roots] =
-                            reverse_reachable_sets(&recorded, &all_roots, &closure, [&unresolved]);
-                        candidates.iter().all(|candidate| {
-                            candidate.reaches(&early_blocked_roots)
-                                || !candidate.reaches(&unresolved_roots)
-                        })
-                    }
-                };
+            // Attribution must match the full path exactly, whether
+            // or not the per-builder metrics are on, because the
+            // aggregate totals behind the user-facing blocked notice
+            // are always maintained: a candidate covered only by
+            // lifecycle reach is attributed to generated assets there
+            // when it also reaches a generated asset the proof
+            // classifies as blocked or conditional. Such a candidate's
+            // generated reach is unresolved here when it touches a
+            // relevant generated asset outside the certainly blocked
+            // set, so fall through rather than attribute it to
+            // lifecycle.
+            let attribution_exact = candidates.iter().all(|candidate| {
+                candidate.reaches(&early_blocked_roots)
+                    || !candidate.reaches(&early_lifecycle_roots)
+            }) || {
+                let unresolved: BTreeSet<&str> = generated
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|asset| closure.contains(*asset) && !certainly_blocked.contains(*asset))
+                    .collect();
+                if unresolved.is_empty() {
+                    true
+                } else {
+                    let [unresolved_roots] =
+                        reverse_reachable_sets(&recorded, &all_roots, &closure, [&unresolved]);
+                    candidates.iter().all(|candidate| {
+                        candidate.reaches(&early_blocked_roots)
+                            || !candidate.reaches(&unresolved_roots)
+                    })
+                }
+            };
             if attribution_exact
                 && candidates.iter().all(|candidate| {
                     candidate.reaches(&early_blocked_roots)
@@ -443,12 +443,18 @@ pub(super) fn assess(
             {
                 if diagnostics.enabled {
                     diagnostics.preflight_skipped = true;
-                    for candidate in &candidates {
+                }
+                for candidate in &candidates {
+                    let reaches_blocked = candidate.reaches(&early_blocked_roots);
+                    if reaches_blocked {
+                        diagnostics.total_generated_blocked += 1;
+                    }
+                    if diagnostics.enabled {
                         let counts = diagnostics
                             .evaluate
                             .entry(candidate.builder.clone())
                             .or_default();
-                        if candidate.reaches(&early_blocked_roots) {
+                        if reaches_blocked {
                             counts.generated_asset += 1;
                         } else {
                             counts.deleted_or_appeared += 1;
@@ -596,7 +602,12 @@ pub(super) fn assess(
         {
             if diagnostics.enabled {
                 diagnostics.preflight_skipped = true;
-                for candidate in &candidates {
+            }
+            for candidate in &candidates {
+                if candidate.blocked_generated {
+                    diagnostics.total_generated_blocked += 1;
+                }
+                if diagnostics.enabled {
                     let counts = diagnostics
                         .evaluate
                         .entry(candidate.builder.clone())
@@ -810,6 +821,7 @@ pub(super) fn evaluate(
     let mut deferred = BTreeMap::new();
     let mut scratch_counts: EvaluateCounts;
     let _candidates_span = crate::wall::Span::new("cutoff_evaluate_candidates");
+    diagnostics.total_candidates = assessment.candidates.len();
     for candidate in &assessment.candidates {
         let reaches = |roots: &BTreeSet<String>| candidate.reaches(roots);
         let counts = if diagnostics.enabled {
@@ -829,6 +841,7 @@ pub(super) fn evaluate(
                 Some(_) => reaches(&shared_new),
             }
         {
+            diagnostics.total_generated_blocked += 1;
             counts.generated_asset += 1;
             continue;
         }
@@ -866,9 +879,11 @@ pub(super) fn evaluate(
                     continue;
                 }
             }
+            diagnostics.total_waived += 1;
             counts.deferred += 1;
             deferred.insert(candidate.key.clone(), proof.clone());
         } else {
+            diagnostics.total_waived += 1;
             counts.signature_unchanged += 1;
             clean_actions.insert(candidate.key.clone());
         }

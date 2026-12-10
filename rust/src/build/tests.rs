@@ -2140,6 +2140,158 @@ fn api_cutoff_assess_early_exit_for_statically_blocked_generated_asset() -> io::
 }
 
 #[test]
+fn api_cutoff_blocked_notice_on_early_exit_with_metrics_disabled() -> io::Result<()> {
+    let entry = "app|lib/entry.dart";
+    let gen_unit = "app|lib/gen_unit.dart";
+    let lib2 = "app|lib/lib2.dart";
+    let unrelated = "app|lib/unrelated.dart";
+    let case = CutoffCase::new(entry, &[gen_unit, lib2, unrelated], &[gen_unit, lib2])?;
+    let generated = BTreeSet::from([gen_unit.to_owned()]);
+
+    // Early-exit all-generated-blocked with metrics disabled: aggregates still
+    // populate and the notice fires while per-builder maps stay empty.
+    let mut changed_snapshot = case.old_snapshot.clone();
+    changed_snapshot.get_mut(lib2).unwrap().digest = "v2".into();
+    let (assessment, diagnostics) = case.assess(&changed_snapshot, &generated, false);
+    assert!(assessment.is_none());
+    assert!(diagnostics.assess.is_empty());
+    assert!(diagnostics.evaluate.is_empty());
+    assert_eq!(diagnostics.total_candidates, 1);
+    assert_eq!(diagnostics.total_generated_blocked, 1);
+    assert_eq!(diagnostics.total_waived, 0);
+    assert_eq!(
+        diagnostics.blocked_notice(),
+        Some(
+            "Rust cutoff: --api-cutoff skipped 0 actions: 1 of 1 candidates were blocked by generated assets, which cannot be proven unchanged. Re-run without --api-cutoff to compare, or set BUILD_RUNNER_ACCELERATOR_METRICS=1 for the per-builder breakdown.".to_string()
+        )
+    );
+
+    // No candidates (only an unrelated asset changed): notice does not fire.
+    let mut unrelated_snapshot = case.old_snapshot.clone();
+    unrelated_snapshot.get_mut(unrelated).unwrap().digest = "v2".into();
+    let (assessment, diagnostics) = case.assess(&unrelated_snapshot, &generated, false);
+    assert!(assessment.is_none());
+    assert_eq!(diagnostics.total_candidates, 0);
+    assert_eq!(diagnostics.total_generated_blocked, 0);
+    assert_eq!(diagnostics.blocked_notice(), None);
+    Ok(())
+}
+
+#[test]
+fn api_cutoff_blocked_notice_on_query_empty_generated_majority() -> io::Result<()> {
+    use super::cutoff;
+    use crate::plan::BuildAction;
+    use crate::snapshot::AssetSnapshot;
+    use std::sync::Arc;
+
+    let entry1 = "app|lib/entry1.dart";
+    let entry2 = "app|lib/entry2.dart";
+    let entry3 = "app|lib/entry3.dart";
+    let gen_unit = "app|lib/gen_unit.dart";
+    let deleted_unit = "app|lib/deleted.dart";
+
+    let mut case = CutoffCase::new(
+        entry1,
+        &[entry2, entry3, gen_unit, deleted_unit],
+        &[gen_unit],
+    )?;
+    case.state
+        .resolver_dep_graph
+        .insert(entry2.into(), vec![gen_unit.into()]);
+    case.state
+        .resolver_dep_graph
+        .insert(entry3.into(), vec![deleted_unit.into()]);
+
+    // Add two more opted-in specs so assess sees 3 candidates:
+    // entry1 and entry2 reach the changed generated asset; entry3 reaches the deleted source.
+    let mut specs = case.plan.specs.clone();
+    for (idx, entry) in [(2, entry2), (3, entry3)] {
+        let input = format!("app|lib/input{idx}.dart");
+        case.old_snapshot.insert(
+            input.clone(),
+            AssetSnapshot {
+                exists: true,
+                digest: "v1".into(),
+                size: 2,
+            },
+        );
+        case.state
+            .assets
+            .insert(input.clone(), case.old_snapshot[&input].clone());
+        let spec = Arc::new(BuildAction {
+            instance: case.spec.instance.clone(),
+            input: input.clone(),
+            outputs: vec![format!("app|lib/input{idx}.g.dart")],
+        });
+        case.state.actions.insert(
+            spec.action_key(),
+            ActionState {
+                builder: spec.instance.builder.id.clone(),
+                input,
+                outputs: spec.outputs.clone(),
+                resolver_entrypoints: vec![entry.into()],
+                status: "success".into(),
+                ..ActionState::default()
+            },
+        );
+        specs.push(spec);
+    }
+
+    let generated = BTreeSet::from([gen_unit.to_owned()]);
+    let mut changed_snapshot = case.old_snapshot.clone();
+    changed_snapshot.get_mut(gen_unit).unwrap().digest = "v2".into();
+    changed_snapshot.remove(deleted_unit);
+
+    // Neither gen_unit (generated) nor deleted_unit (absent) can be queried, so
+    // assess returns via the query-empty path. 2 of 3 candidates reach gen_unit
+    // (no_query_generated_asset) and 1 reaches deleted_unit (no_query_deleted_or_appeared).
+    let context = case.state.dirty_context(&changed_snapshot);
+    let mut diagnostics = cutoff::CutoffDiagnostics::default();
+    let assessment = cutoff::assess(
+        &case.state,
+        &specs,
+        &context,
+        &changed_snapshot,
+        &generated,
+        &cutoff::DeferralScope::default(),
+        &mut diagnostics,
+    );
+    assert!(assessment.is_none());
+    assert!(!diagnostics.preflight_skipped);
+    assert!(diagnostics.assess.is_empty());
+    assert_eq!(diagnostics.total_candidates, 3);
+    assert_eq!(diagnostics.total_generated_blocked, 2);
+    assert_eq!(diagnostics.total_waived, 0);
+    assert_eq!(
+        diagnostics.blocked_notice(),
+        Some(
+            "Rust cutoff: --api-cutoff skipped 0 actions: 2 of 3 candidates were blocked by generated assets, which cannot be proven unchanged. Re-run without --api-cutoff to compare, or set BUILD_RUNNER_ACCELERATOR_METRICS=1 for the per-builder breakdown.".to_string()
+        )
+    );
+
+    // When only the deleted source changed, the single candidate is attributed to
+    // no_query_deleted_or_appeared, so the notice does not fire.
+    let mut deleted_only = case.old_snapshot.clone();
+    deleted_only.remove(deleted_unit);
+    let context = case.state.dirty_context(&deleted_only);
+    let mut diagnostics = cutoff::CutoffDiagnostics::default();
+    let assessment = cutoff::assess(
+        &case.state,
+        &specs,
+        &context,
+        &deleted_only,
+        &generated,
+        &cutoff::DeferralScope::default(),
+        &mut diagnostics,
+    );
+    assert!(assessment.is_none());
+    assert_eq!(diagnostics.total_candidates, 1);
+    assert_eq!(diagnostics.total_generated_blocked, 0);
+    assert_eq!(diagnostics.blocked_notice(), None);
+    Ok(())
+}
+
+#[test]
 fn api_cutoff_assess_falls_through_when_generated_asset_may_be_stable() -> io::Result<()> {
     use super::cutoff;
     use crate::plan::BuildAction;
@@ -2301,6 +2453,28 @@ fn api_cutoff_assess_early_exit_keeps_generated_attribution_over_lifecycle() -> 
             .sum::<usize>(),
         0
     );
+
+    // With metrics off the attribution must be just as exact, because
+    // the aggregate totals behind the blocked notice are always
+    // maintained: the cheap proof falls through here too, and the
+    // candidate counts as generated-blocked so the notice fires.
+    let mut diagnostics = cutoff::CutoffDiagnostics::default();
+    cutoff::reset_stability_call_count();
+    let assessment = cutoff::assess(
+        &case.state,
+        &specs,
+        &context,
+        &changed_snapshot,
+        &generated,
+        &cutoff::DeferralScope::default(),
+        &mut diagnostics,
+    );
+    assert!(assessment.is_none());
+    assert_eq!(cutoff::stability_call_count(), 1);
+    assert_eq!(diagnostics.total_candidates, 1);
+    assert_eq!(diagnostics.total_generated_blocked, 1);
+    assert_eq!(diagnostics.total_waived, 0);
+    assert!(diagnostics.blocked_notice().is_some());
     Ok(())
 }
 

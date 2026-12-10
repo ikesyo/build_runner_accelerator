@@ -21,6 +21,11 @@ pub(in crate::build) struct CutoffDiagnostics {
     /// recorded graph alone, so `prepare_cutoff` prints the
     /// evaluate counters even though no preflight ran.
     pub(in crate::build) preflight_skipped: bool,
+    /// Aggregate totals maintained regardless of `enabled` so the
+    /// user-facing blocked notice does not pay for per-builder maps.
+    pub(in crate::build) total_candidates: usize,
+    pub(in crate::build) total_generated_blocked: usize,
+    pub(in crate::build) total_waived: usize,
 }
 
 #[derive(Debug, Default)]
@@ -109,6 +114,22 @@ impl CutoffDiagnostics {
                 counts.signature_changed,
             );
         }
+    }
+
+    /// Returns a user-facing notice when `--api-cutoff` assessed at least one
+    /// candidate, waived none, and a strict majority (> 50%) were blocked by
+    /// generated assets.
+    pub(in crate::build) fn blocked_notice(&self) -> Option<String> {
+        if self.total_candidates == 0
+            || self.total_waived > 0
+            || self.total_generated_blocked.saturating_mul(2) <= self.total_candidates
+        {
+            return None;
+        }
+        Some(format!(
+            "Rust cutoff: --api-cutoff skipped 0 actions: {} of {} candidates were blocked by generated assets, which cannot be proven unchanged. Re-run without --api-cutoff to compare, or set BUILD_RUNNER_ACCELERATOR_METRICS=1 for the per-builder breakdown.",
+            self.total_generated_blocked, self.total_candidates,
+        ))
     }
 }
 
