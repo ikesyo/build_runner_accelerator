@@ -14,12 +14,30 @@ pub(super) struct StabilityInputs<'a> {
     pub(super) generated: &'a BTreeSet<String>,
     pub(super) current_snapshot: &'a Snapshot,
     pub(super) conflicts: &'a BTreeSet<String>,
+    /// Action keys a conservative dirty expansion (cutoff evidence
+    /// disabled) may schedule in this pass, when the caller computed
+    /// one. A consumption cycle whose members are all absent from
+    /// this set has an independent idleness witness: the synthetic
+    /// cycle seed is suppressed for that component, while real seeds,
+    /// propagation edges and every independent disqualifier stay.
+    /// `None` means no schedule evidence: cycles seed as before.
+    pub(super) schedule: Option<&'a BTreeSet<String>>,
 }
 
 #[derive(Default)]
 pub(super) struct GeneratedStability {
     pub(super) blocked: BTreeSet<String>,
     pub(super) may_run: BTreeMap<String, (u32, Obligation)>,
+    /// Stable assets whose recorded fingerprint is not bound to the
+    /// recorded bytes. Their bytes are proven unchanged, so a
+    /// baseline query over the committed bytes can supply the
+    /// fingerprint instead of blocking the candidate.
+    pub(super) stable_unbound: BTreeSet<String>,
+    /// Whether a consumption cycle sits in the reached subgraph
+    /// while some relevant asset is blocked or carries an
+    /// obligation, so the caller can tell whether schedule evidence
+    /// could change the outcome.
+    pub(super) cycle_relevant: bool,
 }
 
 #[cfg(test)]
@@ -82,7 +100,7 @@ pub(super) fn unstable_generated_assets(
     let seeded = seed_unstable_assets(&subgraph, inputs, &index);
     let (unstable_assets, dirty_producers) =
         propagate_instability(state, inputs, &index, &subgraph, seeded);
-    classify_relevant(
+    let mut stability = classify_relevant(
         state,
         inputs,
         &index,
@@ -90,7 +108,39 @@ pub(super) fn unstable_generated_assets(
         &unstable_assets,
         &dirty_producers,
         &subgraph.cycles,
-    )
+    );
+    // Schedule evidence can only matter when a cycle sits in the
+    // reached subgraph and some relevant asset's outcome is a block
+    // or an obligation: the synthetic seed (or its propagation to a
+    // downstream producer) is then part of why that outcome holds.
+    stability.cycle_relevant = !subgraph.cycles.is_empty()
+        && (!stability.blocked.is_empty() || !stability.may_run.is_empty());
+    stability
+}
+
+/// Whether any of `assets` is produced by a producer on a
+/// consumption cycle detectable on the restricted edge set (see
+/// `direct_cycle_producers`). Used on the cheap certainly-blocked
+/// path, which returns before the full proof runs.
+pub(super) fn any_producer_on_cycle(
+    state: &GraphState,
+    specs: &[BuildSpec],
+    generated: &BTreeSet<String>,
+    reachability: &mut Reachability<'_>,
+    assets: &[&String],
+) -> bool {
+    if assets.is_empty() {
+        return false;
+    }
+    let index = ProducerIndex::build(state, specs);
+    let cycle_producers = direct_cycle_producers(state, &index, generated, reachability, assets);
+    !cycle_producers.is_empty()
+        && assets.iter().any(|asset| {
+            index
+                .producers
+                .get(asset.as_str())
+                .is_some_and(|spec| cycle_producers.contains(&spec.action_key()))
+        })
 }
 
 /// The relevant generated assets that are blocked no matter how the
@@ -105,7 +155,9 @@ pub(super) fn unstable_generated_assets(
 /// shared part, a recorded owner that is missing or does not match
 /// the planned producer, or a producer on a consumption cycle —
 /// detected on a restricted edge set that omits glob matches, so a
-/// cycle found there is a cycle in the full graph). The remaining
+/// cycle found there is a cycle in the full graph; a published
+/// source output whose obligation is otherwise statically sound is
+/// excepted, matching `reuse_obligation`). The remaining
 /// assets qualify when
 /// their fingerprint is not bound to the recorded bytes and the
 /// obligation fails a static condition (one that does not depend on
@@ -254,9 +306,22 @@ fn certainly_blocked(
         Some(key) if **key == spec.action_key() => {}
         _ => return true,
     }
-    // A producer on a consumption cycle is seeded dirty and its
-    // obligation is disqualified, however the fixpoint reaches it.
-    if cycle_producers.contains(&spec.action_key()) {
+    // A producer on a consumption cycle is seeded dirty, however the
+    // fixpoint reaches it. Its obligation is disqualified unless the
+    // asset is a published source output the full proof can still
+    // carry as an obligation (see `reuse_obligation`): the cheap pass
+    // must not block an asset the full proof would settle at the
+    // boundary. The same holds when schedule evidence names this
+    // producer as unschedulable: whether its whole component is
+    // rescued is the full proof's decision, so the cheap pass falls
+    // through instead of inventing a blocker.
+    if cycle_producers.contains(&spec.action_key())
+        && !(published_source(state, asset)
+            && !static_obligation_impossible(state, inputs, index, asset))
+        && !inputs
+            .schedule
+            .is_some_and(|schedule| !schedule.contains(&spec.action_key()))
+    {
         return true;
     }
     if fingerprint_bound(state, asset) {
@@ -354,6 +419,7 @@ struct ProducerSubgraph<'a> {
     consumers_of: BTreeMap<String, Vec<String>>,
     assets: BTreeSet<String>,
     cycles: BTreeSet<String>,
+    cycle_components: Vec<BTreeSet<String>>,
 }
 
 fn discover_subgraph<'a>(
@@ -391,12 +457,18 @@ fn discover_subgraph<'a>(
         }
         consumed_by.insert(key, consumed);
     }
-    let cycles = producer_cycle_members(&consumed_by, &index.producers);
+    let cycle_components = producer_cycle_components(&consumed_by, &index.producers);
+    let cycles = cycle_components
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<BTreeSet<String>>();
     ProducerSubgraph {
         specs_by_key,
         consumers_of,
         assets,
         cycles,
+        cycle_components,
     }
 }
 
@@ -453,10 +525,21 @@ fn propagate_instability(
     // proof (ADR 0056), so producers on a multi-producer cycle
     // are seeded dirty even when no channel fires. A producer
     // observing its own output cannot form such an edge: own
-    // outputs are exempt from the consumed sets.
-    for key in &subgraph.cycles {
-        if dirty_producers.insert(key.clone()) {
-            asset_queue.extend(subgraph.specs_by_key[key.as_str()].outputs.iter().cloned());
+    // outputs are exempt from the consumed sets. The one exception
+    // is a component the conservative schedule proves idle: when
+    // every member is an ordinary eager producer and none of them
+    // appears in the schedule upper bound, the scheduler itself
+    // witnesses that the cycle cannot transmit dirtiness in this
+    // pass, so the synthetic seed is suppressed. Real seeds and
+    // propagation into the component are unaffected.
+    for component in &subgraph.cycle_components {
+        if schedule_rescues_component(component, subgraph, inputs) {
+            continue;
+        }
+        for key in component {
+            if dirty_producers.insert(key.clone()) {
+                asset_queue.extend(subgraph.specs_by_key[key.as_str()].outputs.iter().cloned());
+            }
         }
     }
     // Visited is tracked separately from the unstable set: seed
@@ -481,10 +564,36 @@ fn propagate_instability(
     (unstable_assets, dirty_producers)
 }
 
+/// Whether schedule evidence suppresses the synthetic cycle seed
+/// for one component: a conservative schedule was computed, no
+/// member appears in it, and every member is an ordinary eager
+/// Normal producer (no optional, post-process or shared-library
+/// shape whose execution has channels the schedule does not model
+/// the same way).
+fn schedule_rescues_component(
+    component: &BTreeSet<String>,
+    subgraph: &ProducerSubgraph<'_>,
+    inputs: &StabilityInputs<'_>,
+) -> bool {
+    let Some(schedule) = inputs.schedule else {
+        return false;
+    };
+    component.iter().all(|key| {
+        !schedule.contains(key)
+            && subgraph.specs_by_key.get(key).is_some_and(|spec| {
+                spec.instance.builder.kind == BuilderKind::Normal
+                    && !spec.instance.builder.is_optional
+                    && !spec.instance.builder.adds_to_library
+            })
+    })
+}
+
 /// Splits the relevant assets into blocked and reusable: a stable
-/// asset with a bound fingerprint needs neither, an unstable asset
-/// may be reused only when it carries a reuse obligation, and every
-/// other asset blocks the cutoff.
+/// asset with a bound fingerprint needs neither, a stable asset
+/// without one is set aside for a baseline query when its recorded
+/// output is otherwise well-formed, an unstable asset may be reused
+/// only when it carries a reuse obligation, and every other asset
+/// blocks the cutoff.
 fn classify_relevant(
     state: &GraphState,
     inputs: &StabilityInputs<'_>,
@@ -500,11 +609,22 @@ fn classify_relevant(
         if !may_run && fingerprint_bound(state, asset) {
             continue;
         }
-        let obligation = if may_run {
-            reuse_obligation(state, inputs, index, asset, dirty_producers, cycles)
-        } else {
-            None
-        };
+        if !may_run {
+            // The bytes are proven unchanged but no fingerprint is
+            // bound to them. A baseline query over the committed
+            // bytes can supply one when the recorded output is
+            // otherwise well-formed; the static conditions are the
+            // same ones the cheap certainly-blocked proof checks, so
+            // the two proofs agree on which assets a query can
+            // rescue. Anything else stays blocked.
+            if static_obligation_impossible(state, inputs, index, asset) {
+                stability.blocked.insert((*asset).clone());
+            } else {
+                stability.stable_unbound.insert((*asset).clone());
+            }
+            continue;
+        }
+        let obligation = reuse_obligation(state, inputs, index, asset, dirty_producers, cycles);
         if let Some(obligation) = obligation {
             stability.may_run.insert((*asset).clone(), obligation);
         } else {
@@ -516,9 +636,13 @@ fn classify_relevant(
 
 /// The reuse obligation for one unstable asset, when its recorded
 /// producer, bytes and output location all still match the plan and
-/// no disqualifying condition (ambiguity, conflict, cycle, optional
-/// or post-process producer, shared part, failed or changed action)
-/// applies.
+/// no disqualifying condition (ambiguity, conflict, optional or
+/// post-process producer, shared part, failed or changed action)
+/// applies. A consumption cycle disqualifies the obligation unless
+/// the asset is a published source output: the cycle defeats any
+/// proof that the producer stays idle, but the obligation is settled
+/// against the producer's actual staged output, so the cyclic
+/// premise is never relied on.
 fn reuse_obligation(
     state: &GraphState,
     inputs: &StabilityInputs<'_>,
@@ -536,7 +660,7 @@ fn reuse_obligation(
         || inputs.conflicts.contains(asset)
         || !dirty_producers.contains(*key)
         || spec.action_key() != **key
-        || cycles.contains(*key)
+        || (cycles.contains(*key) && !published_source(state, asset))
         || spec.instance.builder.kind != BuilderKind::Normal
         || spec.instance.builder.is_optional
         || state
@@ -665,6 +789,18 @@ fn producer_cycle_members(
     consumed_by: &BTreeMap<String, Vec<String>>,
     producers: &BTreeMap<&str, &BuildSpec>,
 ) -> BTreeSet<String> {
+    producer_cycle_components(consumed_by, producers)
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The multi-producer strongly connected components of the
+/// consumption graph, one set of action keys per component.
+fn producer_cycle_components(
+    consumed_by: &BTreeMap<String, Vec<String>>,
+    producers: &BTreeMap<&str, &BuildSpec>,
+) -> Vec<BTreeSet<String>> {
     let mut edges: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (key, consumed) in consumed_by {
         let mut targets: Vec<String> = Vec::new();
@@ -687,9 +823,17 @@ fn producer_cycle_members(
     )
     .into_iter()
     .filter(|scc| scc.len() > 1)
-    .flatten()
-    .map(str::to_owned)
+    .map(|scc| scc.into_iter().map(str::to_owned).collect())
     .collect()
+}
+
+/// Whether the recorded graph positively places this output in the
+/// source tree rather than the build cache. A missing entry proves
+/// nothing: only an explicit source location can carry a cycle
+/// member's reuse obligation, because the boundary settlement and
+/// the baseline query both rely on the published bytes.
+fn published_source(state: &GraphState, asset: &str) -> bool {
+    state.output_locations.get(asset) == Some(&false)
 }
 
 /// Whether one unit's recorded fingerprint is bound to the

@@ -852,6 +852,7 @@ fn stability_proof_matches_between_indexed_and_cached_reachability() {
         generated: &generated,
         current_snapshot: &assets,
         conflicts: &conflicts,
+        schedule: None,
     };
 
     let mut indexed = Reachability::build(&recorded, &generated);
@@ -880,6 +881,466 @@ fn stability_proof_matches_between_indexed_and_cached_reachability() {
         BTreeSet::from(["app|lib/g1.dart".to_string()])
     );
     assert!(full_indexed.may_run.is_empty());
+}
+
+#[test]
+fn stability_cycle_published_output_and_stable_unbound() {
+    use crate::builder::{BuildTo, BuilderDefinition, BuilderKind};
+    use crate::plan::{BuildAction, BuilderInstance};
+    use crate::snapshot::AssetSnapshot;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let make_spec = |builder_name: &str,
+                     input: &str,
+                     output: &str,
+                     build_to: BuildTo,
+                     is_optional: bool|
+     -> BuildSpec {
+        let id = format!("app:{builder_name}");
+        let builder = Arc::new(BuilderDefinition {
+            adds_to_library: false,
+            id: id.clone(),
+            kind: BuilderKind::Normal,
+            extensions: vec![],
+            post_process_input_extensions: vec![],
+            build_to,
+            phase: 0,
+            is_optional,
+            output_is_optional: false,
+            required_input_suffixes: vec![],
+            excluded_input_suffixes: vec![],
+            applies_builder: None,
+            triggers: vec![],
+        });
+        let instance = Arc::new(BuilderInstance {
+            builder,
+            target: "app:app".to_string(),
+            package: "app".to_string(),
+            is_root: true,
+            phase: 0,
+            instance_key: id,
+            options: serde_json::Map::new(),
+            part_directive_suffix: None,
+            api_cutoff: true,
+        });
+        Arc::new(BuildAction {
+            instance,
+            input: input.to_string(),
+            outputs: vec![output.to_string()],
+        })
+    };
+    let record = |state: &mut GraphState, spec: &BuildSpec, roots: Vec<String>| {
+        let output = &spec.outputs[0];
+        let digest = format!("b3-d-{output}");
+        state.actions.insert(
+            spec.action_key(),
+            ActionState {
+                builder: spec.instance.builder.id.clone(),
+                input: spec.input.clone(),
+                outputs: vec![output.clone()],
+                output_digests: BTreeMap::from([(output.clone(), digest.clone())]),
+                resolver_entrypoints: roots,
+                status: "success".into(),
+                ..ActionState::default()
+            },
+        );
+        state.assets.insert(
+            output.clone(),
+            AssetSnapshot {
+                exists: true,
+                digest,
+                size: 1,
+            },
+        );
+    };
+
+    // A combining-style cycle: the combiner resolves a root that
+    // reaches the part producer's output, and the part producer
+    // resolves a root that reaches the combined output. Neither
+    // producer's roots are in the candidate closure.
+    let comb = make_spec(
+        "comb",
+        "app|lib/lib.dart",
+        "app|lib/lib.g.dart",
+        BuildTo::Source,
+        false,
+    );
+    let part = make_spec(
+        "part",
+        "app|lib/lib.dart",
+        "app|lib/lib.g.part",
+        BuildTo::Cache,
+        false,
+    );
+    let clean = make_spec(
+        "clean",
+        "app|lib/c.dart",
+        "app|lib/g3.dart",
+        BuildTo::Source,
+        false,
+    );
+    let specs = vec![comb.clone(), part.clone(), clean.clone()];
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/main.dart",
+                &["app|lib/lib.g.dart", "app|lib/g3.dart"],
+            ),
+            ("app|lib/root_c.dart", &["app|lib/lib.g.part"]),
+            ("app|lib/root_p.dart", &["app|lib/lib.g.dart"]),
+            ("app|lib/c.dart", &[]),
+        ]),
+        ..GraphState::default()
+    };
+    record(&mut state, &comb, vec!["app|lib/root_c.dart".to_string()]);
+    record(&mut state, &part, vec!["app|lib/root_p.dart".to_string()]);
+    record(&mut state, &clean, vec!["app|lib/c.dart".to_string()]);
+    state
+        .output_locations
+        .insert("app|lib/lib.g.dart".into(), false);
+    state
+        .output_locations
+        .insert("app|lib/lib.g.part".into(), true);
+    state
+        .output_locations
+        .insert("app|lib/g3.dart".into(), false);
+
+    let recorded = GraphView {
+        base: &state.resolver_dep_graph,
+        overrides: None,
+    };
+    let generated: BTreeSet<String> = [
+        "app|lib/lib.g.dart",
+        "app|lib/lib.g.part",
+        "app|lib/g3.dart",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let closure = forward_closure(&recorded, &["app|lib/main.dart"]);
+    let changed = BTreeSet::new();
+    let tainted = HashSet::new();
+    let conflicts = BTreeSet::new();
+    let snapshot = state.assets.clone();
+    let inputs = StabilityInputs {
+        changed: &changed,
+        tainted: &tainted,
+        generated: &generated,
+        current_snapshot: &snapshot,
+        conflicts: &conflicts,
+        schedule: None,
+    };
+    let mut reachability = Reachability::cached(&recorded, &generated);
+
+    // The combined output is on a consumption cycle, but it is a
+    // published source output with a sound recorded owner, so the
+    // full proof carries it as an obligation and the cheap proof
+    // agrees. The clean producer's output is stable but has no
+    // bound fingerprint, so it is set aside for a baseline query.
+    let full = unstable_generated_assets(&state, &specs, &inputs, &closure, &mut reachability);
+    assert!(full.blocked.is_empty(), "blocked: {:?}", full.blocked);
+    let (phase, obligation) = &full.may_run["app|lib/lib.g.dart"];
+    assert_eq!(*phase, 0);
+    assert_eq!(obligation.producer, comb.action_key());
+    assert_eq!(obligation.digest, "b3-d-app|lib/lib.g.dart");
+    assert!(full.cycle_relevant);
+    assert_eq!(
+        full.stable_unbound,
+        BTreeSet::from(["app|lib/g3.dart".to_string()])
+    );
+    let certainly = certainly_blocked_assets(&state, &specs, &inputs, &closure, &mut reachability);
+    assert!(certainly.is_empty(), "certainly blocked: {certainly:?}");
+
+    // The same cycle with the combined output recorded in the build
+    // cache instead of the source tree: the positive published
+    // location is gone, so both proofs block it again.
+    state
+        .output_locations
+        .insert("app|lib/lib.g.dart".into(), true);
+    let full = unstable_generated_assets(&state, &specs, &inputs, &closure, &mut reachability);
+    assert_eq!(
+        full.blocked,
+        BTreeSet::from(["app|lib/lib.g.dart".to_string()])
+    );
+    assert!(!full.may_run.contains_key("app|lib/lib.g.dart"));
+    let certainly = certainly_blocked_assets(&state, &specs, &inputs, &closure, &mut reachability);
+    assert_eq!(
+        certainly,
+        BTreeSet::from(["app|lib/lib.g.dart".to_string()])
+    );
+    state
+        .output_locations
+        .insert("app|lib/lib.g.dart".into(), false);
+
+    // A bound fingerprint takes the clean output out of the
+    // baseline set; an optional producer puts it back into blocked,
+    // because its recorded output is not statically well-formed for
+    // a baseline query.
+    state.asset_fingerprints.insert(
+        "app|lib/g3.dart".into(),
+        ApiFingerprintRecord {
+            digest: "d-app|lib/g3.dart".into(),
+            fingerprint: "fp-g3".into(),
+        },
+    );
+    let full = unstable_generated_assets(&state, &specs, &inputs, &closure, &mut reachability);
+    assert!(full.stable_unbound.is_empty());
+    state.asset_fingerprints.remove("app|lib/g3.dart");
+    let optional_clean = make_spec(
+        "clean",
+        "app|lib/c.dart",
+        "app|lib/g3.dart",
+        BuildTo::Source,
+        true,
+    );
+    let specs_optional = vec![comb.clone(), part.clone(), optional_clean];
+    let full = unstable_generated_assets(
+        &state,
+        &specs_optional,
+        &inputs,
+        &closure,
+        &mut reachability,
+    );
+    assert_eq!(
+        full.blocked,
+        BTreeSet::from(["app|lib/g3.dart".to_string()])
+    );
+    assert!(full.stable_unbound.is_empty());
+
+    // Schedule evidence naming no action at all: the whole cycle
+    // component is proven idle, so the synthetic cycle seed is
+    // suppressed and the combined output classifies as stable. It
+    // has no bound fingerprint, so it joins the baseline set, and
+    // the cheap proof agrees by falling through.
+    let empty_schedule = BTreeSet::new();
+    let inputs_idle = StabilityInputs {
+        changed: &changed,
+        tainted: &tainted,
+        generated: &generated,
+        current_snapshot: &snapshot,
+        conflicts: &conflicts,
+        schedule: Some(&empty_schedule),
+    };
+    let full = unstable_generated_assets(&state, &specs, &inputs_idle, &closure, &mut reachability);
+    assert!(full.blocked.is_empty(), "blocked: {:?}", full.blocked);
+    assert!(
+        full.may_run.is_empty(),
+        "may_run: {:?}",
+        full.may_run.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        full.stable_unbound,
+        BTreeSet::from([
+            "app|lib/g3.dart".to_string(),
+            "app|lib/lib.g.dart".to_string()
+        ])
+    );
+    // The rescue consumed the cycle's effect, so nothing in this
+    // classification still turns on it.
+    assert!(!full.cycle_relevant);
+    let certainly =
+        certainly_blocked_assets(&state, &specs, &inputs_idle, &closure, &mut reachability);
+    assert!(certainly.is_empty(), "certainly blocked: {certainly:?}");
+
+    // Schedule evidence naming one cycle member: the component is
+    // only partly proven, the seed stays, and the published output
+    // is an obligation again.
+    let partial_schedule = BTreeSet::from([part.action_key()]);
+    let inputs_partial = StabilityInputs {
+        changed: &changed,
+        tainted: &tainted,
+        generated: &generated,
+        current_snapshot: &snapshot,
+        conflicts: &conflicts,
+        schedule: Some(&partial_schedule),
+    };
+    let full =
+        unstable_generated_assets(&state, &specs, &inputs_partial, &closure, &mut reachability);
+    assert!(full.may_run.contains_key("app|lib/lib.g.dart"));
+    assert!(full.cycle_relevant);
+}
+
+#[test]
+fn stability_cycle_seed_propagates_to_downstream_producer() {
+    use crate::builder::{BuildTo, BuilderDefinition, BuilderKind};
+    use crate::plan::{BuildAction, BuilderInstance};
+    use crate::snapshot::AssetSnapshot;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    let make_spec = |builder_name: &str,
+                     input: &str,
+                     output: &str,
+                     build_to: BuildTo,
+                     is_optional: bool|
+     -> BuildSpec {
+        let id = format!("app:{builder_name}");
+        let builder = Arc::new(BuilderDefinition {
+            adds_to_library: false,
+            id: id.clone(),
+            kind: BuilderKind::Normal,
+            extensions: vec![],
+            post_process_input_extensions: vec![],
+            build_to,
+            phase: 0,
+            is_optional,
+            output_is_optional: false,
+            required_input_suffixes: vec![],
+            excluded_input_suffixes: vec![],
+            applies_builder: None,
+            triggers: vec![],
+        });
+        let instance = Arc::new(BuilderInstance {
+            builder,
+            target: "app:app".to_string(),
+            package: "app".to_string(),
+            is_root: true,
+            phase: 0,
+            instance_key: id,
+            options: serde_json::Map::new(),
+            part_directive_suffix: None,
+            api_cutoff: true,
+        });
+        Arc::new(BuildAction {
+            instance,
+            input: input.to_string(),
+            outputs: vec![output.to_string()],
+        })
+    };
+    let record = |state: &mut GraphState, spec: &BuildSpec, roots: Vec<String>| {
+        let output = &spec.outputs[0];
+        let digest = format!("b3-d-{output}");
+        state.actions.insert(
+            spec.action_key(),
+            ActionState {
+                builder: spec.instance.builder.id.clone(),
+                input: spec.input.clone(),
+                outputs: vec![output.clone()],
+                output_digests: BTreeMap::from([(output.clone(), digest.clone())]),
+                resolver_entrypoints: roots,
+                status: "success".into(),
+                ..ActionState::default()
+            },
+        );
+        state.assets.insert(
+            output.clone(),
+            AssetSnapshot {
+                exists: true,
+                digest,
+                size: 1,
+            },
+        );
+    };
+
+    // The combining cycle from the previous test, plus a downstream
+    // producer that consumes the combined output. The downstream
+    // producer is not on the cycle, but the synthetic cycle seed
+    // dirties it through propagation, so its output carries an
+    // obligation and the classification reports the cycle as
+    // relevant. Schedule evidence idling the whole component makes
+    // both outputs stable instead.
+    let comb = make_spec(
+        "comb",
+        "app|lib/lib.dart",
+        "app|lib/lib.g.dart",
+        BuildTo::Source,
+        false,
+    );
+    let part = make_spec(
+        "part",
+        "app|lib/lib.dart",
+        "app|lib/lib.g.part",
+        BuildTo::Cache,
+        false,
+    );
+    let down = make_spec(
+        "down",
+        "app|lib/other.dart",
+        "app|lib/down.g.dart",
+        BuildTo::Source,
+        false,
+    );
+    let specs = vec![comb.clone(), part.clone(), down.clone()];
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/main.dart",
+                &["app|lib/lib.g.dart", "app|lib/down.g.dart"],
+            ),
+            ("app|lib/root_c.dart", &["app|lib/lib.g.part"]),
+            ("app|lib/root_p.dart", &["app|lib/lib.g.dart"]),
+            ("app|lib/root_d.dart", &["app|lib/lib.g.dart"]),
+        ]),
+        ..GraphState::default()
+    };
+    record(&mut state, &comb, vec!["app|lib/root_c.dart".to_string()]);
+    record(&mut state, &part, vec!["app|lib/root_p.dart".to_string()]);
+    record(&mut state, &down, vec!["app|lib/root_d.dart".to_string()]);
+    state
+        .output_locations
+        .insert("app|lib/lib.g.dart".into(), false);
+    state
+        .output_locations
+        .insert("app|lib/lib.g.part".into(), true);
+    state
+        .output_locations
+        .insert("app|lib/down.g.dart".into(), false);
+
+    let recorded = GraphView {
+        base: &state.resolver_dep_graph,
+        overrides: None,
+    };
+    let generated: BTreeSet<String> = [
+        "app|lib/lib.g.dart",
+        "app|lib/lib.g.part",
+        "app|lib/down.g.dart",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let closure = forward_closure(&recorded, &["app|lib/main.dart"]);
+    let changed = BTreeSet::new();
+    let tainted = HashSet::new();
+    let conflicts = BTreeSet::new();
+    let snapshot = state.assets.clone();
+    let mut reachability = Reachability::cached(&recorded, &generated);
+
+    let inputs = StabilityInputs {
+        changed: &changed,
+        tainted: &tainted,
+        generated: &generated,
+        current_snapshot: &snapshot,
+        conflicts: &conflicts,
+        schedule: None,
+    };
+    let full = unstable_generated_assets(&state, &specs, &inputs, &closure, &mut reachability);
+    assert!(
+        full.may_run.contains_key("app|lib/down.g.dart"),
+        "downstream output must carry an obligation: {:?}",
+        full.may_run.keys().collect::<Vec<_>>()
+    );
+    assert!(full.cycle_relevant);
+
+    let empty_schedule = BTreeSet::new();
+    let inputs_idle = StabilityInputs {
+        changed: &changed,
+        tainted: &tainted,
+        generated: &generated,
+        current_snapshot: &snapshot,
+        conflicts: &conflicts,
+        schedule: Some(&empty_schedule),
+    };
+    let full = unstable_generated_assets(&state, &specs, &inputs_idle, &closure, &mut reachability);
+    assert!(full.may_run.is_empty());
+    assert!(full.blocked.is_empty());
+    assert_eq!(
+        full.stable_unbound,
+        BTreeSet::from([
+            "app|lib/down.g.dart".to_string(),
+            "app|lib/lib.g.dart".to_string()
+        ])
+    );
 }
 
 #[test]

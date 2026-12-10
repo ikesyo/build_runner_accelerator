@@ -14,7 +14,9 @@ use fold::{
 };
 #[cfg(test)]
 use fold::{UniverseReachability, fold_all};
-use stability::{StabilityInputs, certainly_blocked_assets, unstable_generated_assets};
+use stability::{
+    StabilityInputs, any_producer_on_cycle, certainly_blocked_assets, unstable_generated_assets,
+};
 #[cfg(test)]
 pub(super) fn stability_call_count() -> usize {
     stability::stability_call_count()
@@ -148,6 +150,7 @@ impl Candidate {
 /// every candidate blocked by a generated or deleted/appeared unit;
 /// in both cases planning proceeds exactly as without cutoff and
 /// no worker is started for classification.
+#[cfg(test)]
 pub(super) fn assess(
     state: &GraphState,
     specs: &[BuildSpec],
@@ -155,6 +158,37 @@ pub(super) fn assess(
     current_snapshot: &Snapshot,
     generated: &BTreeSet<String>,
     scope: &DeferralScope<'_>,
+    diagnostics: &mut CutoffDiagnostics,
+) -> Option<Assessment> {
+    let mut cycle_relevant = false;
+    assess_scheduled(
+        state,
+        specs,
+        context,
+        current_snapshot,
+        generated,
+        scope,
+        None,
+        &mut cycle_relevant,
+        diagnostics,
+    )
+}
+
+/// [`assess`] with optional schedule evidence (see
+/// `StabilityInputs::schedule`). Sets `cycle_relevant` when a
+/// relevant asset's classification turned on a consumption cycle,
+/// so the caller can decide whether computing schedule evidence
+/// and re-running with it could change the outcome.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assess_scheduled(
+    state: &GraphState,
+    specs: &[BuildSpec],
+    context: &DirtyContext<'_>,
+    current_snapshot: &Snapshot,
+    generated: &BTreeSet<String>,
+    scope: &DeferralScope<'_>,
+    schedule: Option<&BTreeSet<String>>,
+    cycle_relevant: &mut bool,
     diagnostics: &mut CutoffDiagnostics,
 ) -> Option<Assessment> {
     let changed = context.changed();
@@ -373,6 +407,7 @@ pub(super) fn assess(
         generated: &generated,
         current_snapshot,
         conflicts: &scope.conflicts,
+        schedule,
     };
     let mut reachability =
         if !state.was_filtered && generated.iter().any(|asset| closure.contains(asset)) {
@@ -444,6 +479,18 @@ pub(super) fn assess(
                 if diagnostics.enabled {
                     diagnostics.preflight_skipped = true;
                 }
+                if schedule.is_none() {
+                    // The full proof never runs on this path, so
+                    // note here whether a certainly blocked asset
+                    // sits on a cycle: schedule evidence could
+                    // still unblock it, and the caller retries with
+                    // the bound when it can.
+                    let blocked: Vec<&String> = certainly_blocked.iter().collect();
+                    if any_producer_on_cycle(state, specs, &generated, &mut reachability, &blocked)
+                    {
+                        *cycle_relevant = true;
+                    }
+                }
                 for candidate in &candidates {
                     let reaches_blocked = candidate.reaches(&early_blocked_roots);
                     if reaches_blocked {
@@ -469,6 +516,9 @@ pub(super) fn assess(
         let _stability_span = crate::wall::Span::new("cutoff_assess_stability");
         unstable_generated_assets(state, specs, &stability_inputs, &closure, &mut reachability)
     };
+    if stability.cycle_relevant {
+        *cycle_relevant = true;
+    }
     let blocked_targets: BTreeSet<_> = stability.blocked.iter().map(String::as_str).collect();
     let conditional_targets: BTreeSet<_> = stability.may_run.keys().map(String::as_str).collect();
     let (shared_assets, shared_producers) = scope
@@ -476,6 +526,17 @@ pub(super) fn assess(
         .map(|plan| plan.cutoff_scope())
         .unwrap_or_default();
     let mut baseline = BTreeSet::new();
+    // Stable assets without a bound fingerprint earn one from their
+    // committed bytes: the query is digest-checked and the answer is
+    // only trusted when its direct edges match the recorded ones
+    // (see `evaluate`). This is independent of the deferral logic
+    // below, so it is registered before that block's early returns.
+    for asset in &stability.stable_unbound {
+        if let Some(previous) = state.assets.get(asset) {
+            baseline.insert(asset.clone());
+            query.insert(asset.clone(), previous.digest.clone());
+        }
+    }
     if !blocked_targets.is_empty() || !conditional_targets.is_empty() || !lifecycle.is_empty() {
         let [
             generated_roots,

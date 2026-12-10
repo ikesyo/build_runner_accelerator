@@ -311,6 +311,7 @@ pub(crate) fn run_with_config_session(
         disabled: state.retained_output_state,
     };
     let mut cached_asset_digests = None;
+    let mut schedule_observation = None;
     let (cutoff_evidence, cutoff_pool) = prepare_cutoff(
         options,
         &workspace,
@@ -321,10 +322,12 @@ pub(crate) fn run_with_config_session(
         &current_snapshot,
         &dirty_context,
         &cutoff_scope,
+        &retained_outputs,
         has_shared_parts,
         retained_output_guard,
         pool.as_deref_mut(),
         &mut cached_asset_digests,
+        &mut schedule_observation,
     )?;
     let mut cutoff_pool = cutoff_pool;
     let dirty = crate::wall::Span::new("dirty_check");
@@ -339,6 +342,7 @@ pub(crate) fn run_with_config_session(
         &mut filesystem_metrics,
         cutoff_evidence.as_ref(),
         &dirty_context,
+        schedule_observation.as_ref(),
     )?;
     drop(dirty);
     // The learned fingerprints are merged only after analysis: the
@@ -612,10 +616,12 @@ fn prepare_cutoff(
     current_snapshot: &crate::snapshot::Snapshot,
     context: &crate::graph::DirtyContext<'_>,
     scope: &cutoff::DeferralScope<'_>,
+    retained_outputs: &std::collections::BTreeSet<String>,
     has_shared_parts: bool,
     retained_output_guard: bool,
     pool: Option<&mut WorkerPool>,
     cached_asset_digests: &mut Option<std::collections::BTreeMap<String, String>>,
+    schedule_observation: &mut Option<dirty::DigestObservation>,
 ) -> io::Result<(Option<cutoff::CutoffEvidence>, Option<WorkerPool>)> {
     if options.api_cutoff.is_empty()
         || options.settings.only_check
@@ -636,15 +642,66 @@ fn prepare_cutoff(
         enabled: crate::metrics::full_enabled(),
         ..Default::default()
     };
-    let assessment = cutoff::assess(
+    let mut cycle_relevant = false;
+    let assessment = cutoff::assess_scheduled(
         state,
         &plan.specs,
         context,
         current_snapshot,
         &generated,
         scope,
+        None,
+        &mut cycle_relevant,
         &mut diagnostics,
     );
+    // When a classification turned on a consumption cycle, schedule
+    // evidence can still prove the cycle's producers idle (ADR
+    // 0056): recompute the assessment with a conservative schedule
+    // upper bound. The bound is only derived for plans whose
+    // execution the schedule models exactly (ordinary eager Normal
+    // builders, no shared parts, no retained-output state), and
+    // only when a cycle actually decided an outcome, so ordinary
+    // builds pay nothing for it.
+    let schedule_eligible = !has_shared_parts
+        && !scope.disabled
+        && !state.was_filtered
+        && plan.specs.iter().all(|spec| {
+            spec.instance.builder.kind == crate::builder::BuilderKind::Normal
+                && !spec.instance.builder.is_optional
+        });
+    let assessment = if cycle_relevant && schedule_eligible {
+        let (schedule, observation) = dirty::conservative_schedule(
+            workspace,
+            state,
+            build_config,
+            config_digest,
+            current_snapshot,
+            plan,
+            retained_outputs,
+            context,
+        )?;
+        *schedule_observation = Some(observation);
+        let mut rescue_diagnostics = cutoff::CutoffDiagnostics {
+            enabled: diagnostics.enabled,
+            ..Default::default()
+        };
+        let mut still_relevant = false;
+        let rescued = cutoff::assess_scheduled(
+            state,
+            &plan.specs,
+            context,
+            current_snapshot,
+            &generated,
+            scope,
+            Some(&schedule),
+            &mut still_relevant,
+            &mut rescue_diagnostics,
+        );
+        diagnostics = rescue_diagnostics;
+        rescued
+    } else {
+        assessment
+    };
     let Some(assessment) = assessment else {
         if diagnostics.enabled {
             diagnostics.print_assess();
