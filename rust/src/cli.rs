@@ -370,8 +370,8 @@ fn default_worker_count() -> usize {
         .unwrap_or(1);
     match available_memory_gib() {
         Some(memory) => {
-            let gib = memory.gib;
-            let capped = worker_count_for(cpus, gib, memory.hard_limit);
+            let gib = memory.soft_gib.min(memory.hard_gib.unwrap_or(f64::MAX));
+            let capped = worker_count_for(cpus, memory.soft_gib, memory.hard_gib);
             if capped < cpus {
                 eprintln!(
                     "Rust defaulting --jobs to {capped} ({gib:.1} GiB available; pass --jobs to override)"
@@ -384,12 +384,14 @@ fn default_worker_count() -> usize {
     }
 }
 
-/// Available-memory reading. `hard_limit` marks headroom imposed by a
-/// cgroup memory limit, as opposed to the host's instantaneous
-/// availability: only the latter may be overridden by the worker floor.
+/// Available-memory reading: the host's instantaneous availability (soft)
+/// plus, when present, headroom under a hard cgroup memory limit. Only
+/// the soft reading may be overridden by the worker floor; the hard
+/// headroom caps the result separately, even when it is not the smaller
+/// of the two readings.
 struct AvailableMemory {
-    gib: f64,
-    hard_limit: bool,
+    soft_gib: f64,
+    hard_gib: Option<f64>,
 }
 
 /// Memory-capped worker count with a floor of two (or the CPU count when
@@ -398,15 +400,21 @@ struct AvailableMemory {
 /// unrelated process must not serialize the whole build onto one worker,
 /// and two workers is also the floor the resolver batch cap assumes. The
 /// ~1 GiB per-worker peak only occurs while a cold byte store is first
-/// filled. A hard cgroup limit gets no floor: exceeding it risks OOM
-/// kills, so its headroom caps the count exactly as before.
-fn worker_count_for(cpus: usize, available_gib: f64, hard_limit: bool) -> usize {
-    if !available_gib.is_finite() || available_gib < 0.0 {
+/// filled. Hard cgroup headroom gets no floor and caps the floored count
+/// separately: exceeding it risks OOM kills even when the host reading
+/// alone would allow the floor.
+fn worker_count_for(cpus: usize, soft_gib: f64, hard_gib: Option<f64>) -> usize {
+    if !soft_gib.is_finite() || soft_gib < 0.0 {
         return 1;
     }
-    let floor = if hard_limit { 1 } else { 2.min(cpus) };
-    let by_memory = (available_gib as usize).max(floor);
-    cpus.min(by_memory)
+    let soft_count = cpus.min((soft_gib as usize).max(2.min(cpus)));
+    match hard_gib {
+        Some(hard_gib) if hard_gib.is_finite() && hard_gib >= 0.0 => {
+            soft_count.min((hard_gib as usize).max(1))
+        }
+        Some(_) => 1,
+        None => soft_count,
+    }
 }
 
 /// Available memory in GiB: Linux `MemAvailable` bounded by the process's
@@ -426,17 +434,10 @@ fn available_memory_gib() -> Option<AvailableMemory> {
         .trim()
         .parse()
         .ok()?;
-    let host_gib = kb / 1_048_576.0;
-    match cgroup_available_memory_gib() {
-        Some(cgroup_gib) if cgroup_gib < host_gib => Some(AvailableMemory {
-            gib: cgroup_gib,
-            hard_limit: true,
-        }),
-        _ => Some(AvailableMemory {
-            gib: host_gib,
-            hard_limit: false,
-        }),
-    }
+    Some(AvailableMemory {
+        soft_gib: kb / 1_048_576.0,
+        hard_gib: cgroup_available_memory_gib(),
+    })
 }
 
 /// Remaining memory under the process's cgroup limit (v2 or v1), or None
@@ -602,10 +603,10 @@ fn available_memory_gib() -> Option<AvailableMemory> {
     if !output.status.success() {
         return None;
     }
-    parse_vm_stat_available_gib(&String::from_utf8_lossy(&output.stdout)).map(|gib| {
+    parse_vm_stat_available_gib(&String::from_utf8_lossy(&output.stdout)).map(|soft_gib| {
         AvailableMemory {
-            gib,
-            hard_limit: false,
+            soft_gib,
+            hard_gib: None,
         }
     })
 }
@@ -646,22 +647,27 @@ mod tests {
     #[test]
     fn worker_count_caps_by_memory_with_a_floor_of_two() {
         // Transient low availability must not serialize the build.
-        assert_eq!(worker_count_for(4, 0.3, false), 2);
-        assert_eq!(worker_count_for(8, 1.9, false), 2);
+        assert_eq!(worker_count_for(4, 0.3, None), 2);
+        assert_eq!(worker_count_for(8, 1.9, None), 2);
         // The memory cap still applies above the floor.
-        assert_eq!(worker_count_for(8, 3.9, false), 3);
-        assert_eq!(worker_count_for(4, 16.0, false), 4);
+        assert_eq!(worker_count_for(8, 3.9, None), 3);
+        assert_eq!(worker_count_for(4, 16.0, None), 4);
         // Single-CPU machines stay at one worker.
-        assert_eq!(worker_count_for(1, 0.3, false), 1);
-        assert_eq!(worker_count_for(2, 0.3, false), 2);
-        // A hard cgroup limit gets no floor: its headroom caps exactly.
-        assert_eq!(worker_count_for(2, 1.4, true), 1);
-        assert_eq!(worker_count_for(4, 0.3, true), 1);
-        assert_eq!(worker_count_for(8, 3.9, true), 3);
+        assert_eq!(worker_count_for(1, 0.3, None), 1);
+        assert_eq!(worker_count_for(2, 0.3, None), 2);
+        // Hard cgroup headroom caps separately, even when the soft
+        // reading is lower and the floor would otherwise apply.
+        assert_eq!(worker_count_for(4, 0.5, Some(1.5)), 1);
+        assert_eq!(worker_count_for(2, 1.4, Some(1.4)), 1);
+        assert_eq!(worker_count_for(4, 0.3, Some(0.3)), 1);
+        assert_eq!(worker_count_for(8, 3.9, Some(3.9)), 3);
+        assert_eq!(worker_count_for(4, 0.3, Some(8.0)), 2);
+        assert_eq!(worker_count_for(4, 16.0, Some(2.5)), 2);
         // Malformed probe values fall back to one worker.
-        assert_eq!(worker_count_for(4, f64::NAN, false), 1);
-        assert_eq!(worker_count_for(4, f64::INFINITY, false), 1);
-        assert_eq!(worker_count_for(4, -1.0, false), 1);
+        assert_eq!(worker_count_for(4, f64::NAN, None), 1);
+        assert_eq!(worker_count_for(4, f64::INFINITY, None), 1);
+        assert_eq!(worker_count_for(4, -1.0, None), 1);
+        assert_eq!(worker_count_for(4, 16.0, Some(f64::NAN)), 1);
     }
 
     #[test]
