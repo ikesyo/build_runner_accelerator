@@ -61,6 +61,22 @@ void main() {
     expect(runtime.buildStarted, isTrue);
   });
 
+  test('setPackage reuses the cached BuildPackages view on return', () async {
+    final (:runtime, profile: _) = await createStartedRuntime();
+    final initial = runtime.buildPackages;
+
+    await runtime.setPackage('build', preserveState: true);
+    final switched = runtime.buildPackages;
+    expect(identical(switched, initial), isFalse);
+    expect(switched.currentPackage, 'build');
+
+    await runtime.setPackage('build_runner_accelerator', preserveState: true);
+    expect(identical(runtime.buildPackages, initial), isTrue);
+
+    await runtime.setPackage('build', preserveState: true);
+    expect(identical(runtime.buildPackages, switched), isTrue);
+  });
+
   test('setPackage replaces a poisoned resolver and clears poison', () async {
     final (:runtime, :profile) = await createStartedRuntime();
     final initialResolver = runtime.resolver;

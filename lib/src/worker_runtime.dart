@@ -104,6 +104,17 @@ class WorkerRuntime {
       : null;
 
   final PackageConfig packageConfig;
+
+  /// `BuildPackages` views by root package. The package config is fixed for
+  /// this runtime's lifetime and the views are immutable, so a package the
+  /// worker returns to reuses its earlier view instead of recomputing the
+  /// package graph on every switch.
+  final Map<String, BuildPackages> _buildPackagesCache =
+      <String, BuildPackages>{};
+
+  BuildPackages _buildPackagesFor(String package) => _buildPackagesCache
+      .putIfAbsent(package, () => buildPackagesFor(packageConfig, package));
+
   final ResolverInitializationProfile resolverProfile;
   final SharedPartEncoder? sharedPartEncoder;
   final SharedPartStepFactory? sharedPartStepFactory;
@@ -201,7 +212,7 @@ class WorkerRuntime {
       throw StateError('set_package requires a completed initialize');
     }
     if (preserveState && _buildStarted && !resetState.resolverPoisoned) {
-      final nextBuildPackages = buildPackagesFor(packageConfig, package);
+      final nextBuildPackages = _buildPackagesFor(package);
       transport.applyAssetDigestUpdates(assetDigestUpdates);
       await resourceManager.disposeAll();
       builders.clear();
@@ -605,7 +616,7 @@ class WorkerRuntime {
     if (package == null) {
       throw StateError('Worker build started without an initialized package');
     }
-    buildPackages = buildPackagesFor(packageConfig, package);
+    buildPackages = _buildPackagesFor(package);
     io = RemoteAssetReaderWriter(
       readCache: readCache,
       readableCache: readableCache,
