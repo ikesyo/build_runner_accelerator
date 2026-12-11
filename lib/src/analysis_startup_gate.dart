@@ -45,16 +45,27 @@ class AnalysisStartupGate {
   /// process links independently.
   ///
   /// [closure] computes the caller's transitive library closure. It is only
-  /// evaluated while the gate is not ready and the cache has no linked
-  /// entries, and only for the first of concurrent acquisitions in this
-  /// process. Without it, contention always waits for the owner.
+  /// evaluated while the gate is not ready, no acquisition is pending, and
+  /// the cache has no linked entries. Without it, contention waits for the
+  /// owner.
   Future<AnalysisStartupLease?> acquire({
     Duration timeout = const Duration(minutes: 3),
     Future<Iterable<String>?> Function()? closure,
   }) async {
     if (_ready) return null;
+    Iterable<String>? ownClosure;
+    if (_acquiring == null && closure != null) {
+      try {
+        // This walk can build and resolve an earlier-phase output on this
+        // worker. Leave _acquiring unset so that action can take its own lease.
+        if (!isWarm()) ownClosure = await closure();
+      } on FileSystemException {
+        // Keep the normal lock path when the coverage check is unavailable.
+      }
+      if (_ready) return null;
+    }
     _leases++;
-    final pending = _acquiring ??= _acquire(timeout, closure);
+    final pending = _acquiring ??= _acquire(timeout, ownClosure);
     RandomAccessFile? handle;
     try {
       handle = await pending;
@@ -71,14 +82,10 @@ class AnalysisStartupGate {
 
   Future<RandomAccessFile?> _acquire(
     Duration timeout,
-    Future<Iterable<String>?> Function()? closure,
+    Iterable<String>? ownClosure,
   ) async {
     RandomAccessFile? handle;
     try {
-      // Linked entries mean an earlier build warmed the cache or the current
-      // owner is publishing. Either way skip the closure walk; contention
-      // then waits for the owner as under ADR 0024.
-      final ownClosure = closure == null || isWarm() ? null : await closure();
       handle = await acquireExclusiveFileLock(
         File(lockPath),
         timeout: Duration.zero,

@@ -224,6 +224,33 @@ void main() {
     lease!.release();
   });
 
+  test('a closure walk can await a nested linking action', () async {
+    final store = PackedAnalysisByteStore(dir.path);
+    addTearDown(store.close);
+    final gate = AnalysisStartupGate(
+      '${dir.path}/.analysis-startup.lock',
+      isWarm: () => store.hasLinkedEntries,
+    );
+    final outer = await gate
+        .acquire(
+          closure: () async {
+            // A remote asset read can yield before starting a nested build.
+            await Future<void>.delayed(Duration.zero);
+            final nested = await gate.acquire();
+            expect(nested, isNotNull);
+            try {
+              store.putGet('nested.linked', Uint8List.fromList([1]));
+            } finally {
+              nested!.release();
+            }
+            return ['package:app/later.dart'];
+          },
+        )
+        .timeout(const Duration(seconds: 2));
+    expect(outer, isNull);
+    expect(gate.isReady, isTrue);
+  });
+
   test('syntax-only actions leave linking eligible for a new owner', () async {
     final store = PackedAnalysisByteStore(dir.path);
     addTearDown(store.close);
