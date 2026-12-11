@@ -13,6 +13,11 @@ pub(in crate::build) struct CutoffDiagnostics {
     pub(in crate::build) enabled: bool,
     pub(in crate::build) assess: BTreeMap<String, AssessCounts>,
     pub(in crate::build) evaluate: BTreeMap<String, EvaluateCounts>,
+    /// Breakdown of recorded-closure units that lacked a bound
+    /// fingerprint during evaluation. Populated only when metrics
+    /// are enabled and [`super::evaluate`] actually runs, so a
+    /// skipped preflight does not print a misleading zero line.
+    pub(in crate::build) missing_evidence: Option<MissingEvidenceCounts>,
     pub(in crate::build) changed_units: usize,
     pub(in crate::build) generated_assets: usize,
     pub(in crate::build) query_units: usize,
@@ -62,6 +67,21 @@ pub(in crate::build) struct EvaluateCounts {
     pub(in crate::build) signature_changed: usize,
 }
 
+/// Breakdown of recorded-closure units without a bound fingerprint
+/// during [`super::evaluate`], collected only when metrics are
+/// enabled to explain why candidates fall into `missing_evidence`.
+/// Missing units classify as generated assets first, then units
+/// absent from the previous snapshot (external packages), then
+/// everything else.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::build) struct MissingEvidenceCounts {
+    pub(in crate::build) closure_units: usize,
+    pub(in crate::build) missing_units: usize,
+    pub(in crate::build) missing_generated_units: usize,
+    pub(in crate::build) missing_external_units: usize,
+    pub(in crate::build) missing_other_units: usize,
+}
+
 impl CutoffDiagnostics {
     /// The assessment counters print before the fallible worker
     /// preflight starts, so a failed query still leaves them in
@@ -101,7 +121,26 @@ impl CutoffDiagnostics {
         }
     }
 
+    /// The aggregate missing-evidence line, present only when
+    /// evaluation actually counted it; a skipped preflight leaves
+    /// it out instead of printing zeros.
+    pub(in crate::build) fn missing_evidence_line(&self) -> Option<String> {
+        self.missing_evidence.as_ref().map(|counts| {
+            format!(
+                "Rust cutoff metrics: stage=evaluate closure_units={} missing_units={} missing_generated_units={} missing_external_units={} missing_other_units={}",
+                counts.closure_units,
+                counts.missing_units,
+                counts.missing_generated_units,
+                counts.missing_external_units,
+                counts.missing_other_units,
+            )
+        })
+    }
+
     pub(in crate::build) fn print_evaluate(&self) {
+        if let Some(line) = self.missing_evidence_line() {
+            eprintln!("{line}");
+        }
         for (builder, counts) in &self.evaluate {
             eprintln!(
                 "Rust cutoff metrics: stage=evaluate builder={builder} signature_unchanged={} deferred={} generated_asset={} deleted_or_appeared={} unanswered_unit={} missing_evidence={} signature_changed={}",

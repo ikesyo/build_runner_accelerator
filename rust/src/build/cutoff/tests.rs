@@ -1701,3 +1701,132 @@ fn evaluate_blocked_notice_silent_when_not_strict_majority_or_empty() {
     assert_eq!(empty_diagnostics.total_candidates, 0);
     assert_eq!(empty_diagnostics.blocked_notice(), None);
 }
+
+#[test]
+fn evaluate_diagnostics_breaks_down_missing_evidence() {
+    let action = ActionState {
+        builder: "app:consumer".into(),
+        input: "app|lib/main.dart".into(),
+        resolver_entrypoints: vec!["app|lib/main.dart".into()],
+        ..ActionState::default()
+    };
+    let mut state = state_with(
+        &[
+            (
+                "app|lib/main.dart",
+                &[
+                    "app|lib/dep.dart",
+                    "app|lib/gen_in_snap.g.dart",
+                    "app|lib/gen_no_snap.g.dart",
+                    "ext|lib/external.dart",
+                    "ext|lib/external2.dart",
+                    "app|lib/other.dart",
+                    "app|lib/baseline.dart",
+                ],
+            ),
+            ("app|lib/baseline.dart", &["app|lib/dep.dart"]),
+        ],
+        &[
+            ("app|lib/main.dart", "f-main"),
+            ("app|lib/dep.dart", "f-dep"),
+        ],
+        action,
+    );
+    // Present in the snapshot, but lacking a bound fingerprint.
+    for asset in [
+        "app|lib/gen_in_snap.g.dart",
+        "app|lib/other.dart",
+        "app|lib/baseline.dart",
+    ] {
+        state.assets.insert(
+            asset.to_string(),
+            crate::snapshot::AssetSnapshot {
+                exists: true,
+                digest: format!("b3-digest-of-{asset}"),
+                size: 0,
+            },
+        );
+    }
+    let candidates = vec![Candidate {
+        key: "app|target:app:consumer".into(),
+        builder: "app:consumer".into(),
+        roots: vec!["app|lib/main.dart".into()],
+        ..Default::default()
+    }];
+    let assessment = Assessment {
+        query: vec![
+            ("app|lib/dep.dart".into(), "d2".into()),
+            ("app|lib/baseline.dart".into(), "d3".into()),
+        ],
+        baseline: BTreeSet::from(["app|lib/baseline.dart".to_string()]),
+        first_package: "app".into(),
+        recorded_closure: recorded_closure(&state, &candidates),
+        candidates,
+        generated: BTreeSet::from([
+            "app|lib/gen_in_snap.g.dart".to_string(),
+            "app|lib/gen_no_snap.g.dart".to_string(),
+        ]),
+        ..Default::default()
+    };
+    // The baseline unit starts without a bound fingerprint; the
+    // preflight answer (recorded deps unchanged) binds it during
+    // evaluation, so it must not count as missing.
+    let unchanged = BTreeMap::from([
+        (
+            "app|lib/dep.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-dep".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/baseline.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-baseline".into()),
+                deps: Some(vec!["app|lib/dep.dart".into()]),
+            },
+        ),
+    ]);
+
+    let mut diagnostics = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let evidence = evaluate(&state, &assessment, &unchanged, "seed", &mut diagnostics);
+    assert!(evidence.clean_actions.is_empty());
+    assert_eq!(diagnostics.evaluate["app:consumer"].missing_evidence, 1);
+    assert_eq!(
+        diagnostics.missing_evidence,
+        Some(MissingEvidenceCounts {
+            closure_units: 8,
+            missing_units: 5,
+            missing_generated_units: 2,
+            missing_external_units: 2,
+            missing_other_units: 1,
+        })
+    );
+    assert_eq!(
+        diagnostics.missing_evidence_line().as_deref(),
+        Some(
+            "Rust cutoff metrics: stage=evaluate closure_units=8 missing_units=5 \
+             missing_generated_units=2 missing_external_units=2 missing_other_units=1"
+        )
+    );
+
+    // When metrics are disabled, evaluate skips counting and leaves
+    // missing_evidence as None.
+    let mut disabled = CutoffDiagnostics::default();
+    let evidence_disabled = evaluate(&state, &assessment, &unchanged, "seed", &mut disabled);
+    assert!(evidence_disabled.clean_actions.is_empty());
+    assert_eq!(disabled.missing_evidence, None);
+    assert_eq!(disabled.missing_evidence_line(), None);
+
+    // A skipped preflight never runs evaluation, so no aggregate
+    // line is printed even with metrics enabled.
+    let skipped = CutoffDiagnostics {
+        enabled: true,
+        preflight_skipped: true,
+        ..Default::default()
+    };
+    assert_eq!(skipped.missing_evidence_line(), None);
+}
