@@ -1,11 +1,13 @@
 use super::overlay_blob::{OverlayBlobEntry, OverlayBlobMetadata};
 use super::request::{BuildRequest, batch_blocked_assets, batch_context};
+use bra_model::builder::BuilderKind;
 use bra_model::protocol::{encode_frame_into_buffer, write_frame_buffered};
 use bra_model::visibility::AssetVisibility;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 /// One unit's answer to an ADR 0056 preflight query. Either field is
 /// `None` when the worker could not produce it for the unit's current
@@ -28,42 +30,78 @@ pub(super) fn decode_api_unit_evidence(value: &Value) -> ApiUnitEvidence {
 /// do not replace the last batch list; initialization starts a fresh context.
 #[derive(Default)]
 pub(super) struct BlockedAssetsCache {
-    last: Option<Vec<String>>,
+    last: Option<Arc<Vec<String>>>,
+    /// Inputs that produced `last`: visibility identity, batch context,
+    /// and a snapshot of the deleted overlay. The deleted set can hold
+    /// tens of thousands of assets, so it is snapshotted once per change
+    /// and compared by set equality instead of being cloned and hashed
+    /// into a cache key for every batch.
+    last_input: Option<BlockedAssetsInput>,
 }
+
+/// Inputs that produced a connection's last blocked-assets list.
+type BlockedAssetsInput = (u64, Option<(u32, BuilderKind)>, Arc<BTreeSet<String>>);
 
 impl BlockedAssetsCache {
     pub(super) fn forget_last(&mut self) {
         self.last = None;
+        self.last_input = None;
     }
 
-    /// Decides the visibility hint for one batch. When the candidate equals
-    /// the list last sent on this connection, equality is verified without
-    /// rebuilding the candidate ([`AssetVisibility::blocked_assets_eq`]).
+    /// Decides the visibility hint for one batch. When the inputs match
+    /// the last sent hint, the worker reuses its copy; otherwise the
+    /// candidate list comes from the visibility's memoization, so an
+    /// identical list under a changed input is still detected by pointer
+    /// identity.
     pub(super) fn prepare(
         &mut self,
         requests: &[BuildRequest],
         visibility: &AssetVisibility,
         deleted_overlay: &BTreeSet<String>,
-    ) -> io::Result<(Vec<String>, bool)> {
-        let Some((phase, kind)) = batch_context(requests)? else {
-            return Ok(self.prepare_list(Vec::new()));
+    ) -> io::Result<(Arc<Vec<String>>, bool)> {
+        let context = batch_context(requests)?;
+        if self.last.is_some()
+            && self
+                .last_input
+                .as_ref()
+                .is_some_and(|(id, last_context, deleted)| {
+                    *id == visibility.id()
+                        && *last_context == context
+                        && (context.is_none() || deleted.as_ref() == deleted_overlay)
+                })
+        {
+            static EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+            return Ok((Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new()))), true));
+        }
+        let assets = batch_blocked_assets(requests, visibility, deleted_overlay)?;
+        let prepared = self.prepare_list(assets);
+        // Reuse the previous snapshot when only the visibility or context
+        // changed; cloning a huge deleted set per change is the cost this
+        // cache exists to avoid. An empty context ignores the overlay.
+        let deleted_snapshot = match &self.last_input {
+            Some((_, _, previous)) if previous.as_ref() == deleted_overlay => Arc::clone(previous),
+            _ if context.is_none() => Arc::new(BTreeSet::new()),
+            _ => Arc::new(deleted_overlay.clone()),
         };
+        self.last_input = Some((visibility.id(), context, deleted_snapshot));
+        Ok(prepared)
+    }
+
+    /// Records `assets` as the last sent list, or reports reuse when it is
+    /// the identical list.
+    pub(super) fn prepare_list(&mut self, assets: Arc<Vec<String>>) -> (Arc<Vec<String>>, bool) {
+        // Pointer identity is the fast path; content equality covers a
+        // fresh visibility (next watch build) or an evicted memo entry
+        // producing the same list, which would otherwise resend in full.
         if self
             .last
             .as_ref()
-            .is_some_and(|last| visibility.blocked_assets_eq(phase, kind, deleted_overlay, last))
+            .is_some_and(|last| Arc::ptr_eq(last, &assets) || last.as_slice() == assets.as_slice())
         {
-            return Ok((Vec::new(), true));
+            static EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+            return (Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new()))), true);
         }
-        let assets = batch_blocked_assets(requests, visibility, deleted_overlay)?;
-        Ok(self.prepare_list(assets))
-    }
-
-    pub(super) fn prepare_list(&mut self, assets: Vec<String>) -> (Vec<String>, bool) {
-        if self.last.as_ref() == Some(&assets) {
-            return (Vec::new(), true);
-        }
-        self.last = Some(assets.clone());
+        self.last = Some(Arc::clone(&assets));
         (assets, false)
     }
 }

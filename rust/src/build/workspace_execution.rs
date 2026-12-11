@@ -25,7 +25,7 @@ use crate::worker::{
     shared_analysis_cache_enabled,
 };
 use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::sync::Arc;
 
@@ -193,7 +193,7 @@ fn ready_priorities(
 }
 
 struct PhaseBaselineCache {
-    hidden: BTreeSet<String>,
+    hidden: HashSet<String>,
     baseline: Option<Arc<WorkspaceBaseline>>,
 }
 
@@ -625,12 +625,13 @@ impl Schedule<'_> {
                                     hidden: self
                                         .plan
                                         .visibility
-                                        .blocked_assets(
+                                        .blocked_assets_cached(
                                             builder.phase,
                                             builder.definition.kind,
                                             &BTreeSet::new(),
                                         )
-                                        .into_iter()
+                                        .iter()
+                                        .cloned()
                                         .collect(),
                                     baseline: None,
                                 }
