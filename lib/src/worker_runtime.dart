@@ -107,13 +107,15 @@ class WorkerRuntime {
 
   /// `BuildPackages` views by root package. The package config is fixed for
   /// this runtime's lifetime and the views are immutable, so a package the
-  /// worker returns to reuses its earlier view instead of recomputing the
+  /// worker returns to reuses its earlier view, and a first visit derives
+  /// its view from the first computed one instead of recomputing the
   /// package graph on every switch.
-  final Map<String, BuildPackages> _buildPackagesCache =
-      <String, BuildPackages>{};
+  late final BuildPackagesViews _buildPackagesViews = BuildPackagesViews(
+    packageConfig,
+  );
 
-  BuildPackages _buildPackagesFor(String package) => _buildPackagesCache
-      .putIfAbsent(package, () => buildPackagesFor(packageConfig, package));
+  BuildPackages _buildPackagesFor(String package) =>
+      _buildPackagesViews.viewFor(package);
 
   final ResolverInitializationProfile resolverProfile;
   final SharedPartEncoder? sharedPartEncoder;
