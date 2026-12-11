@@ -38,6 +38,13 @@ def main():
         'disjoint': [args.libs // 2] * 2,
         'skewed': [args.libs, args.small_libs],
     }[args.mode]
+    out = args.out.resolve()
+    package = args.package.resolve()
+    # The output directory is replaced, so it must not hold the sources.
+    for protected in (ROOT, package):
+        if out == protected or out in protected.parents:
+            parser.error(f'output {out} contains {protected}')
+    args.out = out
     if args.out.exists():
         shutil.rmtree(args.out)
     lib = args.out / 'lib'
