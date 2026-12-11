@@ -57,10 +57,17 @@ class WorkerTransportState {
   // holders of this map (the builder filesystem) see updates directly.
   final Map<String, String> assetDigests = <String, String>{};
 
+  // Parsed `AssetId` cache for batch blocked-asset hints, keyed by raw id
+  // string. Shares the lifetime of `assetDictionary` (cleared only on
+  // `resetOnInitialize`). Scoped to the batch path so entries stay bounded by
+  // the distinct ids interned in the connection dictionary.
+  final Map<String, AssetId> _parsedBatchAssetIds = <String, AssetId>{};
+
   void resetOnInitialize() {
     _batchBlocked = null;
     assetDictionary.clear();
     assetDigests.clear();
+    _parsedBatchAssetIds.clear();
   }
 
   void applyAssetDigestUpdates(Map<String, String?> updates) {
@@ -79,10 +86,15 @@ class WorkerTransportState {
     if (current != null && identical(current.assets, blockedAssets)) {
       return current.ids;
     }
-    final parsed = Set<AssetId>.unmodifiable(blockedAssets.map(AssetId.parse));
+    final parsed = Set<AssetId>.unmodifiable(
+      blockedAssets.map(_parseBatchAssetId),
+    );
     _batchBlocked = (assets: blockedAssets, ids: parsed);
     return parsed;
   }
+
+  AssetId _parseBatchAssetId(String raw) =>
+      _parsedBatchAssetIds[raw] ??= AssetId.parse(raw);
 }
 
 class WorkerRuntime {
