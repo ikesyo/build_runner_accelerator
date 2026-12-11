@@ -60,7 +60,7 @@ dev_dependencies:
   json_serializable: 6.14.1
   build_runner_accelerator:
     path: {args.package}
-''')
+''', encoding='utf-8')
     shutil.copy(ROOT / 'fixtures/json_serializable_10_app/pubspec.lock', args.out)
     (args.out / 'build.yaml').write_text('''targets:
   $default:
@@ -68,7 +68,7 @@ dev_dependencies:
       json_serializable:
         generate_for:
           - lib/model_*.dart
-''')
+''', encoding='utf-8')
     for group, count in enumerate(sizes):
         directory = lib / f'closure_{group}'
         directory.mkdir()
@@ -84,9 +84,11 @@ dev_dependencies:
             else:
                 header = ''
             (directory / f'lib_{index:04d}.dart').write_text(
-                f'{header}class {name} {{\n  const {name}({params});\n{fields}}}\n')
+                f'{header}class {name} {{\n  const {name}({params});\n{fields}}}\n',
+                encoding='utf-8')
         (directory / 'all.dart').write_text(
-            ''.join(f"export 'lib_{index:04d}.dart';\n" for index in range(count)))
+            ''.join(f"export 'lib_{index:04d}.dart';\n" for index in range(count)),
+            encoding='utf-8')
     for model in range(1, args.models + 1):
         if args.mode == 'skewed':
             group = 1 if model == 1 else 0
@@ -112,7 +114,7 @@ class Model{model:02d} {{
 
   Map<String, dynamic> toJson() => _$Model{model:02d}ToJson(this);
 }}
-''')
+''', encoding='utf-8')
 
 
 if __name__ == '__main__':
