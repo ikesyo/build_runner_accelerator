@@ -99,6 +99,71 @@ void main() {
     expect(await later.$2.next, 'warm');
   });
 
+  test('a waiter covered by the owner closure waits for it', () async {
+    final owner = await start();
+    final waiter = await start();
+    await command(owner, 'acquire a,b,c,d,e,f,g,h,i,j', 'waiting');
+    expect(await owner.$2.next, 'owner');
+    // Nine of ten libraries are covered: exactly the wait threshold.
+    await command(waiter, 'acquire a,b,c,d,e,f,g,h,i,x', 'waiting');
+    expect(
+      await waiter.$2.hasNext.timeout(
+        const Duration(milliseconds: 200),
+        onTimeout: () => false,
+      ),
+      isFalse,
+    );
+    await command(owner, 'write', 'written');
+    await command(owner, 'release', 'released');
+    expect(await waiter.$2.next.timeout(const Duration(seconds: 30)), 'warm');
+    await command(waiter, 'read', 'hit');
+  });
+
+  test(
+    'a waiter mostly outside the owner closure links independently',
+    () async {
+      final owner = await start();
+      await command(owner, 'acquire a,b', 'waiting');
+      expect(await owner.$2.next, 'owner');
+      final waiter = await start();
+      await command(waiter, 'acquire a,b,c,d,e,f,g,h,i,j', 'waiting');
+      // No wait for the owner's release, and no later acquisition waits either.
+      expect(
+        await waiter.$2.next.timeout(const Duration(seconds: 5)),
+        'independent',
+      );
+      await command(waiter, 'acquire a,b', 'waiting');
+      expect(await waiter.$2.next, 'independent');
+      await command(owner, 'release', 'released');
+    },
+  );
+
+  test('a waiter without a closure or publication keeps waiting', () async {
+    final owner = await start();
+    final withoutClosure = await start();
+    final withClosure = await start();
+    // An owner without a closure removes any stale publication.
+    File('${dir.path}/.analysis-startup.lock.closure').writeAsStringSync('z');
+    await command(owner, 'acquire', 'waiting');
+    expect(await owner.$2.next, 'owner');
+    await command(withoutClosure, 'acquire', 'waiting');
+    await command(withClosure, 'acquire x,y', 'waiting');
+    for (final waiter in [withoutClosure, withClosure]) {
+      expect(
+        await waiter.$2.hasNext.timeout(
+          const Duration(milliseconds: 200),
+          onTimeout: () => false,
+        ),
+        isFalse,
+      );
+    }
+    await command(owner, 'write', 'written');
+    await command(owner, 'release', 'released');
+    for (final waiter in [withoutClosure, withClosure]) {
+      expect(await waiter.$2.next.timeout(const Duration(seconds: 30)), 'warm');
+    }
+  });
+
   test('nested leases share ownership until the last release', () async {
     final store = PackedAnalysisByteStore(dir.path);
     addTearDown(store.close);
@@ -119,6 +184,71 @@ void main() {
     ); // Timeout fallback, owner still holds.
     leases.last!.release();
     expect(await gate.acquire(), isNull);
+  });
+
+  test('a warm cache skips the closure walk', () async {
+    final store = PackedAnalysisByteStore(dir.path);
+    addTearDown(store.close);
+    final gate = AnalysisStartupGate(
+      '${dir.path}/.analysis-startup.lock',
+      isWarm: () => store.hasLinkedEntries,
+    );
+    store.putGet('library.linked', Uint8List.fromList([1]));
+    int walks = 0;
+    expect(
+      await gate.acquire(
+        closure: () async {
+          walks++;
+          return ['package:app/a.dart'];
+        },
+      ),
+      isNull,
+    );
+    expect(walks, 0);
+  });
+
+  test('a cold cache walks the closure before taking ownership', () async {
+    final gate = AnalysisStartupGate(
+      '${dir.path}/.analysis-startup.lock',
+      isWarm: () => false,
+    );
+    int walks = 0;
+    final lease = await gate.acquire(
+      closure: () async {
+        walks++;
+        return ['package:app/a.dart'];
+      },
+    );
+    expect(walks, 1);
+    expect(lease, isNotNull);
+    lease!.release();
+  });
+
+  test('a closure walk can await a nested linking action', () async {
+    final store = PackedAnalysisByteStore(dir.path);
+    addTearDown(store.close);
+    final gate = AnalysisStartupGate(
+      '${dir.path}/.analysis-startup.lock',
+      isWarm: () => store.hasLinkedEntries,
+    );
+    final outer = await gate
+        .acquire(
+          closure: () async {
+            // A remote asset read can yield before starting a nested build.
+            await Future<void>.delayed(Duration.zero);
+            final nested = await gate.acquire();
+            expect(nested, isNotNull);
+            try {
+              store.putGet('nested.linked', Uint8List.fromList([1]));
+            } finally {
+              nested!.release();
+            }
+            return ['package:app/later.dart'];
+          },
+        )
+        .timeout(const Duration(seconds: 2));
+    expect(outer, isNull);
+    expect(gate.isReady, isTrue);
   });
 
   test('syntax-only actions leave linking eligible for a new owner', () async {

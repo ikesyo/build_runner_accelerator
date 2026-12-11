@@ -77,6 +77,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0063](0063-workspace-two-stage-api-cutoff.md) | Two-stage API cutoff in unfiltered native Pub workspace builds |
 | [0064](0064-workspace-normal-phase-dag.md) | Experimental cross-phase DAG scheduling for workspace normal phases |
 | [0065](0065-quint-model-based-testing.md) | Quint and model-based testing for stateful protocols, with mise-pinned tool versions |
+| [0066](0066-closure-aware-analysis-single-flight.md) | Closure-aware single-flight cold analysis by default |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in

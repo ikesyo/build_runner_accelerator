@@ -197,9 +197,14 @@ class WorkerResolversImpl implements Resolvers {
     // The reader/writer lets it attribute the delegate's internal
     // readability probes to the resolver channel.
     final stepFilesystem = buildStep.buildFilesystem;
+    final model = _analysisDriverModel;
     final wrapper = WorkerStepResolver(
       stepResolver,
       startupGate: _startupGate,
+      // Not under the driver pool: like the walk in `updateDriver`, it can
+      // read an unbuilt earlier-phase output whose action resolves through
+      // this same pool.
+      closureOf: (entrypoint) => model.resolverClosureOf(buildStep, entrypoint),
       timingEnabled: _profile?.enabled == true,
       primaryInput: buildStep.inputId,
       readerWriter: stepFilesystem is RemoteBuilderFilesystem
@@ -395,9 +400,11 @@ ByteStore sharedAnalysisByteStore(
     final result = resolverActionMetrics.enabled
         ? _MetricsByteStore(store)
         : store;
+    // Closure-aware single-flight is the default (ADR 0066); `0` restores
+    // simultaneous cold linking.
     if (Platform
-            .environment['BUILD_RUNNER_ACCELERATOR_ANALYSIS_SINGLE_FLIGHT'] ==
-        '1') {
+            .environment['BUILD_RUNNER_ACCELERATOR_ANALYSIS_SINGLE_FLIGHT'] !=
+        '0') {
       _sharedStartupGates[result] = AnalysisStartupGate(
         p.join(dir, '.analysis-startup.lock'),
         isWarm: () => disk.hasLinkedEntries,
