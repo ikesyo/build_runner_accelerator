@@ -41,10 +41,12 @@ def main():
     }[args.mode]
     out = args.out.resolve()
     package = args.package.resolve()
-    # The output directory is replaced, so it must not hold the sources.
+    # The output directory is replaced, so it must neither hold the sources
+    # nor lie inside them, where it could be a tracked directory such as the
+    # template fixture.
     for protected in (ROOT, package):
-        if out == protected or out in protected.parents:
-            parser.error(f'output {out} contains {protected}')
+        if out == protected or out in protected.parents or protected in out.parents:
+            parser.error(f'output {out} overlaps {protected}')
     args.out = out
     if args.out.exists():
         shutil.rmtree(args.out)
