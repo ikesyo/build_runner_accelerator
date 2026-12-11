@@ -7,7 +7,7 @@ use bra_model::builder::BuildTo;
 use bra_model::protocol::BuildResult;
 use bra_model::visibility::AssetVisibility;
 use bra_model::worker_artifact::WorkerArtifact;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::iter::Peekable;
 use std::ops::Range;
@@ -144,6 +144,124 @@ impl<'a> Iterator for BaselineResetEntries<'a> {
     }
 }
 
+/// Use binary search instead of a linear merge when `hidden` exceeds the input
+/// length by more than this factor. For typical large hidden sets (1k-32k,
+/// log2 ~ 10-15), binary search does fewer comparisons only above this ratio.
+/// Measured on deleted 211 / hidden 30,057: merge 162us vs binary search 60us
+/// (hash 7us, but avoids cloning a 30k-entry HashSet per phase cache); on the
+/// main case deleted 25,398 / hidden 7,500: merge is ~60% cheaper than hash.
+const HIDDEN_BINARY_SEARCH_RATIO: usize = 16;
+
+enum HiddenLookup<'a> {
+    Merge {
+        hidden: &'a [String],
+        cursor: Option<usize>,
+    },
+    BinarySearch {
+        hidden: &'a [String],
+    },
+}
+
+impl<'a> HiddenLookup<'a> {
+    fn new(input_len: usize, hidden: &'a [String]) -> Self {
+        if hidden.len() > input_len.saturating_mul(HIDDEN_BINARY_SEARCH_RATIO) {
+            Self::BinarySearch { hidden }
+        } else {
+            Self::Merge {
+                hidden,
+                cursor: None,
+            }
+        }
+    }
+
+    /// Reports whether `key` is hidden, consuming hidden entries up to it.
+    /// Keys must be queried in strictly ascending order; a repeated or
+    /// out-of-order key may report `false` even if it is hidden.
+    fn contains_advancing(&mut self, key: &str) -> bool {
+        match self {
+            Self::Merge { hidden, cursor } => {
+                // Position at the first candidate on the first query so a
+                // hidden prefix sorting before the whole input is skipped
+                // by binary search instead of scanned entry by entry.
+                let cursor = cursor.get_or_insert_with(|| {
+                    hidden.partition_point(|candidate| candidate.as_str() < key)
+                });
+                while let Some(candidate) = hidden.get(*cursor) {
+                    match candidate.as_str().cmp(key) {
+                        std::cmp::Ordering::Less => *cursor += 1,
+                        std::cmp::Ordering::Equal => {
+                            *cursor += 1;
+                            return true;
+                        }
+                        std::cmp::Ordering::Greater => return false,
+                    }
+                }
+                false
+            }
+            Self::BinarySearch { hidden } => {
+                // Keys outside the remaining range need no search; without
+                // this, inputs sorting before every hidden entry would
+                // re-search the full slice for each entry.
+                match hidden.first() {
+                    None => return false,
+                    Some(first) if key < first.as_str() => return false,
+                    _ => {}
+                }
+                if hidden.last().is_some_and(|last| key > last.as_str()) {
+                    *hidden = &[];
+                    return false;
+                }
+                match hidden.binary_search_by(|candidate| candidate.as_str().cmp(key)) {
+                    Ok(pos) => {
+                        *hidden = &hidden[pos + 1..];
+                        true
+                    }
+                    Err(pos) => {
+                        *hidden = &hidden[pos..];
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Lazily yields entries from a sorted, unique input iterator whose keys are
+/// absent from a sorted, deduplicated `hidden` slice.
+struct VisibleEntries<'a, I, F> {
+    iter: I,
+    key: F,
+    hidden: HiddenLookup<'a>,
+}
+
+impl<'a, I, F> VisibleEntries<'a, I, F>
+where
+    I: Iterator,
+    F: FnMut(&I::Item) -> &str,
+{
+    fn new(iter: I, input_len: usize, hidden: &'a [String], key: F) -> Self {
+        Self {
+            iter,
+            key,
+            hidden: HiddenLookup::new(input_len, hidden),
+        }
+    }
+}
+
+impl<'a, I, F> Iterator for VisibleEntries<'a, I, F>
+where
+    I: Iterator,
+    F: FnMut(&I::Item) -> &str,
+{
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.iter
+            .by_ref()
+            .find(|item| !self.hidden.contains_advancing((self.key)(item)))
+    }
+}
+
 /// A logical baseline of the phase-visible asset view. Assets already hidden
 /// by the phase guard need not be transported or invalidate a resident view.
 pub struct WorkspaceBaseline {
@@ -174,17 +292,23 @@ impl WorkspaceBaseline {
         self.id
     }
 
+    /// Reports whether this baseline matches the phase-visible view of
+    /// `(overlay, deleted, deleted_notify)`. `hidden` must be sorted ascending
+    /// and deduplicated (e.g. from `AssetVisibility::blocked_assets_cached`).
     pub fn matches(
         &self,
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted: &BTreeSet<String>,
         deleted_notify: &BTreeSet<String>,
-        hidden: &HashSet<String>,
+        hidden: &[String],
     ) -> bool {
         // Visible overlay entries must equal the baseline's. Unchanged
         // outputs keep the identical byte allocation, so compare pointers
         // before falling back to byte equality.
-        let mut visible = overlay.iter().filter(|(asset, _)| !hidden.contains(*asset));
+        let mut visible =
+            VisibleEntries::new(overlay.iter(), overlay.len(), hidden, |(asset, _)| {
+                asset.as_str()
+            });
         for (asset, bytes) in &self.overlay {
             match visible.next() {
                 Some((candidate, candidate_bytes))
@@ -197,10 +321,10 @@ impl WorkspaceBaseline {
         if visible.next().is_some() {
             return false;
         }
-        deleted
-            .iter()
-            .filter(|asset| !hidden.contains(*asset))
-            .eq(self.deleted.iter())
+        VisibleEntries::new(deleted.iter(), deleted.len(), hidden, |asset| {
+            asset.as_str()
+        })
+        .eq(self.deleted.iter())
             && self
                 .deleted
                 .intersection(deleted_notify)
@@ -212,26 +336,29 @@ impl WorkspaceBaseline {
         self.overlay.is_empty() && self.deleted.is_empty()
     }
 
+    /// Captures the phase-visible baseline of `(overlay, deleted, deleted_notify)`.
+    /// `hidden` must be sorted ascending and deduplicated (e.g. from
+    /// `AssetVisibility::blocked_assets_cached`).
     pub fn new(
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted: &BTreeSet<String>,
         deleted_notify: &BTreeSet<String>,
         visibility: &AssetVisibility,
-        hidden: &HashSet<String>,
+        hidden: &[String],
     ) -> Arc<Self> {
         // Rust and Dart still receive the full phase guard on each batch.
         // Keep logical deletions not covered by it, including removed outputs
         // absent from the current plan and visible post-process cleanup.
-        let overlay = overlay
-            .iter()
-            .filter(|(asset, _)| !hidden.contains(*asset))
-            .map(|(asset, bytes)| (asset.clone(), Arc::clone(bytes)))
-            .collect::<BTreeMap<_, _>>();
-        let deleted = deleted
-            .iter()
-            .filter(|asset| !hidden.contains(*asset))
-            .cloned()
-            .collect::<BTreeSet<_>>();
+        let overlay = VisibleEntries::new(overlay.iter(), overlay.len(), hidden, |(asset, _)| {
+            asset.as_str()
+        })
+        .map(|(asset, bytes)| (asset.clone(), Arc::clone(bytes)))
+        .collect::<BTreeMap<_, _>>();
+        let deleted = VisibleEntries::new(deleted.iter(), deleted.len(), hidden, |asset| {
+            asset.as_str()
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
         // Only notify the resolver of deletions that may invalidate prior bytes.
         let deleted_notify: BTreeSet<_> = deleted
             .intersection(deleted_notify)
@@ -868,7 +995,7 @@ mod tests {
         let mut deleted = [source, cache, missing_source, missing_cache, hidden_output]
             .map(str::to_owned)
             .into();
-        let hidden = HashSet::from([hidden_output.into()]);
+        let hidden = vec![hidden_output.to_owned()];
         let mut notify = BTreeSet::from([source.into(), cache.into(), hidden_output.into()]);
         let baseline = WorkspaceBaseline::new(&overlay, &deleted, &notify, &visibility, &hidden);
         let initial_diff = WorkspaceBaseline::empty().diff(&baseline);
@@ -978,7 +1105,7 @@ mod tests {
             definitions: BTreeMap::from([(cache_builder.id.clone(), cache_builder)]),
         };
         let visibility = AssetVisibility::from_specs(&[], &state, &config);
-        let hidden = HashSet::new();
+        let hidden: Vec<String> = Vec::new();
 
         let shared_arc = Arc::<[u8]>::from(&b"shared"[..]);
         let shared_cache_arc = Arc::<[u8]>::from(&b"{\"k\":1}"[..]);
@@ -1272,5 +1399,601 @@ mod tests {
         assert!(created);
         drop(third);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sorted_hidden_baseline_matches_hash_reference() {
+        use bra_model::builder::{BuilderDefinition, BuilderKind, RustBuildConfig};
+        use bra_model::graph::{ActionState, GraphState};
+        use std::collections::HashSet;
+
+        struct Xorshift64(u64);
+
+        impl Xorshift64 {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+
+            fn gen_range(&mut self, upper: usize) -> usize {
+                (self.next_u64() as usize) % upper
+            }
+
+            fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+                (self.next_u64() % denominator) < numerator
+            }
+        }
+
+        struct RefBaseline {
+            overlay: BTreeMap<String, Arc<[u8]>>,
+            deleted: BTreeSet<String>,
+            deleted_notify: BTreeSet<String>,
+            cache_assets: BTreeSet<String>,
+            overlay_bytes: u64,
+        }
+
+        fn ref_new(
+            overlay: &BTreeMap<String, Arc<[u8]>>,
+            deleted: &BTreeSet<String>,
+            deleted_notify: &BTreeSet<String>,
+            visibility: &AssetVisibility,
+            hidden: &HashSet<String>,
+        ) -> RefBaseline {
+            let overlay = overlay
+                .iter()
+                .filter(|(asset, _)| !hidden.contains(*asset))
+                .map(|(asset, bytes)| (asset.clone(), Arc::clone(bytes)))
+                .collect::<BTreeMap<_, _>>();
+            let deleted = deleted
+                .iter()
+                .filter(|asset| !hidden.contains(*asset))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            let deleted_notify: BTreeSet<_> = deleted
+                .intersection(deleted_notify)
+                .filter(|asset| !overlay.contains_key(*asset))
+                .cloned()
+                .collect();
+            let cache_assets: BTreeSet<_> = overlay
+                .keys()
+                .chain(deleted_notify.iter())
+                .filter(|asset| visibility.location(asset) == Some(BuildTo::Cache))
+                .cloned()
+                .collect();
+            let overlay_bytes = overlay.values().map(|bytes| bytes.len() as u64).sum();
+            RefBaseline {
+                overlay,
+                deleted,
+                deleted_notify,
+                cache_assets,
+                overlay_bytes,
+            }
+        }
+
+        fn ref_matches(
+            baseline: &RefBaseline,
+            overlay: &BTreeMap<String, Arc<[u8]>>,
+            deleted: &BTreeSet<String>,
+            deleted_notify: &BTreeSet<String>,
+            hidden: &HashSet<String>,
+        ) -> bool {
+            let mut visible = overlay.iter().filter(|(asset, _)| !hidden.contains(*asset));
+            for (asset, bytes) in &baseline.overlay {
+                match visible.next() {
+                    Some((candidate, candidate_bytes))
+                        if candidate == asset
+                            && (Arc::ptr_eq(candidate_bytes, bytes)
+                                || candidate_bytes.as_ref() == bytes.as_ref()) => {}
+                    _ => return false,
+                }
+            }
+            if visible.next().is_some() {
+                return false;
+            }
+            deleted
+                .iter()
+                .filter(|asset| !hidden.contains(*asset))
+                .eq(baseline.deleted.iter())
+                && baseline
+                    .deleted
+                    .intersection(deleted_notify)
+                    .filter(|asset| !baseline.overlay.contains_key(*asset))
+                    .eq(baseline.deleted_notify.iter())
+        }
+
+        fn make_key(index: usize) -> String {
+            format!("app|lib/a_{index:05}.dart")
+        }
+
+        fn build_visibility(cache_keys: Vec<String>) -> AssetVisibility {
+            let cache_builder = Arc::new(BuilderDefinition {
+                adds_to_library: false,
+                id: "app:cache".into(),
+                kind: BuilderKind::Normal,
+                extensions: Vec::new(),
+                post_process_input_extensions: Vec::new(),
+                build_to: BuildTo::Cache,
+                phase: 0,
+                is_optional: false,
+                output_is_optional: false,
+                required_input_suffixes: Vec::new(),
+                excluded_input_suffixes: Vec::new(),
+                applies_builder: None,
+                triggers: Vec::new(),
+            });
+            let state = GraphState {
+                actions: BTreeMap::from([(
+                    "cache".into(),
+                    ActionState {
+                        builder: cache_builder.id.clone(),
+                        outputs: cache_keys,
+                        ..ActionState::default()
+                    },
+                )]),
+                ..GraphState::default()
+            };
+            let config = RustBuildConfig {
+                asset_sources: None,
+                builders: Vec::new(),
+                worker_entrypoint: None,
+                manifest_signature: None,
+                trigger_digest: None,
+                definitions: BTreeMap::from([(cache_builder.id.clone(), cache_builder)]),
+            };
+            AssetVisibility::from_specs(&[], &state, &config)
+        }
+
+        let shared_pool: Vec<Arc<[u8]>> = vec![
+            Arc::from(&b""[..]),
+            Arc::from(&b"alpha"[..]),
+            Arc::from(&b"beta-longer"[..]),
+            Arc::from(&b"gamma"[..]),
+        ];
+
+        let verify_case = |label: &str,
+                           universe: &[String],
+                           overlay: &BTreeMap<String, Arc<[u8]>>,
+                           deleted: &BTreeSet<String>,
+                           deleted_notify: &BTreeSet<String>,
+                           hidden: &[String],
+                           visibility: &AssetVisibility,
+                           rng: &mut Xorshift64| {
+            let hidden_set: HashSet<String> = hidden.iter().cloned().collect();
+            let actual =
+                WorkspaceBaseline::new(overlay, deleted, deleted_notify, visibility, hidden);
+            let expected = ref_new(overlay, deleted, deleted_notify, visibility, &hidden_set);
+
+            assert_eq!(actual.overlay, expected.overlay, "{label}: overlay");
+            assert_eq!(actual.deleted, expected.deleted, "{label}: deleted");
+            assert_eq!(
+                actual.deleted_notify, expected.deleted_notify,
+                "{label}: deleted_notify"
+            );
+            assert_eq!(
+                actual.cache_assets, expected.cache_assets,
+                "{label}: cache_assets"
+            );
+            assert_eq!(
+                actual.overlay_bytes, expected.overlay_bytes,
+                "{label}: overlay_bytes"
+            );
+
+            // No change.
+            assert_eq!(
+                actual.matches(overlay, deleted, deleted_notify, hidden),
+                ref_matches(&expected, overlay, deleted, deleted_notify, &hidden_set),
+                "{label}: unchanged"
+            );
+
+            // Identical bytes in a fresh Arc (must still match). Use the
+            // first visible key so the byte-equality path is exercised.
+            if let Some((first_key, first_val)) =
+                overlay.iter().find(|(key, _)| !hidden_set.contains(*key))
+            {
+                let mut cloned_overlay = overlay.clone();
+                cloned_overlay.insert(first_key.clone(), Arc::from(first_val.as_ref()));
+                assert_eq!(
+                    actual.matches(&cloned_overlay, deleted, deleted_notify, hidden),
+                    ref_matches(
+                        &expected,
+                        &cloned_overlay,
+                        deleted,
+                        deleted_notify,
+                        &hidden_set
+                    ),
+                    "{label}: fresh Arc same bytes"
+                );
+            }
+
+            // Hidden-only mutations (overlay and deleted).
+            if !hidden.is_empty() {
+                let h_key = &hidden[rng.gen_range(hidden.len())];
+                let mut m_overlay = overlay.clone();
+                if m_overlay.contains_key(h_key) {
+                    m_overlay.remove(h_key);
+                } else {
+                    m_overlay.insert(h_key.clone(), Arc::from(&b"hidden-mut"[..]));
+                }
+                let mut m_deleted = deleted.clone();
+                if !m_deleted.remove(h_key) {
+                    m_deleted.insert(h_key.clone());
+                }
+                assert_eq!(
+                    actual.matches(&m_overlay, &m_deleted, deleted_notify, hidden),
+                    ref_matches(
+                        &expected,
+                        &m_overlay,
+                        &m_deleted,
+                        deleted_notify,
+                        &hidden_set
+                    ),
+                    "{label}: hidden-only mutation"
+                );
+            }
+
+            // Visible-only overlay mutation.
+            if let Some(v_key) = universe.iter().find(|k| !hidden_set.contains(*k)) {
+                let mut m_overlay = overlay.clone();
+                m_overlay.insert(v_key.clone(), Arc::from(&b"visible-changed-bytes"[..]));
+                assert_eq!(
+                    actual.matches(&m_overlay, deleted, deleted_notify, hidden),
+                    ref_matches(&expected, &m_overlay, deleted, deleted_notify, &hidden_set),
+                    "{label}: visible overlay change"
+                );
+
+                // Visible deleted mutation.
+                let mut m_deleted = deleted.clone();
+                if !m_deleted.remove(v_key) {
+                    m_deleted.insert(v_key.clone());
+                }
+                assert_eq!(
+                    actual.matches(overlay, &m_deleted, deleted_notify, hidden),
+                    ref_matches(&expected, overlay, &m_deleted, deleted_notify, &hidden_set),
+                    "{label}: visible deleted change"
+                );
+            }
+
+            // Notify-only mutation.
+            if !universe.is_empty() {
+                let n_key = &universe[rng.gen_range(universe.len())];
+                let mut m_notify = deleted_notify.clone();
+                if !m_notify.remove(n_key) {
+                    m_notify.insert(n_key.clone());
+                }
+                assert_eq!(
+                    actual.matches(overlay, deleted, &m_notify, hidden),
+                    ref_matches(&expected, overlay, deleted, &m_notify, &hidden_set),
+                    "{label}: notify-only change"
+                );
+            }
+
+            // Combined random mutation.
+            if !universe.is_empty() {
+                let mut m_overlay = overlay.clone();
+                let mut m_deleted = deleted.clone();
+                let mut m_notify = deleted_notify.clone();
+                for _ in 0..3 {
+                    let key = &universe[rng.gen_range(universe.len())];
+                    match rng.gen_range(3) {
+                        0 => {
+                            if rng.chance(1, 2) {
+                                m_overlay.remove(key);
+                            } else {
+                                m_overlay.insert(key.clone(), Arc::from(&b"mutated"[..]));
+                            }
+                        }
+                        1 => {
+                            if !m_deleted.remove(key) {
+                                m_deleted.insert(key.clone());
+                            }
+                        }
+                        _ => {
+                            if !m_notify.remove(key) {
+                                m_notify.insert(key.clone());
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    actual.matches(&m_overlay, &m_deleted, &m_notify, hidden),
+                    ref_matches(&expected, &m_overlay, &m_deleted, &m_notify, &hidden_set),
+                    "{label}: random mutation"
+                );
+            }
+        };
+
+        let mut rng = Xorshift64(0x5eed_cafe_1234_5678);
+        let default_visibility = AssetVisibility::default();
+
+        // Edge case 1: empty everything.
+        verify_case(
+            "empty",
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &[],
+            &default_visibility,
+            &mut rng,
+        );
+
+        // Edge case 2: all hidden.
+        {
+            let universe: Vec<String> = (0..20).map(make_key).collect();
+            let overlay: BTreeMap<_, _> = universe[..10]
+                .iter()
+                .map(|k| (k.clone(), Arc::clone(&shared_pool[1])))
+                .collect();
+            let deleted: BTreeSet<_> = universe[5..].iter().cloned().collect();
+            let notify: BTreeSet<_> = universe[10..15].iter().cloned().collect();
+            verify_case(
+                "all_hidden",
+                &universe,
+                &overlay,
+                &deleted,
+                &notify,
+                &universe,
+                &default_visibility,
+                &mut rng,
+            );
+        }
+
+        // Edge case 3: disjoint hidden (interleaved before, between, and after).
+        {
+            let universe: Vec<String> = (0..40).map(make_key).collect();
+            let overlay: BTreeMap<_, _> = universe
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 4 == 1)
+                .map(|(_, k)| (k.clone(), Arc::clone(&shared_pool[2])))
+                .collect();
+            let deleted: BTreeSet<_> = universe
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 4 == 3)
+                .map(|(_, k)| k.clone())
+                .collect();
+            let notify = deleted.clone();
+            let hidden: Vec<String> = universe
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 0)
+                .map(|(_, k)| k.clone())
+                .collect();
+            verify_case(
+                "disjoint",
+                &universe,
+                &overlay,
+                &deleted,
+                &notify,
+                &hidden,
+                &default_visibility,
+                &mut rng,
+            );
+        }
+
+        // Edge case 4: hidden contains first and last keys with partial overlap.
+        {
+            let universe: Vec<String> = (0..30).map(make_key).collect();
+            let overlay: BTreeMap<_, _> = universe
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 2 == 0)
+                .map(|(_, k)| (k.clone(), Arc::clone(&shared_pool[1])))
+                .collect();
+            let deleted: BTreeSet<_> = universe.iter().cloned().collect();
+            let notify: BTreeSet<_> = universe
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 3 == 0)
+                .map(|(_, k)| k.clone())
+                .collect();
+            let hidden = vec![
+                universe[0].clone(),
+                universe[10].clone(),
+                universe[15].clone(),
+                universe[29].clone(),
+            ];
+            let vis = build_visibility(vec![universe[2].clone(), universe[9].clone()]);
+            verify_case(
+                "first_last_hidden",
+                &universe,
+                &overlay,
+                &deleted,
+                &notify,
+                &hidden,
+                &vis,
+                &mut rng,
+            );
+        }
+
+        // Edge case 5: inverted ratio (input ~10, hidden ~5,000) -> BinarySearch.
+        {
+            let universe: Vec<String> = (0..5_020).map(make_key).collect();
+            let mut hidden = Vec::with_capacity(5_000);
+            for (i, k) in universe.iter().enumerate() {
+                if i < 5_000 {
+                    hidden.push(k.clone());
+                }
+            }
+            let mut overlay = BTreeMap::new();
+            let mut deleted = BTreeSet::new();
+            let mut notify = BTreeSet::new();
+            for idx in [0, 1, 250, 2_500, 4_999, 5_000, 5_005, 5_010, 5_015, 5_019] {
+                overlay.insert(universe[idx].clone(), Arc::clone(&shared_pool[idx % 4]));
+            }
+            for idx in [
+                0, 100, 1_000, 4_998, 4_999, 5_001, 5_002, 5_012, 5_018, 5_019,
+            ] {
+                deleted.insert(universe[idx].clone());
+                if idx % 2 == 0 {
+                    notify.insert(universe[idx].clone());
+                }
+            }
+            assert!(matches!(
+                HiddenLookup::new(overlay.len(), &hidden),
+                HiddenLookup::BinarySearch { .. }
+            ));
+            assert!(matches!(
+                HiddenLookup::new(deleted.len(), &hidden),
+                HiddenLookup::BinarySearch { .. }
+            ));
+            verify_case(
+                "small_input_large_hidden",
+                &universe,
+                &overlay,
+                &deleted,
+                &notify,
+                &hidden,
+                &default_visibility,
+                &mut rng,
+            );
+        }
+
+        // Edge case 6: main ratio (input ~5,000, hidden ~10) -> Merge.
+        {
+            let universe: Vec<String> = (0..5_000).map(make_key).collect();
+            let overlay: BTreeMap<_, _> = universe
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.clone(), Arc::clone(&shared_pool[i % 4])))
+                .collect();
+            let deleted: BTreeSet<_> = universe.iter().cloned().collect();
+            let notify: BTreeSet<_> = universe
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 5 == 0)
+                .map(|(_, k)| k.clone())
+                .collect();
+            let hidden: Vec<String> = [0, 1, 50, 500, 1_234, 2_500, 3_333, 4_000, 4_998, 4_999]
+                .into_iter()
+                .map(|i| universe[i].clone())
+                .collect();
+            assert!(matches!(
+                HiddenLookup::new(overlay.len(), &hidden),
+                HiddenLookup::Merge { .. }
+            ));
+            assert!(matches!(
+                HiddenLookup::new(deleted.len(), &hidden),
+                HiddenLookup::Merge { .. }
+            ));
+            verify_case(
+                "large_input_small_hidden",
+                &universe,
+                &overlay,
+                &deleted,
+                &notify,
+                &hidden,
+                &default_visibility,
+                &mut rng,
+            );
+        }
+
+        // Edge case 7: exact strategy cutoff (hidden == 16 * input_len is
+        // Merge, one more hidden entry is BinarySearch), plus skewed ranges
+        // where every hidden key sorts before or after every input key.
+        for (label, hidden_len, hidden_offset) in [
+            ("cutoff_merge", 160, 0),
+            ("cutoff_binary_search", 161, 0),
+            ("hidden_all_before", 500, 0),
+            ("hidden_all_after", 500, 1_000),
+        ] {
+            let universe: Vec<String> = (0..1_600).map(make_key).collect();
+            let overlay: BTreeMap<_, _> = universe[500..510]
+                .iter()
+                .map(|k| (k.clone(), Arc::clone(&shared_pool[1])))
+                .collect();
+            let deleted: BTreeSet<_> = universe[500..510].iter().cloned().collect();
+            let notify: BTreeSet<_> = universe[500..505].iter().cloned().collect();
+            let hidden: Vec<String> = universe[hidden_offset..hidden_offset + hidden_len].to_vec();
+            if hidden_len == 160 {
+                assert!(matches!(
+                    HiddenLookup::new(deleted.len(), &hidden),
+                    HiddenLookup::Merge { .. }
+                ));
+            }
+            if hidden_len == 161 {
+                assert!(matches!(
+                    HiddenLookup::new(deleted.len(), &hidden),
+                    HiddenLookup::BinarySearch { .. }
+                ));
+            }
+            verify_case(
+                label,
+                &universe,
+                &overlay,
+                &deleted,
+                &notify,
+                &hidden,
+                &default_visibility,
+                &mut rng,
+            );
+        }
+
+        // Randomized cases across sizes and densities on both sides of the threshold.
+        for case_idx in 0..250 {
+            let universe_len = match case_idx % 5 {
+                0 => rng.gen_range(16),
+                1 => 20 + rng.gen_range(60),
+                2 => 80 + rng.gen_range(120),
+                _ => 1 + rng.gen_range(80),
+            };
+            let universe: Vec<String> = (0..universe_len).map(make_key).collect();
+            let (input_pct, hidden_pct) = match case_idx % 4 {
+                0 => (5, 85),  // small input, large hidden (exercises BinarySearch)
+                1 => (85, 5),  // large input, small hidden (exercises Merge)
+                2 => (50, 50), // balanced
+                _ => (30, 30),
+            };
+
+            let mut overlay = BTreeMap::new();
+            let mut deleted = BTreeSet::new();
+            let mut notify = BTreeSet::new();
+            let mut hidden = Vec::new();
+            let mut cache_keys = Vec::new();
+
+            for key in &universe {
+                if rng.chance(input_pct, 100) {
+                    let bytes = if rng.chance(1, 2) {
+                        Arc::clone(&shared_pool[rng.gen_range(shared_pool.len())])
+                    } else {
+                        Arc::from(format!("v{}", rng.next_u64() % 16).into_bytes())
+                    };
+                    overlay.insert(key.clone(), bytes);
+                }
+                if rng.chance(input_pct, 100) {
+                    deleted.insert(key.clone());
+                }
+                if rng.chance(50, 100) {
+                    notify.insert(key.clone());
+                }
+                if rng.chance(hidden_pct, 100) {
+                    hidden.push(key.clone());
+                }
+                if rng.chance(25, 100) {
+                    cache_keys.push(key.clone());
+                }
+            }
+
+            let vis = if cache_keys.is_empty() {
+                default_visibility.clone()
+            } else {
+                build_visibility(cache_keys)
+            };
+            verify_case(
+                &format!("rand_{case_idx}"),
+                &universe,
+                &overlay,
+                &deleted,
+                &notify,
+                &hidden,
+                &vis,
+                &mut rng,
+            );
+        }
     }
 }

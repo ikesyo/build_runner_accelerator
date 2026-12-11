@@ -81,14 +81,14 @@ mod batch_transport {
             &empty,
             &empty,
             &visibility,
-            &std::collections::HashSet::new(),
+            &[],
         );
         let changed = WorkspaceBaseline::new(
             &BTreeMap::from([(updated.into(), Arc::from(&b"generated"[..]))]),
             &BTreeSet::from([removed.into(), missing.into()]),
             &BTreeSet::from([removed.into()]),
             &visibility,
-            &std::collections::HashSet::new(),
+            &[],
         );
         let run = SwitchHarness::run_with(
             &[
@@ -384,21 +384,21 @@ fi
             &BTreeSet::from([unnotified.into()]),
             &empty,
             &visibility,
-            &std::collections::HashSet::new(),
+            &[],
         );
         let baseline_b = WorkspaceBaseline::new(
             &BTreeMap::from([(added.into(), Arc::<[u8]>::from(&b"intermediate-b"[..]))]),
             &BTreeSet::from(["example|lib/skip_b_del.dart".into()]),
             &empty,
             &visibility,
-            &std::collections::HashSet::new(),
+            &[],
         );
         let baseline_c = WorkspaceBaseline::new(
             &BTreeMap::from([(added.into(), Arc::<[u8]>::from(&b"intermediate-c"[..]))]),
             &BTreeSet::from(["example|lib/skip_c_del.dart".into()]),
             &empty,
             &visibility,
-            &std::collections::HashSet::new(),
+            &[],
         );
         let baseline_d = WorkspaceBaseline::new(
             &BTreeMap::from([
@@ -411,7 +411,7 @@ fi
             &BTreeSet::from([unnotified.into()]),
             &empty,
             &visibility,
-            &std::collections::HashSet::new(),
+            &[],
         );
         let baseline_e = WorkspaceBaseline::new(
             &BTreeMap::from([
@@ -423,7 +423,7 @@ fi
             &BTreeSet::from([modified.into(), unnotified.into()]),
             &BTreeSet::from([modified.into()]),
             &visibility,
-            &std::collections::HashSet::new(),
+            &[],
         );
 
         // 1: init, 2: reset(0->A), 3: batch(A), 4: batch(Reuse A),
@@ -617,7 +617,7 @@ fi
             &empty,
             &empty,
             &AssetVisibility::default(),
-            &std::collections::HashSet::new(),
+            &[],
         )
     }
 
@@ -1506,7 +1506,7 @@ exit 0
                 &empty,
                 &empty,
                 &visibility,
-                &std::collections::HashSet::new(),
+                &[],
             );
             let reset_reply = match case {
                 Case::Valid => json!({
