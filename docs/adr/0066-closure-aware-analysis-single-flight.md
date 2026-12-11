@@ -29,9 +29,12 @@ analyzed the closure once in 17s.
   without a closure removes a stale publication.
 - `libraryFor` computes the entrypoint's closure before the gate. It uses the
   same loader and phase that `updateDriver` uses for a transitive resolve,
-  under the driver pool, so the later walk reuses the loaded graph. Action
-  reads, resolver-channel attribution and fingerprint learning stay the same.
-  The walk is skipped once the gate is ready, so warm workers do no extra work.
+  so the later walk reuses the loaded graph. Action reads, resolver-channel
+  attribution and fingerprint learning stay the same. Like the walk in
+  `updateDriver`, it runs outside the driver pool, and before the gate shares
+  a pending acquisition: a read can build an earlier-phase output whose
+  action resolves and takes its own lease. The walk is skipped once the gate
+  is ready or the cache has linked entries, so warm workers do no extra work.
 - A contender first tries the lock without waiting. If the owner's published
   closure contains less than 90% (`analysisStartupWaitCoverage`) of the
   contender's closure, the contender links independently. This is the same
