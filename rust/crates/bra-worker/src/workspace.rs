@@ -153,8 +153,13 @@ impl<'a> Iterator for BaselineResetEntries<'a> {
 const HIDDEN_BINARY_SEARCH_RATIO: usize = 16;
 
 enum HiddenLookup<'a> {
-    Merge { hidden: &'a [String], cursor: usize },
-    BinarySearch { hidden: &'a [String] },
+    Merge {
+        hidden: &'a [String],
+        cursor: Option<usize>,
+    },
+    BinarySearch {
+        hidden: &'a [String],
+    },
 }
 
 impl<'a> HiddenLookup<'a> {
@@ -162,13 +167,25 @@ impl<'a> HiddenLookup<'a> {
         if hidden.len() > input_len.saturating_mul(HIDDEN_BINARY_SEARCH_RATIO) {
             Self::BinarySearch { hidden }
         } else {
-            Self::Merge { hidden, cursor: 0 }
+            Self::Merge {
+                hidden,
+                cursor: None,
+            }
         }
     }
 
-    fn contains(&mut self, key: &str) -> bool {
+    /// Reports whether `key` is hidden, consuming hidden entries up to it.
+    /// Keys must be queried in strictly ascending order; a repeated or
+    /// out-of-order key may report `false` even if it is hidden.
+    fn contains_advancing(&mut self, key: &str) -> bool {
         match self {
             Self::Merge { hidden, cursor } => {
+                // Position at the first candidate on the first query so a
+                // hidden prefix sorting before the whole input is skipped
+                // by binary search instead of scanned entry by entry.
+                let cursor = cursor.get_or_insert_with(|| {
+                    hidden.partition_point(|candidate| candidate.as_str() < key)
+                });
                 while let Some(candidate) = hidden.get(*cursor) {
                     match candidate.as_str().cmp(key) {
                         std::cmp::Ordering::Less => *cursor += 1,
@@ -182,6 +199,18 @@ impl<'a> HiddenLookup<'a> {
                 false
             }
             Self::BinarySearch { hidden } => {
+                // Keys outside the remaining range need no search; without
+                // this, inputs sorting before every hidden entry would
+                // re-search the full slice for each entry.
+                match hidden.first() {
+                    None => return false,
+                    Some(first) if key < first.as_str() => return false,
+                    _ => {}
+                }
+                if hidden.last().is_some_and(|last| key > last.as_str()) {
+                    *hidden = &[];
+                    return false;
+                }
                 match hidden.binary_search_by(|candidate| candidate.as_str().cmp(key)) {
                     Ok(pos) => {
                         *hidden = &hidden[pos + 1..];
@@ -229,7 +258,7 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         self.iter
             .by_ref()
-            .find(|item| !self.hidden.contains((self.key)(item)))
+            .find(|item| !self.hidden.contains_advancing((self.key)(item)))
     }
 }
 
@@ -1560,8 +1589,11 @@ mod tests {
                 "{label}: unchanged"
             );
 
-            // Identical bytes in a fresh Arc (must still match).
-            if let Some((first_key, first_val)) = overlay.iter().next() {
+            // Identical bytes in a fresh Arc (must still match). Use the
+            // first visible key so the byte-equality path is exercised.
+            if let Some((first_key, first_val)) =
+                overlay.iter().find(|(key, _)| !hidden_set.contains(*key))
+            {
                 let mut cloned_overlay = overlay.clone();
                 cloned_overlay.insert(first_key.clone(), Arc::from(first_val.as_ref()));
                 assert_eq!(
@@ -1851,6 +1883,47 @@ mod tests {
             ));
             verify_case(
                 "large_input_small_hidden",
+                &universe,
+                &overlay,
+                &deleted,
+                &notify,
+                &hidden,
+                &default_visibility,
+                &mut rng,
+            );
+        }
+
+        // Edge case 7: exact strategy cutoff (hidden == 16 * input_len is
+        // Merge, one more hidden entry is BinarySearch), plus skewed ranges
+        // where every hidden key sorts before or after every input key.
+        for (label, hidden_len, hidden_offset) in [
+            ("cutoff_merge", 160, 0),
+            ("cutoff_binary_search", 161, 0),
+            ("hidden_all_before", 500, 0),
+            ("hidden_all_after", 500, 1_000),
+        ] {
+            let universe: Vec<String> = (0..1_600).map(make_key).collect();
+            let overlay: BTreeMap<_, _> = universe[500..510]
+                .iter()
+                .map(|k| (k.clone(), Arc::clone(&shared_pool[1])))
+                .collect();
+            let deleted: BTreeSet<_> = universe[500..510].iter().cloned().collect();
+            let notify: BTreeSet<_> = universe[500..505].iter().cloned().collect();
+            let hidden: Vec<String> = universe[hidden_offset..hidden_offset + hidden_len].to_vec();
+            if hidden_len == 160 {
+                assert!(matches!(
+                    HiddenLookup::new(deleted.len(), &hidden),
+                    HiddenLookup::Merge { .. }
+                ));
+            }
+            if hidden_len == 161 {
+                assert!(matches!(
+                    HiddenLookup::new(deleted.len(), &hidden),
+                    HiddenLookup::BinarySearch { .. }
+                ));
+            }
+            verify_case(
+                label,
                 &universe,
                 &overlay,
                 &deleted,
