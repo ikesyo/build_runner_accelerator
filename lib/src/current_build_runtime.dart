@@ -86,6 +86,14 @@ BuildPackages buildPackagesFor(
 /// including iteration orders; a unit test pins that equivalence. Configs
 /// the derivation does not model (a `$sdk` entry or duplicate names) fall
 /// back to computing every view.
+///
+/// The one order that is not fixed by the graph shape is
+/// `orderedPackages`: it follows the strongly-connected-components
+/// traversal inside `compute`, whose visit order differs between
+/// dependency versions (package-map order in one, reverse package-map
+/// order in the other). The template view reveals which traversal the
+/// resolved `compute` uses; derivation reproduces that traversal, and a
+/// template matching neither known traversal disables derivation.
 class BuildPackagesViews {
   BuildPackagesViews(this._packageConfig)
     : _packageNames = [
@@ -103,6 +111,10 @@ class BuildPackagesViews {
   /// template exists. Null until then.
   bool? _derivable;
 
+  /// The `orderedPackages` traversal the template exhibits; set together
+  /// with [_derivable] when derivation is sound.
+  _OrderedTraversal? _orderedTraversal;
+
   BuildPackages viewFor(String package) =>
       _views.putIfAbsent(package, () => _create(package));
 
@@ -114,7 +126,7 @@ class BuildPackagesViews {
       _derivable = _checkDerivable(view);
       return view;
     }
-    if (!(_derivable ?? false)) {
+    if (!(_derivable ?? false) || _orderedTraversal == null) {
       return buildPackagesFor(_packageConfig, package);
     }
     if (!_packageNames.contains(package)) {
@@ -127,36 +139,89 @@ class BuildPackagesViews {
 
   bool _checkDerivable(BuildPackages template) {
     final names = _packageNames.toSet();
-    return names.length == _packageNames.length &&
-        !names.contains(r'$sdk') &&
-        template.packages.containsKey(r'$sdk') &&
-        template.packages.length == names.length + 1 &&
-        template.outputPackages.length == 1 &&
-        template.transitiveDepsOf(template.currentPackage).length ==
-            names.length;
+    if (names.length != _packageNames.length ||
+        names.contains(r'$sdk') ||
+        !template.packages.containsKey(r'$sdk') ||
+        template.packages.length != names.length + 1 ||
+        template.outputPackages.length != 1 ||
+        template.transitiveDepsOf(template.currentPackage).length !=
+            names.length) {
+      return false;
+    }
+    _orderedTraversal = _detectOrderedTraversal(template);
+    return _orderedTraversal != null;
+  }
+
+  /// Which known SCC traversal produced [template]'s `orderedPackages`,
+  /// or null when it matches neither (derivation then stays off).
+  _OrderedTraversal? _detectOrderedTraversal(BuildPackages template) {
+    final actual = template.orderedPackages.toList();
+    for (final traversal in _OrderedTraversal.values) {
+      final expected = _orderedPackages(
+        template,
+        template.currentPackage,
+        traversal,
+      );
+      if (_listEquals(actual, expected)) return traversal;
+    }
+    return null;
+  }
+
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  /// `orderedPackages` for a view whose current package is [current],
+  /// under the SCC [traversal] the resolved `compute` uses.
+  ///
+  /// Forward traversal visits nodes in package-map order: every
+  /// dependency of the current package is a leaf emitted before it, and
+  /// `$sdk` (last in the package map) comes last. Reverse traversal
+  /// visits nodes in reverse package-map order, so the current package
+  /// first emits its not-yet-visited dependencies in dependency order
+  /// and every other package is a leaf component.
+  List<String> _orderedPackages(
+    BuildPackages template,
+    String current,
+    _OrderedTraversal traversal,
+  ) {
+    switch (traversal) {
+      case _OrderedTraversal.forward:
+        return [
+          for (final name in template.packages.keys)
+            if (name != current && name != r'$sdk') name,
+          current,
+          r'$sdk',
+        ];
+      case _OrderedTraversal.reverse:
+        final dependencies = _packageNames
+            .where((name) => name != current)
+            .toBuiltSet();
+        final ordered = <String>[];
+        final visited = <String>{};
+        for (final node in template.packages.keys.toList().reversed) {
+          if (visited.contains(node)) continue;
+          if (node == current) {
+            for (final dependency in dependencies) {
+              if (visited.add(dependency)) ordered.add(dependency);
+            }
+          }
+          ordered.add(node);
+          visited.add(node);
+        }
+        return ordered;
+    }
   }
 
   BuildPackages _derive(BuildPackages template, String current) {
     final dependencies = _packageNames
         .where((name) => name != current)
         .toBuiltSet();
-    // Reverse topological order for this graph shape, matching the
-    // strongly-connected-components order `compute` produces: nodes are
-    // visited in reverse package-map order, the current package first
-    // emits its not-yet-visited dependencies in dependency order, and
-    // every other package is a leaf component.
-    final ordered = <String>[];
-    final visited = <String>{};
-    for (final node in template.packages.keys.toList().reversed) {
-      if (visited.contains(node)) continue;
-      if (node == current) {
-        for (final dependency in dependencies) {
-          if (visited.add(dependency)) ordered.add(dependency);
-        }
-      }
-      ordered.add(node);
-      visited.add(node);
-    }
+    final ordered = _orderedPackages(template, current, _orderedTraversal!);
     final transitiveCurrent = <String>{current, ...dependencies}.build();
     final templateCurrent = template.currentPackage;
     final packages =
@@ -197,6 +262,10 @@ class BuildPackagesViews {
     );
   }
 }
+
+/// SCC visit order behind `BuildPackages.compute`'s `orderedPackages`,
+/// as exhibited by a computed template view. See [BuildPackagesViews].
+enum _OrderedTraversal { forward, reverse }
 
 BuildInputs cleanBuildInputs() => BuildInputs((builder) {
   builder.cleanBuild = true;
