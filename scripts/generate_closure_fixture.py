@@ -14,6 +14,7 @@ The fixture pins the json_serializable_10_app lockfile; run `dart pub get`
 in it before building. The output directory is replaced.
 """
 import argparse
+import json
 from pathlib import Path
 import shutil
 
@@ -59,7 +60,7 @@ dev_dependencies:
   build_runner: 2.16.2
   json_serializable: 6.14.1
   build_runner_accelerator:
-    path: {package}
+    path: {json.dumps(str(package))}
 ''', encoding='utf-8')
     shutil.copy(ROOT / 'fixtures/json_serializable_10_app/pubspec.lock', args.out)
     (args.out / 'build.yaml').write_text('''targets:
