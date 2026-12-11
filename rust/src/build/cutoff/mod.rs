@@ -6,7 +6,7 @@ mod diagnostics;
 mod fold;
 mod stability;
 
-use diagnostics::{AssessCounts, EvaluateCounts};
+use diagnostics::{AssessCounts, EvaluateCounts, MissingEvidenceCounts};
 pub(super) use diagnostics::{BoundaryCounts, BoundaryOutcome, CutoffDiagnostics};
 use fold::{
     FingerprintView, GraphView, Reachability, bound_fingerprints, fold_map, forward_closure,
@@ -768,6 +768,29 @@ pub(super) fn evaluate(
         }
     }
     drop(evidence_span);
+    if diagnostics.enabled {
+        let mut counts = MissingEvidenceCounts {
+            closure_units: assessment.recorded_closure.len(),
+            ..Default::default()
+        };
+        for asset in &assessment.recorded_closure {
+            if !bound_fingerprints.contains_key(asset) {
+                counts.missing_units += 1;
+                if assessment.generated.contains(asset) {
+                    counts.missing_generated_units += 1;
+                } else if state
+                    .assets
+                    .get(asset)
+                    .is_none_or(|snapshot| !snapshot.exists)
+                {
+                    counts.missing_external_units += 1;
+                } else {
+                    counts.missing_other_units += 1;
+                }
+            }
+        }
+        diagnostics.missing_evidence = Some(counts);
+    }
     let new_graph = GraphView {
         base: &state.resolver_dep_graph,
         overrides: Some(&edge_overrides),
