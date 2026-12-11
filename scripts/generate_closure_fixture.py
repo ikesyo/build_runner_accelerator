@@ -11,7 +11,8 @@ its whole import closure, so the first linking call dominates a cold build.
             first owner covers little of the next worker's closure.
 
 The fixture pins the json_serializable_10_app lockfile; run `dart pub get`
-in it before building. The output directory is replaced.
+in it before building. The output must be new, empty, or a fixture this
+script generated, which is replaced.
 """
 import argparse
 import json
@@ -19,6 +20,8 @@ from pathlib import Path
 import shutil
 
 ROOT = Path(__file__).resolve().parent.parent
+# Marks an output this script generated and may therefore replace.
+MARKER = '.closure_fixture'
 
 
 def main():
@@ -41,17 +44,19 @@ def main():
     }[args.mode]
     out = args.out.resolve()
     package = args.package.resolve()
-    # The output directory is replaced, so it must neither hold the sources
-    # nor lie inside them, where it could be a tracked directory such as the
-    # template fixture.
-    for protected in (ROOT, package):
-        if out == protected or out in protected.parents or protected in out.parents:
-            parser.error(f'output {out} overlaps {protected}')
+    # Replace only a directory this script generated, so neither a source
+    # tree nor a symlinked checkout can be deleted.
+    if out.exists():
+        if not out.is_dir():
+            parser.error(f'output {out} is not a directory')
+        if any(out.iterdir()):
+            if not (out / MARKER).is_file():
+                parser.error(f'output {out} is not empty and lacks {MARKER}')
+            shutil.rmtree(out)
     args.out = out
-    if args.out.exists():
-        shutil.rmtree(args.out)
     lib = args.out / 'lib'
     lib.mkdir(parents=True)
+    (args.out / MARKER).write_text('', encoding='utf-8')
     (args.out / 'pubspec.yaml').write_text(f'''name: closure_fixture
 publish_to: none
 environment:
