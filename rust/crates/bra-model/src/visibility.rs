@@ -1,7 +1,8 @@
 use crate::builder::{BuildTo, BuilderKind, RustBuildConfig};
 use crate::graph::GraphState;
 use crate::plan::BuildSpec;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
 
 /// The logical asset view exposed to a worker during one build.
 ///
@@ -9,14 +10,61 @@ use std::collections::{BTreeMap, BTreeSet};
 /// properties. A cache output can be visible to a later phase even though it
 /// is never written at the package path, and a stale output can remain on
 /// disk while being hidden by the transaction overlay.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct AssetVisibility {
+    /// Identity of this visibility view, unique per `from_specs` build
+    /// (0 for the empty default). Clones share it. Lets connection state
+    /// tell whether a memoized hint belongs to the current build's view.
+    id: u64,
     locations: BTreeMap<String, BuildTo>,
     normal_output_phases: BTreeMap<u32, BTreeSet<String>>,
     post_process_outputs: BTreeSet<String>,
+    /// Memoized [`Self::blocked_assets`] results. The list is a pure
+    /// function of this visibility plus (phase, kind, deleted), and the
+    /// same inputs recur for nearly every batch, so rebuilding or
+    /// stream-comparing the full list per batch is pure recomputation.
+    /// Shared across clones; entries are bounded and simply dropped when
+    /// the bound is reached.
+    blocked_cache: Arc<Mutex<HashMap<(u32, BuilderKind, BTreeSet<String>), Arc<Vec<String>>>>>,
 }
 
+impl Default for AssetVisibility {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            locations: BTreeMap::new(),
+            normal_output_phases: BTreeMap::new(),
+            post_process_outputs: BTreeSet::new(),
+            blocked_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl std::fmt::Debug for AssetVisibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssetVisibility")
+            .field("locations", &self.locations)
+            .field("normal_output_phases", &self.normal_output_phases)
+            .field("post_process_outputs", &self.post_process_outputs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for AssetVisibility {
+    fn eq(&self, other: &Self) -> bool {
+        self.locations == other.locations
+            && self.normal_output_phases == other.normal_output_phases
+            && self.post_process_outputs == other.post_process_outputs
+    }
+}
+
+impl Eq for AssetVisibility {}
+
 impl AssetVisibility {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Builds the visibility index for the current action plan and restores
     /// the physical location of post-process outputs from the previous graph.
     pub fn from_specs(specs: &[BuildSpec], state: &GraphState, config: &RustBuildConfig) -> Self {
@@ -88,6 +136,8 @@ impl AssetVisibility {
                 .or_default()
                 .insert(asset);
         }
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        visibility.id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         visibility
     }
 
@@ -132,6 +182,93 @@ impl AssetVisibility {
             }
         }
         blocked.into_iter().collect()
+    }
+
+    /// [`Self::blocked_assets`], memoized per (phase, kind, deleted).
+    /// Repeated calls with equal inputs return the same `Arc`, so callers
+    /// can detect an unchanged list by pointer identity. Inputs that
+    /// cannot change the list share a key: post-process blocking ignores
+    /// the phase, a normal phase past the last output blocks the same
+    /// assets as post-process, and phases without outputs block the same
+    /// assets as the next phase with outputs.
+    pub fn blocked_assets_cached(
+        &self,
+        phase: u32,
+        kind: BuilderKind,
+        deleted: &BTreeSet<String>,
+    ) -> Arc<Vec<String>> {
+        let (phase, kind) = match kind {
+            BuilderKind::PostProcess => (0, kind),
+            BuilderKind::Normal => match self.normal_output_phases.range(phase..).next() {
+                Some((&next, _)) => (next, kind),
+                None => (0, BuilderKind::PostProcess),
+            },
+        };
+        let key = (phase, kind, deleted.clone());
+        if let Some(cached) = self.blocked_cache.lock().unwrap().get(&key) {
+            return Arc::clone(cached);
+        }
+        // Compute outside the lock; a racing caller may insert first, in
+        // which case its list wins so identity stays stable.
+        let computed = if deleted.is_empty() {
+            Arc::new(self.blocked_assets(phase, kind, deleted))
+        } else {
+            // Merge the deleted overlay into the memoized base list
+            // instead of rebuilding the union through a set.
+            let base = self.blocked_assets_cached(phase, kind, &BTreeSet::new());
+            let mut merged = Vec::with_capacity(base.len() + deleted.len());
+            let mut base_iter = base.iter().peekable();
+            let mut deleted_iter = deleted.iter().peekable();
+            let mut added = false;
+            loop {
+                match (base_iter.peek(), deleted_iter.peek()) {
+                    (Some(base_asset), Some(deleted_asset)) => {
+                        match base_asset.cmp(deleted_asset) {
+                            std::cmp::Ordering::Less => {
+                                merged.push((*base_asset).clone());
+                                base_iter.next();
+                            }
+                            std::cmp::Ordering::Greater => {
+                                merged.push((*deleted_asset).clone());
+                                deleted_iter.next();
+                                added = true;
+                            }
+                            std::cmp::Ordering::Equal => {
+                                merged.push((*base_asset).clone());
+                                base_iter.next();
+                                deleted_iter.next();
+                            }
+                        }
+                    }
+                    (Some(_), None) => {
+                        merged.extend(base_iter.cloned());
+                        break;
+                    }
+                    (None, Some(_)) => {
+                        added = true;
+                        merged.extend(deleted_iter.cloned());
+                        break;
+                    }
+                    (None, None) => break,
+                }
+            }
+            if added {
+                Arc::new(merged)
+            } else {
+                // Every deleted asset was already blocked; share the base
+                // allocation so identity still detects an unchanged hint.
+                base
+            }
+        };
+        let mut cache = self.blocked_cache.lock().unwrap();
+        if let Some(cached) = cache.get(&key) {
+            return Arc::clone(cached);
+        }
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, Arc::clone(&computed));
+        computed
     }
 
     /// Checks that the list [`Self::blocked_assets`] would produce equals
@@ -355,5 +492,52 @@ mod tests {
         // A different deleted overlay changes the list even at the same phase.
         let expected = visibility.blocked_assets(0, BuilderKind::Normal, &deleted);
         assert!(!visibility.blocked_assets_eq(0, BuilderKind::Normal, &BTreeSet::new(), &expected));
+    }
+
+    #[test]
+    fn blocked_assets_cached_shares_lists_per_input() {
+        let specs = vec![
+            spec("app:cache", 0, BuildTo::Cache, "app|lib/input.cache"),
+            spec("app:source", 1, BuildTo::Source, "app|lib/input.source"),
+        ];
+        let config = RustBuildConfig {
+            asset_sources: None,
+            builders: Vec::new(),
+            worker_entrypoint: None,
+            manifest_signature: None,
+            trigger_digest: None,
+            definitions: BTreeMap::new(),
+        };
+        let visibility = AssetVisibility::from_specs(&specs, &GraphState::default(), &config);
+        let empty = BTreeSet::new();
+        let deleted: BTreeSet<String> = ["app|lib/deleted.dart".to_owned()].into_iter().collect();
+
+        let first = visibility.blocked_assets_cached(0, BuilderKind::Normal, &empty);
+        let again = visibility.blocked_assets_cached(0, BuilderKind::Normal, &empty);
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(
+            *first,
+            visibility.blocked_assets(0, BuilderKind::Normal, &empty)
+        );
+
+        // Different phase, kind, or deleted overlay is a different list.
+        for other in [
+            visibility.blocked_assets_cached(1, BuilderKind::Normal, &empty),
+            visibility.blocked_assets_cached(0, BuilderKind::PostProcess, &empty),
+            visibility.blocked_assets_cached(0, BuilderKind::Normal, &deleted),
+        ] {
+            assert!(!Arc::ptr_eq(&first, &other));
+        }
+        assert_eq!(
+            *visibility.blocked_assets_cached(0, BuilderKind::Normal, &deleted),
+            visibility.blocked_assets(0, BuilderKind::Normal, &deleted)
+        );
+
+        // Clones share the cache, so identity survives cloning.
+        let cloned = visibility.clone();
+        assert!(Arc::ptr_eq(
+            &first,
+            &cloned.blocked_assets_cached(0, BuilderKind::Normal, &empty)
+        ));
     }
 }

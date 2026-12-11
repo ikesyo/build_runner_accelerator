@@ -7,7 +7,7 @@ use bra_model::builder::BuildTo;
 use bra_model::protocol::BuildResult;
 use bra_model::visibility::AssetVisibility;
 use bra_model::worker_artifact::WorkerArtifact;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::iter::Peekable;
 use std::ops::Range;
@@ -179,16 +179,30 @@ impl WorkspaceBaseline {
         overlay: &BTreeMap<String, Arc<[u8]>>,
         deleted: &BTreeSet<String>,
         deleted_notify: &BTreeSet<String>,
-        hidden: &BTreeSet<String>,
+        hidden: &HashSet<String>,
     ) -> bool {
-        overlay
+        // Visible overlay entries must equal the baseline's. Unchanged
+        // outputs keep the identical byte allocation, so compare pointers
+        // before falling back to byte equality.
+        let mut visible = overlay
             .iter()
-            .filter(|(asset, _)| !hidden.contains(*asset))
-            .eq(self.overlay.iter())
-            && deleted
-                .iter()
-                .filter(|asset| !hidden.contains(*asset))
-                .eq(self.deleted.iter())
+            .filter(|(asset, _)| !hidden.contains(*asset));
+        for (asset, bytes) in &self.overlay {
+            match visible.next() {
+                Some((candidate, candidate_bytes))
+                    if candidate == asset
+                        && (Arc::ptr_eq(candidate_bytes, bytes)
+                            || candidate_bytes.as_ref() == bytes.as_ref()) => {}
+                _ => return false,
+            }
+        }
+        if visible.next().is_some() {
+            return false;
+        }
+        deleted
+            .iter()
+            .filter(|asset| !hidden.contains(*asset))
+            .eq(self.deleted.iter())
             && self
                 .deleted
                 .intersection(deleted_notify)
@@ -205,7 +219,7 @@ impl WorkspaceBaseline {
         deleted: &BTreeSet<String>,
         deleted_notify: &BTreeSet<String>,
         visibility: &AssetVisibility,
-        hidden: &BTreeSet<String>,
+        hidden: &HashSet<String>,
     ) -> Arc<Self> {
         // Rust and Dart still receive the full phase guard on each batch.
         // Keep logical deletions not covered by it, including removed outputs
@@ -856,7 +870,7 @@ mod tests {
         let mut deleted = [source, cache, missing_source, missing_cache, hidden_output]
             .map(str::to_owned)
             .into();
-        let hidden = BTreeSet::from([hidden_output.into()]);
+        let hidden = HashSet::from([hidden_output.into()]);
         let mut notify = BTreeSet::from([source.into(), cache.into(), hidden_output.into()]);
         let baseline = WorkspaceBaseline::new(&overlay, &deleted, &notify, &visibility, &hidden);
         let initial_diff = WorkspaceBaseline::empty().diff(&baseline);
@@ -966,7 +980,7 @@ mod tests {
             definitions: BTreeMap::from([(cache_builder.id.clone(), cache_builder)]),
         };
         let visibility = AssetVisibility::from_specs(&[], &state, &config);
-        let hidden = BTreeSet::new();
+        let hidden = HashSet::new();
 
         let shared_arc = Arc::<[u8]>::from(&b"shared"[..]);
         let shared_cache_arc = Arc::<[u8]>::from(&b"{\"k\":1}"[..]);

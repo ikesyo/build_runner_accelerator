@@ -4,6 +4,7 @@ use bra_model::visibility::AssetVisibility;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io;
+use std::sync::Arc;
 
 /// Complete Rust-side context for one worker action. The phase, kind, and
 /// declared outputs drive visibility checks; `instance_key` distinguishes
@@ -97,15 +98,18 @@ pub(super) fn batch_context(requests: &[BuildRequest]) -> io::Result<Option<(u32
 }
 
 /// Produces the one batch-level visibility hint shared by all requests.
+/// The list is memoized in the visibility, so equal batch contexts share
+/// one `Arc` and an unchanged hint is a pointer comparison.
 pub(super) fn batch_blocked_assets(
     requests: &[BuildRequest],
     visibility: &AssetVisibility,
     deleted_overlay: &BTreeSet<String>,
-) -> io::Result<Vec<String>> {
+) -> io::Result<Arc<Vec<String>>> {
     let Some((phase, kind)) = batch_context(requests)? else {
-        return Ok(Vec::new());
+        static EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+        return Ok(Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new()))));
     };
-    Ok(visibility.blocked_assets(phase, kind, deleted_overlay))
+    Ok(visibility.blocked_assets_cached(phase, kind, deleted_overlay))
 }
 
 /// Forms the v1 JSON representation used only to report comparison size in

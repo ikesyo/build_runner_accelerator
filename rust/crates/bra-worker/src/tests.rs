@@ -81,14 +81,14 @@ mod batch_transport {
             &empty,
             &empty,
             &visibility,
-            &empty,
+            &std::collections::HashSet::new(),
         );
         let changed = WorkspaceBaseline::new(
             &BTreeMap::from([(updated.into(), Arc::from(&b"generated"[..]))]),
             &BTreeSet::from([removed.into(), missing.into()]),
             &BTreeSet::from([removed.into()]),
             &visibility,
-            &empty,
+            &std::collections::HashSet::new(),
         );
         let run = SwitchHarness::run_with(
             &[
@@ -384,21 +384,21 @@ fi
             &BTreeSet::from([unnotified.into()]),
             &empty,
             &visibility,
-            &empty,
+            &std::collections::HashSet::new(),
         );
         let baseline_b = WorkspaceBaseline::new(
             &BTreeMap::from([(added.into(), Arc::<[u8]>::from(&b"intermediate-b"[..]))]),
             &BTreeSet::from(["example|lib/skip_b_del.dart".into()]),
             &empty,
             &visibility,
-            &empty,
+            &std::collections::HashSet::new(),
         );
         let baseline_c = WorkspaceBaseline::new(
             &BTreeMap::from([(added.into(), Arc::<[u8]>::from(&b"intermediate-c"[..]))]),
             &BTreeSet::from(["example|lib/skip_c_del.dart".into()]),
             &empty,
             &visibility,
-            &empty,
+            &std::collections::HashSet::new(),
         );
         let baseline_d = WorkspaceBaseline::new(
             &BTreeMap::from([
@@ -411,7 +411,7 @@ fi
             &BTreeSet::from([unnotified.into()]),
             &empty,
             &visibility,
-            &empty,
+            &std::collections::HashSet::new(),
         );
         let baseline_e = WorkspaceBaseline::new(
             &BTreeMap::from([
@@ -423,7 +423,7 @@ fi
             &BTreeSet::from([modified.into(), unnotified.into()]),
             &BTreeSet::from([modified.into()]),
             &visibility,
-            &empty,
+            &std::collections::HashSet::new(),
         );
 
         // 1: init, 2: reset(0->A), 3: batch(A), 4: batch(Reuse A),
@@ -617,7 +617,7 @@ fi
             &empty,
             &empty,
             &AssetVisibility::default(),
-            &empty,
+            &std::collections::HashSet::new(),
         )
     }
 
@@ -1506,7 +1506,7 @@ exit 0
                 &empty,
                 &empty,
                 &visibility,
-                &empty,
+                &std::collections::HashSet::new(),
             );
             let reset_reply = match case {
                 Case::Valid => json!({
@@ -1676,7 +1676,7 @@ exit 0
         worker.blocked_assets_cache = super::super::wire::BlockedAssetsCache::default();
         worker
             .blocked_assets_cache
-            .prepare_list(vec!["example|old.dart".to_owned()]);
+            .prepare_list(Arc::new(vec!["example|old.dart".to_owned()]));
         let blocked_assets = vec!["example|hidden.dart".to_owned()];
         worker
             .dep_graph
@@ -1726,12 +1726,14 @@ exit 0
                 ])
             );
             // Both ordinary and lazy batches prime the same connection cache.
-            assert_eq!(
-                worker
-                    .blocked_assets_cache
-                    .prepare_list(blocked_assets.clone()),
-                (vec![], true)
+            let sent = visibility.blocked_assets_cached(
+                0,
+                bra_model::builder::BuilderKind::Normal,
+                &deleted,
             );
+            assert_eq!(*sent, blocked_assets);
+            let (resent, reuse) = worker.blocked_assets_cache.prepare_list(sent);
+            assert!(resent.is_empty() && reuse);
         } else {
             let error = result.unwrap_err();
             let message = error.to_string();
@@ -1761,12 +1763,14 @@ exit 0
             }
             // A retry must send a full list, including after rejection, malformed
             // results, or interruption. Successful calls above still reuse it.
-            assert_eq!(
-                worker
-                    .blocked_assets_cache
-                    .prepare_list(blocked_assets.clone()),
-                (blocked_assets, false)
+            let sent = visibility.blocked_assets_cached(
+                0,
+                bra_model::builder::BuilderKind::Normal,
+                &deleted,
             );
+            let (resent, reuse) = worker.blocked_assets_cache.prepare_list(sent);
+            assert_eq!(*resent, blocked_assets);
+            assert!(!reuse);
             assert_eq!(worker.dep_graph.len(), 1, "partial dependencies escaped");
             assert!(worker.dep_graph.contains_key("example|existing.dart"));
             assert!(
@@ -2057,7 +2061,7 @@ fn batch_blocked_assets_requires_one_visibility_context() {
     let visibility = AssetVisibility::default();
     let deleted = BTreeSet::new();
     assert_eq!(
-        batch_blocked_assets(&requests, &visibility, &deleted).unwrap(),
+        *batch_blocked_assets(&requests, &visibility, &deleted).unwrap(),
         Vec::<String>::new()
     );
 
@@ -2425,17 +2429,27 @@ fn memory_transport_rejects_missing_source_and_cache_updates() {
 }
 
 #[test]
-fn blocked_assets_reuse_tracks_exact_lists_per_connection() {
-    let assets = vec!["example|lib/hidden.dart".to_owned()];
+fn blocked_assets_reuse_tracks_shared_lists_per_connection() {
+    let assets = Arc::new(vec!["example|lib/hidden.dart".to_owned()]);
+    let empty = Arc::new(Vec::new());
     let mut cache = BlockedAssetsCache::default();
-    assert_eq!(cache.prepare_list(assets.clone()), (assets.clone(), false));
-    assert_eq!(cache.prepare_list(assets.clone()), (vec![], true));
+    let (sent, reuse) = cache.prepare_list(Arc::clone(&assets));
+    assert!(Arc::ptr_eq(&sent, &assets) && !reuse);
+    let (sent, reuse) = cache.prepare_list(Arc::clone(&assets));
+    assert!(sent.is_empty() && reuse);
     // Phase/deletion/context changes replace the cache, including an empty list.
-    assert_eq!(cache.prepare_list(vec![]), (vec![], false));
-    assert_eq!(cache.prepare_list(vec![]), (vec![], true));
-    assert_eq!(cache.prepare_list(assets.clone()), (assets.clone(), false));
+    let (sent, reuse) = cache.prepare_list(Arc::clone(&empty));
+    assert!(sent.is_empty() && !reuse);
+    let (sent, reuse) = cache.prepare_list(Arc::clone(&empty));
+    assert!(sent.is_empty() && reuse);
+    // An equal list under a different allocation resends in full.
+    let equal = Arc::new((*assets).clone());
+    let (sent, reuse) = cache.prepare_list(equal);
+    assert_eq!(*sent, *assets);
+    assert!(!reuse);
     let mut other = BlockedAssetsCache::default();
-    assert_eq!(other.prepare_list(assets.clone()), (assets, false));
+    let (sent, reuse) = other.prepare_list(Arc::clone(&assets));
+    assert!(Arc::ptr_eq(&sent, &assets) && !reuse);
 }
 
 #[test]

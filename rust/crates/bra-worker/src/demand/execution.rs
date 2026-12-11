@@ -181,9 +181,11 @@ impl WorkerClient {
         } else {
             &*ctx.deleted_overlay
         };
-        let blocked_assets =
-            ctx.visibility
-                .blocked_assets(request.phase, build_request_kind(request), deleted);
+        let blocked_assets = ctx.visibility.blocked_assets_cached(
+            request.phase,
+            build_request_kind(request),
+            deleted,
+        );
         self.send_serialized(&super::super::wire::build_wire(
             id,
             request,
