@@ -25,8 +25,14 @@ pub struct AssetVisibility {
     /// stream-comparing the full list per batch is pure recomputation.
     /// Shared across clones; entries are bounded and simply dropped when
     /// the bound is reached.
-    blocked_cache: Arc<Mutex<HashMap<(u32, BuilderKind, BTreeSet<String>), Arc<Vec<String>>>>>,
+    blocked_cache: Arc<Mutex<BlockedAssetsMemo>>,
 }
+
+/// Memoized blocked-assets lists by canonical (phase, kind), each with the
+/// deleted overlays seen for it. Variants per phase are few, so lookup
+/// compares deleted sets directly instead of cloning and hashing a set that
+/// can hold tens of thousands of assets on every call.
+type BlockedAssetsMemo = HashMap<(u32, BuilderKind), Vec<(BTreeSet<String>, Arc<Vec<String>>)>>;
 
 impl Default for AssetVisibility {
     fn default() -> Self {
@@ -204,9 +210,19 @@ impl AssetVisibility {
                 None => (0, BuilderKind::PostProcess),
             },
         };
-        let key = (phase, kind, deleted.clone());
-        if let Some(cached) = self.blocked_cache.lock().unwrap().get(&key) {
-            return Arc::clone(cached);
+        if let Some(cached) = self
+            .blocked_cache
+            .lock()
+            .unwrap()
+            .get(&(phase, kind))
+            .and_then(|variants| {
+                variants
+                    .iter()
+                    .find(|(seen, _)| seen == deleted)
+                    .map(|(_, list)| Arc::clone(list))
+            })
+        {
+            return cached;
         }
         // Compute outside the lock; a racing caller may insert first, in
         // which case its list wins so identity stays stable.
@@ -216,58 +232,70 @@ impl AssetVisibility {
             // Merge the deleted overlay into the memoized base list
             // instead of rebuilding the union through a set.
             let base = self.blocked_assets_cached(phase, kind, &BTreeSet::new());
-            let mut merged = Vec::with_capacity(base.len() + deleted.len());
-            let mut base_iter = base.iter().peekable();
-            let mut deleted_iter = deleted.iter().peekable();
-            let mut added = false;
-            loop {
-                match (base_iter.peek(), deleted_iter.peek()) {
-                    (Some(base_asset), Some(deleted_asset)) => {
-                        match base_asset.cmp(deleted_asset) {
-                            std::cmp::Ordering::Less => {
-                                merged.push((*base_asset).clone());
-                                base_iter.next();
-                            }
-                            std::cmp::Ordering::Greater => {
-                                merged.push((*deleted_asset).clone());
-                                deleted_iter.next();
-                                added = true;
-                            }
-                            std::cmp::Ordering::Equal => {
-                                merged.push((*base_asset).clone());
-                                base_iter.next();
-                                deleted_iter.next();
-                            }
-                        }
-                    }
-                    (Some(_), None) => {
-                        merged.extend(base_iter.cloned());
-                        break;
-                    }
-                    (None, Some(_)) => {
-                        added = true;
-                        merged.extend(deleted_iter.cloned());
-                        break;
-                    }
-                    (None, None) => break,
-                }
-            }
-            if added {
-                Arc::new(merged)
-            } else {
+            if deleted
+                .iter()
+                .all(|asset| base.binary_search(asset).is_ok())
+            {
                 // Every deleted asset was already blocked; share the base
                 // allocation so identity still detects an unchanged hint.
                 base
+            } else {
+                let mut merged = Vec::with_capacity(base.len() + deleted.len());
+                let mut base_iter = base.iter().peekable();
+                let mut deleted_iter = deleted.iter().peekable();
+                let mut added = false;
+                loop {
+                    match (base_iter.peek(), deleted_iter.peek()) {
+                        (Some(base_asset), Some(deleted_asset)) => {
+                            match base_asset.cmp(deleted_asset) {
+                                std::cmp::Ordering::Less => {
+                                    merged.push((*base_asset).clone());
+                                    base_iter.next();
+                                }
+                                std::cmp::Ordering::Greater => {
+                                    merged.push((*deleted_asset).clone());
+                                    deleted_iter.next();
+                                    added = true;
+                                }
+                                std::cmp::Ordering::Equal => {
+                                    merged.push((*base_asset).clone());
+                                    base_iter.next();
+                                    deleted_iter.next();
+                                }
+                            }
+                        }
+                        (Some(_), None) => {
+                            merged.extend(base_iter.cloned());
+                            break;
+                        }
+                        (None, Some(_)) => {
+                            added = true;
+                            merged.extend(deleted_iter.cloned());
+                            break;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                debug_assert!(added);
+                Arc::new(merged)
             }
         };
         let mut cache = self.blocked_cache.lock().unwrap();
-        if let Some(cached) = cache.get(&key) {
-            return Arc::clone(cached);
+        if let Some(cached) = cache.get(&(phase, kind)).and_then(|variants| {
+            variants
+                .iter()
+                .find(|(seen, _)| seen == deleted)
+                .map(|(_, list)| Arc::clone(list))
+        }) {
+            return cached;
         }
-        if cache.len() >= 64 {
+        if cache.values().map(Vec::len).sum::<usize>() >= 64 {
             cache.clear();
         }
-        cache.insert(key, Arc::clone(&computed));
+        cache
+            .entry((phase, kind))
+            .or_default()
+            .push((deleted.clone(), Arc::clone(&computed)));
         computed
     }
 

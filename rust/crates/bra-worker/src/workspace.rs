@@ -184,9 +184,7 @@ impl WorkspaceBaseline {
         // Visible overlay entries must equal the baseline's. Unchanged
         // outputs keep the identical byte allocation, so compare pointers
         // before falling back to byte equality.
-        let mut visible = overlay
-            .iter()
-            .filter(|(asset, _)| !hidden.contains(*asset));
+        let mut visible = overlay.iter().filter(|(asset, _)| !hidden.contains(*asset));
         for (asset, bytes) in &self.overlay {
             match visible.next() {
                 Some((candidate, candidate_bytes))
