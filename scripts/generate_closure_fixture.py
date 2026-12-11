@@ -59,7 +59,7 @@ dev_dependencies:
   build_runner: 2.16.2
   json_serializable: 6.14.1
   build_runner_accelerator:
-    path: {args.package}
+    path: {package}
 ''', encoding='utf-8')
     shutil.copy(ROOT / 'fixtures/json_serializable_10_app/pubspec.lock', args.out)
     (args.out / 'build.yaml').write_text('''targets:
