@@ -96,6 +96,24 @@ not reproduce the reported large-workspace regression; in them, waiting for a
 disjoint owner costs little. The skewed case shows only that the guard keeps
 the ungated behavior there.
 
+A worker computes its closure only while the byte store has no linked
+entries. With linked entries, contention waits for the owner as under ADR 0024;
+the owner then only confirms the cache is warm. Warm rebuilds of `shared`, on
+the same container at 2 CPUs and 2 jobs with retained caches, are the median of
+five alternating runs in seconds, default against
+`BUILD_RUNNER_ACCELERATOR_ANALYSIS_SINGLE_FLIGHT=0`:
+
+| Edit | Default | Gate off |
+| --- | ---: | ---: |
+| no-op | 0.31 | 0.30 |
+| one model | 1.79 | 1.81 |
+| closure root API (all 30 models) | 5.13 | 4.99 |
+
+In three further broad runs with metrics, the summed startup wait was 3–10ms
+per build and the graph walk time matched the gate-off runs, so no worker
+walked its closure twice. The broad-edit difference is within the run-to-run
+spread of 4.9–5.8s.
+
 On the Flutter package from the context, measured locally on macOS with 18
 cores and `--jobs 2`, aggregate user CPU fell from 29.5–31.7s to 20.0–22.3s
 over three runs each, excluding one run that recompiled the worker kernel.
