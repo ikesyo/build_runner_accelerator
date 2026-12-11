@@ -267,6 +267,44 @@ pub(super) fn compute_asset_digest_delta(
     delta
 }
 
+/// Memoizes the empty asset-digest delta for one connection.
+///
+/// The staged digest map is fixed for a build and the sent record mirrors
+/// it after the first delivered delta, yet the delta is consulted on every
+/// package switch and batch send: rescanning both maps each time costs
+/// more than the switch work it accompanies. Once a scan finds no delta,
+/// the staged map it proved current is remembered (the `Arc` itself, so a
+/// later staged map can never alias a dropped one) and the delta answers
+/// empty until a different map is staged or the sent record is reset.
+#[derive(Default)]
+pub(super) struct AssetDigestSync {
+    synced: Option<std::sync::Arc<BTreeMap<String, String>>>,
+}
+
+impl AssetDigestSync {
+    pub(super) fn delta(
+        &mut self,
+        sent: &HashMap<String, String>,
+        staged: Option<&std::sync::Arc<BTreeMap<String, String>>>,
+    ) -> Vec<(String, Option<String>)> {
+        if let (Some(staged), Some(synced)) = (staged, &self.synced)
+            && std::sync::Arc::ptr_eq(staged, synced)
+        {
+            return Vec::new();
+        }
+        let delta = compute_asset_digest_delta(sent, staged.map(|map| map.as_ref()));
+        if delta.is_empty() {
+            self.synced = staged.cloned();
+        }
+        delta
+    }
+
+    /// Forgets the proven-current map; call when the sent record resets.
+    pub(super) fn reset(&mut self) {
+        self.synced = None;
+    }
+}
+
 /// Undoes dictionary additions at or after `checkpoint` after a failed send.
 pub(super) fn rollback_asset_dictionary(
     dictionary: &mut Vec<String>,

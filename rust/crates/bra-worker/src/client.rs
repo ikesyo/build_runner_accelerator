@@ -5,9 +5,8 @@ use super::request::{
     BuildRequest, json_build_batch_result_frame_size, json_build_result_frame_size,
 };
 use super::wire::{
-    ApiUnitEvidence, AssetInterner, BlockedAssetsCache, ResetDeltaFields,
-    compute_asset_digest_delta, decode_api_unit_evidence, emit_batch_frame,
-    rollback_asset_dictionary, write_reset_frame,
+    ApiUnitEvidence, AssetDigestSync, AssetInterner, BlockedAssetsCache, ResetDeltaFields,
+    decode_api_unit_evidence, emit_batch_frame, rollback_asset_dictionary, write_reset_frame,
 };
 use crate::{ACCELERATOR_VERSION, WorkerRuntime, WorkerWorkspace};
 use bra_model::protocol::{
@@ -94,6 +93,9 @@ pub struct WorkerClient {
     pub(super) sent_asset_digests: HashMap<String, String>,
     /// The current build's full digest map, staged by the pool.
     pub(super) staged_asset_digests: Option<std::sync::Arc<BTreeMap<String, String>>>,
+    /// Memoizes the empty digest delta once the sent record is known to
+    /// mirror the staged map; see [`AssetDigestSync`].
+    asset_digest_sync: AssetDigestSync,
     pub(super) blocked_assets_cache: BlockedAssetsCache,
     /// Reusable serialization buffer for outgoing IPC frames.
     pub(super) send_buffer: Vec<u8>,
@@ -224,6 +226,7 @@ impl WorkerClient {
             asset_dictionary_index: HashMap::new(),
             sent_asset_digests: HashMap::new(),
             staged_asset_digests: None,
+            asset_digest_sync: AssetDigestSync::default(),
             blocked_assets_cache: BlockedAssetsCache::default(),
             send_buffer: Vec::new(),
             recv_buffer: Vec::new(),
@@ -264,6 +267,7 @@ impl WorkerClient {
         self.asset_dictionary.clear();
         self.asset_dictionary_index.clear();
         self.sent_asset_digests.clear();
+        self.asset_digest_sync.reset();
         self.reset_epoch += 1;
         self.trace_package = bra_telemetry::wall::tracing_enabled().then(|| package.to_owned());
         self.metrics.worker_initialize_us += started.elapsed().as_micros() as u64;
@@ -829,11 +833,9 @@ impl WorkerClient {
     /// (as `None`) keyed by asset id, against the digests this connection
     /// has already sent. Empty when the capability is off, nothing is
     /// staged, or the worker is already current.
-    fn asset_digest_delta(&self) -> Vec<(String, Option<String>)> {
-        compute_asset_digest_delta(
-            &self.sent_asset_digests,
-            self.staged_asset_digests.as_deref(),
-        )
+    fn asset_digest_delta(&mut self) -> Vec<(String, Option<String>)> {
+        self.asset_digest_sync
+            .delta(&self.sent_asset_digests, self.staged_asset_digests.as_ref())
     }
 
     /// Applies a delta a batch send has delivered, so this connection's

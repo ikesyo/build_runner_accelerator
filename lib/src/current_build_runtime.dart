@@ -66,6 +66,207 @@ BuildPackages buildPackagesFor(
   );
 }
 
+/// Per-package [BuildPackages] views for one worker, derived from a single
+/// [BuildPackages.compute] template instead of recomputing per package.
+///
+/// Every view [buildPackagesFor] produces has the same shape: the current
+/// package is the only output and depends on every other package-config
+/// entry, and all other packages have no dependencies. The expensive parts
+/// of `compute` (strongly connected components, all-pairs transitive deps,
+/// peer sets over the whole package config) therefore have closed forms:
+/// transitive deps are "all packages" for the current package and "self"
+/// for the rest, every package's peers are all packages, and the package
+/// config view is identical for every root. Deriving a view from the
+/// template is O(packages) with small constants instead of the
+/// O(packages^2) built-collection construction in `compute`, which matters
+/// because a worker first-visits dozens of packages and each first visit
+/// used to pay the full computation on the package-switch path.
+///
+/// Derived views are field-for-field equal to [buildPackagesFor] output,
+/// including iteration orders; a unit test pins that equivalence. Configs
+/// the derivation does not model (a `$sdk` entry or duplicate names) fall
+/// back to computing every view.
+///
+/// The one order that is not fixed by the graph shape is
+/// `orderedPackages`: it follows the strongly-connected-components
+/// traversal inside `compute`, whose visit order differs between
+/// dependency versions (package-map order in one, reverse package-map
+/// order in the other). The template view reveals which traversal the
+/// resolved `compute` uses; derivation reproduces that traversal, and a
+/// template matching neither known traversal disables derivation.
+class BuildPackagesViews {
+  BuildPackagesViews(this._packageConfig)
+    : _packageNames = [
+        for (final package in _packageConfig.packages) package.name,
+      ];
+
+  final PackageConfig _packageConfig;
+  final List<String> _packageNames;
+  final Map<String, BuildPackages> _views = <String, BuildPackages>{};
+
+  /// The first computed view, reused as the derivation template.
+  BuildPackages? _template;
+
+  /// Whether derivation is sound for this config; decided once the
+  /// template exists. Null until then.
+  bool? _derivable;
+
+  /// The `orderedPackages` traversal the template exhibits; set together
+  /// with [_derivable] when derivation is sound.
+  _OrderedTraversal? _orderedTraversal;
+
+  BuildPackages viewFor(String package) =>
+      _views.putIfAbsent(package, () => _create(package));
+
+  BuildPackages _create(String package) {
+    final template = _template;
+    if (template == null) {
+      final view = buildPackagesFor(_packageConfig, package);
+      _template = view;
+      _derivable = _checkDerivable(view);
+      return view;
+    }
+    if (!(_derivable ?? false) || _orderedTraversal == null) {
+      return buildPackagesFor(_packageConfig, package);
+    }
+    if (!_packageNames.contains(package)) {
+      throw StateError(
+        'Worker package $package is not present in package_config.json',
+      );
+    }
+    return _derive(template, package);
+  }
+
+  bool _checkDerivable(BuildPackages template) {
+    final names = _packageNames.toSet();
+    if (names.length != _packageNames.length ||
+        names.contains(r'$sdk') ||
+        !template.packages.containsKey(r'$sdk') ||
+        template.packages.length != names.length + 1 ||
+        template.outputPackages.length != 1 ||
+        template.transitiveDepsOf(template.currentPackage).length !=
+            names.length) {
+      return false;
+    }
+    _orderedTraversal = _detectOrderedTraversal(template);
+    return _orderedTraversal != null;
+  }
+
+  /// Which known SCC traversal produced [template]'s `orderedPackages`,
+  /// or null when it matches neither (derivation then stays off).
+  _OrderedTraversal? _detectOrderedTraversal(BuildPackages template) {
+    final actual = template.orderedPackages.toList();
+    for (final traversal in _OrderedTraversal.values) {
+      final expected = _orderedPackages(
+        template,
+        template.currentPackage,
+        traversal,
+      );
+      if (_listEquals(actual, expected)) return traversal;
+    }
+    return null;
+  }
+
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  /// `orderedPackages` for a view whose current package is [current],
+  /// under the SCC [traversal] the resolved `compute` uses.
+  ///
+  /// Forward traversal visits nodes in package-map order: every
+  /// dependency of the current package is a leaf emitted before it, and
+  /// `$sdk` (last in the package map) comes last. Reverse traversal
+  /// visits nodes in reverse package-map order, so the current package
+  /// first emits its not-yet-visited dependencies in dependency order
+  /// and every other package is a leaf component.
+  List<String> _orderedPackages(
+    BuildPackages template,
+    String current,
+    _OrderedTraversal traversal,
+  ) {
+    switch (traversal) {
+      case _OrderedTraversal.forward:
+        return [
+          for (final name in template.packages.keys)
+            if (name != current && name != r'$sdk') name,
+          current,
+          r'$sdk',
+        ];
+      case _OrderedTraversal.reverse:
+        final dependencies = _packageNames
+            .where((name) => name != current)
+            .toBuiltSet();
+        final ordered = <String>[];
+        final visited = <String>{};
+        for (final node in template.packages.keys.toList().reversed) {
+          if (visited.contains(node)) continue;
+          if (node == current) {
+            for (final dependency in dependencies) {
+              if (visited.add(dependency)) ordered.add(dependency);
+            }
+          }
+          ordered.add(node);
+          visited.add(node);
+        }
+        return ordered;
+    }
+  }
+
+  BuildPackages _derive(BuildPackages template, String current) {
+    final dependencies = _packageNames
+        .where((name) => name != current)
+        .toBuiltSet();
+    final ordered = _orderedPackages(template, current, _orderedTraversal!);
+    final transitiveCurrent = <String>{current, ...dependencies}.build();
+    final templateCurrent = template.currentPackage;
+    final packages =
+        (template.packages.toBuilder()
+              ..[templateCurrent] = _baseVariant(template, templateCurrent)
+              ..[current] = BuildPackage(
+                name: current,
+                path: template.packages[current]!.path,
+                isOutput: true,
+                languageVersion: template.packages[current]!.languageVersion,
+                dependencies: dependencies,
+              ))
+            .build();
+    return BuildPackages(
+      currentPackage: current,
+      singleOutputPackage: current,
+      outputRoot: current,
+      packages: packages,
+      orderedPackages: ordered.build(),
+      outputPackages: {current}.build(),
+      asPackageConfig: template.asPackageConfig,
+      transitiveDependencies: BuiltSetMultimap<String, String>({
+        for (final name in ordered)
+          name: name == current ? transitiveCurrent : {name}.build(),
+      }),
+      buildPackages: BuiltSetMultimap<String, String>({
+        for (final name in transitiveCurrent) name: transitiveCurrent,
+      }),
+    );
+  }
+
+  BuildPackage _baseVariant(BuildPackages template, String name) {
+    final package = template.packages[name]!;
+    return BuildPackage(
+      name: name,
+      path: package.path,
+      languageVersion: package.languageVersion,
+    );
+  }
+}
+
+/// SCC visit order behind `BuildPackages.compute`'s `orderedPackages`,
+/// as exhibited by a computed template view. See [BuildPackagesViews].
+enum _OrderedTraversal { forward, reverse }
+
 BuildInputs cleanBuildInputs() => BuildInputs((builder) {
   builder.cleanBuild = true;
 });
