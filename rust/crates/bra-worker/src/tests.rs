@@ -8,7 +8,7 @@ use super::pool::{
 };
 use super::request::{BuildRequest, batch_blocked_assets};
 use super::wire::{
-    AssetInterner, BlockedAssetsCache, ResetDeltaFields, batch_shared_fields,
+    AssetDigestSync, AssetInterner, BlockedAssetsCache, ResetDeltaFields, batch_shared_fields,
     batch_shared_request_wires_with, build_wire, compute_asset_digest_delta, emit_batch_frame,
     reset_resolver_wire, rollback_asset_dictionary, write_reset_frame,
 };
@@ -2544,6 +2544,52 @@ fn asset_digest_delta_reports_updates_and_removals() {
             ("pkg|lib/removed.dart".to_owned(), None),
         ]
     );
+}
+
+#[test]
+fn asset_digest_sync_memoizes_only_the_proven_current_map() {
+    let staged = std::sync::Arc::new(std::collections::BTreeMap::from([
+        ("pkg|lib/a.dart".to_owned(), "aaa".to_owned()),
+        ("pkg|lib/b.dart".to_owned(), "bbb".to_owned()),
+    ]));
+    let mut sent = std::collections::HashMap::new();
+    let mut sync = AssetDigestSync::default();
+
+    // A non-empty delta is not memoized: it is reported again until the
+    // caller applies it to the sent record.
+    let delta = sync.delta(&sent, Some(&staged));
+    assert_eq!(delta.len(), 2);
+    assert_eq!(sync.delta(&sent, Some(&staged)).len(), 2);
+    for (asset, digest) in delta {
+        match digest {
+            Some(digest) => {
+                sent.insert(asset, digest);
+            }
+            None => {
+                sent.remove(&asset);
+            }
+        }
+    }
+    assert!(sync.delta(&sent, Some(&staged)).is_empty());
+
+    // Once proven current, the same staged map answers empty even if the
+    // sent record is later mutated by applying an empty delta (a no-op);
+    // a different staged map is scanned again.
+    assert!(sync.delta(&sent, Some(&staged)).is_empty());
+    let restaged = std::sync::Arc::new(std::collections::BTreeMap::from([
+        ("pkg|lib/a.dart".to_owned(), "aaa".to_owned()),
+        ("pkg|lib/b.dart".to_owned(), "ccc".to_owned()),
+    ]));
+    assert_eq!(
+        sync.delta(&sent, Some(&restaged)),
+        vec![("pkg|lib/b.dart".to_owned(), Some("ccc".to_owned()))]
+    );
+
+    // Resetting the sent record also drops the memo.
+    sent.clear();
+    sync.reset();
+    assert_eq!(sync.delta(&sent, Some(&staged)).len(), 2);
+    assert!(sync.delta(&sent, None).is_empty());
 }
 
 #[test]
