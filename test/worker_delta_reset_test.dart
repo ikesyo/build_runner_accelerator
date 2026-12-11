@@ -1222,4 +1222,24 @@ void main() {
     },
     timeout: const Timeout(Duration(minutes: 2)),
   );
+
+  test('resolver reset keeps the parsed batch AssetId cache', () async {
+    final runtime = await startRuntime();
+    final before = runtime.transport.resolveBatchBlockedAssets([
+      'build_runner_accelerator|lib/a.dart',
+      'build_runner_accelerator|lib/b.dart',
+    ]);
+
+    await runtime.resetResolver(incremental: true);
+
+    final after = runtime.transport.resolveBatchBlockedAssets([
+      'build_runner_accelerator|lib/a.dart',
+      'build_runner_accelerator|lib/c.dart',
+    ]);
+    expect(identical(before, after), isFalse);
+    expect(
+      identical(before.lookup(asset('a.dart')), after.lookup(asset('a.dart'))),
+      isTrue,
+    );
+  });
 }
