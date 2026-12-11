@@ -112,7 +112,7 @@ five alternating runs in seconds, default against
 In three further broad runs with metrics, the summed startup wait was 3–10ms
 per build and the graph walk time matched the gate-off runs, so no worker
 walked its closure twice. The broad-edit difference is within the run-to-run
-spread of 4.9–5.8s.
+spread of 4.8–5.8s.
 
 On the Flutter package from the context, measured locally on macOS with 18
 cores and `--jobs 2`, aggregate user CPU fell from 29.5–31.7s to 20.0–22.3s
