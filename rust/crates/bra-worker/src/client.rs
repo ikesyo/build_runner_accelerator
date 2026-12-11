@@ -5,9 +5,8 @@ use super::request::{
     BuildRequest, json_build_batch_result_frame_size, json_build_result_frame_size,
 };
 use super::wire::{
-    ApiUnitEvidence, AssetInterner, BlockedAssetsCache, ResetDeltaFields,
-    AssetDigestSync, decode_api_unit_evidence, emit_batch_frame,
-    rollback_asset_dictionary, write_reset_frame,
+    ApiUnitEvidence, AssetDigestSync, AssetInterner, BlockedAssetsCache, ResetDeltaFields,
+    decode_api_unit_evidence, emit_batch_frame, rollback_asset_dictionary, write_reset_frame,
 };
 use crate::{ACCELERATOR_VERSION, WorkerRuntime, WorkerWorkspace};
 use bra_model::protocol::{
