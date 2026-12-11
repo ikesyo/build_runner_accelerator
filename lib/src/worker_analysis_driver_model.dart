@@ -334,9 +334,10 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
   /// This is the same walk [updateDriver] performs for a transitive resolve,
   /// with the same loader, so moving it before the gate neither changes the
   /// action's observed reads nor its fingerprint learning; the following
-  /// [updateDriver] walk is then served from the loaded graph. Callers must
-  /// hold the driver pool: the graph loader admits concurrent walks only at
-  /// earlier phases.
+  /// [updateDriver] walk is then served from the loaded graph. Like that
+  /// walk, it runs outside the driver pool: a read may build an earlier-phase
+  /// output whose action resolves, and the graph loader admits that nested
+  /// walk because it runs at an earlier phase.
   Future<Iterable<AssetId>> resolverClosureOf(
     BuildStepImpl buildStep,
     AssetId entrypoint,

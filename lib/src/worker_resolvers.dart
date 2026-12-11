@@ -201,9 +201,10 @@ class WorkerResolversImpl implements Resolvers {
     final wrapper = WorkerStepResolver(
       stepResolver,
       startupGate: _startupGate,
-      closureOf: (entrypoint) => _driverPool.withResource(
-        () => model.resolverClosureOf(buildStep, entrypoint),
-      ),
+      // Not under the driver pool: like the walk in `updateDriver`, it can
+      // read an unbuilt earlier-phase output whose action resolves through
+      // this same pool.
+      closureOf: (entrypoint) => model.resolverClosureOf(buildStep, entrypoint),
       timingEnabled: _profile?.enabled == true,
       primaryInput: buildStep.inputId,
       readerWriter: stepFilesystem is RemoteBuilderFilesystem
