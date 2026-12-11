@@ -59,8 +59,10 @@ class WorkerTransportState {
 
   // Parsed `AssetId` cache for batch blocked-asset hints, keyed by raw id
   // string. Shares the lifetime of `assetDictionary` (cleared only on
-  // `resetOnInitialize`). Scoped to the batch path so entries stay bounded by
-  // the distinct ids interned in the connection dictionary.
+  // `resetOnInitialize`). Scoped to the batch path, whose hints are decoded
+  // from dictionary indexes, so entries stay bounded by the distinct ids
+  // interned in the connection dictionary; ids from earlier hints are
+  // retained until initialization even if later hints drop them.
   final Map<String, AssetId> _parsedBatchAssetIds = <String, AssetId>{};
 
   void resetOnInitialize() {
