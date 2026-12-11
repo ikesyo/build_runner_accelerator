@@ -45,9 +45,9 @@ class AnalysisStartupGate {
   /// process links independently.
   ///
   /// [closure] computes the caller's transitive library closure. It is only
-  /// evaluated while the gate is not ready, and only for the first of
-  /// concurrent acquisitions in this process. Without it, contention always
-  /// waits for the owner.
+  /// evaluated while the gate is not ready and the cache has no linked
+  /// entries, and only for the first of concurrent acquisitions in this
+  /// process. Without it, contention always waits for the owner.
   Future<AnalysisStartupLease?> acquire({
     Duration timeout = const Duration(minutes: 3),
     Future<Iterable<String>?> Function()? closure,
@@ -75,7 +75,10 @@ class AnalysisStartupGate {
   ) async {
     RandomAccessFile? handle;
     try {
-      final ownClosure = closure == null ? null : await closure();
+      // Linked entries mean an earlier build warmed the cache or the current
+      // owner is publishing. Either way skip the closure walk; contention
+      // then waits for the owner as under ADR 0024.
+      final ownClosure = closure == null || isWarm() ? null : await closure();
       handle = await acquireExclusiveFileLock(
         File(lockPath),
         timeout: Duration.zero,

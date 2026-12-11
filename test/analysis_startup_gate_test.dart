@@ -186,6 +186,44 @@ void main() {
     expect(await gate.acquire(), isNull);
   });
 
+  test('a warm cache skips the closure walk', () async {
+    final store = PackedAnalysisByteStore(dir.path);
+    addTearDown(store.close);
+    final gate = AnalysisStartupGate(
+      '${dir.path}/.analysis-startup.lock',
+      isWarm: () => store.hasLinkedEntries,
+    );
+    store.putGet('library.linked', Uint8List.fromList([1]));
+    int walks = 0;
+    expect(
+      await gate.acquire(
+        closure: () async {
+          walks++;
+          return ['package:app/a.dart'];
+        },
+      ),
+      isNull,
+    );
+    expect(walks, 0);
+  });
+
+  test('a cold cache walks the closure before taking ownership', () async {
+    final gate = AnalysisStartupGate(
+      '${dir.path}/.analysis-startup.lock',
+      isWarm: () => false,
+    );
+    int walks = 0;
+    final lease = await gate.acquire(
+      closure: () async {
+        walks++;
+        return ['package:app/a.dart'];
+      },
+    );
+    expect(walks, 1);
+    expect(lease, isNotNull);
+    lease!.release();
+  });
+
   test('syntax-only actions leave linking eligible for a new owner', () async {
     final store = PackedAnalysisByteStore(dir.path);
     addTearDown(store.close);

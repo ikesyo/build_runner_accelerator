@@ -71,28 +71,36 @@ class WorkerStepResolver implements ReleasableResolver {
   Future<void>? _analysisStarted;
   int _linkingCalls = 0;
 
-  Future<void> _ensureAnalysisStarted({AssetId? entrypoint}) =>
-      _analysisStarted ??= () async {
-        // The closure walk is resolver work the delegate would otherwise do
-        // inside its own call; keep it out of the startup wait.
-        final closure = closureOf;
-        final keys = entrypoint == null || closure == null
-            ? null
-            : await _closureKeys(closure, entrypoint);
-        final timer =
-            startupGate != null &&
-                (timingEnabled || workerSummaryMetrics.enabled)
-            ? (Stopwatch()..start())
-            : null;
-        _lease = await startupGate?.acquire(
-          closure: keys == null ? null : () async => keys,
-        );
-        if (timer != null) {
-          final us = timer.elapsedMicroseconds;
-          resolverActionMetrics.add(ActionMetric.analysisStartupWaitUs, us);
-          workerSummaryMetrics.recordAnalysisStartupWait(us);
-        }
-      }();
+  Future<void> _ensureAnalysisStarted({
+    AssetId? entrypoint,
+  }) => _analysisStarted ??= () async {
+    final closure = closureOf;
+    final timer =
+        startupGate != null && (timingEnabled || workerSummaryMetrics.enabled)
+        ? (Stopwatch()..start())
+        : null;
+    // The gate walks the closure only when it needs it, so a warm cache
+    // skips the walk. The walk is resolver work the delegate would
+    // otherwise do inside its own call; keep it out of the startup wait.
+    Stopwatch? walk;
+    _lease = await startupGate?.acquire(
+      closure: entrypoint == null || closure == null
+          ? null
+          : () async {
+              walk = Stopwatch()..start();
+              try {
+                return await _closureKeys(closure, entrypoint);
+              } finally {
+                walk!.stop();
+              }
+            },
+    );
+    if (timer != null) {
+      final us = timer.elapsedMicroseconds - (walk?.elapsedMicroseconds ?? 0);
+      resolverActionMetrics.add(ActionMetric.analysisStartupWaitUs, us);
+      workerSummaryMetrics.recordAnalysisStartupWait(us);
+    }
+  }();
 
   /// The entrypoint's closure as published keys, read through the resolver
   /// channel like the delegate's own walk. A failed walk yields null, which
