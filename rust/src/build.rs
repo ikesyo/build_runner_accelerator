@@ -309,6 +309,7 @@ pub(crate) fn run_with_config_session(
             .cloned()
             .collect(),
         disabled: state.retained_output_state,
+        ..Default::default()
     };
     let mut cached_asset_digests = None;
     let mut schedule_observation = None;
@@ -321,7 +322,7 @@ pub(crate) fn run_with_config_session(
         &plan,
         &current_snapshot,
         &dirty_context,
-        &cutoff_scope,
+        cutoff_scope,
         &retained_outputs,
         has_shared_parts,
         retained_output_guard,
@@ -615,7 +616,7 @@ fn prepare_cutoff(
     plan: &planning::PlannedActions,
     current_snapshot: &crate::snapshot::Snapshot,
     context: &crate::graph::DirtyContext<'_>,
-    scope: &cutoff::DeferralScope<'_>,
+    mut scope: cutoff::DeferralScope<'_>,
     retained_outputs: &std::collections::BTreeSet<String>,
     has_shared_parts: bool,
     retained_output_guard: bool,
@@ -637,6 +638,7 @@ fn prepare_cutoff(
         return Ok((None, None));
     }
     let _preflight_span = crate::wall::Span::new("cutoff_preflight");
+    scope.external_packages = workspace.external_packages();
     let generated = state.recorded_generated_assets();
     let mut diagnostics = cutoff::CutoffDiagnostics {
         enabled: crate::metrics::full_enabled(),
@@ -649,7 +651,7 @@ fn prepare_cutoff(
         context,
         current_snapshot,
         &generated,
-        scope,
+        &scope,
         None,
         &mut cycle_relevant,
         &mut diagnostics,
@@ -692,7 +694,7 @@ fn prepare_cutoff(
             context,
             current_snapshot,
             &generated,
-            scope,
+            &scope,
             Some(&schedule),
             &mut still_relevant,
             &mut rescue_diagnostics,

@@ -231,6 +231,60 @@ void main() {
       ledger.record(idA, sourceA, cache: cache);
       expect(ledger.learned[keyA], (digest: digestA, fingerprint: null));
     });
+
+    test('snapshot and restore roll back learned entries and memos', () {
+      final ledger = ApiFingerprintLedger();
+      final keyA = idA.toString();
+      final keyB = idB.toString();
+      final digestA = blake3Hex(utf8.encode(sourceA));
+      final fingerprintA = apiFingerprintForContent(sourceA, package: 'app');
+      final digestB = blake3Hex(utf8.encode(sourceB));
+      final fingerprintB = apiFingerprintForContent(sourceB, package: 'app');
+
+      ledger.record(idA, sourceA, cache: cache);
+      final saved = ledger.snapshot();
+
+      // Mutate learned entries and memos: overwrite idA with a new source and
+      // add idB as a baseline query would.
+      ledger.record(idA, sourceB, cache: cache);
+      ledger.record(idB, sourceB, cache: cache);
+      expect(ledger.learned[keyA], (
+        digest: digestB,
+        fingerprint: fingerprintB,
+      ));
+      expect(ledger.learned.containsKey(keyB), isTrue);
+
+      ledger.restore(saved);
+      expect(ledger.learned.keys, [keyA]);
+      expect(ledger.learned[keyA], (
+        digest: digestA,
+        fingerprint: fingerprintA,
+      ));
+
+      // Changed content after the restore must not memo-hit either
+      // restored memo map: recording sourceB recomputes both values
+      // instead of keeping sourceA's fingerprint for new content.
+      ledger.record(idA, sourceB, cache: cache);
+      expect(ledger.learned[keyA], (
+        digest: digestB,
+        fingerprint: fingerprintB,
+      ));
+      ledger.restore(saved);
+
+      // Verify _learnedContents/_learnedDigests memos were also restored:
+      // idA still memo-hits on sourceA (keeping a sentinel), while idB's
+      // memo was cleared so recording sourceB recomputes it.
+      const sentinel = (digest: 'sentinel', fingerprint: 'sentinel');
+      ledger.learned[keyA] = sentinel;
+      ledger.record(idA, sourceA, cache: cache);
+      expect(ledger.learned[keyA], sentinel);
+
+      ledger.record(idB, sourceB, cache: cache);
+      expect(ledger.learned[keyB], (
+        digest: digestB,
+        fingerprint: fingerprintB,
+      ));
+    });
   });
 
   group('WorkerAnalysisDriverModel', () {
@@ -282,5 +336,23 @@ void main() {
         expect(modelB.learnedApiFingerprints()[keyA], entryA);
       },
     );
+
+    test('snapshotApiFingerprintLedger and restoreApiFingerprintLedger', () {
+      final model = WorkerAnalysisDriverModel();
+      final keyA = idA.toString();
+      final keyB = idB.toString();
+      const entryA = (digest: 'digest-a', fingerprint: 'fp-a');
+      const entryB = (digest: 'digest-b', fingerprint: 'fp-b');
+
+      model.learnedApiFingerprints()[keyA] = entryA;
+      final saved = model.snapshotApiFingerprintLedger();
+
+      model.learnedApiFingerprints()[keyB] = entryB;
+      model.learnedApiFingerprints().remove(keyA);
+      expect(model.learnedApiFingerprints().keys, [keyB]);
+
+      model.restoreApiFingerprintLedger(saved);
+      expect(model.learnedApiFingerprints(), {keyA: entryA});
+    });
   });
 }

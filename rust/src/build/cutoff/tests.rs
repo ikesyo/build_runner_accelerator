@@ -726,6 +726,47 @@ fn reachability_safety_valve_and_fallback_equivalence() {
 }
 
 #[test]
+fn cached_reachability_bounds_retained_entries() {
+    // Each root reaches both universe assets (3 entries with the root
+    // key). With a limit of 7, the third distinct root must drop the
+    // cache instead of retaining all three sets, and answers stay
+    // correct across the drop.
+    let edges = graph(&[
+        ("r1", &["u1", "u2"]),
+        ("r2", &["u1", "u2"]),
+        ("r3", &["u1", "u2"]),
+        ("big", &["u1", "u2", "u3", "u4", "u5", "u6", "u7"]),
+    ]);
+    let universe: BTreeSet<String> = ["u1", "u2", "u3", "u4", "u5", "u6", "u7"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let view = GraphView {
+        base: &edges,
+        overrides: None,
+    };
+    let mut cached = Reachability::cached_with_entry_limit(&view, &universe, 7);
+    for root in ["r1", "r2", "r3", "r1"] {
+        assert_eq!(
+            oracle_reachable(&mut cached, &[root]),
+            naive_reachable_universe(&view, &universe, &[root]),
+            "root {root}",
+        );
+        assert!(
+            cached.cached_entries().expect("cached mode") <= 7,
+            "retained entries stay within the bound after {root}",
+        );
+    }
+    // A single root whose reachable set alone exceeds the bound is
+    // answered correctly but never retained.
+    assert_eq!(
+        oracle_reachable(&mut cached, &["big"]),
+        naive_reachable_universe(&view, &universe, &["big"]),
+    );
+    assert!(cached.cached_entries().expect("cached mode") <= 7);
+}
+
+#[test]
 fn stability_proof_matches_between_indexed_and_cached_reachability() {
     use crate::builder::{BuildTo, BuilderDefinition, BuilderKind};
     use crate::plan::{BuildAction, BuilderInstance};
@@ -1799,6 +1840,7 @@ fn evaluate_diagnostics_breaks_down_missing_evidence() {
         diagnostics.missing_evidence,
         Some(MissingEvidenceCounts {
             closure_units: 8,
+            external_units: 0,
             missing_units: 5,
             missing_generated_units: 2,
             missing_external_units: 2,
@@ -1808,7 +1850,7 @@ fn evaluate_diagnostics_breaks_down_missing_evidence() {
     assert_eq!(
         diagnostics.missing_evidence_line().as_deref(),
         Some(
-            "Rust cutoff metrics: stage=evaluate closure_units=8 missing_units=5 \
+            "Rust cutoff metrics: stage=evaluate closure_units=8 external_units=0 missing_units=5 \
              missing_generated_units=2 missing_external_units=2 missing_other_units=1"
         )
     );
@@ -1829,4 +1871,731 @@ fn evaluate_diagnostics_breaks_down_missing_evidence() {
         ..Default::default()
     };
     assert_eq!(skipped.missing_evidence_line(), None);
+}
+
+fn make_test_spec(
+    builder_name: &str,
+    phase: u32,
+    input: &str,
+    output: &str,
+    api_cutoff: bool,
+) -> BuildSpec {
+    use crate::builder::{BuildTo, BuilderDefinition};
+    use crate::plan::{BuildAction, BuilderInstance};
+    use std::sync::Arc;
+
+    let id = format!("app:{builder_name}");
+    let builder = Arc::new(BuilderDefinition {
+        adds_to_library: false,
+        id: id.clone(),
+        kind: BuilderKind::Normal,
+        extensions: vec![],
+        post_process_input_extensions: vec![],
+        build_to: BuildTo::Source,
+        phase,
+        is_optional: false,
+        output_is_optional: false,
+        required_input_suffixes: vec![],
+        excluded_input_suffixes: vec![],
+        applies_builder: None,
+        triggers: vec![],
+    });
+    let instance = Arc::new(BuilderInstance {
+        builder,
+        target: "app:app".to_string(),
+        package: "app".to_string(),
+        is_root: true,
+        phase,
+        instance_key: id,
+        options: serde_json::Map::new(),
+        part_directive_suffix: None,
+        api_cutoff,
+    });
+    Arc::new(BuildAction {
+        instance,
+        input: input.to_string(),
+        outputs: vec![output.to_string()],
+    })
+}
+
+fn insert_snapshot(
+    state: &mut GraphState,
+    snapshot: &mut Snapshot,
+    asset: &str,
+    old_digest: &str,
+    new_digest: &str,
+    fingerprint: Option<&str>,
+) {
+    use crate::snapshot::AssetSnapshot;
+    state.assets.insert(
+        asset.to_string(),
+        AssetSnapshot {
+            exists: true,
+            digest: format!("b3-{old_digest}"),
+            size: 1,
+        },
+    );
+    snapshot.insert(
+        asset.to_string(),
+        AssetSnapshot {
+            exists: true,
+            digest: format!("b3-{new_digest}"),
+            size: 1,
+        },
+    );
+    if let Some(fp) = fingerprint {
+        state.asset_fingerprints.insert(
+            asset.to_string(),
+            ApiFingerprintRecord {
+                digest: old_digest.to_string(),
+                fingerprint: fp.to_string(),
+            },
+        );
+    }
+}
+
+#[test]
+fn assess_queries_unbound_conditional_asset_even_when_deferral_fails() {
+    // Producer runs in phase 1 (same phase as consumer_blocked), so
+    // deferral fails for consumer_blocked. consumer_clean keeps
+    // preflight active. The unbound conditional asset in closure
+    // must still enter baseline + query.
+    let prod = make_test_spec("gen", 1, "app|lib/shared.dart", "app|lib/gen.g.dart", false);
+    let blocked = make_test_spec(
+        "consumer_blocked",
+        1,
+        "app|lib/blocked.dart",
+        "app|lib/blocked.txt",
+        true,
+    );
+    let clean = make_test_spec(
+        "consumer_clean",
+        1,
+        "app|lib/clean.dart",
+        "app|lib/clean.txt",
+        true,
+    );
+    let specs = vec![prod.clone(), blocked.clone(), clean.clone()];
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/blocked.dart",
+                &["app|lib/shared.dart", "app|lib/gen.g.dart"],
+            ),
+            ("app|lib/clean.dart", &["app|lib/shared.dart"]),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/gen.g.dart", &[]),
+        ]),
+        output_locations: BTreeMap::from([("app|lib/gen.g.dart".into(), false)]),
+        ..GraphState::default()
+    };
+    let mut current = Snapshot::new();
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/shared.dart",
+        "s1",
+        "s2",
+        Some("f-shared"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/gen.g.dart",
+        "g1",
+        "g1",
+        None,
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/blocked.dart",
+        "b1",
+        "b1",
+        Some("f-blocked"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/clean.dart",
+        "c1",
+        "c1",
+        Some("f-clean"),
+    );
+
+    state.actions.insert(
+        prod.action_key(),
+        ActionState {
+            builder: prod.instance.builder.id.clone(),
+            input: prod.input.clone(),
+            outputs: prod.outputs.clone(),
+            output_digests: BTreeMap::from([("app|lib/gen.g.dart".into(), "b3-g1".into())]),
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    for spec in [&blocked, &clean] {
+        state.actions.insert(
+            spec.action_key(),
+            ActionState {
+                builder: spec.instance.builder.id.clone(),
+                input: spec.input.clone(),
+                outputs: spec.outputs.clone(),
+                resolver_entrypoints: vec![spec.input.clone()],
+                status: "success".into(),
+                ..ActionState::default()
+            },
+        );
+    }
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let mut diagnostics = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &DeferralScope::default(),
+        &mut diagnostics,
+    )
+    .expect("clean candidate keeps preflight active");
+
+    assert!(assessment.baseline.contains("app|lib/gen.g.dart"));
+    assert!(
+        assessment
+            .query
+            .contains(&("app|lib/gen.g.dart".to_string(), "b3-g1".to_string())),
+        "unbound conditional asset must be queried even without a deferrable candidate: {:?}",
+        assessment.query
+    );
+    assert_eq!(diagnostics.baseline_units, 1);
+    assert_eq!(
+        diagnostics.assess["app:consumer_blocked"].potentially_deferrable,
+        0
+    );
+
+    let answers = BTreeMap::from([
+        (
+            "app|lib/shared.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-shared".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/gen.g.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-gen".into()),
+                deps: Some(vec![]),
+            },
+        ),
+    ]);
+    let evidence = evaluate(&state, &assessment, &answers, "seed", &mut diagnostics);
+    assert!(evidence.clean_actions.contains(&clean.action_key()));
+    assert!(evidence.deferred.is_empty());
+    assert_eq!(
+        diagnostics.evaluate["app:consumer_blocked"].generated_asset,
+        1
+    );
+    assert_eq!(
+        diagnostics.evaluate["app:consumer_blocked"].missing_evidence,
+        0
+    );
+    assert_eq!(
+        diagnostics.missing_evidence,
+        Some(MissingEvidenceCounts {
+            closure_units: 4,
+            external_units: 0,
+            missing_units: 0,
+            missing_generated_units: 0,
+            missing_external_units: 0,
+            missing_other_units: 0,
+        })
+    );
+    assert!(evidence.learned.contains_key("app|lib/gen.g.dart"));
+}
+
+#[test]
+fn assess_deferral_obligations_include_conditional_via_non_conditional_intermediate() {
+    // consumer (phase 1) -> mid (non-conditional) -> source (changed) + source.gen.dart (phase 0)
+    let prod = make_test_spec(
+        "libgen",
+        0,
+        "app|lib/source.dart",
+        "app|lib/source.gen.dart",
+        false,
+    );
+    let consumer = make_test_spec(
+        "summary",
+        1,
+        "app|lib/consumer.dart",
+        "app|lib/consumer.summary.txt",
+        true,
+    );
+    let specs = vec![prod.clone(), consumer.clone()];
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            ("app|lib/consumer.dart", &["app|lib/mid.dart"]),
+            (
+                "app|lib/mid.dart",
+                &["app|lib/source.dart", "app|lib/source.gen.dart"],
+            ),
+            ("app|lib/source.dart", &[]),
+            ("app|lib/source.gen.dart", &[]),
+        ]),
+        output_locations: BTreeMap::from([("app|lib/source.gen.dart".into(), false)]),
+        ..GraphState::default()
+    };
+    let mut current = Snapshot::new();
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/source.dart",
+        "s1",
+        "s2",
+        Some("f-source"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/source.gen.dart",
+        "g1",
+        "g1",
+        None,
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/mid.dart",
+        "m1",
+        "m1",
+        Some("f-mid"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/consumer.dart",
+        "c1",
+        "c1",
+        Some("f-consumer"),
+    );
+
+    state.actions.insert(
+        prod.action_key(),
+        ActionState {
+            builder: prod.instance.builder.id.clone(),
+            input: prod.input.clone(),
+            outputs: prod.outputs.clone(),
+            output_digests: BTreeMap::from([("app|lib/source.gen.dart".into(), "b3-g1".into())]),
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    state.actions.insert(
+        consumer.action_key(),
+        ActionState {
+            builder: consumer.instance.builder.id.clone(),
+            input: consumer.input.clone(),
+            outputs: consumer.outputs.clone(),
+            resolver_entrypoints: vec!["app|lib/consumer.dart".into()],
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let mut diagnostics = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &DeferralScope::default(),
+        &mut diagnostics,
+    )
+    .expect("consumer is deferrable");
+
+    let answers = BTreeMap::from([
+        (
+            "app|lib/source.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-source".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/source.gen.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-gen".into()),
+                deps: Some(vec![]),
+            },
+        ),
+    ]);
+    let evidence = evaluate(&state, &assessment, &answers, "seed", &mut diagnostics);
+    let deferred = evidence
+        .deferred
+        .get(&consumer.action_key())
+        .expect("consumer must defer");
+    assert_eq!(deferred.obligations.len(), 1);
+    assert_eq!(deferred.obligations[0].producer, prod.action_key());
+    assert_eq!(deferred.obligations[0].asset, "app|lib/source.gen.dart");
+    assert_eq!(deferred.obligations[0].digest, "b3-g1");
+
+    // Adding a second root that reaches a same-phase conditional asset
+    // through another non-conditional intermediate disqualifies
+    // deferral all-or-nothing.
+    let late_prod = make_test_spec(
+        "lategen",
+        1,
+        "app|lib/source.dart",
+        "app|lib/late.gen.dart",
+        false,
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/late.gen.dart",
+        "lg1",
+        "lg1",
+        None,
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/extra_root.dart",
+        "er1",
+        "er1",
+        Some("f-extra-root"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/late_mid.dart",
+        "lm1",
+        "lm1",
+        Some("f-late-mid"),
+    );
+    state
+        .output_locations
+        .insert("app|lib/late.gen.dart".into(), false);
+    state.resolver_dep_graph.insert(
+        "app|lib/extra_root.dart".into(),
+        vec!["app|lib/late_mid.dart".into()],
+    );
+    state.resolver_dep_graph.insert(
+        "app|lib/late_mid.dart".into(),
+        vec!["app|lib/late.gen.dart".into()],
+    );
+    state
+        .resolver_dep_graph
+        .insert("app|lib/late.gen.dart".into(), vec![]);
+    state.actions.insert(
+        late_prod.action_key(),
+        ActionState {
+            builder: late_prod.instance.builder.id.clone(),
+            input: late_prod.input.clone(),
+            outputs: late_prod.outputs.clone(),
+            output_digests: BTreeMap::from([("app|lib/late.gen.dart".into(), "b3-lg1".into())]),
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    state
+        .actions
+        .get_mut(&consumer.action_key())
+        .unwrap()
+        .resolver_reads
+        .push("app|lib/extra_root.dart".into());
+    let specs_with_late = vec![prod, late_prod, consumer];
+    let generated_with_late = state.recorded_generated_assets();
+    let context_with_late = state.dirty_context(&current);
+    let mut late_diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let late_assessment = assess(
+        &state,
+        &specs_with_late,
+        &context_with_late,
+        &current,
+        &generated_with_late,
+        &DeferralScope::default(),
+        &mut late_diag,
+    );
+    assert!(late_assessment.is_none());
+    assert!(late_diag.preflight_skipped);
+    assert_eq!(late_diag.evaluate["app:summary"].generated_asset, 1);
+}
+
+#[test]
+fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing() {
+    let consumer = make_test_spec(
+        "summary",
+        1,
+        "app|lib/main.dart",
+        "app|lib/main.summary.txt",
+        true,
+    );
+    let specs = vec![consumer.clone()];
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/main.dart",
+                &["app|lib/dep.dart", "app|lib/mid.dart"],
+            ),
+            ("app|lib/dep.dart", &[]),
+            ("app|lib/mid.dart", &["ext|lib/pkg.dart"]),
+            ("ext|lib/pkg.dart", &["ext|lib/internal.dart"]),
+            ("ext|lib/internal.dart", &[]),
+        ]),
+        ..GraphState::default()
+    };
+    let mut current = Snapshot::new();
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/main.dart",
+        "m1",
+        "m1",
+        Some("f-main"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/dep.dart",
+        "d1",
+        "d2",
+        Some("f-dep"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/mid.dart",
+        "i1",
+        "i1",
+        Some("f-mid"),
+    );
+
+    state.actions.insert(
+        consumer.action_key(),
+        ActionState {
+            builder: consumer.instance.builder.id.clone(),
+            input: consumer.input.clone(),
+            outputs: consumer.outputs.clone(),
+            resolver_entrypoints: vec!["app|lib/main.dart".into()],
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let mut diagnostics = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let external_scope = DeferralScope {
+        external_packages: BTreeSet::from(["ext".to_string()]),
+        ..Default::default()
+    };
+    let assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &external_scope,
+        &mut diagnostics,
+    )
+    .expect("body-only change with external closure requires preflight");
+
+    assert_eq!(
+        assessment.external_units,
+        BTreeSet::from([
+            "ext|lib/pkg.dart".to_string(),
+            "ext|lib/internal.dart".to_string(),
+        ])
+    );
+    assert_eq!(
+        assessment.query,
+        vec![("app|lib/dep.dart".to_string(), "b3-d2".to_string())]
+    );
+
+    let unchanged_dep = BTreeMap::from([(
+        "app|lib/dep.dart".to_string(),
+        ApiUnitEvidence {
+            fingerprint: Some("f-dep".into()),
+            deps: Some(vec![]),
+        },
+    )]);
+    let evidence = evaluate(
+        &state,
+        &assessment,
+        &unchanged_dep,
+        "seed-a",
+        &mut diagnostics,
+    );
+    assert!(
+        evidence.clean_actions.contains(&consumer.action_key()),
+        "external units in recorded closure must not block waiving"
+    );
+    assert!(!evidence.learned.contains_key("ext|lib/pkg.dart"));
+    assert!(!evidence.learned.contains_key("ext|lib/internal.dart"));
+    assert_eq!(
+        diagnostics.missing_evidence,
+        Some(MissingEvidenceCounts {
+            closure_units: 5,
+            external_units: 2,
+            missing_units: 0,
+            missing_generated_units: 0,
+            missing_external_units: 0,
+            missing_other_units: 0,
+        })
+    );
+
+    // Domain separation across seeds and asset ids.
+    assert_ne!(
+        external_unit_fingerprint("seed-a", "ext|lib/pkg.dart"),
+        external_unit_fingerprint("seed-b", "ext|lib/pkg.dart")
+    );
+    assert_ne!(
+        external_unit_fingerprint("seed-a", "ext|lib/pkg.dart"),
+        external_unit_fingerprint("seed-a", "ext|lib/internal.dart")
+    );
+
+    // A refreshed closure introducing a new external unit not in
+    // recorded_closure must NOT be constant-folded.
+    let refreshed_new_ext = BTreeMap::from([(
+        "app|lib/dep.dart".to_string(),
+        ApiUnitEvidence {
+            fingerprint: Some("f-dep".into()),
+            deps: Some(vec!["ext|lib/newly_imported.dart".into()]),
+        },
+    )]);
+    let mut refreshed_diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let refreshed = evaluate(
+        &state,
+        &assessment,
+        &refreshed_new_ext,
+        "seed-a",
+        &mut refreshed_diag,
+    );
+    assert!(refreshed.clean_actions.is_empty());
+    assert_eq!(refreshed_diag.evaluate["app:summary"].missing_evidence, 1);
+
+    // A snapshot-absent unit whose package is NOT in `external_packages`
+    // (for example a mutable `path:` dependency) must NOT be constant-folded
+    // and must remain `missing_evidence`.
+    let mut non_pub_cache_diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let non_pub_cache_assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &DeferralScope::default(),
+        &mut non_pub_cache_diag,
+    )
+    .expect("preflight runs even without external packages");
+    assert!(
+        non_pub_cache_assessment.external_units.is_empty(),
+        "units outside pub-cache external_packages must not be constant-folded"
+    );
+    let non_pub_cache_evidence = evaluate(
+        &state,
+        &non_pub_cache_assessment,
+        &unchanged_dep,
+        "seed-a",
+        &mut non_pub_cache_diag,
+    );
+    assert!(non_pub_cache_evidence.clean_actions.is_empty());
+    assert_eq!(
+        non_pub_cache_diag.evaluate["app:summary"].missing_evidence,
+        1
+    );
+    assert_eq!(
+        non_pub_cache_diag.missing_evidence,
+        Some(MissingEvidenceCounts {
+            closure_units: 5,
+            external_units: 0,
+            missing_units: 2,
+            missing_generated_units: 0,
+            missing_external_units: 2,
+            missing_other_units: 0,
+        })
+    );
+
+    // A snapshot-present unit (exists=true) without a bound
+    // fingerprint is NOT external and must remain missing_evidence,
+    // even when its package is external-eligible: this isolates the
+    // snapshot-existence guard from the package check.
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "ext|lib/unbound.dart",
+        "u1",
+        "u1",
+        None,
+    );
+    state
+        .resolver_dep_graph
+        .get_mut("app|lib/mid.dart")
+        .unwrap()
+        .push("ext|lib/unbound.dart".into());
+    let context = state.dirty_context(&current);
+    let mut unbound_diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let unbound_assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &external_scope,
+        &mut unbound_diag,
+    )
+    .expect("preflight runs");
+    assert!(
+        !unbound_assessment
+            .external_units
+            .contains("ext|lib/unbound.dart")
+    );
+    let unbound_evidence = evaluate(
+        &state,
+        &unbound_assessment,
+        &unchanged_dep,
+        "seed-a",
+        &mut unbound_diag,
+    );
+    assert!(unbound_evidence.clean_actions.is_empty());
+    assert_eq!(unbound_diag.evaluate["app:summary"].missing_evidence, 1);
+    assert_eq!(
+        unbound_diag.missing_evidence,
+        Some(MissingEvidenceCounts {
+            closure_units: 6,
+            external_units: 2,
+            missing_units: 1,
+            missing_generated_units: 0,
+            missing_external_units: 0,
+            missing_other_units: 1,
+        })
+    );
 }
