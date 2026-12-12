@@ -7,6 +7,8 @@ import 'package:build/build.dart';
 import 'package:build_runner/src/build/asset_content.dart' show AssetContent;
 import 'package:build_runner/src/build/builder_filesystem.dart'
     show BuilderFilesystem;
+import 'package:build_runner/src/build/library_cycle_graph/phased_asset_deps.dart'
+    show PhasedAssetDeps;
 import 'package:build_runner/src/build_plan/build_inputs.dart' show BuildInputs;
 import 'package:build_runner_accelerator/src/worker_resolvers.dart'
     show WorkerResolversImpl;
@@ -60,6 +62,9 @@ class _ApplyProbe implements WorkerResolversImpl {
   late BuildInputs inputs;
   late bool cleared;
   bool failRestart = false;
+
+  @override
+  PhasedAssetDeps phasedAssetDeps() => delegate.phasedAssetDeps();
 
   @override
   void reset({bool clearGraph = true}) {
