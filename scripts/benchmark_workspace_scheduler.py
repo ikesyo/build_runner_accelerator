@@ -101,7 +101,8 @@ def main():
             'Clean removes only native graph and generated artifacts. After clean, wait three seconds '
             'and run one stamp-learning no-op per variant before measuring stable no-ops. '
             'learning_samples.json records elapsed time excluding the wait and graph sizes before and after '
-            'each learning run. The four-case summary excludes learning runs.'
+            'each learning run. graph_rewritten indicates a change in mtime_ns or inode. '
+            'The four-case summary excludes learning runs.'
         ),
         'stock_role': 'Untimed output reference with identical lockfiles and source bytes.',
         'stock_artificial_delays_ms': stock_delays,
@@ -242,14 +243,19 @@ def main():
                     for variant in binaries:
                         learning = results / f'{profile_name}-{repeat}-learn-{variant}.log'
                         graph = execution_roots[variant] / '.dart_tool/build_runner_accelerator/graph-v3.bin'
-                        before_bytes = graph.stat().st_size
+                        before_graph = graph.stat()
                         elapsed = run(commands[variant], roots[variant], learning, extra)
+                        after_graph = graph.stat()
                         assert 'No work to do (Rust frontend)' in learning.read_text(), 'Learning ran actions'
                         assert inventory(roots[variant], single=single) == reference
                         learning_samples.append({
                             'profile': profile_name, 'repeat': repeat, 'case': 'learn',
                             'variant': variant, 'jobs': settings['jobs'], 'seconds': elapsed,
-                            'graph_bytes_before': before_bytes, 'graph_bytes_after': graph.stat().st_size,
+                            'graph_bytes_before': before_graph.st_size, 'graph_bytes_after': after_graph.st_size,
+                            'graph_rewritten': (
+                                before_graph.st_mtime_ns != after_graph.st_mtime_ns
+                                or before_graph.st_ino != after_graph.st_ino
+                            ),
                             'stock_byte_identical': True, 'command': list(map(str, commands[variant])),
                         })
                         (results / 'learning_samples.json').write_text(json.dumps(learning_samples, indent=2) + '\n')

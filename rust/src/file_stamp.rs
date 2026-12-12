@@ -35,7 +35,7 @@ pub(crate) fn metadata_stamp(m: &fs::Metadata) -> Stamp {
 pub(crate) fn reusable_devices<'a>(
     roots: impl IntoIterator<Item = &'a Path>,
 ) -> Option<BTreeSet<u64>> {
-    let _wall = crate::wall::Span::new("aot_filesystem_policy");
+    let _wall = crate::wall::Span::new("filesystem_policy");
     #[cfg(target_os = "linux")]
     {
         let mounts = fs::read_to_string("/proc/self/mountinfo").ok()?;
@@ -101,44 +101,46 @@ fn parse_mount(line: &str) -> Option<(PathBuf, &str, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn local_devices(
+pub(crate) fn local_devices(
     mounts: &str,
     roots: impl IntoIterator<Item = (PathBuf, u64)>,
 ) -> Option<BTreeSet<u64>> {
     let mut by_point = BTreeMap::new();
+    let mut allowed = BTreeSet::new();
     let mut denied = BTreeSet::new();
     for line in mounts.lines() {
         let (point, kind, device) = parse_mount(line)?;
         // Overlay backing layers must follow the documented local contract.
-        if !matches!(
+        if matches!(
             kind,
             "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "tmpfs" | "overlay"
         ) {
+            allowed.insert(device);
+        } else {
             denied.insert(device);
         }
         // Later entries cover earlier mounts at the same location.
         by_point.insert(point, device);
     }
 
-    let mut allowed = BTreeSet::new();
-    let mut rejected_roots = BTreeSet::new();
+    let mut has_local_root = false;
     for (root, observed) in roots {
         // Ancestors give longest component-prefix order, including the root itself.
         let Some(mounted) = root.ancestors().find_map(|point| by_point.get(point)) else {
             continue;
         };
-        // Btrfs reports a superblock device in mountinfo but a distinct
-        // st_dev for each subvolume. A subvolume inherits its mount's type.
-        // Bind mounts preserve device identity. If either identity also
-        // appears on a denied filesystem, fail closed despite that invariant.
-        if denied.contains(mounted) {
-            rejected_roots.insert(observed);
-        } else {
-            allowed.insert(observed);
+        // A covered child mount can still win the prefix search. Its device
+        // is already denied, so never extend that denial to a different st_dev.
+        if denied.contains(mounted) || denied.contains(&observed) {
+            continue;
         }
+        // Btrfs subvolumes inherit the mount type but can report a distinct
+        // st_dev. Keep other local mounts for dependencies outside the roots.
+        has_local_root = true;
+        allowed.insert(observed);
     }
-    allowed.retain(|device| !denied.contains(device) && !rejected_roots.contains(device));
-    (!allowed.is_empty()).then_some(allowed)
+    allowed.retain(|device| !denied.contains(device));
+    has_local_root.then_some(allowed)
 }
 
 /// Keep recently written files out of the reuse window, including coarse ticks.
@@ -159,6 +161,18 @@ pub(crate) fn is_settled(stamp: &Stamp, now: std::time::SystemTime) -> bool {
             .is_some_and(|age| age > STAMP_SETTLE)
     };
     stamp[7] != 0 && old(stamp[4], stamp[5]) && old(stamp[6], stamp[7])
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn settled_test_time() -> std::time::SystemTime {
+    std::time::SystemTime::now() + STAMP_SETTLE + std::time::Duration::from_secs(1)
+}
+
+/// Check the fixture independently of the scan. Whole-second ctime cannot mint evidence.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn expected_stamp(path: &Path) -> io::Result<Option<Stamp>> {
+    let value = stamp(path)?;
+    Ok(is_settled(&value, settled_test_time()).then_some(value))
 }
 
 #[cfg(test)]
@@ -231,7 +245,10 @@ mod tests {
             ("/package cache/pkg", 102),
         ]
         .map(|(path, dev)| (PathBuf::from(path), dev));
-        assert_eq!(local_devices(mounts, roots), Some([96, 97, 102].into()));
+        assert_eq!(
+            local_devices(mounts, roots),
+            Some([42, 72, 82, 84, 96, 97, 102].into())
+        );
         assert!(local_devices(mounts, [(PathBuf::from("/home/hatch/net"), 80)]).is_none());
         // Reversing the stack must change the decision even at an exact match.
         let covered = format!("{mounts}9 3 0:85 / /home/hatch rw - nfs host:/ rw");
@@ -240,6 +257,21 @@ mod tests {
             mountpoint(r"/space\040tab\011line\012slash\134040").unwrap(),
             Path::new("/space tab\tline\nslash\\040")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn covered_remote_child_does_not_reject_workspace_subvolume() {
+        let mounts = "1 0 0:42 / /work rw - overlay overlay rw
+2 1 0:80 / /work/pkg rw - nfs host:/ rw
+3 1 0:72 /subvol /work rw - btrfs disk rw";
+        let roots = [
+            ("/work".into(), 96),
+            ("/work/pkg".into(), 96),
+            ("/work/pkg/other".into(), 97),
+            ("/work/other".into(), 80),
+        ];
+        assert_eq!(local_devices(mounts, roots), Some([42, 72, 96].into()));
     }
 
     #[cfg(target_os = "linux")]
@@ -258,7 +290,7 @@ mod tests {
         let roots = [missing.as_path(), alias.as_path()]
             .into_iter()
             .filter_map(observed_root);
-        assert_eq!(local_devices(table, roots), Some([dev].into()));
+        assert_eq!(local_devices(table, roots), Some([1, dev].into()));
         assert!(reusable_devices([missing.as_path()]).is_none());
         Ok(())
     }

@@ -352,23 +352,22 @@ mod tests {
             let chunk_size = files.len().div_ceil(scan_worker_count(files.len(), 8));
             let mut recorded = serial.clone();
             let mut expected = serial;
-            let mut mixed_chunks = 0;
+            assert!(files.chunks(chunk_size).len() >= 2);
             for chunk in files.chunks(chunk_size) {
-                let mut stamped = chunk
-                    .iter()
-                    .map(|(key, _)| key)
-                    .filter(|key| expected[*key].stamp.is_some());
-                let (Some(hit), Some(miss)) = (stamped.next(), stamped.next()) else {
-                    continue;
-                };
-                recorded.get_mut(hit).unwrap().digest = "reused".into();
-                expected.get_mut(hit).unwrap().digest = "reused".into();
-                let invalid = recorded.get_mut(miss).unwrap();
-                invalid.digest = "stale".into();
-                invalid.stamp.as_mut().unwrap()[1] ^= 1;
-                mixed_chunks += 1;
+                for (index, (key, path)) in chunk.iter().enumerate() {
+                    let stamp = crate::file_stamp::expected_stamp(path).unwrap();
+                    assert_eq!(expected[key].stamp, stamp);
+                    let saved = recorded.get_mut(key).unwrap();
+                    saved.digest = "sentinel".into();
+                    if let Some(value) = &mut saved.stamp {
+                        if index % 2 == 0 {
+                            expected.get_mut(key).unwrap().digest = "sentinel".into();
+                        } else {
+                            value[1] ^= 1;
+                        }
+                    }
+                }
             }
-            assert!(mixed_chunks >= 2);
             let reuse = PhysicalScan::settled(&workspace, Some(&recorded));
             let reused =
                 scan_packages_with_parallelism(&workspace, &packages, 8, &reuse, None).unwrap();

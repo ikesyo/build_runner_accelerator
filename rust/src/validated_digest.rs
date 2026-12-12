@@ -156,6 +156,41 @@ mod local {
             assert!(old.exists());
             fs::remove_dir_all(root).unwrap();
         }
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn local_dependency_on_another_mount_reuses_receipt() -> std::io::Result<()> {
+            use crate::file_stamp::{expected_stamp, local_devices, settled_test_time};
+            let temp = crate::test_support::TempDir::new("digest-local-dep");
+            let path = temp.path().join("dependency");
+            fs::write(&path, "actual")?;
+            let value = stamp(&path)?;
+            let dev = value[0];
+            let root_dev = dev ^ 1;
+            let mounts = format!(
+                "1 0 {}:{} / /work rw - ext4 disk rw\n2 0 {}:{} / /deps rw - xfs disk rw",
+                libc::major(root_dev),
+                libc::minor(root_dev),
+                libc::major(dev),
+                libc::minor(dev)
+            );
+            let devices = local_devices(&mounts, [("/work".into(), root_dev)]);
+            assert_eq!(devices, Some([root_dev, dev].into()));
+            let mut cache = Cache::load_on_devices(temp.path(), devices);
+            cache
+                .receipt
+                .as_mut()
+                .unwrap()
+                .files
+                .insert(path.clone(), (value, "sentinel".into()));
+            let now = settled_test_time();
+            assert_eq!(
+                cache.matches_at(&path, "sentinel", now),
+                expected_stamp(&path)?.is_some()
+            );
+            assert!(cache.matches_at(&path, &digest_bytes(b"actual"), now));
+            Ok(())
+        }
+
         #[test]
         fn unsupported_devices_and_disabled_cache_rehash_despite_clock_lead() {
             let root =

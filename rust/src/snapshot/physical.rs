@@ -39,9 +39,7 @@ impl<'a> PhysicalScan<'a> {
         Self {
             recorded,
             devices: Some([stamp(&workspace.root).unwrap()[0]].into()),
-            now: std::time::SystemTime::now()
-                + crate::file_stamp::STAMP_SETTLE
-                + std::time::Duration::from_secs(1),
+            now: crate::file_stamp::settled_test_time(),
         }
     }
 
@@ -156,7 +154,7 @@ fn matches_read(before: &Stamp, path: &Path, file: &fs::File, size: u64) -> bool
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::{digest::digest_bytes, test_support::TempDir};
+    use crate::{digest::digest_bytes, file_stamp::expected_stamp, test_support::TempDir};
     use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
@@ -184,13 +182,19 @@ mod tests {
         let read = |scan: &PhysicalScan<'_>| scan.read(asset, &path, &mut [0; 64]);
         let mut entry = read(&PhysicalScan::settled(&workspace, None))?;
         let value = stamp(&path)?;
-        assert_eq!(entry.stamp, Some(value));
+        let expected = expected_stamp(&path)?;
+        assert_eq!(entry.stamp, expected);
         assert_eq!(entry.digest, digest_bytes(b"abc"));
         // A sentinel makes a rehash observable even though the bytes match.
         entry.digest = "recorded".into();
+        entry.stamp = Some(value);
         let recorded = Snapshot::from([(asset.into(), entry)]);
         let mut scan = PhysicalScan::settled(&workspace, Some(&recorded));
-        assert_eq!(read(&scan)?.digest, "recorded");
+        if expected.is_some() {
+            assert_eq!(read(&scan)?.digest, "recorded");
+        } else {
+            assert_eq!(read(&scan)?.digest, digest_bytes(b"abc"));
+        }
         scan.now = UNIX_EPOCH + Duration::new(value[6], value[7] as u32);
         let recent = read(&scan)?;
         assert_eq!(recent.digest, digest_bytes(b"abc"));
@@ -211,7 +215,7 @@ mod tests {
             }
             let actual = read(&PhysicalScan::settled(&workspace, Some(&invalid)))?;
             assert_eq!(actual.digest, digest_bytes(b"abc"), "{case}");
-            assert_eq!(actual.stamp, Some(value));
+            assert_eq!(actual.stamp, expected);
         }
         let link = workspace.root.join("link");
         std::os::unix::fs::symlink(&path, &link)?;
@@ -236,9 +240,6 @@ mod tests {
         }
         // Model evidence recorded by another user with access to this file.
         let value = stamp(&path)?;
-        if value[7] == 0 {
-            return Ok(());
-        }
         let recorded = Snapshot::from([(
             asset.into(),
             AssetSnapshot {
@@ -249,7 +250,7 @@ mod tests {
             },
         )]);
         let scan = PhysicalScan::settled(&workspace, Some(&recorded));
-        assert_eq!(scan.candidate(&path)?, Some(value));
+        assert_eq!(scan.candidate(&path)?, expected_stamp(&path)?);
         let error = scan.read(asset, &path, &mut [0; 4096]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         Ok(())
@@ -264,11 +265,8 @@ mod tests {
         let mtime = path.metadata()?.modified()?;
         let initial = PhysicalScan::settled(&workspace, None).read(asset, &path, &mut [0; 64])?;
         let before = stamp(&path)?;
-        if before[7] == 0 {
-            assert_eq!(initial.stamp, None);
-            return Ok(());
-        }
-        assert_eq!(initial.stamp, Some(before));
+        let expected = expected_stamp(&path)?;
+        assert_eq!(initial.stamp, expected);
         let recorded = Snapshot::from([(asset.into(), initial)]);
         fs::write(&path, "new")?;
         let file = fs::File::options().write(true).open(&path)?;
@@ -276,7 +274,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             file.set_modified(mtime)?;
-            if stamp(&path)?[6..] != before[6..] {
+            if expected.is_none() || stamp(&path)?[6..] != before[6..] {
                 break;
             }
             assert!(

@@ -2,6 +2,8 @@ use super::*;
 use crate::build::snapshot;
 use crate::build::{self, commit, transaction::PendingTransaction};
 use crate::digest::digest_bytes;
+#[cfg(target_os = "linux")]
+use crate::file_stamp::expected_stamp;
 use crate::snapshot::Snapshot;
 
 #[test]
@@ -239,11 +241,19 @@ fn parallel_generated_and_dependency_scans_mix_reuse_rehash_and_missing() -> io:
         for i in [1, 2, 189, 190] {
             let key = format!("app|lib/{kind}{i}");
             let saved = state.assets.get_mut(&key).unwrap();
-            saved.digest = "sentinel".into();
-            if i % 2 == 0 {
-                saved.stamp.as_mut().unwrap()[1] ^= 1;
+            let path = if kind == "gen" || i % 2 == 0 {
+                workspace.cache_path_for_asset(&key)?
             } else {
-                expected.get_mut(&key).unwrap().digest = "sentinel".into();
+                workspace.path_for_asset(&key)?
+            };
+            assert_eq!(saved.stamp, expected_stamp(&path)?);
+            saved.digest = "sentinel".into();
+            if let Some(value) = &mut saved.stamp {
+                if i % 2 == 0 {
+                    value[1] ^= 1;
+                } else {
+                    expected.get_mut(&key).unwrap().digest = "sentinel".into();
+                }
             }
         }
     }
@@ -392,7 +402,7 @@ fn tracked_reads_bypass_preflight_bytes_refresh_globs_and_reuse_only_initially()
         assert_eq!(entry.digest, digest_bytes(b"B"));
         assert_eq!(
             entry.stamp,
-            Some(crate::file_stamp::stamp(&workspace.path_for_asset(asset)?)?)
+            expected_stamp(&workspace.path_for_asset(asset)?)?
         );
         entry.digest = "recorded".into();
     }
@@ -401,7 +411,11 @@ fn tracked_reads_bypass_preflight_bytes_refresh_globs_and_reuse_only_initially()
     let (post, _, _) =
         snapshot::scan_committed(&workspace, &state, &config, &BTreeSet::new(), None)?;
     for asset in [dep, member, added, output] {
-        assert_eq!(reused[asset].digest, "recorded");
+        if state.assets[asset].stamp.is_some() {
+            assert_eq!(reused[asset].digest, "recorded");
+        } else {
+            assert_eq!(reused[asset].digest, digest_bytes(b"B"));
+        }
         assert_eq!(post[asset].digest, digest_bytes(b"B"));
     }
     Ok(())
@@ -436,10 +450,8 @@ fn dependency_selection_tracks_missing_cache_source_links_and_errors() -> io::Re
     fs::create_dir_all(cache.parent().unwrap())?;
     fs::write(&cache, "cache")?;
     scan(&mut state)?;
-    assert_eq!(
-        state.assets[asset].stamp,
-        Some(crate::file_stamp::stamp(&cache)?)
-    );
+    assert_eq!(state.assets[asset].digest, digest_bytes(b"cache"));
+    assert_eq!(state.assets[asset].stamp, expected_stamp(&cache)?);
     fs::write(&path, "source")?;
     scan(&mut state)?;
     assert_eq!(state.assets[asset].digest, digest_bytes(b"source"));
@@ -451,10 +463,8 @@ fn dependency_selection_tracks_missing_cache_source_links_and_errors() -> io::Re
     fs::remove_file(&path)?;
     std::os::unix::fs::symlink("missing", &path)?;
     scan(&mut state)?;
-    assert_eq!(
-        state.assets[asset].stamp,
-        Some(crate::file_stamp::stamp(&cache)?)
-    );
+    assert_eq!(state.assets[asset].digest, digest_bytes(b"cache"));
+    assert_eq!(state.assets[asset].stamp, expected_stamp(&cache)?);
     fs::remove_file(&cache)?;
     scan(&mut state)?;
     assert!(!state.assets[asset].exists);
@@ -502,14 +512,12 @@ fn retained_output_learns_physical_stamp_without_binding_manual_edits() -> io::R
     state.assets.get_mut(output).unwrap().stamp = None;
     let mut learned = initial(&workspace, &state, &config)?;
     assert!(build::apply_retained_output_snapshots(&state, &mut learned).is_empty());
-    assert_eq!(
-        learned[output].stamp,
-        Some(crate::file_stamp::stamp(&path)?)
-    );
+    assert_eq!(learned[output].stamp, expected_stamp(&path)?);
     state.assets = learned;
     fs::write(&path, "manual")?;
     let mut edited = initial(&workspace, &state, &config)?;
-    assert!(edited[output].stamp.is_some());
+    assert_eq!(edited[output].digest, digest_bytes(b"manual"));
+    assert_eq!(edited[output].stamp, expected_stamp(&path)?);
     assert!(build::apply_retained_output_snapshots(&state, &mut edited).contains(output));
     assert_eq!(edited[output].digest, digest_bytes(b"generated"));
     assert_eq!(edited[output].stamp, None);
