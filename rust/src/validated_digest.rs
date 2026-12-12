@@ -30,7 +30,7 @@ mod local {
     impl Cache {
         /// Load disposable evidence; missing or malformed data requires rehashing.
         pub(crate) fn load(root: &Path) -> Self {
-            Self::load_on_devices(root, reusable_devices(root))
+            Self::load_on_devices(root, reusable_devices([root]))
         }
 
         fn load_on_devices(root: &Path, devices: Option<BTreeSet<u64>>) -> Self {

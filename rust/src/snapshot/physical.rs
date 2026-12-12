@@ -21,7 +21,14 @@ impl<'a> PhysicalScan<'a> {
         Self {
             recorded,
             #[cfg(unix)]
-            devices: reusable_devices(&workspace.root),
+            devices: reusable_devices(
+                std::iter::once(workspace.root.as_path()).chain(
+                    workspace
+                        .packages()
+                        .map(|(_, root)| root)
+                        .filter(|root| *root != workspace.root),
+                ),
+            ),
             #[cfg(unix)]
             now: std::time::SystemTime::now(),
         }
