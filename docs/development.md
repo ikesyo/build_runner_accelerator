@@ -154,7 +154,7 @@ Run the closest comparison script when changing a boundary:
 | CLI rejection, migration, or process signals | `bash scripts/run_python_correctness.sh scripts/correctness_cli.py` |
 | Optional producer and post-process demand | `scripts/correctness_optional.sh` (`OPTIONAL_CASE_GROUP` selects `builder`, `cleanup`, `builder-watch`, `cleanup-watch`); see the [fixture guide](../fixtures/optional_cleanup_app/README.md) |
 | Interrupted publication and recovery | `bash scripts/correctness_commit_recovery.sh` (test-only native adapter, forced process kill at the `after_output` point, stock equality and no-op; append `--all-points` for the full five-point matrix, and the Quint MBT in `cargo test` covers the recovery-state transitions) |
-| API signature early cutoff (diff, watch, generated parts, workspace) | `bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py` (`API_CUTOFF_CASE_GROUP` selects `diff`, `watch`, `generated-part`, `combining-part`, `conditional-closure`, `workspace`) |
+| API signature early cutoff (diff, watch, generated parts, workspace) | `bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py` (`API_CUTOFF_CASE_GROUP` selects `diff`, `watch`, `generated-part`, `combining-part`, `conditional-closure`, `same-phase`, `workspace`) |
 | Watch lifecycle | `bash scripts/watch_smoke.sh` |
 | Freezed/Riverpod compatibility | `scripts/correctness_freezed.sh`, `scripts/watch_smoke_freezed.sh`, `scripts/correctness_riverpod.sh`, `scripts/watch_smoke_riverpod.sh` |
 | Drift analyzer, modular, not_shared, and cleanup | `scripts/correctness_drift.sh` (`DRIFT_CASE_GROUP` selects `monolithic`, `analyzer-core`, `analyzer-rename-delete`, `analyzer-failure`, `not-shared`, `watch-analyzer`, `watch-not-shared`) |

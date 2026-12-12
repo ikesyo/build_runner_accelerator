@@ -110,8 +110,9 @@ fn execution_groups(builders: &[ConfiguredBuilder], normal_phase_dag: bool) -> V
 
 fn add_deferred_obligation_dependencies(
     builders: &[ConfiguredBuilder],
-    dirty: &[BuildSpec],
+    specs: &[BuildSpec],
     pending: &DeferredActions,
+    normal_phase_dag: bool,
     dependencies: &mut [Vec<usize>],
 ) {
     if pending.is_empty() {
@@ -123,9 +124,8 @@ fn add_deferred_obligation_dependencies(
         .filter(|(_, builder)| builder.definition.kind == BuilderKind::Normal)
         .map(|(index, builder)| (builder_slot(builder), index))
         .collect();
-    let producer_applications: BTreeMap<String, usize> = dirty
+    let producer_applications: BTreeMap<String, usize> = specs
         .iter()
-        .chain(pending.values().map(|proof| &proof.spec))
         .filter(|spec| spec.instance.builder.kind == BuilderKind::Normal)
         .filter_map(|spec| {
             normal_slots
@@ -133,6 +133,10 @@ fn add_deferred_obligation_dependencies(
                 .map(|&index| (spec.action_key(), index))
         })
         .collect();
+    let mut rank = vec![0; builders.len()];
+    for (position, index) in execution_order(builders).into_iter().enumerate() {
+        rank[index] = position;
+    }
     let mut extra: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for proof in pending.values() {
         if proof.spec.instance.builder.kind != BuilderKind::Normal {
@@ -143,7 +147,8 @@ fn add_deferred_obligation_dependencies(
         };
         for obligation in &proof.obligations {
             if let Some(&producer) = producer_applications.get(&obligation.producer)
-                && builders[producer].phase < builders[consumer].phase
+                && rank[producer] < rank[consumer]
+                && (normal_phase_dag || same_phase(&builders[producer], &builders[consumer]))
             {
                 extra.entry(consumer).or_default().insert(producer);
             }
@@ -151,10 +156,6 @@ fn add_deferred_obligation_dependencies(
     }
     if extra.is_empty() {
         return;
-    }
-    let mut rank = vec![0; builders.len()];
-    for (position, index) in execution_order(builders).into_iter().enumerate() {
-        rank[index] = position;
     }
     for (consumer, producers) in extra {
         let existing: BTreeSet<usize> = dependencies[consumer].iter().copied().collect();
@@ -440,7 +441,7 @@ impl Schedule<'_> {
         if !pending.is_empty() {
             let _boundary_span = crate::wall::Span::new("cutoff_boundary_check");
             for &proof in pending {
-                let outcome = boundary_outcome(proof, self.transaction);
+                let outcome = boundary_outcome(proof, self.state, self.transaction);
                 if outcome != BoundaryOutcome::WaivedIdentical {
                     self.transaction.activate(self.state, &proof.spec);
                     activated.push(&proof.spec);
@@ -503,14 +504,14 @@ impl Schedule<'_> {
         let builders = self.builders;
         let normal_phase_dag = normal_phase_dag_enabled();
         let mut dependencies = execution_dependencies(builders, normal_phase_dag);
-        if normal_phase_dag {
-            add_deferred_obligation_dependencies(
-                builders,
-                self.dirty,
-                self.pending,
-                &mut dependencies,
-            );
-        }
+        // Independent applications can otherwise overlap within a phase.
+        add_deferred_obligation_dependencies(
+            builders,
+            &self.plan.specs,
+            self.pending,
+            normal_phase_dag,
+            &mut dependencies,
+        );
         let mut applications = (0..builders.len())
             .map(|_| Application::default())
             .collect::<Vec<_>>();
@@ -572,14 +573,25 @@ impl Schedule<'_> {
                 while let Some(index) = ready.newly_ready.pop_front() {
                     let builder = &builders[index];
                     let slot = builder_slot(builder);
-                    let dirty = dirty_by_application
-                        .get(&slot)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let pending = pending_by_application.remove(&slot);
-                    let prepared =
-                        self.prepare(builder, dirty, pending.as_deref().unwrap_or(&[]))?;
+                    // Consume dirty inputs first. Keep the application open
+                    // until its pending leaves have settled, including when
+                    // every dirty input was skipped during preparation.
+                    let dirty = dirty_by_application.remove(&slot).unwrap_or_default();
+                    let pending = if dirty.is_empty() {
+                        pending_by_application.remove(&slot).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut prepared = self.prepare(builder, &dirty, &pending)?;
+                    if let Some(first) = applications[index].prepared.take() {
+                        prepared.baseline = first.baseline;
+                        prepared.baseline_capture = first.baseline_capture;
+                    }
                     if prepared.requests.is_empty() {
+                        if pending_by_application.contains_key(&slot) {
+                            ready.newly_ready.push_front(index);
+                            continue;
+                        }
                         remaining -= 1;
                         finish_phase(builder.phase, &mut phase_remaining, &mut phase_baselines);
                         if is_normal_group && let Some(guard) = guard.as_mut() {
@@ -587,6 +599,7 @@ impl Schedule<'_> {
                         }
                         ready.finish(index);
                     } else {
+                        applications[index].completed = 0;
                         applications[index].inputs = InputQueue::new(prepared.requests.len());
                         applications[index].prepared = Some(prepared);
                         ready.inputs.insert(
@@ -738,6 +751,9 @@ impl Schedule<'_> {
                     )?;
                 }
                 if normal_phase_dag {
+                    self.transaction
+                        .reported_deps
+                        .extend(completed.dep_graph.keys().cloned());
                     merge_dep_graph(
                         &mut self.state.resolver_dep_graph,
                         &mut dep_graph_phases,
@@ -745,7 +761,8 @@ impl Schedule<'_> {
                         completed.dep_graph,
                     );
                 } else {
-                    self.state.resolver_dep_graph.extend(completed.dep_graph);
+                    self.transaction
+                        .merge_dep_graph(self.state, completed.dep_graph);
                 }
                 self.state
                     .merge_api_fingerprints(completed.api_fingerprints);
@@ -772,6 +789,12 @@ impl Schedule<'_> {
                     if shared_analysis { None } else { app.owner },
                 );
                 if app.completed == prepared.requests.len() {
+                    let slot = builder_slot(&builders[completed.application]);
+                    if pending_by_application.contains_key(&slot) {
+                        // Reuse the first wave's immutable visibility baseline.
+                        ready.newly_ready.push_front(completed.application);
+                        continue;
+                    }
                     app.prepared = None;
                     remaining -= 1;
                     finish_phase(
@@ -1064,6 +1087,32 @@ mod tests {
     }
 
     #[test]
+    fn deferred_same_phase_slots_wait_for_independent_producers_in_both_modes() {
+        let builders = [builder("a", 0, 0), builder("b", 1, 0)];
+        let specs = [
+            spec(&builders[0], "a|lib/a.dart"),
+            spec(&builders[1], "b|lib/b.dart"),
+        ];
+        let pending = DeferredActions::from([(
+            specs[1].action_key(),
+            DeferredAction {
+                spec: specs[1].clone(),
+                obligations: vec![Obligation {
+                    producer: specs[0].action_key(),
+                    asset: "a|lib/a.g.dart".into(),
+                    digest: "d".into(),
+                }],
+            },
+        )]);
+        for dag in [false, true] {
+            let mut deps = execution_dependencies(&builders, dag);
+            assert!(deps[1].is_empty());
+            add_deferred_obligation_dependencies(&builders, &specs, &pending, dag, &mut deps);
+            assert_eq!(deps[1], [0]);
+        }
+    }
+
+    #[test]
     fn deferred_obligation_edges_link_earlier_normal_producers_and_deduplicate() {
         let mut builders = vec![
             builder("a", 0, 0),
@@ -1078,7 +1127,6 @@ mod tests {
         let pending_c = spec(&builders[2], "c|lib/c.dart");
         let pending_d = spec(&builders[3], "d|lib/d.dart");
 
-        let dirty = vec![dirty_a.clone()];
         let pending = DeferredActions::from([
             (
                 pending_b.action_key(),
@@ -1132,7 +1180,13 @@ mod tests {
         assert!(deps[2].is_empty());
         assert_eq!(deps[3], vec![0]);
 
-        add_deferred_obligation_dependencies(&builders, &dirty, &pending, &mut deps);
+        add_deferred_obligation_dependencies(
+            &builders,
+            &[dirty_a, pending_b, pending_c, pending_d],
+            &pending,
+            true,
+            &mut deps,
+        );
         assert_eq!(deps[2], vec![0, 1]);
         assert_eq!(deps[3], vec![0]);
 

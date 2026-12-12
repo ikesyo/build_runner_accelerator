@@ -6,15 +6,41 @@
 
 ## Decision
 
-On an unfiltered single-package normal build, the planner may defer an opted-in terminal action when every resolver root has equal old and tentative-new effective signatures conditional solely on named earlier eager producers preserving named output digests. Before selecting the consumer’s configured builder, execution verifies each obligation against successful owner-attributed output in the current transaction. Complete evidence permits reuse of the previous action. Missing or different output schedules the action through normal execution. Independent invalidation causes retain their ordinary effects. Conditional evidence lasts for one execution pass and is never persisted.
+In unfiltered normal builds an opted-in terminal action may defer when
+all resolver roots have equal old and tentative new signatures, conditional
+on named eager producers preserving named output digests. Independent
+invalidation causes still apply. Conditional proofs last for one pass.
+
+The producer must run in an earlier phase, an earlier configured slot
+of the same phase, or the consumer's own slot. Later slots are ineligible
+because moving an activated consumer past its slot could change its
+resolver view. Workspace scheduling orders distinct obligated slots even
+when they could otherwise overlap. Within a slot, dirty actions finish
+first. Settlement then runs activated consumers in a second wave with the
+same phase visibility and resolver baseline. Deferred leaves cannot supply
+another consumer's obligations, and self-obligations are excluded.
+
+Settlement requires a successful owner-attributed output with the recorded
+digest. An idle eager owner also qualifies when the transaction shows its
+recorded output was never masked, replaced or deleted. Missing evidence
+or changed bytes activate the consumer.
 
 Preflight uses the effective-signature fold from ADR 0056. A generated
-asset with a unique, earlier eager normal producer can enter a conditional
+asset with a unique eager normal producer can enter a conditional
 proof when the producer’s successful recorded output agrees with both
 snapshots. If the asset lacks a bound fingerprint, preflight queries its
-committed bytes by digest and requires the returned direct edges to match
-the recorded edges. The fingerprint can serve in both folds under the
-byte-identity obligation. Both closures must have complete evidence, and a
+committed bytes by digest. A verified answer fills absent or empty direct
+edges in both folds. Nonempty conflicting records reject the answer.
+The expanded closure must have bound fingerprints and every reachable
+conditional asset must already be obligated. The same edge rule applies
+to proven idle baselines and to unbound sources in the recorded closure
+that exist unchanged in both snapshots outside the union of recorded
+and currently declared outputs. This source query excludes external
+packages covered by [ADR 0056](0056-api-signature-early-cutoff.md).
+For queried sources, the verified bytes
+represent both snapshots and no producer can replace them, so no
+obligation is needed. Successful builds retain learned edges for
+unchanged bytes alongside the fingerprint evidence. Both closures must have complete evidence, and a
 refreshed closure with an unclassified dependency fails the proof.
 
 Deferral is limited to actions with static outputs and no downstream

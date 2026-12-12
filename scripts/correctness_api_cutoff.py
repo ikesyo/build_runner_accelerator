@@ -1338,6 +1338,96 @@ def run_conditional_closure(tmp):
     print('conditional-closure-api-cutoff: PASS', flush=True)
 
 
+def run_same_phase(tmp):
+    logs = tmp / 'logs'
+    pkg = 'api_cutoff_conditional_app'
+    builder = f'{pkg}:generate'
+    stock, native = tmp / 'stock', tmp / 'native'
+    for root in (stock, native):
+        _templates.copy(_templates.conditional_closure, root, prepare_conditional_closure)
+        (root / 'build.yaml').write_text(f"""targets:
+  $default:
+    builders:
+      {builder}:
+        generate_for: [lib/source.dart, lib/consumer.dart]
+builders:
+  generate:
+    import: "package:{pkg}/builder.dart"
+    builder_factories: [generate]
+    build_extensions:
+      ".dart": [".gen.dart"]
+    auto_apply: none
+    build_to: source
+""")
+        (root / 'lib/consumer.dart').write_text("""import 'source.dart';
+import 'source.gen.dart';
+
+class Consumer {
+  final source = SourceModel();
+}
+""")
+        # The resolver records the import, but same-phase outputs remain
+        # hidden. The summary observes the handwritten API only.
+        (root / 'lib/builder.dart').write_text(r"""import 'package:build/build.dart';
+
+Builder generate(BuilderOptions options) => _Generate();
+
+class _Generate implements Builder {
+  @override
+  Map<String, List<String>> get buildExtensions => const {
+    '.dart': ['.gen.dart'],
+  };
+
+  @override
+  Future<void> build(BuildStep step) async {
+    final output = step.inputId.changeExtension('.gen.dart');
+    if (step.inputId.path == 'lib/source.dart') {
+      final source = await step.readAsString(step.inputId);
+      final version = source.contains('gen-api-v2') ? 2 : 1;
+      await step.writeAsString(
+        output,
+        "import 'source.dart';\nconst version = $version;\n",
+      );
+      return;
+    }
+    final library = await step.resolver.libraryFor(step.inputId);
+    final model = library.firstFragment.importedLibraries
+        .expand((lib) => lib.classes)
+        .singleWhere((cls) => cls.name == 'SourceModel');
+    final methods = model.methods.map((method) => method.name).join(',');
+    await step.writeAsString(output, '// $methods\n');
+  }
+}
+""")
+
+    def build(case, old=None, new=None):
+        if old:
+            for root in (stock, native):
+                edit_unique(root / 'lib/source.dart', old, new)
+        run_stock(stock, ['build', '--force-jit'], logs / f'{case}.stock.log')
+        _, log = run_native(native, ['--jobs', '2', '--force-jit', '--api-cutoff', builder],
+                            logs / f'{case}.native.log')
+        compare_trees(stock, native, label=case)
+        return log
+
+    build('initial')
+    body = build('body', 'source-body-v1', 'source-body-v2')
+    assert_cutoff_metrics(body, builder, 'evaluate', 'deferred=1')
+    assert_cutoff_metrics(body, builder, 'boundary', 'waived_identical=1')
+    assert_dispatch(body, pkg, 'generate', 1)
+
+    api = build('api', '  String label()', "  String extraApi() => 'extra';\n  String label()")
+    assert_cutoff_metrics(api, builder, 'evaluate', 'signature_unchanged=0 deferred=0')
+    assert_cutoff_metrics(api, builder, 'evaluate', 'signature_changed=1')
+    assert_dispatch(api, pkg, 'generate', 2)
+    assert_contains(native / 'lib/consumer.gen.dart', 'extraApi')
+
+    changed = build('generated', 'gen-api-v1', 'gen-api-v2')
+    assert_cutoff_metrics(changed, builder, 'boundary', 'waived_identical=0 ran_changed_bytes=1')
+    assert_dispatch(changed, pkg, 'generate', 2)
+    assert_contains(native / 'lib/source.gen.dart', 'version = 2')
+
+
 def run_workspace(tmp):
     logs = tmp / 'logs'
     stock_dir, off_dir, on_dir = tmp / 'ws-stock', tmp / 'ws-off', tmp / 'ws-on'
@@ -1457,6 +1547,7 @@ GROUPS = {
     'generated-part': run_generated_part,
     'combining-part': run_combining_part,
     'conditional-closure': run_conditional_closure,
+    'same-phase': run_same_phase,
     'workspace': run_workspace,
 }
 

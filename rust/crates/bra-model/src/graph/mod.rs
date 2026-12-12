@@ -149,18 +149,31 @@ impl GraphState {
         let changed = self.schema_version != GRAPH_SCHEMA_VERSION
             || self.config_digest != config_digest
             || self.assets != snapshot;
-        if changed {
-            self.schema_version = GRAPH_SCHEMA_VERSION;
-            self.config_digest = config_digest.to_owned();
-            self.update_assets(snapshot);
+        if !changed {
+            // Even a no-work save can inherit stale resolver evidence.
+            return self.prune_deleted_resolver_edges();
         }
-        changed
+        self.schema_version = GRAPH_SCHEMA_VERSION;
+        self.config_digest = config_digest.to_owned();
+        self.update_assets(snapshot);
+        true
     }
 
     pub fn update_assets(&mut self, snapshot: Snapshot) {
         self.fingerprint_tracker
             .end_build(&mut self.asset_fingerprints, &self.assets, &snapshot);
         self.assets = snapshot;
+        self.prune_deleted_resolver_edges();
+    }
+
+    /// A drain-only external library can be absent from the snapshot yet
+    /// carry the only path from an entrypoint to a tracked source. Require
+    /// explicit deletion and keep incoming edges for reappearance.
+    fn prune_deleted_resolver_edges(&mut self) -> bool {
+        let before = self.resolver_dep_graph.len();
+        self.resolver_dep_graph
+            .retain(|asset, _| self.assets.get(asset).is_none_or(|entry| entry.exists));
+        self.resolver_dep_graph.len() != before
     }
 
     /// Whether this graph's schema and builder configuration match the plan.

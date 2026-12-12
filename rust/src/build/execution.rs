@@ -251,16 +251,10 @@ pub(super) fn run(
     let mut boundary_metrics = init_boundary_metrics(metrics_enabled, other_dirty);
     let mut dispatch_metrics = BTreeMap::<String, (usize, usize)>::new();
     if let Some(first_package) = first_package {
-        let mut pending_by_slot: BTreeMap<(String, String, u32), Vec<DeferredAction>> =
-            BTreeMap::new();
-        for proof in pending.into_values() {
-            let instance = &proof.spec.instance;
+        let mut pending_by_slot: BTreeMap<BuilderSlot<'_>, Vec<&DeferredAction>> = BTreeMap::new();
+        for proof in pending.values() {
             pending_by_slot
-                .entry((
-                    instance.target.clone(),
-                    instance.builder.id.clone(),
-                    instance.phase,
-                ))
+                .entry(spec_slot(&proof.spec))
                 .or_default()
                 .push(proof);
         }
@@ -268,9 +262,10 @@ pub(super) fn run(
         let prepare = crate::wall::Span::new("worker_prepare");
         let phase_count = build_config.phase_count();
         let mut active_pool = PoolHandle::start_or_reuse(pool, options, workspace, build_config)?;
-        // Drop fingerprints a failed earlier call left on a resident
+        // Drop resolver reports a failed earlier call left on a resident
         // pool; they belong to a transaction that never committed. The
         // filtered path does the same before its first pool operation.
+        drop(active_pool.take_dep_graph());
         drop(active_pool.take_api_fingerprints());
         // A preflight that already initialized the pool with this
         // exact signature (ADR 0056 stage 4) leaves the workers in
@@ -304,9 +299,25 @@ pub(super) fn run(
 
         let mut replay = 0;
         loop {
-            for configured_builder_index in execution_order(&build_config.builders) {
+            // The first wave runs every dirty producer. Deferred consumers
+            // are leaves, so no second-wave result is needed for settlement.
+            let mut dispatched_in_slot = false;
+            for (configured_builder_index, settle) in execution_order(&build_config.builders)
+                .into_iter()
+                .flat_map(|index| [(index, false), (index, true)])
+            {
                 let configured_builder = &build_config.builders[configured_builder_index];
-                if has_shared_parts {
+                let slot = builder_slot(configured_builder);
+                let proofs = if settle {
+                    let Some(proofs) = pending_by_slot.remove(&slot) else {
+                        continue;
+                    };
+                    Some(proofs)
+                } else {
+                    dispatched_in_slot = false;
+                    None
+                };
+                if has_shared_parts && !settle {
                     shared_libraries.refresh(
                         state,
                         &mut transaction,
@@ -329,22 +340,17 @@ pub(super) fn run(
                     crate::wall::Span::new("phase").phase(configured_builder.phase, &builder.id);
                 let select = crate::wall::Span::new("phase_select")
                     .phase(configured_builder.phase, &builder.id);
-                if !pending_by_slot.is_empty()
-                    && let Some(proofs) = pending_by_slot.remove(&(
-                        configured_builder.target.clone(),
-                        builder.id.clone(),
-                        build_config.global_phase(configured_builder),
-                    ))
-                {
+                let phase_specs = if let Some(proofs) = proofs {
+                    let mut activated = Vec::new();
                     let _boundary_span = crate::wall::Span::new("cutoff_boundary_check");
                     for proof in proofs {
-                        let outcome = boundary_outcome(&proof, &transaction);
+                        let outcome = boundary_outcome(proof, state, &transaction);
                         let key = proof.spec.action_key();
                         if outcome == BoundaryOutcome::WaivedIdentical {
                             boundary_waived.insert(key);
                         } else {
                             transaction.activate(state, &proof.spec);
-                            dirty_keys.insert(key);
+                            activated.push(proof.spec.clone());
                         }
                         if metrics_enabled {
                             boundary_metrics
@@ -353,21 +359,21 @@ pub(super) fn run(
                                 .record(outcome);
                         }
                     }
-                }
-                let phase_specs = specs
-                    .iter()
-                    .filter(|spec| {
-                        spec.instance.target == configured_builder.target
-                            && spec.instance.builder.id == builder.id
-                            && spec.instance.phase == build_config.global_phase(configured_builder)
-                            && (dirty_keys.contains(&spec.action_key())
-                                || (builder.kind == BuilderKind::PostProcess
-                                    && lazy_specs_by_output
-                                        .get(&spec.input)
-                                        .is_some_and(|producer| lazy_state.has_built(producer))))
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
+                    activated
+                } else {
+                    specs
+                        .iter()
+                        .filter(|spec| {
+                            spec_slot(spec) == slot
+                                && (dirty_keys.contains(&spec.action_key())
+                                    || (builder.kind == BuilderKind::PostProcess
+                                        && lazy_specs_by_output.get(&spec.input).is_some_and(
+                                            |producer| lazy_state.has_built(producer),
+                                        )))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
                 let mut runnable_phase_specs = Vec::with_capacity(phase_specs.len());
                 for spec in phase_specs {
                     if let Some((build_to, is_optional)) =
@@ -379,19 +385,21 @@ pub(super) fn run(
                             // Primary demand executes before the consumer request.
                             // Refresh the worker first, just as nested demand after
                             // the ordinary phase reset observes earlier outputs.
-                            ensure_pool_ready_for_package(
-                                &mut active_pool,
-                                workspace,
-                                &configured_builder.package,
-                                &mut initialized_package,
-                                config_digest,
-                                phase_count,
-                                &options.api_cutoff,
-                                &mut transaction,
-                                state,
-                                &mut resolver_needs_reset,
-                                true,
-                            )?;
+                            if !dispatched_in_slot {
+                                ensure_pool_ready_for_package(
+                                    &mut active_pool,
+                                    workspace,
+                                    &configured_builder.package,
+                                    &mut initialized_package,
+                                    config_digest,
+                                    phase_count,
+                                    &options.api_cutoff,
+                                    &mut transaction,
+                                    state,
+                                    &mut resolver_needs_reset,
+                                    true,
+                                )?;
+                            }
                             active_pool.materialize_optional_primary(
                                 workspace,
                                 &spec,
@@ -401,9 +409,7 @@ pub(super) fn run(
                                 &lazy_specs_by_output,
                                 &mut lazy_state,
                             )?;
-                            state
-                                .resolver_dep_graph
-                                .extend(active_pool.take_dep_graph());
+                            transaction.merge_dep_graph(state, active_pool.take_dep_graph());
                             state.merge_api_fingerprints(active_pool.take_api_fingerprints());
                             for lazy_result in lazy_state.take_results() {
                                 record_build_result(
@@ -485,19 +491,24 @@ pub(super) fn run(
                 }
                 let reset = crate::wall::Span::new("phase_reset")
                     .phase(configured_builder.phase, &builder.id);
-                ensure_pool_ready_for_package(
-                    &mut active_pool,
-                    workspace,
-                    &configured_builder.package,
-                    &mut initialized_package,
-                    config_digest,
-                    phase_count,
-                    &options.api_cutoff,
-                    &mut transaction,
-                    state,
-                    &mut resolver_needs_reset,
-                    false,
-                )?;
+                // Keep the same resolver view across waves. Deliver all
+                // output deltas together at the next application boundary.
+                if !dispatched_in_slot {
+                    ensure_pool_ready_for_package(
+                        &mut active_pool,
+                        workspace,
+                        &configured_builder.package,
+                        &mut initialized_package,
+                        config_digest,
+                        phase_count,
+                        &options.api_cutoff,
+                        &mut transaction,
+                        state,
+                        &mut resolver_needs_reset,
+                        false,
+                    )?;
+                }
+                dispatched_in_slot = true;
                 drop(reset);
                 if metrics_enabled {
                     let counts = dispatch_metrics.entry(builder.id.clone()).or_default();
@@ -534,9 +545,7 @@ pub(super) fn run(
                 // Merge resolver dependency edges the workers reported with
                 // these results so dirty checks can expand entrypoints through
                 // them, like stock's previousLibraryCycleGraphLoader.
-                state
-                    .resolver_dep_graph
-                    .extend(active_pool.take_dep_graph());
+                transaction.merge_dep_graph(state, active_pool.take_dep_graph());
                 state.merge_api_fingerprints(active_pool.take_api_fingerprints());
 
                 drop(merge);
