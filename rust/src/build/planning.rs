@@ -166,6 +166,7 @@ pub(super) fn create(
         &normal_primary_inputs,
         api_cutoff,
     )?;
+    validate_unique_outputs(&post_specs)?;
     let generated_output_locations = normal_specs
         .iter()
         .flat_map(|spec| {
