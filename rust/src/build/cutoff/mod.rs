@@ -91,6 +91,11 @@ pub(super) struct DeferralScope<'a> {
     pub(super) shared_libraries: Option<&'a super::shared_parts::SharedLibraryPlan>,
     pub(super) conflicts: BTreeSet<String>,
     pub(super) disabled: bool,
+    /// Package names rooted strictly inside the pub cache (hosted/git).
+    /// Only units belonging to these packages are eligible for external
+    /// constant folding; mutable path/local dependencies stay outside
+    /// this set even when absent from the snapshot.
+    pub(super) external_packages: BTreeSet<String>,
 }
 
 /// A preflight plan: the units to ask a worker about, and the
@@ -124,6 +129,12 @@ pub(super) struct Assessment {
     /// graph, computed once by [`assess`] and reused by [`evaluate`]
     /// for the old view.
     recorded_closure: BTreeSet<String>,
+    /// Non-generated units in `recorded_closure` from pub-cache
+    /// external packages (`scope.external_packages`) absent from the
+    /// previous snapshot (`exists=true`) and unchanged across the
+    /// build boundary. Folded with a config-seeded constant
+    /// fingerprint during evaluation.
+    external_units: BTreeSet<String>,
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -537,6 +548,15 @@ pub(super) fn assess_scheduled(
             query.insert(asset.clone(), previous.digest.clone());
         }
     }
+    // Unbound conditional assets in the closure also earn a baseline
+    // query over their committed bytes, regardless of whether any
+    // candidate qualifies for deferral.
+    for (asset, (_, obligation)) in &stability.may_run {
+        if !stability::fingerprint_bound(state, asset) {
+            baseline.insert(asset.clone());
+            query.insert(asset.clone(), obligation.digest.clone());
+        }
+    }
     if !blocked_targets.is_empty() || !conditional_targets.is_empty() || !lifecycle.is_empty() {
         let [
             generated_roots,
@@ -611,39 +631,47 @@ pub(super) fn assess_scheduled(
                 }
                 continue;
             }
-            let conditional_roots_of_candidate: Vec<&str> = candidate
-                .roots
-                .iter()
-                .map(String::as_str)
-                .filter(|root| conditional_roots.contains(*root))
-                .collect();
-            let reachable = forward_closure(&recorded, &conditional_roots_of_candidate);
-            let assets: BTreeSet<&str> = reachable
-                .iter()
-                .map(String::as_str)
-                .filter(|asset| stability.may_run.contains_key(*asset))
-                .collect();
-            let mut obligations = Vec::with_capacity(assets.len());
-            for asset in assets {
-                let (phase, obligation) = &stability.may_run[asset];
-                if *phase >= spec.instance.phase
-                    || shared_assets.contains(asset)
-                    || shared_producers.contains(obligation.producer.as_str())
-                {
-                    obligations.clear();
-                    break;
-                }
-                obligations.push(obligation.clone());
-            }
-            if obligations.is_empty() {
+            // Collect every conditional asset reachable from the
+            // candidate's roots through the precomputed reachability
+            // oracle. Only roots in `conditional_roots` can reach any
+            // entry of `stability.may_run` (proven by the shared
+            // reverse pass above), so filtering to them yields the
+            // exact same conditional set while avoiding unnecessary
+            // per-root walks under `Reachability::Cached`.
+            let mut assets: BTreeSet<&str> = BTreeSet::new();
+            let mut disqualified = false;
+            reachability.for_each_reachable(
+                candidate
+                    .roots
+                    .iter()
+                    .filter(|root| conditional_roots.contains(root.as_str()))
+                    .map(String::as_str),
+                |asset| {
+                    if disqualified {
+                        return;
+                    }
+                    if let Some((key, (phase, obligation))) = stability.may_run.get_key_value(asset)
+                    {
+                        if *phase >= spec.instance.phase
+                            || shared_assets.contains(asset)
+                            || shared_producers.contains(obligation.producer.as_str())
+                        {
+                            disqualified = true;
+                            return;
+                        }
+                        assets.insert(key.as_str());
+                    }
+                },
+            );
+            if disqualified || assets.is_empty() {
                 continue;
             }
-            for obligation in &obligations {
-                if !stability::fingerprint_bound(state, &obligation.asset) {
-                    baseline.insert(obligation.asset.clone());
-                    query.insert(obligation.asset.clone(), obligation.digest.clone());
-                }
-            }
+            let obligations: Vec<Obligation> = assets
+                .into_iter()
+                .map(|asset| stability.may_run[asset].1.clone())
+                .collect();
+            // Unbound conditional assets in `stability.may_run` are
+            // already registered in `baseline` and `query` above.
             candidate.blocked_generated = false;
             candidate.deferred = Some(DeferredAction {
                 spec: spec.clone(),
@@ -683,6 +711,23 @@ pub(super) fn assess_scheduled(
             return None;
         }
     }
+    let external_units: BTreeSet<String> = closure
+        .iter()
+        .filter(|asset| {
+            asset
+                .split_once('|')
+                .is_some_and(|(package, _)| scope.external_packages.contains(package))
+                && !generated.contains(*asset)
+                && state
+                    .assets
+                    .get(asset.as_str())
+                    .is_none_or(|previous| !previous.exists)
+                && !changed_set.contains(asset.as_str())
+                && !deleted.contains(*asset)
+                && !appeared.contains(*asset)
+        })
+        .cloned()
+        .collect();
     diagnostics.baseline_units = baseline.len();
     diagnostics.query_units = query.len();
     Some(Assessment {
@@ -698,6 +743,7 @@ pub(super) fn assess_scheduled(
         baseline,
         shared_assets: shared_assets.into_iter().map(str::to_owned).collect(),
         recorded_closure: closure,
+        external_units,
     })
 }
 
@@ -768,9 +814,19 @@ pub(super) fn evaluate(
         }
     }
     drop(evidence_span);
+    // Recorded-closure external units carry no per-unit fingerprint;
+    // fold them with a config-seeded constant without persisting it
+    // into `learned`. Units appearing only in `new_closure` stay
+    // unbound so refreshed-dependency checks still reject them.
+    for asset in &assessment.external_units {
+        bound_fingerprints
+            .entry(asset.clone())
+            .or_insert_with(|| external_unit_fingerprint(seed, asset));
+    }
     if diagnostics.enabled {
         let mut counts = MissingEvidenceCounts {
             closure_units: assessment.recorded_closure.len(),
+            external_units: assessment.external_units.len(),
             ..Default::default()
         };
         for asset in &assessment.recorded_closure {
@@ -977,6 +1033,16 @@ pub(super) fn evaluate(
         deferred,
         learned,
     }
+}
+
+fn external_unit_fingerprint(seed: &str, asset: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"external-unit-v1\0");
+    hasher.update(&(seed.len() as u32).to_be_bytes());
+    hasher.update(seed.as_bytes());
+    hasher.update(&(asset.len() as u32).to_be_bytes());
+    hasher.update(asset.as_bytes());
+    format!("external-v1:{}", hasher.finalize().to_hex())
 }
 
 #[cfg(test)]

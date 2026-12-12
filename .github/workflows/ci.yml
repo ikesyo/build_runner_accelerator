@@ -540,7 +540,7 @@ jobs:
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_api_cutoff@generated-part,workspace,combining-part env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=generated-part,workspace,combining-part bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
+              run_timed correctness_api_cutoff@generated-part,workspace,combining-part,conditional-closure env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=generated-part,workspace,combining-part,conditional-closure bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
           - name: Filtered cache output policies and baseline smoke
             shell: bash
             env:

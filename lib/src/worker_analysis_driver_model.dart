@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:crypto/crypto.dart';
 
 import 'package:analyzer/dart/analysis/results.dart';
@@ -39,6 +40,12 @@ import 'asset_deps_cache.dart';
 import 'blake3.dart';
 import 'current_build_runtime.dart';
 import 'resolver_metrics.dart';
+
+typedef ApiFingerprintLedgerSnapshot = ({
+  Map<String, LearnedApiFingerprint> learned,
+  Map<String, String> learnedContents,
+  Map<String, String> learnedDigests,
+});
 
 /// Per-instance ledger of API fingerprints learned during dependency walks
 /// (ADR 0056), owned by a [WorkerAnalysisDriverModel].
@@ -103,6 +110,27 @@ class ApiFingerprintLedger {
     learned.clear();
     _learnedContents.clear();
     _learnedDigests.clear();
+  }
+
+  /// Captures a copy of [learned] and the content/digest memos so a
+  /// read-only preflight query can roll back its side effects.
+  ApiFingerprintLedgerSnapshot snapshot() => (
+    learned: Map<String, LearnedApiFingerprint>.of(learned),
+    learnedContents: Map<String, String>.of(_learnedContents),
+    learnedDigests: Map<String, String>.of(_learnedDigests),
+  );
+
+  /// Restores [learned] and the content/digest memos from [saved].
+  void restore(ApiFingerprintLedgerSnapshot saved) {
+    learned
+      ..clear()
+      ..addAll(saved.learned);
+    _learnedContents
+      ..clear()
+      ..addAll(saved.learnedContents);
+    _learnedDigests
+      ..clear()
+      ..addAll(saved.learnedDigests);
   }
 
   /// Records the API fingerprint of the unit [id] with source
@@ -261,6 +289,16 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
   /// instance's [ApiFingerprintLedger] at a build boundary (see
   /// [ApiFingerprintLedger.clear]).
   void clearLearnedApiFingerprints() => _fingerprintLedger.clear();
+
+  /// Captures a snapshot of this instance's [ApiFingerprintLedger]
+  /// (see [ApiFingerprintLedger.snapshot]).
+  ApiFingerprintLedgerSnapshot snapshotApiFingerprintLedger() =>
+      _fingerprintLedger.snapshot();
+
+  /// Restores this instance's [ApiFingerprintLedger] from [saved]
+  /// (see [ApiFingerprintLedger.restore]).
+  void restoreApiFingerprintLedger(ApiFingerprintLedgerSnapshot saved) =>
+      _fingerprintLedger.restore(saved);
 
   /// Enables or disables API fingerprint learning for subsequent
   /// dep walks on this driver model (see

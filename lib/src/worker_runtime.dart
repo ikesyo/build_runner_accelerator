@@ -297,6 +297,12 @@ class WorkerRuntime {
     final savedPathCache = Map<AssetId, String>.of(pathCache);
     final savedReadableCache = Set<AssetId>.of(readableCache);
     final savedVisibleAssets = visibleAssetsCache.snapshot();
+    // The query is read-only evidence collection: Rust's `evaluate`
+    // persists accepted baselines via `learned`, while keeping queried
+    // fingerprints in this worker's ledger would leak rejected
+    // baselines into the next batch's delta report.
+    final savedFingerprintLedger = resolver.model
+        .snapshotApiFingerprintLedger();
     // The query is itself the API-cutoff operation: the frontend sends
     // it only for opted-in builds, and the dep walks it triggers must
     // learn the fingerprints it answers with. Learning is otherwise
@@ -309,6 +315,7 @@ class WorkerRuntime {
       return await _apiFingerprintQuery(entries);
     } finally {
       resolver.model.setFingerprintLearningEnabled(previousLearning);
+      resolver.model.restoreApiFingerprintLedger(savedFingerprintLedger);
       readCache.removeWhere((id, _) => !savedReadCache.containsKey(id));
       savedReadCache.forEach((id, bytes) {
         if (!identical(readCache[id], bytes)) {

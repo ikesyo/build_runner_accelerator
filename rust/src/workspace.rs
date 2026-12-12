@@ -8,7 +8,7 @@ pub(crate) use bra_model::asset_sources::{AssetSources, PackageSources, matches_
 use crate::builder::BuildTo;
 use crate::digest::digest_bytes;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -275,6 +275,33 @@ impl Workspace {
         self.packages
             .iter()
             .map(|(package, root)| (package.as_str(), root.as_path()))
+    }
+
+    /// Returns the package names whose resolved root lies strictly within
+    /// the pub cache's hosted or git trees, where pub addresses entries by
+    /// version or commit. Returns an empty set when the pub cache location
+    /// cannot be determined, failing closed so mutable path/local
+    /// dependencies are never treated as immutable external packages. A
+    /// checkout that merely sits inside the cache directory (a `path:`
+    /// override, a workspace under a custom `PUB_CACHE`) does not qualify:
+    /// only the hosted/git layout is evidence of pub resolution.
+    pub(crate) fn external_packages(&self) -> BTreeSet<String> {
+        self.packages_within_pub_cache(pub_cache_directory().as_deref())
+    }
+
+    fn packages_within_pub_cache(&self, pub_cache: Option<&Path>) -> BTreeSet<String> {
+        let Some(pub_cache) = pub_cache.and_then(|cache| canonicalize(cache).ok()) else {
+            return BTreeSet::new();
+        };
+        let trees = [pub_cache.join("hosted"), pub_cache.join("git")];
+        self.packages
+            .iter()
+            .filter(|(_, root)| {
+                canonicalize(root)
+                    .is_ok_and(|root| trees.iter().any(|tree| path_is_within(tree, &root)))
+            })
+            .map(|(package, _)| package.clone())
+            .collect()
     }
 
     pub fn package_roots(&self) -> Vec<PathBuf> {
@@ -838,6 +865,43 @@ fn validate_relative_path(path: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Resolves the pub cache root using the same precedence as Dart tools and
+/// `lib/src/manifest/probe_cache.dart`: `PUB_CACHE`, then `LOCALAPPDATA/Pub/Cache`
+/// on Windows, or `HOME/.pub-cache` elsewhere.
+fn pub_cache_directory() -> Option<PathBuf> {
+    pub_cache_directory_from(
+        std::env::var_os("PUB_CACHE"),
+        std::env::var_os("LOCALAPPDATA"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn pub_cache_directory_from(
+    pub_cache: Option<std::ffi::OsString>,
+    local_app_data: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(override_dir) = pub_cache.filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(override_dir);
+        // A relative PUB_CACHE resolves against the invocation directory,
+        // which need not be where pub get resolved it (e.g. --root builds
+        // launched elsewhere); fail closed rather than check the wrong tree.
+        return path.is_absolute().then_some(path);
+    }
+    if cfg!(windows) {
+        local_app_data
+            .filter(|value| !value.is_empty())
+            .map(|value| PathBuf::from(value).join("Pub").join("Cache"))
+    } else {
+        home.filter(|value| !value.is_empty())
+            .map(|value| PathBuf::from(value).join(".pub-cache"))
+    }
+}
+
+fn path_is_within(parent: &Path, candidate: &Path) -> bool {
+    candidate != parent && candidate.starts_with(parent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::collect_files;
@@ -1026,5 +1090,116 @@ mod tests {
             .collect::<Vec<_>>();
         paths.sort();
         assert_eq!(paths, vec!["lib/.visible.dart", "lib/visible.dart"]);
+    }
+
+    #[test]
+    fn pub_cache_directory_follows_dart_precedence() {
+        use std::ffi::OsString;
+        use std::path::PathBuf;
+
+        assert_eq!(
+            super::pub_cache_directory_from(
+                Some(OsString::from("/custom/cache")),
+                Some(OsString::from("/local")),
+                Some(OsString::from("/home/user")),
+            ),
+            Some(PathBuf::from("/custom/cache"))
+        );
+        // A relative PUB_CACHE fails closed: it would resolve against the
+        // invocation directory, not necessarily where pub get resolved it.
+        assert_eq!(
+            super::pub_cache_directory_from(
+                Some(OsString::from("relative/cache")),
+                None,
+                Some(OsString::from("/home/user")),
+            ),
+            None
+        );
+        // Empty PUB_CACHE falls back to platform default.
+        let fallback = super::pub_cache_directory_from(
+            Some(OsString::from("")),
+            Some(OsString::from("/local")),
+            Some(OsString::from("/home/user")),
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                fallback,
+                Some(PathBuf::from("/local").join("Pub").join("Cache"))
+            );
+        } else {
+            assert_eq!(
+                fallback,
+                Some(PathBuf::from("/home/user").join(".pub-cache"))
+            );
+        }
+        // Unresolvable pub cache returns None (fail-closed).
+        assert_eq!(super::pub_cache_directory_from(None, None, None), None);
+    }
+
+    #[test]
+    fn external_packages_matches_only_hosted_and_git_trees() {
+        use std::collections::BTreeSet;
+
+        let temp = temp_dir();
+        let app_root = temp.path().join("app");
+        let tool = app_root.join(".dart_tool");
+        let pub_cache = temp.path().join("pub-cache");
+        let hosted_pkg = pub_cache.join("hosted/pub.dev/hosted_pkg-1.0.0");
+        let git_pkg = pub_cache.join("git/cache/git_pkg-abc123");
+        // A checkout that merely sits inside the cache (path: override or a
+        // workspace under a custom PUB_CACHE) is mutable and must not match.
+        let checkout_in_cache = pub_cache.join("checkouts/local_pkg");
+        let sibling_cache_pkg = temp.path().join("pub-cache-extra/sibling_pkg");
+        let local_path_dep = temp.path().join("local_dep");
+        for dir in [
+            &tool,
+            &hosted_pkg,
+            &git_pkg,
+            &checkout_in_cache,
+            &sibling_cache_pkg,
+            &local_path_dep,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(app_root.join("pubspec.yaml"), "name: app\n").unwrap();
+
+        let file_uri = |path: &std::path::Path| {
+            let text = path.to_string_lossy().replace('\\', "/");
+            format!("file://{}{text}", if cfg!(windows) { "/" } else { "" })
+        };
+        // A hosted root that does not exist on disk cannot be canonicalized
+        // and fails closed.
+        let ghost_hosted = pub_cache.join("hosted/pub.dev/ghost_pkg-1.0.0");
+        fs::write(
+            tool.join("package_config.json"),
+            serde_json::json!({
+                "configVersion": 2,
+                "packages": [
+                    {"name": "app", "rootUri": "../"},
+                    {"name": "hosted_pkg", "rootUri": file_uri(&hosted_pkg)},
+                    {"name": "git_pkg", "rootUri": file_uri(&git_pkg)},
+                    {"name": "checkout_in_cache", "rootUri": file_uri(&checkout_in_cache)},
+                    {"name": "sibling_pkg", "rootUri": file_uri(&sibling_cache_pkg)},
+                    {"name": "local_dep", "rootUri": file_uri(&local_path_dep)},
+                    {"name": "cache_root_pkg", "rootUri": file_uri(&pub_cache)},
+                    {"name": "ghost_hosted", "rootUri": file_uri(&ghost_hosted)},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let workspace = super::Workspace::load(app_root).unwrap();
+        assert!(workspace.packages_within_pub_cache(None).is_empty());
+        assert_eq!(
+            workspace.packages_within_pub_cache(Some(&pub_cache)),
+            BTreeSet::from(["git_pkg".to_string(), "hosted_pkg".to_string()])
+        );
+        // A pub cache that does not exist fails closed.
+        assert!(
+            workspace
+                .packages_within_pub_cache(Some(&temp.path().join("missing-cache")))
+                .is_empty()
+        );
     }
 }

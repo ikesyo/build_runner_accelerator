@@ -76,6 +76,7 @@ pub(in crate::build) struct EvaluateCounts {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::build) struct MissingEvidenceCounts {
     pub(in crate::build) closure_units: usize,
+    pub(in crate::build) external_units: usize,
     pub(in crate::build) missing_units: usize,
     pub(in crate::build) missing_generated_units: usize,
     pub(in crate::build) missing_external_units: usize,
@@ -127,8 +128,9 @@ impl CutoffDiagnostics {
     pub(in crate::build) fn missing_evidence_line(&self) -> Option<String> {
         self.missing_evidence.as_ref().map(|counts| {
             format!(
-                "Rust cutoff metrics: stage=evaluate closure_units={} missing_units={} missing_generated_units={} missing_external_units={} missing_other_units={}",
+                "Rust cutoff metrics: stage=evaluate closure_units={} external_units={} missing_units={} missing_generated_units={} missing_external_units={} missing_other_units={}",
                 counts.closure_units,
+                counts.external_units,
                 counts.missing_units,
                 counts.missing_generated_units,
                 counts.missing_external_units,

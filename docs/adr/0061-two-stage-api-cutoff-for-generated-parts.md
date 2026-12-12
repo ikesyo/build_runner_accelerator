@@ -52,6 +52,15 @@ they generate for. Shared-library contributions under ADR 0043 stay
 ineligible: their bytes are assembled per phase, so no single staged
 output can witness them.
 
+Every conditional generated asset in the candidates' recorded closure
+without a bound fingerprint receives a baseline query over its committed
+bytes whenever preflight runs, regardless of whether any candidate
+qualifies for deferral. A deferrable candidate's obligation set covers
+every conditional asset reachable from any of its resolver roots; all
+phase and shared-library disqualifiers apply across that full set, so
+every conditional unit entering the candidate's fold is backed by a
+settlement obligation.
+
 ## Accepted limitation
 
 If staged bytes change, the consumer runs even when the generated API

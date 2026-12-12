@@ -381,6 +381,7 @@ class Templates:
         self.generated_part_ordinary = PreparedFixture(self.root / 'generated_part_ordinary')
         self.generated_part_mixed = PreparedFixture(self.root / 'generated_part_mixed')
         self.combining_part = PreparedFixture(self.root / 'combining_part')
+        self.conditional_closure = PreparedFixture(self.root / 'conditional_closure')
         self.workspace = PreparedFixture(self.root / 'workspace')
         self._combining_src = None
 
@@ -637,6 +638,152 @@ dependencies:
         assert f'package:{PRODUCER_PKG}/shared.dart' in content
         assert f'package:{PRODUCER_PKG}/util.dart' in content
         destination.write_text(content)
+    pub_get(dest)
+
+
+def prepare_conditional_closure(dest):
+    dest = Path(dest)
+    pkg = 'api_cutoff_conditional_app'
+    (dest / 'lib').mkdir(parents=True, exist_ok=True)
+    (dest / 'pubspec.yaml').write_text(f"""name: {pkg}
+publish_to: none
+
+environment:
+  sdk: ">=3.11.0 <4.0.0"
+
+dependencies:
+  analyzer: ">=13.3.0 <15.0.0"
+  build: 4.0.11
+
+dev_dependencies:
+  build_runner: 2.16.2
+  build_runner_accelerator:
+    path: {yaml_quoted_path(REPO)}
+""")
+    (dest / 'build.yaml').write_text(f"""targets:
+  $default:
+    builders:
+      {pkg}:libgen:
+        generate_for:
+          - lib/source.dart
+      {pkg}:summary:
+        generate_for:
+          - lib/consumer_*.dart
+builders:
+  libgen:
+    import: "package:{pkg}/builder.dart"
+    builder_factories:
+      - libgenBuilder
+    build_extensions:
+      ".dart":
+        - ".gen.dart"
+    auto_apply: none
+    build_to: source
+    runs_before:
+      - {pkg}:summary
+  summary:
+    import: "package:{pkg}/builder.dart"
+    builder_factories:
+      - summaryBuilder
+    build_extensions:
+      ".dart":
+        - ".summary.txt"
+    auto_apply: none
+    build_to: source
+""")
+    (dest / 'lib/builder.dart').write_text("""import 'package:analyzer/dart/element/element.dart';
+import 'package:build/build.dart';
+
+Builder libgenBuilder(BuilderOptions options) => _LibgenBuilder();
+
+class _LibgenBuilder implements Builder {
+  @override
+  Map<String, List<String>> get buildExtensions => const {
+    '.dart': ['.gen.dart'],
+  };
+
+  @override
+  Future<void> build(BuildStep buildStep) async {
+    final source = await buildStep.readAsString(buildStep.inputId);
+    final method = source.contains("'gen-api-v2'")
+        ? 'helperUpdated'
+        : 'helperGreeting';
+    await buildStep.writeAsString(
+      buildStep.inputId.changeExtension('.gen.dart'),
+      '// Standalone generated library.\\n'
+      'class GeneratedHelper {\\n'
+      "  String $method() => 'gen-v1';\\n"
+      '}\\n',
+    );
+  }
+}
+
+Builder summaryBuilder(BuilderOptions options) => _SummaryBuilder();
+
+class _SummaryBuilder implements Builder {
+  @override
+  Map<String, List<String>> get buildExtensions => const {
+    '.dart': ['.summary.txt'],
+  };
+
+  @override
+  Future<void> build(BuildStep buildStep) async {
+    final library = await buildStep.resolver.libraryFor(buildStep.inputId);
+    final pkg = buildStep.inputId.package;
+    final seen = <String>{};
+    final lines = <String>[];
+    void visit(LibraryElement lib) {
+      if (!seen.add(lib.uri.toString())) return;
+      if (!lib.uri.isScheme('package') ||
+          lib.uri.pathSegments.isEmpty ||
+          lib.uri.pathSegments.first != pkg) {
+        return;
+      }
+      for (final cls in lib.classes) {
+        final methods = cls.methods.map((method) => method.name).join(',');
+        lines.add('${lib.uri}: ${cls.name} [$methods]');
+      }
+      for (final imported in lib.firstFragment.importedLibraries) {
+        visit(imported);
+      }
+    }
+
+    visit(library);
+    lines.sort();
+    await buildStep.writeAsString(
+      buildStep.inputId.changeExtension('.summary.txt'),
+      lines.join('\\n'),
+    );
+  }
+}
+""")
+    (dest / 'lib/source.dart').write_text("""class SourceModel {
+  String label() => 'source-body-v1';
+  String genMode() => 'gen-api-v1';
+}
+""")
+    (dest / 'lib/middle.dart').write_text(f"""import 'package:build/build.dart';
+import 'package:build/missing_external_stub.dart'
+    if (dart.library.io) 'package:build/build.dart' as ext_build;
+
+import 'source.dart';
+import 'source.gen.dart';
+
+class MiddleService {{
+  final SourceModel source = SourceModel();
+  final GeneratedHelper helper = GeneratedHelper();
+
+  AssetId describeId() => ext_build.AssetId('{pkg}', 'lib/middle.dart');
+}}
+""")
+    for index in ('001', '002', '003'):
+        (dest / f'lib/consumer_{index}.dart').write_text(f"""import 'middle.dart';
+
+class Consumer{index} {{
+  final MiddleService service = MiddleService();
+}}
+""")
+    shutil.copy2(LOCKFILE_SOURCE, dest / 'pubspec.lock')
     pub_get(dest)
 
 
@@ -1075,6 +1222,122 @@ def run_combining_part(tmp):
     print('combining-part-api-cutoff: PASS', flush=True)
 
 
+def run_conditional_closure(tmp):
+    logs = tmp / 'logs'
+    pkg = 'api_cutoff_conditional_app'
+    summary_builder = f'{pkg}:summary'
+    stock_flags = ['build', '--force-jit', '--delete-conflicting-outputs']
+    on_flags = ['--jobs', '2', '--force-jit', '--api-cutoff', summary_builder]
+    off_flags = ['--jobs', '2', '--force-jit']
+
+    stock_dir, on_dir, off_dir = tmp / 'app-stock', tmp / 'app-on', tmp / 'app-off'
+    for directory in (stock_dir, on_dir, off_dir):
+        _templates.copy(_templates.conditional_closure, directory, prepare_conditional_closure)
+
+    def compare(left, right, label):
+        for index in ('001', '002', '003'):
+            assert_same_file(left / f'lib/consumer_{index}.summary.txt',
+                             right / f'lib/consumer_{index}.summary.txt', label=label)
+        assert_same_file(left / 'lib/source.gen.dart', right / 'lib/source.gen.dart', label=label)
+
+    def assert_closure_external_folded(log_text, label):
+        match = re.search(
+            r'^Rust cutoff metrics: stage=evaluate closure_units=(\d+) '
+            r'external_units=(\d+) '
+            r'missing_units=(\d+) missing_generated_units=(\d+) '
+            r'missing_external_units=(\d+) missing_other_units=(\d+)$',
+            log_text, re.M,
+        )
+        assert match is not None, f'{label}: missing stage=evaluate closure breakdown\n{tail_text(log_text)}'
+        closure_units, external_units, missing, missing_gen, missing_ext, missing_other = map(int, match.groups())
+        # Closure contains the 6 local units (3 consumers, middle, source,
+        # source.gen) plus pub-cache external units from package:build.
+        assert closure_units > 6, f'{label}: expected external units in closure, got closure_units={closure_units}'
+        assert external_units > 0, (
+            f'{label}: expected constant-folded pub-cache external units, got external_units={external_units}')
+        assert (missing, missing_gen, missing_ext, missing_other) == (0, 0, 0, 0), (
+            f'{label}: unexpected missing evidence: {match.group(0)}')
+        print(
+            f'conditional-closure-api-cutoff: {label} closure_units={closure_units} external_units={external_units}',
+            flush=True,
+        )
+
+    run_stock(stock_dir, stock_flags, logs / 'initial.stock.log')
+    _, initial_on = run_native(on_dir, on_flags, logs / 'initial.on.log', metrics=False)
+    run_native(off_dir, off_flags, logs / 'initial.off.log', metrics=False)
+    assert_contains(initial_on, 'Rust frontend: 4 build action(s)', 'initial.on.log')
+    assert_not_contains(on_dir / 'lib/source.gen.dart', 'part of', 'standalone generated library')
+    assert_contains(on_dir / 'lib/consumer_001.summary.txt', 'GeneratedHelper [helperGreeting]')
+    compare(stock_dir, on_dir, 'initial stock vs on')
+    compare(stock_dir, off_dir, 'initial stock vs off')
+
+    _, noop_on = run_native(on_dir, on_flags, logs / 'noop.on.log', metrics=False)
+    assert_contains(noop_on, 'No work to do (Rust frontend)', 'noop.on.log')
+
+    # 1. Body-only edit to source.dart: libgen reruns with identical
+    # standalone library bytes; consumers reach source.gen.dart and
+    # external package:build through middle.dart and are waived.
+    for directory in (stock_dir, off_dir, on_dir):
+        edit_literal(directory / 'lib/source.dart', 'source-body-v1', 'source-body-v2')
+    run_stock(stock_dir, stock_flags, logs / 'body.stock.log')
+    _, body_on = run_native(on_dir, on_flags, logs / 'body.on.log', metrics=True)
+    _, body_off = run_native(off_dir, off_flags, logs / 'body.off.log', metrics=True)
+    assert_cutoff_metrics(body_on, summary_builder, 'assess', 'candidates=3', 'body.on.log')
+    assert_cutoff_metrics(body_on, summary_builder, 'assess', 'potentially_deferrable=3', 'body.on.log')
+    assert_cutoff_metrics(body_on, summary_builder, 'evaluate', 'deferred=3', 'body.on.log')
+    assert_cutoff_metrics(body_on, summary_builder, 'boundary', 'waived_identical=3', 'body.on.log')
+    assert re.search(r'^Rust cutoff metrics: changed_units=.* baseline_units=1($| )', body_on, re.M), (
+        f'body.on.log expected baseline_units=1 in cutoff metrics:\n{tail_text(body_on)}')
+    assert_closure_external_folded(body_on, 'body.on.log')
+    assert_dispatch(body_on, pkg, 'libgen', 1, label='body.on.log')
+    assert_dispatch(body_on, pkg, 'summary', 0, label='body.on.log')
+    assert_dispatch(body_off, pkg, 'libgen', 1, label='body.off.log')
+    assert_dispatch(body_off, pkg, 'summary', 3, label='body.off.log')
+    compare(stock_dir, on_dir, 'body stock vs on')
+    compare(off_dir, on_dir, 'body off vs on')
+
+    # 2. API edit to source.dart: consumers waive 0 and rerun.
+    for directory in (stock_dir, off_dir, on_dir):
+        edit_unique(
+            directory / 'lib/source.dart',
+            "  String genMode() => 'gen-api-v1';\n}",
+            "  String genMode() => 'gen-api-v1';\n  String extraApi() => 'extra';\n}",
+        )
+    run_stock(stock_dir, stock_flags, logs / 'api.stock.log')
+    _, api_on = run_native(on_dir, on_flags, logs / 'api.on.log', metrics=True)
+    run_native(off_dir, off_flags, logs / 'api.off.log', metrics=False)
+    assert_cutoff_metrics(api_on, summary_builder, 'evaluate', 'signature_changed=3', 'api.on.log')
+    assert_cutoff_metrics(api_on, summary_builder, 'evaluate', 'deferred=0', 'api.on.log')
+    assert_cutoff_metrics(api_on, summary_builder, 'evaluate', 'signature_unchanged=0', 'api.on.log')
+    assert_closure_external_folded(api_on, 'api.on.log')
+    assert_dispatch(api_on, pkg, 'libgen', 1, label='api.on.log')
+    assert_dispatch(api_on, pkg, 'summary', 3, label='api.on.log')
+    for index in ('001', '002', '003'):
+        assert_contains(on_dir / f'lib/consumer_{index}.summary.txt', 'extraApi')
+    compare(stock_dir, on_dir, 'api stock vs on')
+    compare(off_dir, on_dir, 'api off vs on')
+
+    # 3. Generated bytes/API change: source.dart body triggers new
+    # generated API; consumers defer at preflight and rerun at the
+    # boundary so outputs reflect the updated generated API.
+    for directory in (stock_dir, off_dir, on_dir):
+        edit_literal(directory / 'lib/source.dart', 'gen-api-v1', 'gen-api-v2')
+    run_stock(stock_dir, stock_flags, logs / 'gen-api.stock.log')
+    _, gen_on = run_native(on_dir, on_flags, logs / 'gen-api.on.log', metrics=True)
+    run_native(off_dir, off_flags, logs / 'gen-api.off.log', metrics=False)
+    assert_cutoff_metrics(gen_on, summary_builder, 'evaluate', 'deferred=3', 'gen-api.on.log')
+    assert_cutoff_metrics(gen_on, summary_builder, 'boundary', 'ran_changed_bytes=3', 'gen-api.on.log')
+    assert_closure_external_folded(gen_on, 'gen-api.on.log')
+    assert_dispatch(gen_on, pkg, 'libgen', 1, label='gen-api.on.log')
+    assert_dispatch(gen_on, pkg, 'summary', 3, label='gen-api.on.log')
+    for index in ('001', '002', '003'):
+        assert_contains(on_dir / f'lib/consumer_{index}.summary.txt', 'GeneratedHelper [helperUpdated]')
+    compare(stock_dir, on_dir, 'gen-api stock vs on')
+    compare(off_dir, on_dir, 'gen-api off vs on')
+
+    print('conditional-closure-api-cutoff: PASS', flush=True)
+
+
 def run_workspace(tmp):
     logs = tmp / 'logs'
     stock_dir, off_dir, on_dir = tmp / 'ws-stock', tmp / 'ws-off', tmp / 'ws-on'
@@ -1193,6 +1456,7 @@ GROUPS = {
     'watch': run_watch,
     'generated-part': run_generated_part,
     'combining-part': run_combining_part,
+    'conditional-closure': run_conditional_closure,
     'workspace': run_workspace,
 }
 
