@@ -342,7 +342,7 @@ fn cached_aot_validation_rejects_source_and_artifact_edits() {
     thread::sleep(crate::file_stamp::STAMP_SETTLE + std::time::Duration::from_millis(100));
     assert!(current()); // Full validation creates local digest evidence.
     assert!(current()); // Reuses that evidence.
-    let eligible = crate::file_stamp::reusable_devices(&root).is_some_and(|devices| {
+    let eligible = crate::file_stamp::reusable_devices([root.as_path()]).is_some_and(|devices| {
         [&worker, &artifact, &dep].iter().any(|path| {
             devices.contains(&crate::file_stamp::stamp(path).unwrap()[0])
                 && crate::file_stamp::is_settled(

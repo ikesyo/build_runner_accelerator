@@ -244,12 +244,14 @@ impl LazyBuildState {
             filtered.unconfirmed_outputs.remove(output);
             let entry = if let Some(bytes) = overlay.get(output) {
                 Some(bra_model::snapshot::AssetSnapshot {
+                    stamp: None,
                     exists: true,
                     digest: bra_core::digest::digest_bytes(bytes),
                     size: bytes.len() as u64,
                 })
             } else if deleted.contains(output) {
                 Some(bra_model::snapshot::AssetSnapshot {
+                    stamp: None,
                     exists: false,
                     digest: bra_core::digest::digest_bytes(b"<missing>"),
                     size: 0,
@@ -423,6 +425,7 @@ mod tests {
         let asset = "external|lib/shared.txt";
         let first_bytes: Arc<[u8]> = Arc::from(&b"first version"[..]);
         let first_snapshot = bra_model::snapshot::AssetSnapshot {
+            stamp: None,
             exists: true,
             digest: bra_core::digest::digest_bytes(&first_bytes),
             size: first_bytes.len() as u64,
@@ -434,6 +437,7 @@ mod tests {
                 FilteredSourceObservation {
                     content: FilteredSourceContent::Bytes(Arc::from(value)),
                     snapshot: bra_model::snapshot::AssetSnapshot {
+                        stamp: None,
                         exists: true,
                         digest: bra_core::digest::digest_bytes(value),
                         size: value.len() as u64,

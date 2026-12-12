@@ -385,10 +385,6 @@ impl Workspace {
         matches_asset_sources(self.sources.get().map(Arc::as_ref), package, path)
     }
 
-    pub fn read_asset(&self, asset: &str) -> io::Result<Vec<u8>> {
-        fs::read(self.source_path_for_asset(asset)?)
-    }
-
     pub(crate) fn input_restrictions(&self) -> BTreeMap<String, Vec<String>> {
         self.sources
             .get()
@@ -413,8 +409,22 @@ impl Workspace {
             .join(path))
     }
 
-    pub fn read_asset_or_cache(&self, asset: &str) -> io::Result<Vec<u8>> {
-        Ok(self.read_asset_or_cache_shared(asset)?.as_ref().clone())
+    /// Apply source visibility before probing either location. Only absence
+    /// permits a cache fallback, including a dangling source symlink.
+    pub(crate) fn read_source_or_cache<T>(
+        &self,
+        asset: &str,
+        mut read: impl FnMut(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
+        match self
+            .source_path_for_asset(asset)
+            .and_then(|path| read(&path))
+        {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                read(&self.cache_path_for_asset(asset)?)
+            }
+            result => result,
+        }
     }
 
     /// Read an asset once per Workspace build and share the bytes across workers.
@@ -434,13 +444,8 @@ impl Workspace {
         }
 
         self.asset_read_cache_misses.fetch_add(1, Ordering::Relaxed);
-        match self.read_asset(asset) {
-            Ok(bytes) => self.cache_read_bytes(asset, bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.cache_read_bytes(asset, fs::read(self.cache_path_for_asset(asset)?)?)
-            }
-            Err(error) => Err(error),
-        }
+        let bytes = self.read_source_or_cache(asset, |path| fs::read(path))?;
+        self.cache_read_bytes(asset, bytes)
     }
 
     pub fn read_metrics(&self) -> WorkspaceReadMetrics {

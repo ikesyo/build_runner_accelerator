@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 
 pub(super) const GRAPH_MAGIC: &[u8; 4] = b"BRAG";
-pub(super) const GRAPH_FORMAT_VERSION: u8 = 4;
+pub(super) const GRAPH_FORMAT_VERSION: u8 = 5;
 const GRAPH_HEADER_LENGTH: usize = GRAPH_MAGIC.len() + 1 + 4 + 4;
 const GRAPH_MAX_BYTES: usize = 256 * 1024 * 1024;
 
@@ -96,6 +96,20 @@ impl GraphState {
         }
         state.verified_disk_hash = super::VerifiedGraphHash::from_bytes(contents);
         Ok(state)
+    }
+
+    /// Whether the bytes carry the graph magic with an older binary format
+    /// version. Recovery uses this to distinguish an obsolete backed-up
+    /// graph (safe to discard after restoring outputs, exactly like ordinary
+    /// load invalidating it) from a corrupt or future-format graph, which
+    /// must keep blocking recovery. Older header layouts differ, so only
+    /// the magic and format byte are inspected; the journal digest already
+    /// binds the backup to the graph captured at publication time.
+    pub fn has_obsolete_format(contents: &[u8]) -> bool {
+        contents.len() > GRAPH_MAGIC.len()
+            && contents.len() <= GRAPH_HEADER_LENGTH + GRAPH_MAX_BYTES
+            && &contents[..GRAPH_MAGIC.len()] == GRAPH_MAGIC
+            && (1..GRAPH_FORMAT_VERSION).contains(&contents[GRAPH_MAGIC.len()])
     }
 
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {

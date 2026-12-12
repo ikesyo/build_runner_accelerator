@@ -199,6 +199,7 @@ impl CutoffDriver {
                 (
                     asset_for(u).to_string(),
                     AssetSnapshot {
+                        stamp: None,
                         exists,
                         digest: if exists {
                             snapshot_digest(self.disk_content[u])

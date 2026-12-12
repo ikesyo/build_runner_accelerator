@@ -944,6 +944,7 @@ mod manifest_tests {
         state.assets.insert(
             "app|generated/out.final".into(),
             crate::snapshot::AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: crate::digest::digest_bytes(b"generated"),
                 size: 9,

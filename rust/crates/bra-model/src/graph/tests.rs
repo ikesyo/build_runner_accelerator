@@ -41,6 +41,7 @@ fn fp_record(digest: &str, fingerprint: &str) -> ApiFingerprintRecord {
 
 fn present_asset(digest: &str) -> AssetSnapshot {
     AssetSnapshot {
+        stamp: None,
         exists: true,
         digest: digest.to_owned(),
         size: 1,
@@ -61,6 +62,7 @@ fn dirty_context_matches_lookup_reference_for_interleaved_snapshots() {
                     result.insert(
                         key.to_owned(),
                         AssetSnapshot {
+                            stamp: None,
                             exists: state == 2,
                             digest: if newer && key == "b" { "new" } else { "old" }.into(),
                             size: u64::from(newer),
@@ -152,6 +154,7 @@ fn changed_since_previous_tracks_glob_membership_and_missing_dependencies() {
         assets: Snapshot::from([(
             glob_asset_key(&glob),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: "before".to_owned(),
                 size: 0,
@@ -182,6 +185,7 @@ fn changed_since_previous_tracks_glob_membership_and_missing_dependencies() {
         assets: Snapshot::from([(
             dependency.clone(),
             AssetSnapshot {
+                stamp: None,
                 exists: false,
                 digest: "<missing>".to_owned(),
                 size: 0,
@@ -228,6 +232,7 @@ fn binary_graph_round_trip_preserves_state() {
         assets: Snapshot::from([(
             "app|lib/model.dart".to_owned(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: "asset-digest".to_owned(),
                 size: 12,
@@ -465,6 +470,7 @@ fn invalid_or_obsolete_graphs_are_rejected_and_discarded_without_removing_files(
         (1, super::GRAPH_SCHEMA_VERSION),
         (2, super::GRAPH_SCHEMA_VERSION),
         (3, super::GRAPH_SCHEMA_VERSION),
+        (4, 10),
         (99, super::GRAPH_SCHEMA_VERSION),
         (GRAPH_FORMAT_VERSION, 1),
         (GRAPH_FORMAT_VERSION, 8),
@@ -509,6 +515,13 @@ fn update_metadata_if_changed_tracks_persist_requirement() {
     assert_eq!(state.schema_version, super::GRAPH_SCHEMA_VERSION);
     assert_eq!(state.config_digest, "new");
     assert_eq!(state.assets, assets);
+    let mut learned = assets.clone();
+    learned.values_mut().next().unwrap().stamp = Some([42; 8]);
+    assert_eq!(assets, learned);
+    assert!(state.update_metadata_if_changed("new", learned.clone()));
+    let mut loaded = GraphState::decode_checked(&state.encode().unwrap(), true).unwrap();
+    assert!(!loaded.update_metadata_if_changed("new", learned));
+    assert!(loaded.update_metadata_if_changed("new", assets));
 }
 
 #[test]

@@ -504,6 +504,7 @@ mod tests {
             (
                 asset.to_owned(),
                 AssetSnapshot {
+                    stamp: None,
                     exists,
                     digest: String::new(),
                     size: 0,

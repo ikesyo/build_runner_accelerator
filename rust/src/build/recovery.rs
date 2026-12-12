@@ -370,13 +370,26 @@ pub(crate) fn recover(graph: &Path) -> io::Result<bool> {
             backup(&dir, &index.to_string(), &entry.before, journal.version)?;
         }
         let old_graph = backup(&dir, "graph", &journal.graph, journal.version)?;
-        if let Some(bytes) = &old_graph {
-            crate::graph::GraphState::decode_checked(bytes, false)?;
-        }
+        // A backed-up graph in an obsolete binary format (an interrupted
+        // publication left by an older executable, recovered after updating)
+        // is discarded once the outputs are restored, exactly like ordinary
+        // loading invalidating it; the next build is a cold rebuild. Output
+        // rollback does not depend on the graph, and every entry and backup
+        // above is digest-verified. Corrupt and future-format graphs still
+        // block recovery with all evidence preserved.
+        let discard_graph = journal.discard_graph_on_recovery
+            || match &old_graph {
+                Some(bytes) => match GraphState::decode_checked(bytes, false) {
+                    Ok(_) => false,
+                    Err(_) if GraphState::has_obsolete_format(bytes) => true,
+                    Err(error) => return Err(error),
+                },
+                None => false,
+            };
         // Also reject a graph/parent link before restoring any output.
         read_optional(graph)?;
         validate_temporary(graph)?;
-        if journal.discard_graph_on_recovery {
+        if discard_graph {
             eprintln!(
                 "build_runner_accelerator: recovering interrupted commit ({} outputs; discarding obsolete graph)",
                 journal.entries.len()
@@ -398,7 +411,14 @@ pub(crate) fn recover(graph: &Path) -> io::Result<bool> {
             restore(&entry.path, bytes.as_deref())?;
             super::commit::boundary("after_restore")?;
         }
-        restore(graph, old_graph.as_deref())?;
+        restore(
+            graph,
+            if discard_graph {
+                None
+            } else {
+                old_graph.as_deref()
+            },
+        )?;
         finish(graph)
     })();
     result.map(|()| true).map_err(|error| guidance(&dir, error))
@@ -868,11 +888,64 @@ mod tests {
     }
 
     #[test]
-    fn unrecoverable_undo_graphs_block_recovery_and_preserve_backups() {
+    fn obsolete_format_undo_graph_is_discarded_and_outputs_restored() {
+        // An interrupted publication left by an older executable, recovered
+        // after updating: the backed-up graph is in an obsolete binary
+        // format. Outputs roll back, the graph is discarded for a cold
+        // rebuild, and recovery completes instead of refusing forever.
+        // Empty assets make this payload decodable under either layout;
+        // format 4 must still not be decoded or restored.
+        let old = Fixture::new();
+        crate::graph::GraphState {
+            schema_version: 10,
+            ..Default::default()
+        }
+        .save(&old.graph())
+        .unwrap();
+        let mut format_four = fs::read(old.graph()).unwrap();
+        format_four[4] = 4;
+        // The last case keeps the live graph identical to the backed-up bytes
+        // (publication never replaced it); it is discarded all the same.
+        let cases: Vec<(Vec<u8>, &[u8])> = vec![
+            (format_four.clone(), b"partially published graph"),
+            (legacy_brag_v3_bytes(), b"partially published graph"),
+            (format_four, b"live graph placeholder"),
+        ];
+        for (backed_up, live_graph) in cases {
+            let fixture = Fixture::new();
+            write_existing_graph_journal(&fixture, &backed_up);
+            fs::write(fixture.output(), b"new").unwrap();
+            let live = if live_graph == b"live graph placeholder" {
+                backed_up.as_slice()
+            } else {
+                live_graph
+            };
+            fs::write(fixture.graph(), live).unwrap();
+
+            let state = recover_and_load(&fixture.graph()).unwrap();
+            assert_eq!(fs::read(fixture.output()).unwrap(), b"old");
+            assert!(!fixture.graph().exists());
+            assert!(!pending(&fixture.graph()));
+            assert_eq!(state.schema_version, crate::graph::GRAPH_SCHEMA_VERSION);
+            assert!(state.actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn corrupt_or_future_undo_graphs_block_recovery_and_preserve_backups() {
+        let old = Fixture::new();
+        crate::graph::GraphState {
+            schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
+            ..Default::default()
+        }
+        .save(&old.graph())
+        .unwrap();
+        let mut future_format = fs::read(old.graph()).unwrap();
+        future_format[4] += 1;
         // The last case keeps the live graph identical to the backed-up bytes
         // (publication never replaced it); recovery must still refuse.
         let cases: Vec<(Vec<u8>, &[u8])> = vec![
-            (legacy_brag_v3_bytes(), b"partially published graph"),
+            (future_format, b"partially published graph"),
             (b"old corrupt graph".to_vec(), b"partially published graph"),
             (b"old corrupt graph".to_vec(), b"old corrupt graph"),
         ];
