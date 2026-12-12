@@ -261,6 +261,16 @@ void main() {
         fingerprint: fingerprintA,
       ));
 
+      // Changed content after the restore must not memo-hit either
+      // restored memo map: recording sourceB recomputes both values
+      // instead of keeping sourceA's fingerprint for new content.
+      ledger.record(idA, sourceB, cache: cache);
+      expect(ledger.learned[keyA], (
+        digest: digestB,
+        fingerprint: fingerprintB,
+      ));
+      ledger.restore(saved);
+
       // Verify _learnedContents/_learnedDigests memos were also restored:
       // idA still memo-hits on sourceA (keeping a sentinel), while idB's
       // memo was cleared so recording sourceB recomputes it.

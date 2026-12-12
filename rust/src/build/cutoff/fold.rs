@@ -297,6 +297,16 @@ impl<'a> UniverseReachability<'a> {
     }
 }
 
+/// Upper bound on entries retained by the [`Reachability::Cached`]
+/// fallback, counting each cached root plus its reachable members.
+/// The fallback runs exactly when the graph is too large for the
+/// bitset index, so an unbounded per-root cache could retain one
+/// owned ID set per distinct candidate root for the whole assessment.
+/// At the bound the cache is dropped and rebuilt from later queries;
+/// a single root whose reachable set alone exceeds the bound is
+/// answered from temporary storage and never retained.
+const MAX_CACHED_REACHABLE_ENTRIES: usize = 1_048_576;
+
 /// Reachability oracle over a recorded graph and target universe: uses
 /// a precomputed [`UniverseReachability`] index with a reusable scratch
 /// buffer, or falls back to caching per-root forward closures when the
@@ -310,6 +320,8 @@ pub(super) enum Reachability<'a> {
         graph: GraphView<'a>,
         universe: &'a BTreeSet<String>,
         cache: BTreeMap<String, BTreeSet<String>>,
+        cached_entries: usize,
+        max_cached_entries: usize,
     },
 }
 
@@ -340,16 +352,34 @@ impl<'a> Reachability<'a> {
     }
 
     pub(super) fn cached(graph: &GraphView<'a>, universe: &'a BTreeSet<String>) -> Self {
+        Self::cached_with_entry_limit(graph, universe, MAX_CACHED_REACHABLE_ENTRIES)
+    }
+
+    pub(super) fn cached_with_entry_limit(
+        graph: &GraphView<'a>,
+        universe: &'a BTreeSet<String>,
+        max_cached_entries: usize,
+    ) -> Self {
         Self::Cached {
             graph: *graph,
             universe,
             cache: BTreeMap::new(),
+            cached_entries: 0,
+            max_cached_entries,
         }
     }
 
     #[cfg(test)]
     pub(super) fn is_indexed(&self) -> bool {
         matches!(self, Self::Indexed { .. })
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_entries(&self) -> Option<usize> {
+        match self {
+            Self::Indexed { .. } => None,
+            Self::Cached { cached_entries, .. } => Some(*cached_entries),
+        }
     }
 
     /// Invokes `visit` for every universe asset reachable from any root
@@ -367,18 +397,33 @@ impl<'a> Reachability<'a> {
                 graph,
                 universe,
                 cache,
+                cached_entries,
+                max_cached_entries,
             } => {
                 for root in roots {
-                    if !cache.contains_key(root) {
-                        let members: BTreeSet<String> = forward_closure(graph, &[root])
-                            .into_iter()
-                            .filter(|asset| universe.contains(asset))
-                            .collect();
-                        cache.insert(root.to_owned(), members);
+                    if let Some(members) = cache.get(root) {
+                        for asset in members {
+                            visit(asset.as_str());
+                        }
+                        continue;
                     }
-                    for asset in &cache[root] {
+                    let members: BTreeSet<String> = forward_closure(graph, &[root])
+                        .into_iter()
+                        .filter(|asset| universe.contains(asset))
+                        .collect();
+                    for asset in &members {
                         visit(asset.as_str());
                     }
+                    let entries = members.len() + 1;
+                    if entries > *max_cached_entries {
+                        continue;
+                    }
+                    if *cached_entries + entries > *max_cached_entries {
+                        cache.clear();
+                        *cached_entries = 0;
+                    }
+                    *cached_entries += entries;
+                    cache.insert(root.to_owned(), members);
                 }
             }
         }

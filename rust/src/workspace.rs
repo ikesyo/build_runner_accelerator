@@ -1097,13 +1097,19 @@ mod tests {
         use std::ffi::OsString;
         use std::path::PathBuf;
 
+        // A drive-less `/custom/cache` is not absolute on Windows.
+        let absolute_override = if cfg!(windows) {
+            "C:\\custom\\cache"
+        } else {
+            "/custom/cache"
+        };
         assert_eq!(
             super::pub_cache_directory_from(
-                Some(OsString::from("/custom/cache")),
+                Some(OsString::from(absolute_override)),
                 Some(OsString::from("/local")),
                 Some(OsString::from("/home/user")),
             ),
-            Some(PathBuf::from("/custom/cache"))
+            Some(PathBuf::from(absolute_override))
         );
         // A relative PUB_CACHE fails closed: it would resolve against the
         // invocation directory, not necessarily where pub get resolved it.
@@ -1163,10 +1169,9 @@ mod tests {
         }
         fs::write(app_root.join("pubspec.yaml"), "name: app\n").unwrap();
 
-        let file_uri = |path: &std::path::Path| {
-            let text = path.to_string_lossy().replace('\\', "/");
-            format!("file://{}{text}", if cfg!(windows) { "/" } else { "" })
-        };
+        // Percent-encode fixture paths (a literal `%41` in TMPDIR must
+        // not decode to a different directory when the config loads).
+        let file_uri = crate::runner_compatibility::file_uri;
         // A hosted root that does not exist on disk cannot be canonicalized
         // and fails closed.
         let ghost_hosted = pub_cache.join("hosted/pub.dev/ghost_pkg-1.0.0");

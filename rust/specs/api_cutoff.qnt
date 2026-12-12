@@ -301,11 +301,12 @@ module api_cutoff {
       and not(any_existence_change)
       and disk_exists.get("leaf")
 
-    // Existing source units must have a bound baseline fingerprint;
-    // persistently absent units (like `ext`) are constant-folded.
+    // Every source in the recorded closure must have a bound baseline
+    // fingerprint, including one deleted from the committed snapshot:
+    // the recorded edges still reach it, so the fold cannot compute
+    // without it. (`ext` is not in SOURCES; it is constant-folded.)
     val existing_sources_have_baseline = SOURCES.forall(u =>
-      not(committed_exists.get(u))
-      or has_valid_baseline(u, fp_bound_digest, fp_api, committed_content, committed_exists)
+      has_valid_baseline(u, fp_bound_digest, fp_api, committed_content, committed_exists)
     )
     // `gen` is either stable or conditional (`may_run`). In either
     // case an unbound `gen` receives a baseline query over its

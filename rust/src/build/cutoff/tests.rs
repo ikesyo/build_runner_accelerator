@@ -726,6 +726,47 @@ fn reachability_safety_valve_and_fallback_equivalence() {
 }
 
 #[test]
+fn cached_reachability_bounds_retained_entries() {
+    // Each root reaches both universe assets (3 entries with the root
+    // key). With a limit of 7, the third distinct root must drop the
+    // cache instead of retaining all three sets, and answers stay
+    // correct across the drop.
+    let edges = graph(&[
+        ("r1", &["u1", "u2"]),
+        ("r2", &["u1", "u2"]),
+        ("r3", &["u1", "u2"]),
+        ("big", &["u1", "u2", "u3", "u4", "u5", "u6", "u7"]),
+    ]);
+    let universe: BTreeSet<String> = ["u1", "u2", "u3", "u4", "u5", "u6", "u7"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let view = GraphView {
+        base: &edges,
+        overrides: None,
+    };
+    let mut cached = Reachability::cached_with_entry_limit(&view, &universe, 7);
+    for root in ["r1", "r2", "r3", "r1"] {
+        assert_eq!(
+            oracle_reachable(&mut cached, &[root]),
+            naive_reachable_universe(&view, &universe, &[root]),
+            "root {root}",
+        );
+        assert!(
+            cached.cached_entries().expect("cached mode") <= 7,
+            "retained entries stay within the bound after {root}",
+        );
+    }
+    // A single root whose reachable set alone exceeds the bound is
+    // answered correctly but never retained.
+    assert_eq!(
+        oracle_reachable(&mut cached, &["big"]),
+        naive_reachable_universe(&view, &universe, &["big"]),
+    );
+    assert!(cached.cached_entries().expect("cached mode") <= 7);
+}
+
+#[test]
 fn stability_proof_matches_between_indexed_and_cached_reachability() {
     use crate::builder::{BuildTo, BuilderDefinition, BuilderKind};
     use crate::plan::{BuildAction, BuilderInstance};
@@ -2501,11 +2542,13 @@ fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing
     );
 
     // A snapshot-present unit (exists=true) without a bound
-    // fingerprint is NOT external and must remain missing_evidence.
+    // fingerprint is NOT external and must remain missing_evidence,
+    // even when its package is external-eligible: this isolates the
+    // snapshot-existence guard from the package check.
     insert_snapshot(
         &mut state,
         &mut current,
-        "app|lib/unbound.dart",
+        "ext|lib/unbound.dart",
         "u1",
         "u1",
         None,
@@ -2514,7 +2557,7 @@ fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing
         .resolver_dep_graph
         .get_mut("app|lib/mid.dart")
         .unwrap()
-        .push("app|lib/unbound.dart".into());
+        .push("ext|lib/unbound.dart".into());
     let context = state.dirty_context(&current);
     let mut unbound_diag = CutoffDiagnostics {
         enabled: true,
@@ -2533,7 +2576,7 @@ fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing
     assert!(
         !unbound_assessment
             .external_units
-            .contains("app|lib/unbound.dart")
+            .contains("ext|lib/unbound.dart")
     );
     let unbound_evidence = evaluate(
         &state,
