@@ -2,12 +2,29 @@ use crate::protocol::GlobRead;
 use bra_core::digest::{bare_digest, digest_bytes};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AssetSnapshot {
     pub exists: bool,
     pub digest: String,
     pub size: u64,
+    /// Physical evidence for this digest only. Logical comparisons ignore it.
+    pub stamp: Option<[u64; 8]>,
 }
+
+impl PartialEq for AssetSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.exists == other.exists && self.size == other.size && self.digest == other.digest
+    }
+}
+
+impl Eq for AssetSnapshot {}
+
+impl AssetSnapshot {
+    pub fn persisted_eq(&self, other: &Self) -> bool {
+        self == other && self.stamp == other.stamp
+    }
+}
+
 pub type Snapshot = BTreeMap<String, AssetSnapshot>;
 pub type SnapshotLookup<'a> = &'a dyn Fn(&str) -> Option<&'a AssetSnapshot>;
 

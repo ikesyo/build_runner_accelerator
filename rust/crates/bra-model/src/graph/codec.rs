@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 
 pub(super) const GRAPH_MAGIC: &[u8; 4] = b"BRAG";
-pub(super) const GRAPH_FORMAT_VERSION: u8 = 4;
+pub(super) const GRAPH_FORMAT_VERSION: u8 = 5;
 const GRAPH_HEADER_LENGTH: usize = GRAPH_MAGIC.len() + 1 + 4 + 4;
 const GRAPH_MAX_BYTES: usize = 256 * 1024 * 1024;
 

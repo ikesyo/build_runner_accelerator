@@ -77,6 +77,7 @@ pub(super) fn create(
     // present entries need no marker allocation; missing entries still become
     // visible when an earlier phase declares their output.
     let planned = crate::snapshot::AssetSnapshot {
+        stamp: None,
         exists: true,
         digest: digest_bytes(b"<planned>"),
         size: 0,

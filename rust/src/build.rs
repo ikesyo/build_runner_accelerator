@@ -80,6 +80,13 @@ pub(crate) struct Preflight {
 }
 
 impl Preflight {
+    fn plan_if_unchanged(
+        self,
+        current: &crate::snapshot::Snapshot,
+    ) -> Option<planning::PlannedActions> {
+        (self.snapshot == *current).then_some(self.plan)
+    }
+
     fn prepare<'a>(
         slot: &'a mut Option<Self>,
         workspace: &Workspace,
@@ -207,8 +214,7 @@ pub(crate) fn run_with_config_session(
                 &scanned_packages,
                 &mut metrics,
             )?;
-            let plan = preflight
-                .and_then(|preflight| (preflight.snapshot == current).then_some(preflight.plan));
+            let plan = preflight.and_then(|preflight| preflight.plan_if_unchanged(&current));
             (current, metrics, plan)
         }
     };
@@ -369,7 +375,7 @@ pub(crate) fn run_with_config_session(
             !state.actions.iter().any(|(key, action)| {
                 dirty_keys.contains(key)
                     && action.outputs.contains(asset)
-                    && state.assets.get(&action.input) != current_snapshot.get(&action.input)
+                    && snapshot_entry_changed(&state.assets, &current_snapshot, &action.input)
             })
         });
     }
@@ -505,6 +511,15 @@ pub(crate) fn run_with_config_session(
     Ok(Some(state))
 }
 
+/// Guards and source classification depend only on logical content.
+fn snapshot_entry_changed(
+    previous: &crate::snapshot::Snapshot,
+    current: &crate::snapshot::Snapshot,
+    asset: &str,
+) -> bool {
+    previous.get(asset) != current.get(asset)
+}
+
 fn apply_retained_output_snapshots(
     state: &GraphState,
     current_snapshot: &mut crate::snapshot::Snapshot,
@@ -514,14 +529,16 @@ fn apply_retained_output_snapshots(
     let mut retained_outputs = std::collections::BTreeSet::new();
     for action in state.actions.values() {
         for output in &action.outputs {
-            if let Some(current) = current_snapshot.get(output)
+            if let Some(current) = current_snapshot.get_mut(output)
                 && current.exists
                 && let Some(previous) = state.assets.get(output)
+                && current != previous
             {
                 if current.digest != previous.digest {
                     retained_outputs.insert(output.clone());
                 }
-                current_snapshot.insert(output.clone(), previous.clone());
+                current.clone_from(previous);
+                current.stamp = None;
             }
         }
     }
@@ -561,7 +578,7 @@ fn reclassify_watch_generated_sources(
             .ok()
             .map(|path| crate::watch::normalized_watch_path(&path));
         if previous_declared.contains(asset) {
-            state.assets.get(asset) == current_snapshot.get(asset)
+            !snapshot_entry_changed(&state.assets, current_snapshot, asset)
                 && !path
                     .as_ref()
                     .is_some_and(|path| changed_paths.paths.contains(path))

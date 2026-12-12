@@ -869,9 +869,21 @@ mod tests {
 
     #[test]
     fn unrecoverable_undo_graphs_block_recovery_and_preserve_backups() {
+        // Empty assets make this payload decodable under either layout.
+        // Format 4 must still be rejected before inspecting the payload.
+        let old = Fixture::new();
+        crate::graph::GraphState {
+            schema_version: 10,
+            ..Default::default()
+        }
+        .save(&old.graph())
+        .unwrap();
+        let mut format_four = fs::read(old.graph()).unwrap();
+        format_four[4] = 4;
         // The last case keeps the live graph identical to the backed-up bytes
         // (publication never replaced it); recovery must still refuse.
         let cases: Vec<(Vec<u8>, &[u8])> = vec![
+            (format_four, b"partially published graph"),
             (legacy_brag_v3_bytes(), b"partially published graph"),
             (b"old corrupt graph".to_vec(), b"partially published graph"),
             (b"old corrupt graph".to_vec(), b"old corrupt graph"),
