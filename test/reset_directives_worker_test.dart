@@ -264,16 +264,23 @@ void main() {
         return (receipt: receipt, apply: apply);
       }
 
+      void expectSkippedBaseline(JsonMap apply) {
+        expect(apply['graph_cleared'], false);
+        final stats = apply['directive_stats'];
+        expect(stats['baseline_graph_lookups'], 1);
+        expect(stats['old_baseline_skips'], 1);
+        expect(stats['old_exists_checks'] ?? 0, 0);
+        expect(stats['old_reads'] ?? 0, 0);
+        expect(stats['old_extracts'] ?? 0, 0);
+      }
+
       await resetOnly(content: "import 'discarded.dart';");
       await send({'type': 'reset'});
 
       final first = await resetAndApply(
         content: "import 'a.dart';\nclass First {}",
       );
-      expect(first.apply['graph_cleared'], false);
-      expect(first.apply['directive_stats']['old_reads'], 1);
-      expect(first.apply['directive_stats']['old_same_content_reuses'], 1);
-      expect(first.apply['directive_stats']['old_extracts'] ?? 0, 0);
+      expectSkippedBaseline(first.apply);
 
       final same = await resetAndApply(
         content: "import 'a.dart';\nclass First {}",
@@ -283,6 +290,7 @@ void main() {
       expect(same.apply['directive_stats']['updated_extracts'] ?? 0, 0);
       expect(same.apply['directive_stats']['updated_same_content_reuses'], 1);
       expect(same.apply['directive_stats']['old_cache_hits'], 1);
+      expect(same.apply['directive_stats']['baseline_graph_lookups'], isNull);
       expect(same.apply['directive_stats']['old_reads'], isNull);
       expect(same.receipt['directive_stats']['old_reads'], isNull);
 
@@ -291,9 +299,8 @@ void main() {
       final replay = await resetAndApply(
         content: "import 'a.dart';\nclass First {}",
       );
-      expect(replay.apply['graph_cleared'], false);
+      expectSkippedBaseline(replay.apply);
       expect(replay.apply['directive_stats']['updated_same_content_reuses'], 1);
-      expect(replay.apply['directive_stats']['old_reads'], 1);
       expect(replay.apply['directive_stats']['old_cache_hits'], isNull);
 
       for (final incremental in [false, true]) {
@@ -340,6 +347,7 @@ void main() {
         output: outputResolved,
       );
       expect(backToA['graph_cleared'], true);
+      expect(backToA['directive_stats']['baseline_graph_lookups'], isNull);
 
       // Drive A -> B -> clean -> A by resolving output.dart itself
       // (libraryFor walks the library-cycle graph transitively, so the
@@ -393,17 +401,52 @@ void main() {
       expect(coalesce2['resets_coalesced'], greaterThanOrEqualTo(1));
       final coalescedApply = await applyViaResolveAction();
       expect(coalescedApply['coalesced_receipts'], 2);
-      expect(coalescedApply['directive_stats']['old_reads'], 1);
-      expect(coalescedApply['graph_cleared'], false);
+      expectSkippedBaseline(coalescedApply);
 
-      // An update superseded by a deletion within the same pending window
-      // still clears the graph when its directives changed: applied on its
-      // own, the update would have cleared it before the deletion arrived.
+      // A fresh graph has no edges to invalidate even when disk imports A.
       await send({'type': 'reset'});
+      final different = await resetAndApply(
+        content: "import 'b.dart';",
+        cache: true,
+      );
+      expectSkippedBaseline(different.apply);
+      await send({'type': 'reset'});
+      await resetOnly(content: "import 'b.dart';");
+      await resetOnly(deleted: true);
+      expectSkippedBaseline(await applyViaResolveAction());
+
+      // An empty file gets an entry expiring after phase 0. Another phase 0
+      // read would reuse it unless the disk comparison clears the graph.
+      await send({'type': 'reset'});
+      activePackage = package;
+      await send(initialize);
+      diskFiles[id] = File(path).absolute.path;
+      overlay.remove(id);
+      final original = File(path).readAsStringSync();
+      File(path).writeAsStringSync('');
+      await resolveAction(id, outputResolved);
+      final expiring = await resetAndApply(content: "import 'b.dart';");
+      expect(expiring.apply['directive_stats']['old_exists_checks'], 1);
+      expect(expiring.apply['directive_stats']['old_reads'], 1);
+      expect(expiring.apply['graph_cleared'], true);
+
+      // Seed a fixed entry. A superseded identical update can reuse the
+      // extraction and keeps the entry for the subsequent changed update.
+      File(path).writeAsStringSync(original);
+      await send({'type': 'reset'});
+      overlay.remove(id);
+      await resolveAction(id, outputResolved);
+      await resetOnly(content: original);
+      await resetOnly(deleted: true);
+      final identical = await applyViaResolveAction();
+      expect(identical['directive_stats']['old_same_content_reuses'], 1);
+      expect(identical['graph_cleared'], false);
+
       await resetOnly(content: "import 'b.dart';\nclass Superseded {}");
       await resetOnly(deleted: true);
       final supersededApply = await applyViaResolveAction();
       expect(supersededApply['graph_cleared'], true);
+      expect(supersededApply['directive_stats']['old_reads'], 1);
 
       // The same sequence with unchanged directives does not clear.
       await resetOnly(content: "import 'a.dart';\nclass SupersededSame {}");
@@ -430,9 +473,8 @@ void main() {
       final recreated = await resetAndApply(
         content: "import 'b.dart';\nclass Body {}",
       );
-      expect(recreated.apply['graph_cleared'], true);
+      expectSkippedBaseline(recreated.apply);
       expect(recreated.apply['directive_stats']['old_cache_misses'], 1);
-      expect(recreated.apply['directive_stats']['old_extracts'], 1);
 
       File(path).writeAsStringSync("import 'b.dart';\nclass OnDisk {}");
       // A watch build replaces the resolver and discards build-scoped extraction.
@@ -440,9 +482,8 @@ void main() {
       final next = await resetAndApply(
         content: "import 'b.dart';\nclass Body {}",
       );
-      expect(next.apply['graph_cleared'], false);
+      expectSkippedBaseline(next.apply);
       expect(next.apply['directive_stats']['updated_extracts'], 1);
-      expect(next.apply['directive_stats']['old_reads'], 1);
 
       await send({'type': 'reset'});
       await resetOnly(contentBytes: [0xff]);
@@ -462,9 +503,15 @@ void main() {
         );
       }
 
+      // Seed fixed deps from valid reader bytes before probing malformed disk bytes.
+      final valid = File('${dir.path}/valid.dart')
+        ..writeAsStringSync('class Valid {}');
+      diskFiles[id] = valid.absolute.path;
       File(path).writeAsBytesSync([0xff]);
       for (final superseded in [false, true]) {
         await send({'type': 'reset'});
+        overlay.remove(id);
+        await resolveAction(id, outputResolved);
         await resetOnly(content: 'class Valid {}');
         if (superseded) await resetOnly(deleted: true);
         final applied = await applyViaResolveAction();
@@ -480,6 +527,7 @@ void main() {
 
       // A first generated asset has no old file/graph entry; nonempty directives
       // alone must not cause an unnecessary clear.
+      diskFiles.remove(id);
       File(path).deleteSync();
       await send({'type': 'reset'});
       expect(

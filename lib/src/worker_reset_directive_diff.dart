@@ -146,6 +146,23 @@ class _ResetDirectiveDiffer {
     // stay as valid as they are under a clear.
     var dartGraphChanged = false;
     PhasedAssetDeps? depGraph;
+
+    bool canSkipBaseline(AssetId id) {
+      final start = tick();
+      _count('baseline_graph_lookups');
+      final recorded = (depGraph ??= loadDepGraph()).assetDeps[id];
+      timed('baseline_graph_lookup_us', start);
+      // Dependents reference the asset ID, so missing deps load on demand.
+      // Even empty expiring entries need the disk comparison. Reload requires
+      // a phase strictly after expiry, which preserved package switches and
+      // cross-phase execution do not guarantee.
+      if (recorded == null) {
+        _count('old_baseline_skips');
+        return true;
+      }
+      return false;
+    }
+
     for (final id in updated) {
       if (!_isDartAsset(id)) {
         continue;
@@ -170,7 +187,7 @@ class _ResetDirectiveDiffer {
       _count(cached == null ? 'old_cache_misses' : 'old_cache_hits');
       if (forceClearKeys.contains(key)) {
         dartGraphChanged = true;
-      } else {
+      } else if (cached != null || !canSkipBaseline(id)) {
         final baseline = _baseline(cached, id, current);
         if (baseline.failed) {
           dartGraphChanged = true;
@@ -183,14 +200,11 @@ class _ResetDirectiveDiffer {
             dartGraphChanged = true;
           }
         } else if (directives.isNotEmpty) {
-          // With no earlier record, an asset that was dependency-loaded
-          // while still missing may hold a stale empty-deps entry. Entries
-          // with an expiry reload on the next read on their own; only a
-          // permanent (`fixed`) entry leaves the graph stale.
+          // Without a disk baseline, clear for a fixed empty entry that
+          // would otherwise never reload the newly introduced directives.
           final depStart = tick();
           _count('dep_lookups');
-          depGraph ??= loadDepGraph();
-          final recorded = depGraph.assetDeps[id];
+          final recorded = depGraph!.assetDeps[id];
           timed('dep_lookup_us', depStart);
           if (recorded != null &&
               recorded.expiresAfter == null &&
@@ -227,7 +241,9 @@ class _ResetDirectiveDiffer {
         dartGraphChanged = true;
         continue;
       }
-      final baseline = _baseline(committedDirectives[key], id, current);
+      final cached = committedDirectives[key];
+      if (cached == null && canSkipBaseline(id)) continue;
+      final baseline = _baseline(cached, id, current);
       final previous = baseline.directives;
       if (baseline.failed ||
           (previous != null &&
