@@ -776,7 +776,6 @@ def watch_resolver_failure_graph_comparison(tmp):
     before_outputs = outputs(native)
     assert before_stock_outputs == before_outputs, (before_stock_outputs, before_outputs)
     graph_path = native / '.dart_tool/build_runner_accelerator/graph-v3.bin'
-    before_graph = graph_path.read_bytes()
 
     handles = []
     barriers = {}
@@ -794,6 +793,9 @@ def watch_resolver_failure_graph_comparison(tmp):
                 'BUILD_FILTER_RESOLVER_FAILURE_RELEASE': str(release),
             }
             handles.append(watch(root, mode, flags, jobs=4, extra_env=extras))
+        # The initial watch build can learn stamp evidence. Check graph
+        # stability only across the failed cycle.
+        before_graph = graph_path.read_bytes()
         assert outputs(stock) == outputs(native) == before_outputs
         for root in (stock, native):
             history_path(root).unlink(missing_ok=True)
