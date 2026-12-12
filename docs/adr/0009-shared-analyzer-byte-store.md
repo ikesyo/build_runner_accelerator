@@ -1,7 +1,12 @@
 # ADR 0009: Shared analyzer byte store across workers and builds
 
 The per-key storage choice below is superseded by
-[ADR 0030](0030-compatibility-cleanup-and-disposable-state.md).
+[ADR 0030](0030-compatibility-cleanup-and-disposable-state.md). The
+in-memory caching layer in front of the disk store is removed: it had
+effectively zero hits on the measured warm clean workload, so it only added
+retention overhead. The disk store instance is still kept per fingerprint
+for the life of the worker process, preserving its index across phase
+resets.
 
 - Status: Accepted
 - Date: 2026-09-26
