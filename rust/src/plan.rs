@@ -36,18 +36,19 @@ pub(crate) fn input_candidates_with_primary_inputs(
     let prefix = format!("{}|", builder.package);
     let definition = builder.effective_definition();
     snapshot
-        .keys()
-        .filter(|asset| {
+        .range(prefix.clone()..)
+        .take_while(|(asset, _)| asset.starts_with(&prefix))
+        .filter(|(asset, entry)| {
             is_input_candidate(
-                snapshot,
                 builder,
                 &definition,
                 &prefix,
                 asset,
+                entry.exists,
                 primary_inputs,
             )
         })
-        .cloned()
+        .map(|(asset, _)| asset.clone())
         .collect()
 }
 
@@ -56,11 +57,11 @@ pub(crate) fn input_candidates_with_primary_inputs(
 /// excluded-suffix list, and its primary input is in scope for both
 /// `generate_for` and the target's sources.
 fn is_input_candidate(
-    snapshot: &Snapshot,
     builder: &ConfiguredBuilder,
     definition: &BuilderDefinition,
     prefix: &str,
     asset: &str,
+    exists: bool,
     primary_inputs: &BTreeMap<String, String>,
 ) -> bool {
     let Some(path) = asset.strip_prefix(prefix) else {
@@ -69,7 +70,7 @@ fn is_input_candidate(
     if definition.adds_to_library && crate::build::shared_parts::part_id(asset).is_none() {
         return false;
     }
-    if !snapshot.get(asset).is_some_and(|entry| entry.exists) {
+    if !exists {
         return false;
     }
     matches_input_extension(definition, path)
@@ -171,6 +172,8 @@ pub(crate) fn build_specs_for_phase_with_primary_inputs(
     )
 }
 
+/// The caller in planning validates output uniqueness across all normal
+/// phases and separately for post-process actions.
 fn build_specs(
     workspace: &Workspace,
     snapshot: &Snapshot,
@@ -223,7 +226,6 @@ fn build_specs(
             }));
         }
     }
-    validate_unique_outputs(&specs)?;
     Ok(specs)
 }
 
@@ -276,9 +278,10 @@ pub(crate) fn validate_api_cutoff(
 pub(crate) fn validate_unique_outputs(specs: &[BuildSpec]) -> io::Result<()> {
     let mut owners = BTreeMap::new();
     for spec in specs {
-        let action = spec.action_key();
         for output in &spec.outputs {
-            if let Some(previous) = owners.insert(output.clone(), action.clone()) {
+            if let Some(previous) = owners.insert(output.as_str(), spec) {
+                let previous = previous.action_key();
+                let action = spec.action_key();
                 return Err(io::Error::other(format!(
                     "builder outputs collide: {output} ({previous} and {action})"
                 )));
@@ -417,8 +420,12 @@ pub(crate) fn output_path(
 #[cfg(test)]
 mod tests {
     use super::{BuildAction, BuilderInstance, outputs_for, validate_unique_outputs};
-    use crate::builder::{BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, InputMatch};
-    use std::collections::BTreeMap;
+    use crate::builder::{
+        BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, ConfiguredBuilder, InputMatch,
+    };
+    use crate::snapshot::AssetSnapshot;
+    use crate::test_support::TempDir;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
     fn test_ext(
@@ -455,6 +462,65 @@ mod tests {
             applies_builder: None,
             triggers: Vec::new(),
         })
+    }
+
+    #[test]
+    fn input_candidates_include_only_existing_matches_in_the_builder_package() {
+        let (_dir, workspace) = TempDir::workspace("input-candidates", "app").unwrap();
+        let builder = ConfiguredBuilder {
+            definition: test_builder(
+                "app:example",
+                BuildTo::Source,
+                vec![test_ext(".txt", InputMatch::Suffix, false, &[".out"])],
+            ),
+            target: "app:app".into(),
+            package: "app".into(),
+            is_root: true,
+            target_order: 0,
+            target_dependencies: None,
+            package_dependencies: None,
+            phase: 0,
+            excluded_input_suffixes: Vec::new(),
+            generate_for: vec!["**".into()],
+            generate_for_exclude: Vec::new(),
+            target_sources: vec!["**".into()],
+            target_sources_exclude: Vec::new(),
+            options: serde_json::Map::new(),
+            runtime_extensions: None,
+            runtime_post_process_input_extensions: None,
+            part_directive_suffix: None,
+        };
+        let snapshot = [
+            ("app2|lib/a.txt", true),
+            ("app_hub|lib/a.txt", true),
+            ("app|lib/z.txt", true),
+            ("app|lib/missing.txt", false),
+            ("app|lib/b.dart", true),
+            ("app|lib/a.txt", true),
+            ("other|lib/a.txt", true),
+        ]
+        .into_iter()
+        .map(|(asset, exists)| {
+            (
+                asset.to_owned(),
+                AssetSnapshot {
+                    exists,
+                    digest: String::new(),
+                    size: 0,
+                },
+            )
+        })
+        .collect();
+        let candidates = super::input_candidates_with_primary_inputs(
+            &workspace,
+            &snapshot,
+            &builder,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            candidates,
+            BTreeSet::from(["app|lib/a.txt".into(), "app|lib/z.txt".into()])
+        );
     }
 
     #[test]
@@ -643,8 +709,14 @@ mod tests {
         };
         let specs = vec![action(first, "first"), action(second, "second")];
         let error = validate_unique_outputs(&specs).unwrap_err();
-        assert!(error.to_string().contains("builder outputs collide"));
-        assert!(error.to_string().contains("app|lib/generated.txt"));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "builder outputs collide: app|lib/generated.txt ({} and {})",
+                specs[0].action_key(),
+                specs[1].action_key()
+            )
+        );
     }
 
     #[test]
