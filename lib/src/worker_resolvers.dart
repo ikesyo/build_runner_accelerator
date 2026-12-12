@@ -338,19 +338,19 @@ Packages _buildAnalyzerPackages(
     ),
 });
 
-/// Upper bound of the in-memory layer in front of the on-disk store.
-const _memoryCacheBytes = 128 * 1024 * 1024;
-
 /// Environment variable that disables the shared on-disk byte store when set
 /// to `0`, `false`, or `off`.
 const _byteStoreEnv = 'BUILD_RUNNER_ACCELERATOR_BYTE_STORE';
 
-/// Byte-store instances per fingerprint for this process. Phase resets
-/// rebuild the analysis driver; keeping the [MemoryCachingByteStore] layer
-/// alive across those rebuilds means a later phase does not re-pay the disk
-/// store look-ups the earlier phase already warmed. Keys are content- and
-/// version-addressed, so entries stay valid and missed keys are simply
-/// recomputed — the memory layer never caches nulls.
+/// Byte-store instances per fingerprint for this process. Phase resets can
+/// rebuild the analysis driver; keeping the on-disk [PackedAnalysisByteStore]
+/// alive across those rebuilds preserves its in-memory index and avoids
+/// re-scanning the journal. There is no separate in-memory caching layer in
+/// front of the disk store: an LRU layer had effectively zero hits on the
+/// measured warm clean workload, so it only added retention overhead, and
+/// repeat lookups read through the disk store directly. Keys are content-
+/// and version-addressed, so entries stay valid and missed keys are simply
+/// recomputed.
 final _sharedByteStores = <String, ByteStore>{};
 final _sharedStartupGates = <ByteStore, AnalysisStartupGate>{};
 
@@ -396,10 +396,9 @@ ByteStore sharedAnalysisByteStore(
       return MemoryByteStore();
     }
     final disk = PackedAnalysisByteStore(dir);
-    final store = MemoryCachingByteStore(disk, _memoryCacheBytes);
     final result = resolverActionMetrics.enabled
-        ? _MetricsByteStore(store)
-        : store;
+        ? _MetricsByteStore(disk)
+        : disk;
     // Closure-aware single-flight is the default (ADR 0066); `0` restores
     // simultaneous cold linking.
     if (Platform
