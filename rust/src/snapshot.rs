@@ -326,15 +326,40 @@ mod tests {
             let parallel =
                 scan_packages_with_parallelism(&workspace, &packages, 8, &scan, None).unwrap();
             assert_eq!(serial, expected);
-            assert!(serial.values().any(|entry| entry.stamp.is_some()));
-            let reuse = PhysicalScan::settled(&workspace, Some(&serial));
+            assert_eq!(parallel, serial);
+            for (asset, entry) in &serial {
+                assert!(entry.persisted_eq(&parallel[asset]));
+            }
+
+            // Force both a hit and a miss in each chunk. A fresh hash cannot
+            // produce either sentinel, even if the underlying bytes match.
+            let files = workspace.list_package_assets("app").unwrap();
+            let chunk_size = files.len().div_ceil(scan_worker_count(files.len(), 8));
+            let mut recorded = serial.clone();
+            let mut expected = serial;
+            let mut mixed_chunks = 0;
+            for chunk in files.chunks(chunk_size) {
+                let mut stamped = chunk
+                    .iter()
+                    .map(|(key, _)| key)
+                    .filter(|key| expected[*key].stamp.is_some());
+                let (Some(hit), Some(miss)) = (stamped.next(), stamped.next()) else {
+                    continue;
+                };
+                recorded.get_mut(hit).unwrap().digest = "reused".into();
+                expected.get_mut(hit).unwrap().digest = "reused".into();
+                let invalid = recorded.get_mut(miss).unwrap();
+                invalid.digest = "stale".into();
+                invalid.stamp.as_mut().unwrap()[1] ^= 1;
+                mixed_chunks += 1;
+            }
+            assert!(mixed_chunks >= 2);
+            let reuse = PhysicalScan::settled(&workspace, Some(&recorded));
             let reused =
                 scan_packages_with_parallelism(&workspace, &packages, 8, &reuse, None).unwrap();
-            for snapshot in [parallel, reused] {
-                assert_eq!(snapshot, serial);
-                for (asset, entry) in &serial {
-                    assert!(entry.persisted_eq(&snapshot[asset]));
-                }
+            assert_eq!(reused, expected);
+            for (asset, entry) in &expected {
+                assert!(entry.persisted_eq(&reused[asset]));
             }
         }
 

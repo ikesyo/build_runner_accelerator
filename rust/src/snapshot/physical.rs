@@ -68,6 +68,7 @@ impl<'a> PhysicalScan<'a> {
             && entry.exists
             && entry.size == value[3]
             && entry.stamp == before
+            && readable(path, buffer)
         {
             return Ok(entry.clone());
         }
@@ -106,6 +107,32 @@ impl<'a> PhysicalScan<'a> {
             size,
         })
     }
+}
+
+// Credentials can change between builds without changing the file stamp.
+// Only a positive check allows reuse. Otherwise open supplies the real error.
+#[cfg(target_os = "linux")]
+fn readable(path: &Path, buffer: &mut [u8]) -> bool {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let check = |name: &CStr| {
+        // SAFETY: name is NUL-terminated and lives through the call.
+        unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::R_OK, libc::AT_EACCESS) == 0 }
+    };
+    // Borrow the idle hashing buffer for the NUL-terminated path.
+    let bytes = path.as_os_str().as_bytes();
+    let Some(space) = buffer.get_mut(..=bytes.len()) else {
+        return CString::new(bytes).is_ok_and(|name| check(&name));
+    };
+    space[..bytes.len()].copy_from_slice(bytes);
+    space[bytes.len()] = 0;
+    CStr::from_bytes_with_nul(space).is_ok_and(check)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn readable(_path: &Path, _buffer: &mut [u8]) -> bool {
+    false
 }
 
 // The path could have been replaced and restored around open. Bind the
@@ -189,6 +216,39 @@ mod tests {
     }
 
     #[test]
+    fn matching_stamp_cannot_hide_read_permission_denied() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, workspace) = TempDir::workspace("stamp-access", "app")?;
+        let asset = "app|lib/a";
+        let path = workspace.path_for_asset(asset)?;
+        fs::write(&path, "old")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        match fs::File::open(&path) {
+            Ok(_) => return Ok(()), // Privileged readers may bypass mode bits.
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+        }
+        // Model evidence recorded by another user with access to this file.
+        let value = stamp(&path)?;
+        if value[7] == 0 {
+            return Ok(());
+        }
+        let recorded = Snapshot::from([(
+            asset.into(),
+            AssetSnapshot {
+                exists: true,
+                size: value[3],
+                digest: "recorded".into(),
+                stamp: Some(value),
+            },
+        )]);
+        let scan = PhysicalScan::settled(&workspace, Some(&recorded));
+        assert_eq!(scan.candidate(&path)?, Some(value));
+        let error = scan.read(asset, &path, &mut [0; 4096]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        Ok(())
+    }
+
+    #[test]
     fn restored_mtime_and_recreated_file_require_rehash() -> io::Result<()> {
         let (_dir, workspace) = TempDir::workspace("stamp-rewrite", "app")?;
         let asset = "app|lib/a";
@@ -196,29 +256,45 @@ mod tests {
         fs::write(&path, "old")?;
         let mtime = path.metadata()?.modified()?;
         let initial = PhysicalScan::settled(&workspace, None).read(asset, &path, &mut [0; 64])?;
-        assert!(initial.stamp.is_some());
-        let mut recorded = Snapshot::from([(asset.into(), initial)]);
-        // Cross a filesystem timestamp tick, without waiting for settlement.
-        std::thread::sleep(Duration::from_millis(20));
-        for bytes in [b"new", b"end"] {
-            let _old_inode = if bytes == b"end" {
-                let old = fs::File::open(&path)?;
-                fs::remove_file(&path)?;
-                Some(old)
-            } else {
-                None
-            };
-            fs::write(&path, bytes)?;
-            fs::File::options()
-                .write(true)
-                .open(&path)?
-                .set_modified(mtime)?;
-            let scan = PhysicalScan::settled(&workspace, Some(&recorded));
-            let actual = scan.read(asset, &path, &mut [0; 64])?;
-            assert_eq!(actual.digest, digest_bytes(bytes));
-            assert_ne!(actual.stamp, recorded[asset].stamp);
-            recorded.insert(asset.into(), actual);
+        let before = stamp(&path)?;
+        if before[7] == 0 {
+            assert_eq!(initial.stamp, None);
+            return Ok(());
         }
+        assert_eq!(initial.stamp, Some(before));
+        let recorded = Snapshot::from([(asset.into(), initial)]);
+        fs::write(&path, "new")?;
+        let file = fs::File::options().write(true).open(&path)?;
+        // Restoring mtime updates ctime. Retry until a distinct tick is visible.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            file.set_modified(mtime)?;
+            if stamp(&path)?[6..] != before[6..] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ctime did not advance"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(path.metadata()?.modified()?, mtime);
+        let scan = PhysicalScan::settled(&workspace, Some(&recorded));
+        let updated = scan.read(asset, &path, &mut [0; 64])?;
+        assert_eq!(updated.digest, digest_bytes(b"new"));
+        assert_ne!(updated.stamp, Some(before));
+
+        // Hold the old inode open so recreation must allocate a different one.
+        fs::remove_file(&path)?;
+        fs::write(&path, "end")?;
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(mtime)?;
+        let scan = PhysicalScan::settled(&workspace, Some(&recorded));
+        let recreated = scan.read(asset, &path, &mut [0; 64])?;
+        assert_eq!(recreated.digest, digest_bytes(b"end"));
+        assert_ne!(recreated.stamp, Some(before));
         Ok(())
     }
 }

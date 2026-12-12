@@ -86,6 +86,7 @@ def main():
     requested = args.profiles.split(',')
     assert all(profile in profiles for profile in requested)
     records = []
+    learning_samples = []
     diagnostics = []
     metadata = {
         'dart': subprocess.check_output([str(dart), '--version'], text=True).strip(),
@@ -95,7 +96,13 @@ def main():
         'pub_cache': env.get('PUB_CACHE'), 'native_cache': env['BUILD_RUNNER_ACCELERATOR_CACHE'],
         'worker_mode': args.worker_mode.upper(), 'frontend_profile': 'release', 'metrics': False,
         'diagnostics_after_timing': args.diagnostics,
-        'cache_definition': 'Untimed preparation of both implementations; retain compiler/analysis caches; clean removes native graph/generated artifacts only.',
+        'cache_definition': (
+            'Both implementations retain compiler and analysis caches after untimed preparation. '
+            'Clean removes only native graph and generated artifacts. After clean, wait three seconds '
+            'and run one stamp-learning no-op per variant before measuring stable no-ops. '
+            'learning_samples.json records elapsed time excluding the wait and graph sizes before and after '
+            'each learning run. The four-case summary excludes learning runs.'
+        ),
         'stock_role': 'Untimed output reference with identical lockfiles and source bytes.',
         'stock_artificial_delays_ms': stock_delays,
         'binary_sha256': binary_digests,
@@ -234,9 +241,18 @@ def main():
                     time.sleep(3)
                     for variant in binaries:
                         learning = results / f'{profile_name}-{repeat}-learn-{variant}.log'
-                        run(commands[variant], roots[variant], learning, extra)
+                        graph = execution_roots[variant] / '.dart_tool/build_runner_accelerator/graph-v3.bin'
+                        before_bytes = graph.stat().st_size
+                        elapsed = run(commands[variant], roots[variant], learning, extra)
                         assert 'No work to do (Rust frontend)' in learning.read_text(), 'Learning ran actions'
                         assert inventory(roots[variant], single=single) == reference
+                        learning_samples.append({
+                            'profile': profile_name, 'repeat': repeat, 'case': 'learn',
+                            'variant': variant, 'jobs': settings['jobs'], 'seconds': elapsed,
+                            'graph_bytes_before': before_bytes, 'graph_bytes_after': graph.stat().st_size,
+                            'stock_byte_identical': True, 'command': list(map(str, commands[variant])),
+                        })
+                        (results / 'learning_samples.json').write_text(json.dumps(learning_samples, indent=2) + '\n')
                 order = list(binaries) if repeat % 2 == 0 else list(reversed(binaries))
                 for variant in order:
                     if case == 'clean':
