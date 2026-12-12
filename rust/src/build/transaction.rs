@@ -1,7 +1,7 @@
 use crate::builder::{BuildTo, BuilderDefinition};
 use crate::graph::{ActionState, GraphState};
 use crate::plan::BuildSpec;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 /// Overlay mutations since the last resolver reset. A single-worker reset can
@@ -108,6 +108,8 @@ pub(super) struct PendingTransaction {
     pub(super) pending_stock_inputs: BTreeMap<String, Option<Vec<String>>>,
     pub(super) pending_stock_globs: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub(super) deleted_actions: Vec<(String, ActionState)>,
+    // Resolver walks can report edges independently of API fingerprints.
+    pub(super) reported_deps: HashSet<String>,
     pub(super) resolver: ResolverChanges,
 }
 
@@ -135,8 +137,37 @@ pub(super) struct SourceEdit {
 }
 
 impl PendingTransaction {
-    pub(super) fn staged_output_digest(&self, producer: &str, asset: &str) -> Option<&str> {
-        let record = self.pending_actions.get(producer)?;
+    pub(super) fn merge_dep_graph(
+        &mut self,
+        state: &mut GraphState,
+        reports: BTreeMap<String, Vec<String>>,
+    ) {
+        self.reported_deps.extend(reports.keys().cloned());
+        state.resolver_dep_graph.extend(reports);
+    }
+
+    pub(super) fn obligation_digest<'a>(
+        &'a self,
+        state: &'a GraphState,
+        producer: &str,
+        asset: &str,
+    ) -> Option<&'a str> {
+        let Some(record) = self.pending_actions.get(producer) else {
+            // Every dirty or removed action masks all its recorded outputs
+            // in deleted_notify at setup. The set only grows, including on
+            // activation. An untouched eager owner keeps its committed bytes.
+            let record = state.actions.get(producer)?;
+            if record.status != "success"
+                || !record.outputs.iter().any(|output| output == asset)
+                || self.deleted_notify.contains(asset)
+                || self.deleted_overlay.contains(asset)
+                || self.pending_outputs.contains_key(asset)
+                || self.overlay.contains_key(asset)
+            {
+                return None;
+            }
+            return record.output_digests.get(asset).map(String::as_str);
+        };
         if record.status != "success"
             || !record.outputs.iter().any(|output| output == asset)
             || self.deleted_overlay.contains(asset)
@@ -268,6 +299,7 @@ impl PendingTransaction {
             pending_stock_inputs: BTreeMap::new(),
             pending_stock_globs: BTreeMap::new(),
             deleted_actions: Vec::new(),
+            reported_deps: HashSet::new(),
             resolver: ResolverChanges::default(),
         };
         for action in dirty

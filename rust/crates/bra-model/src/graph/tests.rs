@@ -510,3 +510,69 @@ fn update_metadata_if_changed_tracks_persist_requirement() {
     assert_eq!(state.config_digest, "new");
     assert_eq!(state.assets, assets);
 }
+
+#[test]
+fn no_work_prunes_deleted_origins_and_keeps_source_lifecycle_invalidation() {
+    let reader = "app|lib/main.dart";
+    let unit = "app|lib/unit.dart";
+    let mut state = GraphState {
+        schema_version: super::GRAPH_SCHEMA_VERSION,
+        config_digest: "same".into(),
+        assets: Snapshot::from([
+            (reader.into(), present_asset("reader")),
+            (unit.into(), present_asset("unit")),
+        ]),
+        resolver_dep_graph: BTreeMap::from([
+            (reader.into(), vec![unit.into()]),
+            (unit.into(), vec![reader.into()]),
+        ]),
+        ..GraphState::default()
+    };
+    let restored = state.assets.clone();
+    let mut deleted = restored.clone();
+    deleted.get_mut(unit).unwrap().exists = false;
+    assert!(state.dirty_context(&deleted).tainted().contains(reader));
+    assert!(state.update_metadata_if_changed("same", deleted.clone()));
+    assert!(!state.has_resolver_cycle());
+    assert!(state.dirty_context(&restored).tainted().contains(reader));
+
+    // An exact metadata match still needs a save if pruning changed the graph.
+    state
+        .resolver_dep_graph
+        .insert(unit.into(), vec![reader.into()]);
+    assert!(state.update_metadata_if_changed("same", deleted.clone()));
+    assert!(!state.resolver_dep_graph.contains_key(unit));
+    assert!(!state.update_metadata_if_changed("same", deleted));
+}
+
+#[test]
+fn graph_publication_preserves_taint_through_untracked_drain_library() {
+    let reader = "app|lib/main.dart";
+    let external = "ext|lib/bridge.dart";
+    let source = "app|lib/api.dart";
+    let mut state = GraphState {
+        schema_version: super::GRAPH_SCHEMA_VERSION,
+        config_digest: "same".into(),
+        resolver_dep_graph: BTreeMap::from([
+            (reader.into(), vec![external.into()]),
+            (external.into(), vec![source.into()]),
+        ]),
+        ..GraphState::default()
+    };
+    let mut snapshot = Snapshot::from([
+        (reader.into(), present_asset("reader")),
+        (source.into(), present_asset("old")),
+    ]);
+    state.update_assets(snapshot.clone());
+    assert!(!state.update_metadata_if_changed("same", snapshot.clone()));
+    assert_eq!(state.resolver_dep_graph[external], [source]);
+
+    snapshot.insert(source.into(), present_asset("new"));
+    assert!(state.dirty_context(&snapshot).tainted().contains(reader));
+    let consumer = ActionState {
+        input: reader.into(),
+        resolver_entrypoints: vec![reader.into()],
+        ..ActionState::default()
+    };
+    assert!(state.changed_since_previous(&consumer, &snapshot, &BTreeMap::new()));
+}

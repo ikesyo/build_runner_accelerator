@@ -303,6 +303,7 @@ pub(crate) fn run_with_config_session(
         find_cache_source_conflicts(&workspace, &plan.specs)?
     };
     let cutoff_scope = cutoff::DeferralScope {
+        builders: &build_config.builders,
         shared_libraries: Some(&plan.shared_libraries),
         conflicts: cache_source_conflicts
             .union(&retained_outputs)
@@ -346,12 +347,14 @@ pub(crate) fn run_with_config_session(
         schedule_observation.as_ref(),
     )?;
     drop(dirty);
-    // The learned fingerprints are merged only after analysis: the
-    // shared dirty context borrows the state, and the merge is a
-    // persistence concern (nothing in analysis reads fingerprints).
-    if let Some(evidence) = &cutoff_evidence {
-        state.merge_api_fingerprints(evidence.learned.clone());
-    }
+    // Keep dirty analysis on the original graph. Persist verified baseline
+    // edges with their fingerprints only through the successful build save.
+    let learned_edges = cutoff_evidence
+        .map(|evidence| {
+            state.merge_api_fingerprints(evidence.learned);
+            evidence.learned_edges
+        })
+        .unwrap_or_default();
     if settings.legacy_keep_modified_outputs && retained_output_guard {
         let dirty_keys: std::collections::BTreeSet<_> = dirty_plan
             .dirty
@@ -380,6 +383,7 @@ pub(crate) fn run_with_config_session(
             print_result_line(true, 0, started);
             return Ok(Some(state));
         }
+        state.resolver_dep_graph.extend(learned_edges);
         let graph_metrics = commit::save_no_work(
             &mut state,
             &state_path,
@@ -433,6 +437,7 @@ pub(crate) fn run_with_config_session(
         scheduler_metrics,
         part_filtered_actions,
     } = execution;
+    cutoff::merge_baseline_edges(&mut state, learned_edges, &transaction);
     if state.was_filtered {
         let _reconcile = crate::wall::Span::new("cache_reconcile");
         for (package, _) in workspace.packages() {

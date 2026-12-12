@@ -1956,8 +1956,8 @@ fn insert_snapshot(
 
 #[test]
 fn assess_queries_unbound_conditional_asset_even_when_deferral_fails() {
-    // Producer runs in phase 1 (same phase as consumer_blocked), so
-    // deferral fails for consumer_blocked. consumer_clean keeps
+    // The producer has no proven slot order relative to consumer_blocked,
+    // so deferral fails for consumer_blocked. consumer_clean keeps
     // preflight active. The unbound conditional asset in closure
     // must still enter baseline + query.
     let prod = make_test_spec("gen", 1, "app|lib/shared.dart", "app|lib/gen.g.dart", false);
@@ -2118,6 +2118,31 @@ fn assess_queries_unbound_conditional_asset_even_when_deferral_fails() {
         })
     );
     assert!(evidence.learned.contains_key("app|lib/gen.g.dart"));
+
+    // A new declaration without a recorded owner is blocked even though
+    // the existing file is unchanged and absent from recorded outputs.
+    state.actions.remove(&prod.action_key());
+    state.output_locations.clear();
+    let blocked_plan = assess(
+        &state,
+        &specs,
+        &state.dirty_context(&current),
+        &current,
+        &state.recorded_generated_assets(),
+        &DeferralScope::default(),
+        &mut CutoffDiagnostics::default(),
+    )
+    .expect("clean candidate still needs preflight");
+    assert!(
+        blocked_plan
+            .unstable_generated
+            .contains("app|lib/gen.g.dart")
+    );
+    assert!(blocked_plan.baseline.is_empty());
+    assert_eq!(
+        blocked_plan.query,
+        [("app|lib/shared.dart".into(), "b3-s2".into())]
+    );
 }
 
 #[test]
@@ -2143,8 +2168,13 @@ fn assess_deferral_obligations_include_conditional_via_non_conditional_intermedi
             ("app|lib/consumer.dart", &["app|lib/mid.dart"]),
             (
                 "app|lib/mid.dart",
-                &["app|lib/source.dart", "app|lib/source.gen.dart"],
+                &[
+                    "app|lib/source.dart",
+                    "app|lib/source.gen.dart",
+                    "ext|lib/pkg.dart",
+                ],
             ),
+            ("ext|lib/pkg.dart", &["ext|lib/internal.dart"]),
             ("app|lib/source.dart", &[]),
             ("app|lib/source.gen.dart", &[]),
         ]),
@@ -2185,6 +2215,15 @@ fn assess_deferral_obligations_include_conditional_via_non_conditional_intermedi
         Some("f-consumer"),
     );
 
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "ext|lib/pkg.dart",
+        "e1",
+        "e1",
+        None,
+    );
+
     state.actions.insert(
         prod.action_key(),
         ActionState {
@@ -2214,16 +2253,27 @@ fn assess_deferral_obligations_include_conditional_via_non_conditional_intermedi
         enabled: true,
         ..Default::default()
     };
+    let scope = DeferralScope {
+        external_packages: BTreeSet::from(["ext".into()]),
+        ..Default::default()
+    };
     let assessment = assess(
         &state,
         &specs,
         &context,
         &current,
         &generated,
-        &DeferralScope::default(),
+        &scope,
         &mut diagnostics,
     )
     .expect("consumer is deferrable");
+
+    // A tracked pub-cache source without a fingerprint folds just like
+    // its untracked dependency, leaving only the generated baseline.
+    let external = "ext|lib/pkg.dart";
+    assert!(assessment.external_units.contains(external));
+    assert!(!assessment.baseline.contains(external));
+    assert!(assessment.query.iter().all(|(asset, _)| asset != external));
 
     let answers = BTreeMap::from([
         (
@@ -2242,6 +2292,8 @@ fn assess_deferral_obligations_include_conditional_via_non_conditional_intermedi
         ),
     ]);
     let evidence = evaluate(&state, &assessment, &answers, "seed", &mut diagnostics);
+    assert_eq!(diagnostics.evaluate["app:summary"].unanswered_unit, 0);
+    assert_eq!(diagnostics.missing_evidence.unwrap().missing_units, 0);
     let deferred = evidence
         .deferred
         .get(&consumer.action_key())
@@ -2251,9 +2303,8 @@ fn assess_deferral_obligations_include_conditional_via_non_conditional_intermedi
     assert_eq!(deferred.obligations[0].asset, "app|lib/source.gen.dart");
     assert_eq!(deferred.obligations[0].digest, "b3-g1");
 
-    // Adding a second root that reaches a same-phase conditional asset
-    // through another non-conditional intermediate disqualifies
-    // deferral all-or-nothing.
+    // A second root reaches a same-phase conditional asset in a
+    // different slot with no ordering evidence. Deferral is all-or-nothing.
     let late_prod = make_test_spec(
         "lategen",
         1,
@@ -2329,7 +2380,7 @@ fn assess_deferral_obligations_include_conditional_via_non_conditional_intermedi
         &context_with_late,
         &current,
         &generated_with_late,
-        &DeferralScope::default(),
+        &scope,
         &mut late_diag,
     );
     assert!(late_assessment.is_none());
@@ -2338,7 +2389,62 @@ fn assess_deferral_obligations_include_conditional_via_non_conditional_intermedi
 }
 
 #[test]
-fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing() {
+fn evaluate_folds_only_unchanged_external_sources_reached_by_adopted_edges() {
+    let baseline = "app|lib/source.gen.dart";
+    let external = "ext|lib/pkg.dart";
+    let spec = make_test_spec("summary", 1, "app|lib/main.dart", "app|lib/out.txt", true);
+    let key = spec.action_key();
+    let mut assessment = Assessment {
+        query: vec![(baseline.into(), "b3-g1".into())],
+        baseline: BTreeSet::from([baseline.into()]),
+        recorded_closure: BTreeSet::from([baseline.into()]),
+        external_packages: BTreeSet::from(["ext".into()]),
+        candidates: vec![Candidate {
+            key: key.clone(),
+            roots: vec![baseline.into()],
+            deferred: Some(DeferredAction {
+                spec,
+                obligations: vec![],
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let answers = BTreeMap::from([(
+        baseline.into(),
+        ApiUnitEvidence {
+            fingerprint: Some("f-gen".into()),
+            deps: Some(vec![external.into()]),
+        },
+    )]);
+    let check = |assessment: &Assessment, eligible: bool| {
+        let mut diagnostics = CutoffDiagnostics {
+            enabled: true,
+            ..Default::default()
+        };
+        let evidence = evaluate(
+            &GraphState::default(),
+            assessment,
+            &answers,
+            "seed",
+            &mut diagnostics,
+        );
+        assert_eq!(evidence.deferred.contains_key(&key), eligible);
+        assert!(!evidence.learned.contains_key(external));
+        let counts = diagnostics.missing_evidence.unwrap();
+        assert_eq!(counts.external_units, usize::from(eligible));
+        assert_eq!(counts.missing_units, usize::from(!eligible));
+    };
+    check(&assessment, true);
+    assessment.changed.insert(external.into());
+    check(&assessment, false);
+    assessment.changed.clear();
+    assessment.generated.insert(external.into());
+    check(&assessment, false);
+}
+
+#[test]
+fn evaluate_constant_folds_external_units_and_queries_unbound_snapshot_units() {
     let consumer = make_test_spec(
         "summary",
         1,
@@ -2541,14 +2647,11 @@ fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing
         })
     );
 
-    // A snapshot-present unit (exists=true) without a bound
-    // fingerprint is NOT external and must remain missing_evidence,
-    // even when its package is external-eligible: this isolates the
-    // snapshot-existence guard from the package check.
+    // A mutable dependency still needs a verified snapshot baseline.
     insert_snapshot(
         &mut state,
         &mut current,
-        "ext|lib/unbound.dart",
+        "local|lib/unbound.dart",
         "u1",
         "u1",
         None,
@@ -2557,7 +2660,7 @@ fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing
         .resolver_dep_graph
         .get_mut("app|lib/mid.dart")
         .unwrap()
-        .push("ext|lib/unbound.dart".into());
+        .push("local|lib/unbound.dart".into());
     let context = state.dirty_context(&current);
     let mut unbound_diag = CutoffDiagnostics {
         enabled: true,
@@ -2576,7 +2679,16 @@ fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing
     assert!(
         !unbound_assessment
             .external_units
-            .contains("ext|lib/unbound.dart")
+            .contains("local|lib/unbound.dart")
+    );
+    let unit = "local|lib/unbound.dart";
+    assert_eq!(unbound_assessment.baseline, BTreeSet::from([unit.into()]));
+    assert_eq!(unbound_diag.baseline_units, 1);
+    assert_eq!(unbound_diag.query_units, 2);
+    assert!(
+        unbound_assessment
+            .query
+            .contains(&(unit.into(), "b3-u1".into()))
     );
     let unbound_evidence = evaluate(
         &state,
@@ -2586,7 +2698,7 @@ fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing
         &mut unbound_diag,
     );
     assert!(unbound_evidence.clean_actions.is_empty());
-    assert_eq!(unbound_diag.evaluate["app:summary"].missing_evidence, 1);
+    assert_eq!(unbound_diag.evaluate["app:summary"].unanswered_unit, 1);
     assert_eq!(
         unbound_diag.missing_evidence,
         Some(MissingEvidenceCounts {
@@ -2598,4 +2710,58 @@ fn evaluate_constant_folds_external_units_and_preserves_snapshot_unbound_missing
             missing_other_units: 1,
         })
     );
+
+    let mut answers = unchanged_dep;
+    answers.insert(
+        unit.into(),
+        ApiUnitEvidence {
+            fingerprint: Some("f-unit".into()),
+            deps: Some(vec!["ext|lib/pkg.dart".into()]),
+        },
+    );
+    let verified = evaluate(
+        &state,
+        &unbound_assessment,
+        &answers,
+        "seed-a",
+        &mut unbound_diag,
+    );
+    assert!(verified.clean_actions.contains(&consumer.action_key()));
+    assert_eq!(verified.learned[unit].as_ref().unwrap().digest, "u1");
+    assert_eq!(verified.learned_edges[unit], ["ext|lib/pkg.dart"]);
+    assert_eq!(
+        unbound_diag.missing_evidence.unwrap().missing_other_units,
+        0
+    );
+
+    state
+        .resolver_dep_graph
+        .insert(unit.into(), vec!["ext|lib/internal.dart".into()]);
+    let reassess = |current: &Snapshot| {
+        assess(
+            &state,
+            &specs,
+            &state.dirty_context(current),
+            current,
+            &generated,
+            &external_scope,
+            &mut CutoffDiagnostics::default(),
+        )
+        .unwrap()
+    };
+    let rejected = evaluate(
+        &state,
+        &reassess(&current),
+        &answers,
+        "seed-a",
+        &mut CutoffDiagnostics::default(),
+    );
+    assert!(rejected.clean_actions.is_empty());
+    assert!(!rejected.learned.contains_key(unit));
+    assert!(!rejected.learned_edges.contains_key(unit));
+
+    current.get_mut(unit).unwrap().digest = "b3-u2".into();
+    let changed = reassess(&current);
+    assert!(!changed.baseline.contains(unit));
+    assert!(changed.query.contains(&(unit.into(), "b3-u2".into())));
 }

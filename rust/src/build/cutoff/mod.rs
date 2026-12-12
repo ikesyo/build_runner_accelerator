@@ -27,7 +27,8 @@ pub(super) fn reset_stability_call_count() {
     stability::reset_stability_call_count();
 }
 
-use crate::builder::BuilderKind;
+use super::execution::{builder_slot, execution_order, spec_slot};
+use crate::builder::{BuilderKind, ConfiguredBuilder};
 use crate::digest::bare_digest;
 use crate::graph::{DirtyContext, GraphState};
 use crate::plan::BuildSpec;
@@ -37,11 +38,12 @@ use crate::worker::ApiUnitEvidence;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The outcome of a stage 4 preflight: the actions whose resolver
-/// observations are proven unchanged, plus the fingerprints the
+/// observations are proven unchanged, plus the fingerprints and edges the
 /// preflight learned, to merge into the graph with the build's save.
 pub(super) struct CutoffEvidence {
     pub(super) clean_actions: BTreeSet<String>,
     pub(super) deferred: DeferredActions,
+    pub(super) learned_edges: BTreeMap<String, Vec<String>>,
     pub(super) learned: BTreeMap<String, Option<ApiFingerprintRecord>>,
 }
 
@@ -68,12 +70,13 @@ pub(super) struct Obligation {
 
 pub(super) fn boundary_outcome(
     proof: &DeferredAction,
+    state: &GraphState,
     transaction: &super::transaction::PendingTransaction,
 ) -> BoundaryOutcome {
     let mut changed = false;
     for obligation in &proof.obligations {
         let Some(digest) =
-            transaction.staged_output_digest(&obligation.producer, &obligation.asset)
+            transaction.obligation_digest(state, &obligation.producer, &obligation.asset)
         else {
             return BoundaryOutcome::RanMissingOutcome;
         };
@@ -88,6 +91,7 @@ pub(super) fn boundary_outcome(
 
 #[derive(Default)]
 pub(super) struct DeferralScope<'a> {
+    pub(super) builders: &'a [ConfiguredBuilder],
     pub(super) shared_libraries: Option<&'a super::shared_parts::SharedLibraryPlan>,
     pub(super) conflicts: BTreeSet<String>,
     pub(super) disabled: bool,
@@ -129,12 +133,18 @@ pub(super) struct Assessment {
     /// graph, computed once by [`assess`] and reused by [`evaluate`]
     /// for the old view.
     recorded_closure: BTreeSet<String>,
-    /// Non-generated units in `recorded_closure` from pub-cache
-    /// external packages (`scope.external_packages`) absent from the
-    /// previous snapshot (`exists=true`) and unchanged across the
-    /// build boundary. Folded with a config-seeded constant
-    /// fingerprint during evaluation.
+    /// Unchanged, unbound pub-cache sources in the recorded closure.
+    /// Evaluation folds them with a config-seeded constant whether or
+    /// not the previous snapshot tracked them.
     external_units: BTreeSet<String>,
+    /// The same package allowlist applies when baseline answers reveal more units.
+    external_packages: BTreeSet<String>,
+}
+
+fn is_external(asset: &str, packages: &BTreeSet<String>) -> bool {
+    asset
+        .split_once('|')
+        .is_some_and(|(package, _)| packages.contains(package))
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -537,11 +547,8 @@ pub(super) fn assess_scheduled(
         .map(|plan| plan.cutoff_scope())
         .unwrap_or_default();
     let mut baseline = BTreeSet::new();
-    // Stable assets without a bound fingerprint earn one from their
-    // committed bytes: the query is digest-checked and the answer is
-    // only trusted when its direct edges match the recorded ones
-    // (see `evaluate`). This is independent of the deferral logic
-    // below, so it is registered before that block's early returns.
+    // Register stable baselines before the deferral logic's early returns.
+    // Evaluation verifies their direct edges against any nonempty record.
     for asset in &stability.stable_unbound {
         if let Some(previous) = state.assets.get(asset) {
             baseline.insert(asset.clone());
@@ -580,6 +587,11 @@ pub(super) fn assess_scheduled(
         let _deferred_span = crate::wall::Span::new("cutoff_assess_deferred");
         let specs_by_key: BTreeMap<_, _> =
             specs.iter().map(|spec| (spec.action_key(), spec)).collect();
+        let slot_ranks: BTreeMap<_, _> = execution_order(scope.builders)
+            .into_iter()
+            .enumerate()
+            .map(|(rank, index)| (builder_slot(&scope.builders[index]), rank))
+            .collect();
         let possible: BTreeSet<_> = candidates
             .iter()
             .filter(|candidate| {
@@ -652,7 +664,16 @@ pub(super) fn assess_scheduled(
                     }
                     if let Some((key, (phase, obligation))) = stability.may_run.get_key_value(asset)
                     {
-                        if *phase >= spec.instance.phase
+                        // The leaf check ignores self-reads. Never wait on the
+                        // consumer itself, or on a later application in this phase.
+                        let producer = spec_slot(specs_by_key[&obligation.producer]);
+                        let consumer = spec_slot(spec);
+                        if obligation.producer == candidate.key
+                            || *phase > spec.instance.phase
+                            || (*phase == spec.instance.phase
+                                && producer != consumer
+                                && !matches!((slot_ranks.get(&producer), slot_ranks.get(&consumer)),
+                                    (Some(p), Some(c)) if p < c))
                             || shared_assets.contains(asset)
                             || shared_producers.contains(obligation.producer.as_str())
                         {
@@ -711,23 +732,28 @@ pub(super) fn assess_scheduled(
             return None;
         }
     }
-    let external_units: BTreeSet<String> = closure
-        .iter()
-        .filter(|asset| {
-            asset
-                .split_once('|')
-                .is_some_and(|(package, _)| scope.external_packages.contains(package))
-                && !generated.contains(*asset)
-                && state
-                    .assets
-                    .get(asset.as_str())
-                    .is_none_or(|previous| !previous.exists)
-                && !changed_set.contains(asset.as_str())
-                && !deleted.contains(*asset)
-                && !appeared.contains(*asset)
-        })
-        .cloned()
-        .collect();
+    // DirtyContext compares presence and digest across both snapshots.
+    // Outside the proof's full generated set (including new declarations),
+    // no producer can replace these bytes, so one digest-verified answer
+    // supplies both folds without an obligation. Pub-cache sources
+    // use a constant even when a recorded read put them in the snapshot.
+    let mut external_units = BTreeSet::new();
+    for asset in &closure {
+        if generated.contains(asset)
+            || changed.contains(asset.as_str())
+            || stability::fingerprint_bound(state, asset)
+        {
+            continue;
+        }
+        if is_external(asset, &scope.external_packages) {
+            external_units.insert(asset.clone());
+        } else if let Some(previous) = state.assets.get(asset)
+            && previous.exists
+        {
+            baseline.insert(asset.clone());
+            query.insert(asset.clone(), previous.digest.clone());
+        }
+    }
     diagnostics.baseline_units = baseline.len();
     diagnostics.query_units = query.len();
     Some(Assessment {
@@ -744,6 +770,7 @@ pub(super) fn assess_scheduled(
         shared_assets: shared_assets.into_iter().map(str::to_owned).collect(),
         recorded_closure: closure,
         external_units,
+        external_packages: scope.external_packages.clone(),
     })
 }
 
@@ -759,10 +786,7 @@ pub(super) fn evaluate(
     seed: &str,
     diagnostics: &mut CutoffDiagnostics,
 ) -> CutoffEvidence {
-    let old_graph = GraphView {
-        base: &state.resolver_dep_graph,
-        overrides: None,
-    };
+    let mut learned_edges = BTreeMap::new();
     let mut learned = BTreeMap::new();
     let mut edge_overrides = BTreeMap::new();
     let mut fingerprint_overrides = BTreeMap::new();
@@ -783,8 +807,13 @@ pub(super) fn evaluate(
                 .collect();
             match (fingerprint, deps) {
                 (Some(fingerprint), Some(deps))
-                    if deps.iter().collect::<BTreeSet<_>>() == recorded =>
+                    if recorded.is_empty() || deps.iter().collect::<BTreeSet<_>>() == recorded =>
                 {
+                    // Both folds use the same digest-verified committed bytes.
+                    // A conditional unit still requires byte-identical settlement.
+                    if recorded.is_empty() && !deps.is_empty() {
+                        learned_edges.insert(asset.clone(), deps.clone());
+                    }
                     bound_fingerprints.insert(asset.clone(), fingerprint.clone());
                 }
                 _ => {
@@ -823,13 +852,43 @@ pub(super) fn evaluate(
             .entry(asset.clone())
             .or_insert_with(|| external_unit_fingerprint(seed, asset));
     }
+    let all_roots: Vec<&str> = assessment
+        .candidates
+        .iter()
+        .flat_map(|candidate| candidate.roots.iter().map(String::as_str))
+        .collect();
+    let old_graph = GraphView {
+        base: &state.resolver_dep_graph,
+        overrides: Some(&learned_edges),
+    };
+    let expanded = (!learned_edges.is_empty()).then(|| forward_closure(&old_graph, &all_roots));
+    let old_closure = expanded.as_ref().unwrap_or(&assessment.recorded_closure);
+    // Adopted baseline edges describe the same committed bytes in both
+    // views. Apply the same pub-cache rule to their newly reachable units,
+    // never to units introduced only by refreshed imports.
+    let mut external_units = assessment.external_units.len();
+    let mut unbound_adopted = BTreeSet::new();
+    for asset in old_closure.difference(&assessment.recorded_closure) {
+        if bound_fingerprints.contains_key(asset) {
+            continue;
+        }
+        if !assessment.generated.contains(asset)
+            && !assessment.changed.contains(asset)
+            && is_external(asset, &assessment.external_packages)
+        {
+            bound_fingerprints.insert(asset.clone(), external_unit_fingerprint(seed, asset));
+            external_units += 1;
+        } else {
+            unbound_adopted.insert(asset.as_str());
+        }
+    }
     if diagnostics.enabled {
         let mut counts = MissingEvidenceCounts {
-            closure_units: assessment.recorded_closure.len(),
-            external_units: assessment.external_units.len(),
+            closure_units: old_closure.len(),
+            external_units,
             ..Default::default()
         };
-        for asset in &assessment.recorded_closure {
+        for asset in old_closure {
             if !bound_fingerprints.contains_key(asset) {
                 counts.missing_units += 1;
                 if assessment.generated.contains(asset) {
@@ -847,6 +906,7 @@ pub(super) fn evaluate(
         }
         diagnostics.missing_evidence = Some(counts);
     }
+    edge_overrides.extend(learned_edges.clone());
     let new_graph = GraphView {
         base: &state.resolver_dep_graph,
         overrides: Some(&edge_overrides),
@@ -862,11 +922,6 @@ pub(super) fn evaluate(
     // Folds are per-unit values: compute them once per view over the
     // union of all candidates' roots instead of re-walking the
     // shared dependency tree (and re-hashing it) for every action.
-    let all_roots: Vec<&str> = assessment
-        .candidates
-        .iter()
-        .flat_map(|candidate| candidate.roots.iter().map(String::as_str))
-        .collect();
     let new_closure = {
         let _closure_span = crate::wall::Span::new("cutoff_evaluate_closure");
         forward_closure(&new_graph, &all_roots)
@@ -874,30 +929,28 @@ pub(super) fn evaluate(
     let (old_folds, new_folds) = {
         let _fold_span = crate::wall::Span::new("cutoff_evaluate_fold");
         (
-            fold_map(
-                &assessment.recorded_closure,
-                &old_graph,
-                &old_fingerprints,
-                seed,
-            ),
+            fold_map(old_closure, &old_graph, &old_fingerprints, seed),
             fold_map(&new_closure, &new_graph, &new_fingerprints, seed),
         )
     };
     let reverse_span = crate::wall::Span::new("cutoff_evaluate_reverse");
+    let unclassified = || {
+        new_closure
+            .union(old_closure)
+            .filter(|asset| !assessment.recorded_closure.contains(*asset))
+    };
     let generated_targets = assessment
         .unstable_generated
         .iter()
         .map(String::as_str)
         .chain(
-            new_closure
-                .difference(&assessment.recorded_closure)
+            unclassified()
                 .filter(|asset| assessment.generated.contains(*asset))
                 .map(String::as_str),
         )
         .collect();
     unanswered_targets.extend(
-        new_closure
-            .difference(&assessment.recorded_closure)
+        unclassified()
             .filter(|asset| assessment.changed.contains(*asset))
             .map(String::as_str),
     );
@@ -917,14 +970,29 @@ pub(super) fn evaluate(
         .iter()
         .map(String::as_str)
         .collect();
-    let [generated_old, lifecycle_old, unanswered_old] = reverse_reachable_sets(
+    let [
+        missing_old,
+        generated_old,
+        lifecycle_old,
+        unanswered_old,
+        conditional_old,
+        shared_old,
+    ] = reverse_reachable_sets(
         &old_graph,
         &all_roots,
-        &assessment.recorded_closure,
-        [&generated_targets, &lifecycle_targets, &unanswered_targets],
+        old_closure,
+        [
+            &unbound_adopted,
+            &generated_targets,
+            &lifecycle_targets,
+            &unanswered_targets,
+            &conditional_targets,
+            &shared_targets,
+        ],
     );
     let refreshed_dependency_targets = edge_overrides
         .iter()
+        .filter(|(asset, _)| !learned_edges.contains_key(*asset))
         .filter(|(asset, deps)| {
             let previous = state
                 .resolver_dep_graph
@@ -956,6 +1024,11 @@ pub(super) fn evaluate(
             &refreshed_dependency_targets,
         ],
     );
+    // Assessment collected obligations before adoption. Check the expanded
+    // old view once per proof with a shared index. Any further generated
+    // additions in the new view fail the refreshed-dependency check below.
+    let mut adopted_reach = (!learned_edges.is_empty() && !conditional_targets.is_empty())
+        .then(|| Reachability::build(&old_graph, &assessment.conditional_assets));
     drop(reverse_span);
     let mut clean_actions = BTreeSet::new();
     let mut deferred = BTreeMap::new();
@@ -973,12 +1046,16 @@ pub(super) fn evaluate(
             scratch_counts = EvaluateCounts::default();
             &mut scratch_counts
         };
+        if !candidate.blocked_generated && reaches(&missing_old) {
+            counts.missing_evidence += 1;
+            continue;
+        }
         if candidate.blocked_generated
             || reaches(&generated_old)
             || reaches(&generated_new)
             || match &candidate.deferred {
-                None => reaches(&conditional_new),
-                Some(_) => reaches(&shared_new),
+                None => reaches(&conditional_old) || reaches(&conditional_new),
+                Some(_) => reaches(&shared_old) || reaches(&shared_new),
             }
         {
             diagnostics.total_generated_blocked += 1;
@@ -1006,6 +1083,26 @@ pub(super) fn evaluate(
             continue;
         }
         if let Some(proof) = &candidate.deferred {
+            if let Some(index) = &mut adopted_reach {
+                let mut uncovered = false;
+                let roots = candidate
+                    .roots
+                    .iter()
+                    .filter(|root| conditional_old.contains(root.as_str()))
+                    .map(String::as_str);
+                index.for_each_reachable(roots, |asset| {
+                    // Assessment emits obligations in asset order.
+                    uncovered |= proof
+                        .obligations
+                        .binary_search_by(|o| o.asset.as_str().cmp(asset))
+                        .is_err();
+                });
+                if uncovered {
+                    diagnostics.total_generated_blocked += 1;
+                    counts.generated_asset += 1;
+                    continue;
+                }
+            }
             if reaches(&refreshed_roots) {
                 let roots: Vec<_> = candidate.roots.iter().map(String::as_str).collect();
                 let old = forward_closure(&old_graph, &roots);
@@ -1028,10 +1125,44 @@ pub(super) fn evaluate(
             clean_actions.insert(candidate.key.clone());
         }
     }
+    // A deferred action is a leaf. Even same-phase resolver consumption
+    // must exclude every obligated producer from the activation wave.
+    debug_assert!(deferred.values().all(|proof| {
+        proof
+            .obligations
+            .iter()
+            .all(|obligation| !deferred.contains_key(&obligation.producer))
+    }));
     CutoffEvidence {
         clean_actions,
         deferred,
+        learned_edges,
         learned,
+    }
+}
+
+/// A phase-hidden unit can be reported with empty edges during execution.
+/// Retain the verified edges only while the committed bytes still apply.
+pub(super) fn merge_baseline_edges(
+    state: &mut GraphState,
+    edges: BTreeMap<String, Vec<String>>,
+    transaction: &super::transaction::PendingTransaction,
+) {
+    for (asset, deps) in edges {
+        if transaction.deleted_overlay.contains(&asset)
+            || transaction.source_edits.contains_key(&asset)
+        {
+            continue;
+        }
+        if let Some(output) = transaction.pending_outputs.get(&asset)
+            && state
+                .assets
+                .get(&asset)
+                .is_none_or(|previous| previous.digest != output.digest)
+        {
+            continue;
+        }
+        state.resolver_dep_graph.insert(asset, deps);
     }
 }
 

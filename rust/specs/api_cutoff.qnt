@@ -6,8 +6,8 @@
 // worker answers.
 //
 // Model scope exclusions: shared-library contributions and directive
-// replays, was_filtered stability blocking, dependency-edge changes
-// (worker answers always report the recorded edges), import and
+// replays, was_filtered stability blocking, directive edits
+// (the gen -> peer edge may be missing from the record), import and
 // producer consumption cycles, missing-output settlement outcomes
 // (settlement assumes the producer staged an output), orphaned
 // generated-output removal when a producer input is deleted, and Dart
@@ -15,14 +15,16 @@
 // cutoff/tests.rs and the real-worker correctness script.
 module api_cutoff {
   // Graph topology: main -> dep -> {leaf, gen, ext}
-  //   gen: generated unit owned by producer (phase 0, input=leaf)
+  //   peer: phase 0 producer on leaf, always rewrites identical bytes
+  //   gen -> peer: phase 1 producer on leaf, initially missing this edge
   //   ext: pub-cache external unit (outside snapshot, constant-folded under config_ver)
-  // Actions (consumers at phase 1):
-  //   summary: api_cutoff=true, resolver-only (entrypoints=[main])
+  //   same: resolver-only consumer in the gen producer slot (phase 1)
+  // Later consumers (phase 2):
+  //   summary: api_cutoff=true, resolver-only (entrypoints=[main, peer])
   //   ast:     api_cutoff=true, resolver_content_reads=[dep] (always downgraded)
   //   direct:  api_cutoff=true, direct reads=[dep], entrypoints=[main]
   pure val SOURCES: Set[str] = Set("main", "dep", "leaf")
-  pure val UNITS: Set[str] = Set("main", "dep", "leaf", "gen")
+  pure val UNITS: Set[str] = Set("main", "dep", "leaf", "gen", "peer")
   pure val EDITABLE: Set[str] = Set("dep", "leaf")
 
   var disk_exists: str -> bool
@@ -40,6 +42,7 @@ module api_cutoff {
   // Recorded GraphState.asset_fingerprints: 0 means absent/unlearned.
   var fp_bound_digest: str -> int
   var fp_api: str -> int
+  var gen_edges_recorded: bool
 
   // Outcome of the most recent build (for safety invariants and Rust state check).
   var last_waived: Set[str]
@@ -60,18 +63,19 @@ module api_cutoff {
     comm_exists.get(u) and bound.get(u) == comm_content.get(u) and recorded_api.get(u) > 0
 
   action init = all {
-    disk_exists' = Map("main" -> true, "dep" -> true, "leaf" -> true, "gen" -> true),
-    disk_content' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1),
-    disk_api' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1),
+    disk_exists' = Map("main" -> true, "dep" -> true, "leaf" -> true, "gen" -> true, "peer" -> true),
+    disk_content' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1, "peer" -> 1),
+    disk_api' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1, "peer" -> 1),
     ext_api' = 1,
     config_ver' = 1,
-    committed_exists' = Map("main" -> true, "dep" -> true, "leaf" -> true, "gen" -> true),
-    committed_content' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1),
-    committed_api' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1),
+    committed_exists' = Map("main" -> true, "dep" -> true, "leaf" -> true, "gen" -> true, "peer" -> true),
+    committed_content' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1, "peer" -> 1),
+    committed_api' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1, "peer" -> 1),
     committed_ext_api' = 1,
     committed_config_ver' = 1,
-    fp_bound_digest' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1),
-    fp_api' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 1),
+    fp_bound_digest' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 0, "peer" -> 0),
+    fp_api' = Map("main" -> 1, "dep" -> 1, "leaf" -> 1, "gen" -> 0, "peer" -> 0),
+    gen_edges_recorded' = false,
     last_waived' = Set(),
     last_api_or_exist_changed' = false,
     last_dep_changed' = false,
@@ -82,8 +86,8 @@ module api_cutoff {
   }
 
   // Body-only edit: content digest advances, API signature stays unchanged.
-  action edit_body_only = {
-    nondet u = EDITABLE.oneOf()
+  action edit_body_only(units: Set[str]): bool = {
+    nondet u = units.oneOf()
     all {
       disk_exists.get(u),
       disk_content.get(u) < 5,
@@ -99,6 +103,7 @@ module api_cutoff {
       committed_config_ver' = committed_config_ver,
       fp_bound_digest' = fp_bound_digest,
       fp_api' = fp_api,
+      gen_edges_recorded' = gen_edges_recorded,
       last_waived' = last_waived,
       last_api_or_exist_changed' = last_api_or_exist_changed,
       last_dep_changed' = last_dep_changed,
@@ -128,6 +133,7 @@ module api_cutoff {
       committed_config_ver' = committed_config_ver,
       fp_bound_digest' = fp_bound_digest,
       fp_api' = fp_api,
+      gen_edges_recorded' = gen_edges_recorded,
       last_waived' = last_waived,
       last_api_or_exist_changed' = last_api_or_exist_changed,
       last_dep_changed' = last_dep_changed,
@@ -153,6 +159,7 @@ module api_cutoff {
     committed_config_ver' = committed_config_ver,
     fp_bound_digest' = fp_bound_digest,
     fp_api' = fp_api,
+    gen_edges_recorded' = gen_edges_recorded,
     last_waived' = last_waived,
     last_api_or_exist_changed' = last_api_or_exist_changed,
     last_dep_changed' = last_dep_changed,
@@ -179,6 +186,7 @@ module api_cutoff {
       committed_config_ver' = committed_config_ver,
       fp_bound_digest' = fp_bound_digest,
       fp_api' = fp_api,
+      gen_edges_recorded' = gen_edges_recorded,
       last_waived' = last_waived,
       last_api_or_exist_changed' = last_api_or_exist_changed,
       last_dep_changed' = last_dep_changed,
@@ -206,6 +214,7 @@ module api_cutoff {
       committed_config_ver' = committed_config_ver,
       fp_bound_digest' = fp_bound_digest,
       fp_api' = fp_api,
+      gen_edges_recorded' = gen_edges_recorded,
       last_waived' = last_waived,
       last_api_or_exist_changed' = last_api_or_exist_changed,
       last_dep_changed' = last_dep_changed,
@@ -235,6 +244,7 @@ module api_cutoff {
       committed_config_ver' = committed_config_ver,
       fp_bound_digest' = fp_bound_digest.set(u, 99),
       fp_api' = fp_api.set(u, committed_api.get(u)),
+      gen_edges_recorded' = gen_edges_recorded,
       last_waived' = last_waived,
       last_api_or_exist_changed' = last_api_or_exist_changed,
       last_dep_changed' = last_dep_changed,
@@ -262,6 +272,7 @@ module api_cutoff {
       committed_config_ver' = committed_config_ver,
       fp_bound_digest' = fp_bound_digest.set(u, 0),
       fp_api' = fp_api.set(u, 0),
+      gen_edges_recorded' = gen_edges_recorded,
       last_waived' = last_waived,
       last_api_or_exist_changed' = last_api_or_exist_changed,
       last_dep_changed' = last_dep_changed,
@@ -273,10 +284,10 @@ module api_cutoff {
   }
 
   // Run cutoff::assess + cutoff::evaluate, execute producer/settlement, and commit.
-  action run_cutoff_build = {
-    nondet answered = UNITS.powerset().oneOf()
-    nondet fp_failed = UNITS.powerset().oneOf()
-    nondet prod_bytes_changed = Set(false, true).oneOf()
+  action run_cutoff_build(answers: Set[Set[str]], failures: Set[Set[str]], changes: Set[bool]): bool = {
+    nondet answered = answers.oneOf()
+    nondet fp_failed = failures.oneOf()
+    nondet prod_bytes_changed = changes.oneOf()
     nondet prod_api_changed = Set(false, true).oneOf()
 
     val config_changed = config_ver != committed_config_ver
@@ -293,32 +304,33 @@ module api_cutoff {
       or (disk_exists.get(u) and disk_api.get(u) != committed_api.get(u))
     )
     // Cutoff runs only when the persisted graph matches config_ver,
-    // a source changed without an existence change, and the producer
+    // a source changed without an existence change, main still reaches
+    // leaf through dep (absent dep loses its outgoing edges), and the producer
     // for `gen` is planned (its input `leaf` exists).
     val assess_runs =
       not(config_changed)
       and changed != Set()
       and not(any_existence_change)
+      and disk_exists.get("dep")
       and disk_exists.get("leaf")
 
-    // Every source in the recorded closure must have a bound baseline
-    // fingerprint, including one deleted from the committed snapshot:
-    // the recorded edges still reach it, so the fold cannot compute
-    // without it. (`ext` is not in SOURCES; it is constant-folded.)
-    val existing_sources_have_baseline = SOURCES.forall(u =>
-      has_valid_baseline(u, fp_bound_digest, fp_api, committed_content, committed_exists)
+    // Only unchanged, present sources can supply both folds from a
+    // verified answer. Changed sources still need their old binding.
+    val unbound_sources = SOURCES.filter(u =>
+      not(has_valid_baseline(u, fp_bound_digest, fp_api, committed_content, committed_exists))
     )
-    // `gen` is either stable or conditional (`may_run`). In either
-    // case an unbound `gen` receives a baseline query over its
-    // committed bytes.
-    val gen_needs_baseline =
-      not(has_valid_baseline("gen", fp_bound_digest, fp_api, committed_content, committed_exists))
-    val query =
-      if (gen_needs_baseline) changed.union(Set("gen"))
-      else changed
+    val source_baselines = unbound_sources.exclude(changed).filter(u => committed_exists.get(u))
+    val existing_sources_have_baseline = unbound_sources.forall(u =>
+      source_baselines.contains(u) and assess_runs and answered.contains(u) and not(fp_failed.contains(u))
+    )
+    // Both generated units are in the union of recorded closures.
+    val generated_baselines = Set("gen", "peer").filter(u =>
+      not(has_valid_baseline(u, fp_bound_digest, fp_api, committed_content, committed_exists))
+    )
+    val query = changed.union(source_baselines).union(generated_baselines)
     val all_answered = query.exclude(answered) == Set() and query.intersect(fp_failed) == Set()
 
-    // Producer (phase 0, input=leaf) runs when config changed or leaf changed.
+    // Both producers run when config changed or leaf changed.
     val producer_runs = disk_exists.get("leaf") and (config_changed or changed.contains("leaf"))
     val gen_bytes_changed =
       producer_runs and prod_bytes_changed and committed_content.get("gen") < 50
@@ -330,23 +342,30 @@ module api_cutoff {
       if (gen_api_changed) committed_api.get("gen") + 1
       else committed_api.get("gen")
 
+    // A verified baseline supplies the missing gen -> peer edge in both
+    // folds. Peer must have a bound fingerprint even after adoption.
+    val adopt_edges = not(gen_edges_recorded) and assess_runs and generated_baselines.contains("gen")
+      and answered.contains("gen") and not(fp_failed.contains("gen"))
     val eval_ok =
       assess_runs
+      and (gen_edges_recorded or adopt_edges)
       and all_answered
       and existing_sources_have_baseline
       and not(api_or_exist_changed)
-    // When `leaf` changed, `gen` is conditional and consumers are
-    // deferred; settlement assumes the producer staged an output and
-    // waives only when `gen` bytes stay identical (the missing-outcome
-    // path is outside this model and covered by unit tests / harness).
-    val settled_ok = not(changed.contains("leaf")) or not(gen_bytes_changed)
-    val can_waive_summary = eval_ok and settled_ok
-    val can_waive_direct = can_waive_summary and not(changed.contains("dep"))
+    // Only summary already has an independent obligation for peer on
+    // first adoption. The other consumers need a recorded path before
+    // assessment can cover both producers on a leaf edit.
+    val uncovered_peer = adopt_edges and changed.contains("leaf")
+    val can_waive_summary = eval_ok and not(gen_bytes_changed)
+    val can_waive_same = can_waive_summary and not(uncovered_peer)
+    val can_waive_direct = can_waive_same and not(changed.contains("dep"))
     val changed_missing_baseline = (changed != Set()) and not(existing_sources_have_baseline)
-    val waived =
+    val later_waived =
       if (can_waive_direct) Set("summary", "direct")
       else if (can_waive_summary) Set("summary")
       else Set()
+
+    val waived = if (can_waive_same) later_waived.union(Set("same")) else later_waived
 
     val summary_runs =
       config_changed or (changed != Set() and not(waived.contains("summary")))
@@ -358,22 +377,17 @@ module api_cutoff {
       and ((assess_runs and query.contains(u) and answered.contains(u))
         or summary_runs)
     )
-    val gen_baseline_learned =
-      not(producer_runs)
-      and assess_runs
-      and gen_needs_baseline
-      and answered.contains("gen")
-      and not(fp_failed.contains("gen"))
+    val generated_learned = generated_baselines.intersect(answered).exclude(fp_failed)
 
     val source_snapshot_unchanged = SOURCES.mapBy(u =>
       disk_exists.get(u) == committed_exists.get(u)
       and (not(disk_exists.get(u)) or disk_content.get(u) == committed_content.get(u))
     )
     val next_bound = UNITS.mapBy(u =>
-      if (u == "gen") (
+      if (not(SOURCES.contains(u))) (
         if (producer_runs) 0
-        else if (gen_baseline_learned) committed_content.get("gen")
-        else fp_bound_digest.get("gen")
+        else if (assess_runs and generated_learned.contains(u)) committed_content.get(u)
+        else fp_bound_digest.get(u)
       ) else (
         if (relearned_sources.contains(u)) disk_content.get(u)
         else if (source_snapshot_unchanged.get(u)) fp_bound_digest.get(u)
@@ -381,10 +395,10 @@ module api_cutoff {
       )
     )
     val next_fp_api = UNITS.mapBy(u =>
-      if (u == "gen") (
+      if (not(SOURCES.contains(u))) (
         if (producer_runs) 0
-        else if (gen_baseline_learned) committed_api.get("gen")
-        else fp_api.get("gen")
+        else if (assess_runs and generated_learned.contains(u)) committed_api.get(u)
+        else fp_api.get(u)
       ) else (
         if (relearned_sources.contains(u)) disk_api.get(u)
         else if (source_snapshot_unchanged.get(u)) fp_api.get(u)
@@ -408,6 +422,7 @@ module api_cutoff {
       committed_config_ver' = config_ver,
       fp_bound_digest' = next_bound,
       fp_api' = next_fp_api,
+      gen_edges_recorded' = ((gen_edges_recorded or adopt_edges) and not(gen_bytes_changed)),
       last_waived' = waived,
       last_api_or_exist_changed' = api_or_exist_changed,
       last_dep_changed' = changed.contains("dep"),
@@ -419,15 +434,27 @@ module api_cutoff {
   }
 
   action step = any {
-    edit_body_only,
+    edit_body_only(EDITABLE),
     edit_api,
     edit_ext_api,
     delete_unit,
     restore_unit,
     inject_stale_fingerprint,
     forget_fingerprint,
-    run_cutoff_build,
+    run_cutoff_build(UNITS.powerset(), UNITS.powerset(), Set(false, true)),
   }
+
+  // Alternate a leaf body edit with a fully answered, identical rebuild.
+  action adoptedPeerStep = any {
+    all { disk_content == committed_content, edit_body_only(Set("leaf")) },
+    all { disk_content != committed_content, run_cutoff_build(Set(UNITS), Set(Set()), Set(false)) },
+  }
+
+  run adoptedPeerTest = init
+    .then(adoptedPeerStep).then(adoptedPeerStep)
+    .expect(last_waived == Set("summary") and gen_edges_recorded)
+    .then(adoptedPeerStep).then(adoptedPeerStep)
+    .expect(last_waived == Set("same", "summary", "direct"))
 
   // --- Safety Invariants (ADR 0065) ---
 
@@ -460,6 +487,7 @@ module api_cutoff {
     last_ext_api_changed implies (last_waived == Set())
 
   val inv_all = all {
+    last_waived.contains("same") implies last_waived.contains("summary"),
     inv_no_false_waive,
     inv_ast_never_waived,
     inv_direct_not_waived_on_dep_change,

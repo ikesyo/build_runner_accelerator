@@ -17,10 +17,9 @@ downstream consumers among planned actions, and keeps conditional evidence in
 memory for a single execution pass.
 
 In workspace execution, the central controller resolves pending leaf consumers
-when their configured application becomes ready, after earlier normal phases
-and any preceding related applications have completed. Each obligation is
-checked against successful transaction-owned output digests recorded in the
-current `PendingTransaction`. When every obligated output digest equals the
+after preceding obligated applications and the dirty wave of their
+own application have completed. Each obligation uses the staged or
+proven idle output rules of ADR 0061. When every obligated output digest equals the
 recorded digest, the controller reuses the committed action and output. When
 any obligated output is missing or has a different digest, the controller masks
 the consumer's prior outputs and schedules it through normal execution.

@@ -2,9 +2,9 @@ use crate::builder::RustBuildConfig;
 use crate::graph::{GRAPH_SCHEMA_VERSION, GraphState};
 use crate::metrics::graph_file_size;
 use crate::plan::output_path;
-use crate::snapshot::{AssetSnapshot, SnapshotLookup};
+use crate::snapshot::{AssetSnapshot, Snapshot, SnapshotLookup};
 use crate::workspace::Workspace;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -53,8 +53,8 @@ pub(super) struct CommitInputs<'a> {
 }
 
 /// Persists changed configuration/snapshot metadata without running actions.
-/// The graph is left untouched on an exact metadata match; read, encode, and
-/// filesystem errors propagate to the caller.
+/// The save is skipped when metadata and resolver edges are unchanged. IO and
+/// encoding errors propagate to the caller.
 pub(super) fn save_no_work(
     state: &mut GraphState,
     state_path: &Path,
@@ -255,6 +255,31 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
             .as_ref()
             .map(|reuse| reuse as SnapshotLookup<'_>),
     )?;
+    // Retention can restore a deleted output's logical digest. Honor the
+    // physical scan first, even for a report made before deletePrimaryInput.
+    for asset in &transaction_changed {
+        if post_snapshot.get(asset).is_some_and(|entry| !entry.exists) {
+            state.resolver_dep_graph.remove(asset);
+        }
+    }
+    if transaction.clean_artifact_tree {
+        // Undemanded cache outputs may have neither an action nor a scan
+        // entry. Require a journaled cache mutation and rule out rewrites
+        // and surviving package files before dropping their outgoing edges.
+        state.resolver_dep_graph.retain(|asset, _| {
+            let Ok(cache) = workspace.cache_path_for_asset(asset) else {
+                return true;
+            };
+            !mutations.contains(&cache)
+                || !matches!(cache.try_exists(), Ok(false))
+                || !matches!(
+                    workspace
+                        .path_for_asset(asset)
+                        .and_then(|path| path.try_exists()),
+                    Ok(false)
+                )
+        });
+    }
     reconcile_post_snapshot(
         &mut post_snapshot,
         state,
@@ -265,7 +290,12 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
         &written_outputs,
     );
     drop(scan);
-    state.supersede_api_fingerprint_reports(&transaction_changed);
+    invalidate_transaction_evidence(
+        state,
+        &transaction_changed,
+        &transaction.reported_deps,
+        &post_snapshot,
+    );
     let update = crate::wall::Span::new("graph_update_assets");
     state.update_assets(post_snapshot);
     drop(update);
@@ -296,6 +326,33 @@ fn location_path(
     match location {
         crate::builder::BuildTo::Source => workspace.path_for_asset(asset),
         crate::builder::BuildTo::Cache => workspace.cache_path_for_asset(asset),
+    }
+}
+
+/// Baseline edges can outlive the build that adopted them. Keep a fresh
+/// resolver replacement or an identical rewrite, but never carry outgoing
+/// edges from superseded bytes into the next build's cycle check.
+/// GraphState::update_assets separately drops explicitly missing origins, even
+/// when reported or omitted from this transaction's change set.
+pub(super) fn invalidate_transaction_evidence(
+    state: &mut GraphState,
+    changed: &BTreeSet<String>,
+    reported_deps: &HashSet<String>,
+    next: &Snapshot,
+) {
+    state.supersede_api_fingerprint_reports(changed);
+    for asset in changed {
+        if reported_deps.contains(asset) {
+            continue;
+        }
+        let unchanged = state
+            .assets
+            .get(asset)
+            .zip(next.get(asset))
+            .is_some_and(|(old, new)| old.exists && new.exists && old.digest == new.digest);
+        if !unchanged {
+            state.resolver_dep_graph.remove(asset);
+        }
     }
 }
 

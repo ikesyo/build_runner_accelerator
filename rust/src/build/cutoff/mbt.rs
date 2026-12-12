@@ -1,4 +1,5 @@
 use super::*;
+use crate::build::transaction::{PendingOutput, PendingTransaction};
 use crate::builder::{BuildTo, BuilderDefinition, BuilderKind};
 use crate::graph::{ActionState, GRAPH_SCHEMA_VERSION};
 use crate::plan::{BuildAction, BuilderInstance};
@@ -12,8 +13,9 @@ const MAIN: &str = "app|lib/main.dart";
 const DEP: &str = "app|lib/dep.dart";
 const LEAF: &str = "app|lib/leaf.dart";
 const GEN: &str = "app|lib/gen.g.dart";
+const PEER: &str = "app|lib/peer.g.dart";
 const EXT: &str = "ext|lib/ext.dart";
-const TRACKED_UNITS: [&str; 4] = ["main", "dep", "leaf", "gen"];
+const TRACKED_UNITS: [&str; 5] = ["main", "dep", "leaf", "gen", "peer"];
 
 fn asset_for(unit: &str) -> &'static str {
     match unit {
@@ -21,6 +23,7 @@ fn asset_for(unit: &str) -> &'static str {
         "dep" => DEP,
         "leaf" => LEAF,
         "gen" => GEN,
+        "peer" => PEER,
         other => panic!("unknown unit: {other}"),
     }
 }
@@ -29,7 +32,8 @@ fn deps_for(asset: &str) -> Vec<String> {
     match asset {
         MAIN => vec![DEP.to_string()],
         DEP => vec![LEAF.to_string(), GEN.to_string(), EXT.to_string()],
-        LEAF | GEN | EXT => vec![],
+        GEN => vec![PEER.to_string()],
+        LEAF | PEER | EXT => vec![],
         other => panic!("unknown asset: {other}"),
     }
 }
@@ -40,6 +44,7 @@ fn unit_from_asset(asset: &str) -> &'static str {
         DEP => "dep",
         LEAF => "leaf",
         GEN => "gen",
+        PEER => "peer",
         other => panic!("unexpected queried asset (external units must not be queried): {other}"),
     }
 }
@@ -127,6 +132,7 @@ fn make_spec(
 
 #[derive(Eq, PartialEq, Deserialize, Debug)]
 struct ObservedState {
+    gen_edges_recorded: bool,
     committed_exists: BTreeMap<String, bool>,
     committed_content: BTreeMap<String, i64>,
     committed_config_ver: i64,
@@ -136,7 +142,7 @@ struct ObservedState {
 }
 
 struct CutoffDriver {
-    producer_spec: BuildSpec,
+    producers: [BuildSpec; 2],
     consumer_specs: Vec<BuildSpec>,
     state: GraphState,
     disk_exists: BTreeMap<String, bool>,
@@ -153,11 +159,15 @@ impl CutoffDriver {
     fn new() -> Self {
         crate::build::mbt_support::warm_up_quint_evaluator();
         Self {
-            producer_spec: make_spec("producer", 0, LEAF, GEN, false),
+            producers: [
+                make_spec("peer", 0, LEAF, PEER, true),
+                make_spec("producer", 1, LEAF, GEN, true),
+            ],
             consumer_specs: vec![
-                make_spec("summary", 1, MAIN, "app|lib/main.summary.txt", true),
-                make_spec("ast", 1, MAIN, "app|lib/main.ast.txt", true),
-                make_spec("direct", 1, MAIN, "app|lib/main.direct.txt", true),
+                make_spec("producer", 1, MAIN, "app|lib/main.same.txt", true),
+                make_spec("summary", 2, MAIN, "app|lib/main.summary.txt", true),
+                make_spec("ast", 2, MAIN, "app|lib/main.ast.txt", true),
+                make_spec("direct", 2, MAIN, "app|lib/main.direct.txt", true),
             ],
             state: GraphState::default(),
             disk_exists: BTreeMap::new(),
@@ -172,9 +182,9 @@ impl CutoffDriver {
     }
 
     fn active_specs(&self) -> Vec<BuildSpec> {
-        let mut specs = Vec::with_capacity(self.consumer_specs.len() + 1);
+        let mut specs = Vec::with_capacity(self.consumer_specs.len() + self.producers.len());
         if self.disk_exists["leaf"] {
-            specs.push(self.producer_spec.clone());
+            specs.extend(self.producers.iter().cloned());
         }
         specs.extend(self.consumer_specs.iter().cloned());
         specs
@@ -183,25 +193,29 @@ impl CutoffDriver {
     fn current_snapshot(&self) -> Snapshot {
         TRACKED_UNITS
             .into_iter()
-            .filter_map(|u| {
+            .map(|u| {
+                // The model has explicit existence evidence for every tracked unit.
                 let exists = self.disk_exists[u];
-                if !exists {
-                    return None;
-                }
-                Some((
+                (
                     asset_for(u).to_string(),
                     AssetSnapshot {
-                        exists: true,
-                        digest: snapshot_digest(self.disk_content[u]),
+                        exists,
+                        digest: if exists {
+                            snapshot_digest(self.disk_content[u])
+                        } else {
+                            String::new()
+                        },
                         size: 0,
                     },
-                ))
+                )
             })
             .collect()
     }
 
     fn action_name_from_key(&self, key: &str) -> &'static str {
-        if key.contains("app:summary") {
+        if key.contains("app:producer") {
+            "same"
+        } else if key.contains("app:summary") {
             "summary"
         } else if key.contains("app:ast") {
             "ast"
@@ -243,6 +257,7 @@ impl State<CutoffDriver> for ObservedState {
             }
         }
         Ok(ObservedState {
+            gen_edges_recorded: d.state.resolver_dep_graph.get(GEN) == Some(&deps_for(GEN)),
             committed_exists,
             committed_content,
             committed_config_ver: parse_config_ver(&d.state.config_digest),
@@ -259,41 +274,25 @@ impl Driver for CutoffDriver {
     fn step(&mut self, step: &Step) -> Result {
         switch!(step {
             init => {
-                self.disk_exists = BTreeMap::from([
-                    ("main".into(), true),
-                    ("dep".into(), true),
-                    ("leaf".into(), true),
-                    ("gen".into(), true),
-                ]);
-                self.disk_content = BTreeMap::from([
-                    ("main".into(), 1),
-                    ("dep".into(), 1),
-                    ("leaf".into(), 1),
-                    ("gen".into(), 1),
-                ]);
-                self.disk_api = BTreeMap::from([
-                    ("main".into(), 1),
-                    ("dep".into(), 1),
-                    ("leaf".into(), 1),
-                    ("gen".into(), 1),
-                ]);
+                self.disk_exists = TRACKED_UNITS.map(|u| (u.into(), true)).into();
+                self.disk_content = TRACKED_UNITS.map(|u| (u.into(), 1)).into();
+                self.disk_api = self.disk_content.clone();
                 self.ext_api = 1;
                 self.config_ver = 1;
                 self.committed_content = self.disk_content.clone();
                 self.committed_api = self.disk_api.clone();
 
                 let mut actions = BTreeMap::new();
-                actions.insert(
-                    self.producer_spec.action_key(),
-                    ActionState {
-                        builder: self.producer_spec.instance.builder.id.clone(),
+                for spec in &self.producers {
+                    actions.insert(spec.action_key(), ActionState {
+                        builder: spec.instance.builder.id.clone(),
                         input: LEAF.to_string(),
-                        outputs: vec![GEN.to_string()],
-                        output_digests: BTreeMap::from([(GEN.to_string(), snapshot_digest(1))]),
+                        outputs: spec.outputs.clone(),
+                        output_digests: BTreeMap::from([(spec.outputs[0].clone(), snapshot_digest(1))]),
                         status: "success".to_string(),
                         ..ActionState::default()
-                    },
-                );
+                    });
+                }
                 for spec in &self.consumer_specs {
                     let key = spec.action_key();
                     let name = self.action_name_from_key(&key);
@@ -305,7 +304,11 @@ impl Driver for CutoffDriver {
                         } else {
                             vec![]
                         },
-                        resolver_entrypoints: vec![MAIN.to_string()],
+                        resolver_entrypoints: if name == "summary" {
+                            vec![MAIN.into(), PEER.into()]
+                        } else {
+                            vec![MAIN.into()]
+                        },
                         resolver_content_reads: if name == "ast" {
                             vec![DEP.to_string()]
                         } else {
@@ -317,7 +320,7 @@ impl Driver for CutoffDriver {
                     };
                     actions.insert(key, action);
                 }
-                let asset_fingerprints = TRACKED_UNITS
+                let asset_fingerprints = ["main", "dep", "leaf"]
                     .into_iter()
                     .map(|u| {
                         (
@@ -334,12 +337,12 @@ impl Driver for CutoffDriver {
                     config_digest: config_digest_for(1),
                     assets: self.current_snapshot(),
                     actions,
-                    output_locations: BTreeMap::from([(GEN.to_string(), false)]),
+                    output_locations: BTreeMap::from([(GEN.into(), false), (PEER.into(), false)]),
                     resolver_dep_graph: BTreeMap::from([
                         (MAIN.to_string(), deps_for(MAIN)),
                         (DEP.to_string(), deps_for(DEP)),
                         (LEAF.to_string(), deps_for(LEAF)),
-                        (GEN.to_string(), deps_for(GEN)),
+                        (PEER.to_string(), deps_for(PEER)),
                         (EXT.to_string(), deps_for(EXT)),
                     ]),
                     asset_fingerprints,
@@ -419,8 +422,11 @@ impl Driver for CutoffDriver {
                 };
 
                 let mut waived = BTreeSet::new();
-                let mut learned: BTreeMap<String, Option<ApiFingerprintRecord>> = BTreeMap::new();
-
+                let mut learned = BTreeMap::new();
+                let mut learned_edges = BTreeMap::new();
+                let dirty: &[BuildSpec] = if producer_runs { &self.producers } else { &[] };
+                let mut transaction = PendingTransaction::new(dirty, &self.state, Vec::new());
+                let mut deferred = BTreeMap::new();
                 if self.state.is_compatible(&config_digest)
                     && let Some(assessment) = assess(
                         &self.state,
@@ -454,25 +460,41 @@ impl Driver for CutoffDriver {
                     for key in &evidence.clean_actions {
                         waived.insert(self.action_name_from_key(key).to_string());
                     }
-                    // Model abstraction: settlement assumes the producer staged
-                    // an output (missing-outcome boundary runs are outside the
-                    // model and covered by unit tests and the harness).
-                    let staged_gen_digest = snapshot_digest(next_gen_content);
-                    for (key, proof) in &evidence.deferred {
-                        assert!(
-                            !proof.obligations.is_empty(),
-                            "deferred action must carry obligations"
-                        );
-                        let settled = proof.obligations.iter().all(|obligation| {
-                            assert_eq!(obligation.producer, self.producer_spec.action_key());
-                            assert_eq!(obligation.asset, GEN);
-                            staged_gen_digest == obligation.digest
-                        });
-                        if settled {
-                            waived.insert(self.action_name_from_key(key).to_string());
-                        }
-                    }
+                    deferred = evidence.deferred;
                     learned = evidence.learned;
+                    learned_edges = evidence.learned_edges;
+                }
+
+                // Both outputs are masked until their dirty producers finish.
+                for proof in deferred.values() {
+                    assert_eq!(boundary_outcome(proof, &self.state, &transaction),
+                        BoundaryOutcome::RanMissingOutcome);
+                }
+                for spec in dirty {
+                    let asset = &spec.outputs[0];
+                    let key = spec.action_key();
+                    let mut action = self.state.actions[&key].clone();
+                    let digest = snapshot_digest(if asset == GEN { next_gen_content } else { 1 });
+                    action.output_digests.insert(asset.clone(), digest.clone());
+                    transaction.pending_actions.insert(key, action);
+                    transaction.pending_outputs.insert(asset.clone(), PendingOutput {
+                        builder: spec.instance.builder.clone(),
+                        bytes: Arc::from([]),
+                        digest,
+                    });
+                    transaction.deleted_overlay.remove(asset);
+                }
+                for (key, proof) in &deferred {
+                    assert_eq!(proof.obligations.len(), self.producers.len());
+                    for spec in &self.producers {
+                        assert!(proof.obligations.iter().any(|o|
+                            o.producer == spec.action_key() && o.asset == spec.outputs[0]));
+                    }
+                    if boundary_outcome(proof, &self.state, &transaction)
+                        == BoundaryOutcome::WaivedIdentical
+                    {
+                        waived.insert(self.action_name_from_key(key).to_string());
+                    }
                 }
 
                 // Apply the build-boundary fingerprint lifecycle through
@@ -482,9 +504,17 @@ impl Driver for CutoffDriver {
                 let summary_runs =
                     config_changed || (!changed_assets.is_empty() && !waived.contains("summary"));
                 self.state.merge_api_fingerprints(learned);
+                merge_baseline_edges(&mut self.state, learned_edges, &transaction);
                 // Model abstraction: when `summary` runs, relearn all existing
                 // source units in the closure (subject to `fp_failed`).
                 if summary_runs {
+                    // A resolver walk restores outgoing edges of reappeared
+                    // sources independently of fingerprint extraction.
+                    transaction.merge_dep_graph(&mut self.state, [MAIN, DEP, LEAF]
+                        .into_iter()
+                        .filter(|asset| current[*asset].exists)
+                        .map(|asset| (asset.to_string(), deps_for(asset)))
+                        .collect());
                     let reports: BTreeMap<String, Option<ApiFingerprintRecord>> =
                         ["main", "dep", "leaf"]
                             .into_iter()
@@ -508,21 +538,14 @@ impl Driver for CutoffDriver {
                 if producer_runs {
                     self.disk_content.insert("gen".into(), next_gen_content);
                     self.disk_api.insert("gen".into(), next_gen_api);
-                    let new_gen_digest = snapshot_digest(next_gen_content);
-                    if let Some(entry) = post_snapshot.get_mut(GEN) {
-                        entry.digest = new_gen_digest.clone();
-                    }
-                    if let Some(action) = self
-                        .state
-                        .actions
-                        .get_mut(&self.producer_spec.action_key())
-                    {
-                        action
-                            .output_digests
-                            .insert(GEN.to_string(), new_gen_digest);
-                    }
-                    self.state
-                        .supersede_api_fingerprint_reports(&BTreeSet::from([GEN.to_string()]));
+                    post_snapshot.get_mut(GEN).unwrap().digest = snapshot_digest(next_gen_content);
+                    self.state.actions.extend(transaction.pending_actions);
+                    crate::build::commit::invalidate_transaction_evidence(
+                        &mut self.state,
+                        &transaction.pending_outputs.into_keys().collect(),
+                        &transaction.reported_deps,
+                        &post_snapshot,
+                    );
                 }
                 self.state.config_digest = config_digest;
                 self.state.update_assets(post_snapshot);
@@ -548,5 +571,15 @@ impl Driver for CutoffDriver {
 
 #[quint_run(spec = "specs/api_cutoff.qnt", max_samples = 200, max_steps = 25)]
 fn mbt_api_cutoff() -> impl Driver {
+    CutoffDriver::new()
+}
+
+#[quint_run(
+    spec = "specs/api_cutoff.qnt",
+    step = "adoptedPeerStep",
+    max_samples = 1,
+    max_steps = 4
+)]
+fn mbt_api_cutoff_adopted_peer() -> impl Driver {
     CutoffDriver::new()
 }

@@ -201,7 +201,7 @@ pub(super) fn run(
         let dep_graph = active.take_dep_graph();
         let api_fingerprints = active.take_api_fingerprints();
         built?;
-        state.resolver_dep_graph.extend(dep_graph);
+        transaction.merge_dep_graph(state, dep_graph);
         state.merge_api_fingerprints(api_fingerprints);
         pool_metrics = active.metrics();
     } else if let Some(active) = pool.as_deref() {
