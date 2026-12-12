@@ -26,17 +26,17 @@ and element models addressed by content- and version-derived keys.
 
 ## Decision
 
-- Construct each worker's analysis driver with a
-  `MemoryCachingByteStore(FileByteStore(dir))` under the machine-wide cache
-  root (`acceleratorCacheDirectory()`, overridable via
-  `BUILD_RUNNER_ACCELERATOR_CACHE`): `byte_store/<fingerprint>`. The
-  directory is shared by every worker in the build, across builds, and
-  across checkouts of the same toolchain (ADR 0012).
+- Construct each worker's analysis driver with the packed disk byte store
+  under the machine-wide cache root (`acceleratorCacheDirectory()`,
+  overridable via `BUILD_RUNNER_ACCELERATOR_CACHE`):
+  `byte_store/v2/<fingerprint>`. The directory is shared by every worker in
+  the build, across builds, and across checkouts of the same toolchain
+  (ADR 0012).
   The store instance itself is kept per fingerprint for the life of the
-  worker process so phase-reset driver rebuilds keep the in-memory layer the
-  earlier phases already warmed; keys are content- and version-addressed and
-  the memory layer never caches misses, so a rebuilt driver cannot observe a
-  stale or phantom entry.
+  worker process so phase-reset driver rebuilds reuse its in-memory index
+  instead of re-scanning the journal; keys are content- and
+  version-addressed and entries are checksum-validated on read, so a rebuilt
+  driver cannot observe a stale or phantom entry.
 - `<fingerprint>` is the truncated SHA-256 of the SDK summary bytes, the
   enabled experiments, and the resolved analyzer package root. Byte-store keys
   do not include SDK or analyzer identity, so the fingerprint keeps entries
