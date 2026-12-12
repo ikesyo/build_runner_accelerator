@@ -180,8 +180,9 @@ Stock ran first; execution order and host scheduling may affect the results.
 Diagnostics and traces were disabled. All native samples used AOT workers.
 
 Before timing any `dart run` invocation, run `pub get` in the measured
-workspace so `pubspec.lock` and `.dart_tool/package_config.json` are in sync,
-and record that state with the results. When the lockfile is newer than the
+workspace, run any `dart run` command once, and then run
+`touch .dart_tool/package_config.json`. Record that state with the results.
+When the lockfile is newer than the
 package config, pub re-resolves dependencies on every `dart run`; because the
 resolution result is unchanged, the package config is not rewritten and the
 cost recurs on each run (about 1.0 s on the 78-package synthetic workspace),
