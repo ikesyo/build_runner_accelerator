@@ -52,7 +52,10 @@ is not a substitute for this command-level writer exclusion.
 
 The graph format is an implementation-owned versioned binary under
 .dart_tool/build_runner_accelerator/. It is not build-runner's private
-AssetGraph format. Unchanged no-op builds do not rewrite the graph.
+AssetGraph format. The ordinary `save_no_work` path skips graph rewrites once
+all metadata, including [file stamp evidence](0067-initial-snapshot-stamps.md),
+is stable. Filtered builds publish the graph through `commit` even when no
+actions run.
 
 ## Consequences
 

@@ -42,18 +42,22 @@ match either the before or intended after digest, or be absent. Reject non-file 
 links, damaged/missing backups, incompatible/relocated journals and unexpected
 external edits. Checksums follow the journal version rather than the disposable
 cache algorithm: new journals use BLAKE3, while an existing format-1 FNV journal
-can be rolled back by the same executable. Any backed-up graph must pass strict
-current binary-layout validation (`BRAG\x04`); its cache schema may be obsolete,
-in which case recovery restores its original bytes with the output files before
-ordinary loading invalidates obsolete cache evidence. When a new publication
-starts over a pre-existing graph file whose binary format or layout is already
-obsolete/undecodable (invalidated on load rather than reused), preparation omits
-the graph backup and records `discard_graph_on_recovery: true` in the journal;
-interrupted recovery then restores every output to its pre-publication bytes and
-removes the obsolete or partial graph file so the next build regenerates it. No
-legacy graph-format decoder is retained for recovery: an unfinished journal left
-by an older binary whose backed-up graph fails current binary-layout validation
-is rejected while preserving all undo evidence. Never discard recovery ownership
+can be rolled back by the same executable. A backed-up graph that passes strict
+current binary-layout validation (`BRAG\x05`) is restored with the output
+files; its cache schema may be obsolete, in which case ordinary loading
+invalidates obsolete cache evidence after rollback. A backed-up graph in an
+obsolete binary format (an unfinished journal left by an older binary,
+recovered after updating) is never decoded: output rollback does not depend
+on the graph, so recovery restores every output to its pre-publication bytes,
+discards the graph, and the next build is a cold rebuild, matching ordinary
+loading invalidating an obsolete graph after a successful build. The same
+discard applies when a new publication starts over a pre-existing graph file
+whose binary format or layout is already obsolete/undecodable (invalidated on
+load rather than reused): preparation omits the graph backup and records
+`discard_graph_on_recovery: true` in the journal. No legacy graph-format
+decoder is retained for recovery. A backed-up graph that is corrupt or uses a
+newer format than the running executable understands is rejected while
+preserving all undo evidence. Never discard recovery ownership
 before rollback completes. Preserve all recovery evidence and report the
 affected path and safe next steps. The journal is trusted private metadata, not
 protection against an adversary editing it or digest collisions.

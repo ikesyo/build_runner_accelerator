@@ -387,6 +387,7 @@ fn observe_filtered_source(
                 Err(error) => return Err(error),
             };
             let snapshot = bra_model::snapshot::AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: bra_core::digest::digest_bytes(&bytes),
                 size: bytes.len() as u64,
@@ -408,6 +409,7 @@ fn missing_source_observation() -> FilteredSourceObservation {
     FilteredSourceObservation {
         content: FilteredSourceContent::Missing,
         snapshot: bra_model::snapshot::AssetSnapshot {
+            stamp: None,
             exists: false,
             digest: bra_core::digest::digest_bytes(b"<missing>"),
             size: 0,

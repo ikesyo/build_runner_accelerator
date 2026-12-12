@@ -9,7 +9,7 @@ use crate::protocol::GlobRead;
 use crate::snapshot::Snapshot;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const GRAPH_SCHEMA_VERSION: u32 = 10;
+pub const GRAPH_SCHEMA_VERSION: u32 = 11;
 
 /// Persisted observations for one builder action, used to decide reuse and
 /// retain the actual output set from its last successful execution.
@@ -148,7 +148,12 @@ impl GraphState {
     pub fn update_metadata_if_changed(&mut self, config_digest: &str, snapshot: Snapshot) -> bool {
         let changed = self.schema_version != GRAPH_SCHEMA_VERSION
             || self.config_digest != config_digest
-            || self.assets != snapshot;
+            || self.assets.len() != snapshot.len()
+            || !self
+                .assets
+                .iter()
+                .zip(&snapshot)
+                .all(|((key, old), (asset, new))| key == asset && old.persisted_eq(new));
         if !changed {
             // Even a no-work save can inherit stale resolver evidence.
             return self.prune_deleted_resolver_edges();

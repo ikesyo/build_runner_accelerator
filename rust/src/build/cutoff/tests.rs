@@ -102,6 +102,7 @@ fn state_with(edges: &[(&str, &[&str])], fps: &[(&str, &str)], action: ActionSta
             (
                 asset.to_string(),
                 crate::snapshot::AssetSnapshot {
+                    stamp: None,
                     exists: true,
                     digest: format!("b3-digest-of-{asset}"),
                     size: 0,
@@ -844,6 +845,7 @@ fn stability_proof_matches_between_indexed_and_cached_reachability() {
         assets.insert(
             output.clone(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: digest.clone(),
                 size: 1,
@@ -989,6 +991,7 @@ fn stability_cycle_published_output_and_stable_unbound() {
         state.assets.insert(
             output.clone(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest,
                 size: 1,
@@ -1267,6 +1270,7 @@ fn stability_cycle_seed_propagates_to_downstream_producer() {
         state.assets.insert(
             output.clone(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest,
                 size: 1,
@@ -1782,6 +1786,7 @@ fn evaluate_diagnostics_breaks_down_missing_evidence() {
         state.assets.insert(
             asset.to_string(),
             crate::snapshot::AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: format!("b3-digest-of-{asset}"),
                 size: 0,
@@ -1930,6 +1935,7 @@ fn insert_snapshot(
     state.assets.insert(
         asset.to_string(),
         AssetSnapshot {
+            stamp: None,
             exists: true,
             digest: format!("b3-{old_digest}"),
             size: 1,
@@ -1938,6 +1944,7 @@ fn insert_snapshot(
     snapshot.insert(
         asset.to_string(),
         AssetSnapshot {
+            stamp: None,
             exists: true,
             digest: format!("b3-{new_digest}"),
             size: 1,

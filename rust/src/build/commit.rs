@@ -551,12 +551,63 @@ fn reconcile_post_snapshot(
             for output in &action.outputs {
                 if !written_outputs.contains(output)
                     && let Some(retained) = initial.get(output)
+                    && post_snapshot.get(output) != Some(retained)
                 {
-                    post_snapshot.insert(output.clone(), retained.clone());
+                    let mut logical = retained.clone();
+                    logical.stamp = None;
+                    post_snapshot.insert(output.clone(), logical);
                 }
             }
         }
     }
+}
+
+#[test]
+fn filtered_first_reads_and_logical_retention_do_not_inherit_post_scan_stamps() {
+    let observed_asset = "external|lib/a";
+    let kept = "app|lib/kept";
+    let edited = "app|lib/edited";
+    let entry = |digest: &str, stamp| AssetSnapshot {
+        exists: true,
+        digest: digest.into(),
+        size: 1,
+        stamp,
+    };
+    let state = GraphState {
+        actions: [(
+            "builder".into(),
+            crate::graph::ActionState {
+                outputs: vec![kept.into(), edited.into()],
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let initial = Snapshot::from([
+        (kept.into(), entry("a", None)),
+        (edited.into(), entry("a", Some([1; 8]))),
+    ]);
+    let generated = [kept.into(), edited.into()].into();
+    let observed = Snapshot::from([(observed_asset.into(), entry("a", None))]);
+    let mut post = Snapshot::from([
+        (observed_asset.into(), entry("a", Some([2; 8]))),
+        (kept.into(), entry("a", Some([3; 8]))),
+        (edited.into(), entry("b", Some([4; 8]))),
+    ]);
+    reconcile_post_snapshot(
+        &mut post,
+        &state,
+        &BTreeMap::new(),
+        None,
+        Some((&initial, &generated, &observed)),
+        true,
+        &BTreeSet::new(),
+    );
+    assert_eq!(post[observed_asset].stamp, None);
+    assert_eq!(post[kept].stamp, Some([3; 8]));
+    assert_eq!(post[edited].digest, "a");
+    assert_eq!(post[edited].stamp, None);
 }
 
 /// Compare the final transaction's package-path mutations. Artifact-tree

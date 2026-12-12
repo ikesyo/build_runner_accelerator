@@ -140,6 +140,7 @@ pub(super) fn run(
         demand_snapshot.insert(
             asset.clone(),
             crate::snapshot::AssetSnapshot {
+                stamp: None,
                 exists: false,
                 digest: crate::digest::digest_bytes(b"<missing>"),
                 size: 0,
@@ -313,7 +314,7 @@ pub(super) fn run(
             let source_conflict_changed = spec.instance.builder.build_to
                 == crate::builder::BuildTo::Source
                 && !state.watch_generated_sources.contains(output)
-                && (state.assets.get(output) != current_snapshot.get(output)
+                && (super::snapshot_entry_changed(&state.assets, current_snapshot, output)
                     || changed_paths.contains(&crate::watch::normalized_watch_path(
                         &workspace.path_for_asset(output)?,
                     )));

@@ -14,6 +14,7 @@ fn dirty_context_benchmark() {
             state.assets.insert(
                 asset.clone(),
                 AssetSnapshot {
+                    stamp: None,
                     exists: true,
                     digest: "0123456789abcdef".to_owned(),
                     size: 1024,
@@ -36,6 +37,7 @@ fn dirty_context_benchmark() {
                 current.insert(
                     "app|lib/shared.dart".to_owned(),
                     AssetSnapshot {
+                        stamp: None,
                         exists: true,
                         digest: "changed".to_owned(),
                         size: 1,

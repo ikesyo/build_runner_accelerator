@@ -427,7 +427,7 @@ def watch_process_cleanup_comparison(tmp):
 
 def obsolete_graph_comparison(tmp):
     """Obsolete private graphs reset natively, with transactional publication."""
-    for version, filtered in ((1, False), (3, True)):
+    for version, filtered in ((1, False), (4, True)):
         name = f'obsolete-{version}-{filtered}'
         stock, native = tmp / (name + '-stock'), tmp / (name + '-native')
         prepare(stock); prepare(native)
@@ -435,7 +435,7 @@ def obsolete_graph_comparison(tmp):
         check(stock, native, flags)
         graph = native / '.dart_tool/build_runner_accelerator/graph-v3.bin'
         data = bytearray(graph.read_bytes())
-        assert data[:5] == b'BRAG\x04', data[:5]
+        assert data[:5] == b'BRAG\x05', data[:5]
         data[4] = version
         graph.write_bytes(data)
         # Resetting private state follows cold-build semantics, just as
@@ -456,7 +456,7 @@ def obsolete_graph_comparison(tmp):
         assert (outputs(native), graph.read_bytes(), graph.stat().st_mtime_ns) == before
         (native / 'lib/common.txt').write_text('common\n')
         check(stock, native, flags)
-        assert graph.read_bytes()[:5] == b'BRAG\x04'
+        assert graph.read_bytes()[:5] == b'BRAG\x05'
         assert check(stock, native, flags) == Counter()
         print(f'build-filter: PASS {name} native reset, verification/failure recovery and no-op', flush=True)
 
@@ -776,7 +776,6 @@ def watch_resolver_failure_graph_comparison(tmp):
     before_outputs = outputs(native)
     assert before_stock_outputs == before_outputs, (before_stock_outputs, before_outputs)
     graph_path = native / '.dart_tool/build_runner_accelerator/graph-v3.bin'
-    before_graph = graph_path.read_bytes()
 
     handles = []
     barriers = {}
@@ -794,6 +793,9 @@ def watch_resolver_failure_graph_comparison(tmp):
                 'BUILD_FILTER_RESOLVER_FAILURE_RELEASE': str(release),
             }
             handles.append(watch(root, mode, flags, jobs=4, extra_env=extras))
+        # The initial watch build can learn stamp evidence. Check graph
+        # stability only across the failed cycle.
+        before_graph = graph_path.read_bytes()
         assert outputs(stock) == outputs(native) == before_outputs
         for root in (stock, native):
             history_path(root).unlink(missing_ok=True)

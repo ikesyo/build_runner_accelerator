@@ -90,19 +90,21 @@ opt_compare() {
 opt_run_stock initial
 opt_run_native initial
 opt_compare initial
-cp "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" "$opt_dir/initial.graph"
+# Allow newly published files to settle before the member learns stamps.
+sleep 3
 opt_run_stock noop
 verification_run_command_in_dir "$opt_native/a" "workspace/launcher/noop" "$opt_dir/launcher-noop.log" 300 \
   env PUB_CACHE="$pub_cache" BUILD_RUNNER_ACCELERATOR_BIN="$BUILD_RUNNER_ACCELERATOR_BIN" \
   BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 "$dart_bin" --suppress-analytics \
   run build_runner_accelerator build --workspace --dart "$dart_bin" --force-jit --jobs 1
+cp "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" "$opt_dir/learned.graph"
 VERIFY_COMMAND_LOG="$opt_dir/native-root.log" VERIFY_WORKSPACE="$opt_native" \
   BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \
   build --root "$opt_native" --dart "$dart_bin" --workspace --force-jit --jobs 1
 opt_compare noop
 grep -Fq 'No work to do (Rust frontend)' "$opt_dir/launcher-noop.log" || fail 'member no-op ran work'
 grep -Fq 'No work to do (Rust frontend)' "$opt_dir/native-root.log" || fail 'root no-op ran work'
-cmp "$opt_dir/initial.graph" "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" || fail 'no-op changed graph'
+cmp "$opt_dir/learned.graph" "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" || fail 'no-op changed graph'
 cp "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" "$opt_dir/locked.graph"
 for scope in member coordination; do
   if [[ "$scope" == member ]]; then
@@ -508,6 +510,10 @@ sched_clean_native_state
 BUILD_RUNNER_ACCELERATOR_BYTE_STORE=0 sched_run_native no-shared-store 2 1
 sched_compare no-shared-store
 sched_check_history no-shared-store 2 1
+# Learn settled evidence before comparing the manifest refresh and no-op.
+sleep 3
+sched_run_native learn-stamps 2
+[[ -z "$(find "$sched_dir/history-learn-stamps" -type f -print -quit)" ]] || fail 'learning stamps ran actions'
 # Old on-disk manifests must regenerate scheduling metadata without requiring
 # an unrelated configuration edit, rerunning actions, or changing the graph.
 cp "$sched_native/.dart_tool/build_runner_accelerator/graph-v3.bin" "$sched_dir/metadata.graph"

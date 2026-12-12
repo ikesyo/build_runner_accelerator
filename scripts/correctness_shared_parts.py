@@ -128,6 +128,11 @@ def main():
     build('initial / automatic directive / intermediate resolver view')
     assert 'const seesFirst = true;' in part.read_text(), part.read_text()
     assert (roots[1] / 'lib/model.summary').read_text() == 'FirstGenerated,Model,SecondGenerated\n'
+    # Let published files settle and learn stamp evidence before checking
+    # that a stable no-op leaves the graph unchanged.
+    time.sleep(3)
+    learning_log = run(command(roots[1]), roots[1])
+    assert 'No work to do (Rust frontend)' in learning_log, learning_log
     previous_graph = graph.read_bytes()
     logs = build('no-op')
     assert 'No work to do (Rust frontend)' in logs[1], logs[1]

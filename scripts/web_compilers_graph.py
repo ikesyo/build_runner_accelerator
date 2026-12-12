@@ -5,7 +5,7 @@ from pathlib import Path
 class Reader:
     def __init__(self, path):
         self.data = Path(path).read_bytes()
-        assert self.data[:5] == b'BRAG\x04', self.data[:5]
+        assert self.data[:5] == b'BRAG\x05', self.data[:5]
         self.header_schema = int.from_bytes(self.data[5:9], 'big')
         assert int.from_bytes(self.data[9:13], 'big') == len(self.data) - 13
         self.offset = 13
@@ -48,12 +48,15 @@ class Reader:
 
 def native_graph(root):
     r = Reader(root / '.dart_tool/build_runner_accelerator/graph-v3.bin')
-    assert r.header_schema == 10, 'update the pinned native graph reader'
-    assert r.varint() == 10, 'update the pinned native graph reader'
+    assert r.header_schema == 11, 'update the pinned native graph reader'
+    assert r.varint() == 11, 'update the pinned native graph reader'
     r.string()
     r.boolean()
     for _ in range(r.varint()):
         r.string(); r.boolean(); r.string(); r.varint()
+        if r.boolean():  # Optional physical file stamp.
+            for _ in range(8):
+                r.varint()
     actions = {}
     for _ in range(r.varint()):
         key = r.string()
