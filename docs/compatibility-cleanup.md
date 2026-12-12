@@ -74,7 +74,7 @@ interrupted publication without a journal have no undo evidence; their partial
 state requires manual reconciliation before reuse or reset.
 
 If automatic recovery refuses an externally changed output, missing/damaged
-backup, unreadable undo graph, symlink, moved workspace, or I/O error, it reports the reason and preserves
+backup, corrupt or newer-format undo graph, symlink, moved workspace, or I/O error, it reports the reason and preserves
 `graph-v3.commit-undo` under `.dart_tool/build_runner_accelerator`. It does not
 report a successful build. Stop native and stock processes; copy this directory
 and affected files to a safe backup. Fix disk space/permissions and retry. For an
@@ -85,8 +85,14 @@ If evidence was lost or corrupted, restore intact state/output backups or
 manually reconcile the listed outputs before any cold reset. Do not delete just
 the graph, discard the undo journal, or run stock over partial publication.
 An ordinary build verifies existing publication evidence using the recorded
-journal format, restores the files, and removes the completed journal. Obsolete
-cache state is regenerated afterwards; a separate older executable is not needed.
+journal format, restores the files, and removes the completed journal. If the
+backed-up graph uses an obsolete binary format because publication was
+interrupted before an update, recovery still restores the outputs, then
+discards that graph instead of restoring it; the next build is a cold rebuild
+and a separate older executable is not needed. The reverse does not hold: a
+journal whose backed-up graph uses a newer format than the running executable
+understands is refused with its evidence preserved, so recover it with the
+newer executable before downgrading.
 The general reset procedure below applies only after pending recovery is resolved.
 
 This guarantee covers process termination, including forced kill, and recoverable

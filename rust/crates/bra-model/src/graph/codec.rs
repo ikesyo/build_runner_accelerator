@@ -98,6 +98,20 @@ impl GraphState {
         Ok(state)
     }
 
+    /// Whether the bytes carry the graph magic with an older binary format
+    /// version. Recovery uses this to distinguish an obsolete backed-up
+    /// graph (safe to discard after restoring outputs, exactly like ordinary
+    /// load invalidating it) from a corrupt or future-format graph, which
+    /// must keep blocking recovery. Older header layouts differ, so only
+    /// the magic and format byte are inspected; the journal digest already
+    /// binds the backup to the graph captured at publication time.
+    pub fn has_obsolete_format(contents: &[u8]) -> bool {
+        contents.len() > GRAPH_MAGIC.len()
+            && contents.len() <= GRAPH_HEADER_LENGTH + GRAPH_MAX_BYTES
+            && &contents[..GRAPH_MAGIC.len()] == GRAPH_MAGIC
+            && (1..GRAPH_FORMAT_VERSION).contains(&contents[GRAPH_MAGIC.len()])
+    }
+
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         let payload = postcard::to_stdvec(self)
             .map_err(|error| invalid_graph(format!("graph encode failed: {error}")))?;
