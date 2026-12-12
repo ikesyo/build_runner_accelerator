@@ -43,7 +43,7 @@ links, damaged/missing backups, incompatible/relocated journals and unexpected
 external edits. Checksums follow the journal version rather than the disposable
 cache algorithm: new journals use BLAKE3, while an existing format-1 FNV journal
 can be rolled back by the same executable. Any backed-up graph must pass strict
-current binary-layout validation (`BRAG\x04`); its cache schema may be obsolete,
+current binary-layout validation (`BRAG\x05`); its cache schema may be obsolete,
 in which case recovery restores its original bytes with the output files before
 ordinary loading invalidates obsolete cache evidence. When a new publication
 starts over a pre-existing graph file whose binary format or layout is already

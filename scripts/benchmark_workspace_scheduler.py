@@ -229,6 +229,14 @@ def main():
                         (root / ('lib/input.seed' if single else 'a/lib/input.seed')).write_text(f'input repeat {repeat} case edit\n')
                 run(stock_command, execution_roots['stock'], results / f'{profile_name}-{repeat}-{case}-stock.log', stock_extra)
                 reference = inventory(roots['stock'], stock=True, single=single)
+                if case == 'noop':
+                    # Compare stable no-ops after every variant has learned settled stamps.
+                    time.sleep(3)
+                    for variant in binaries:
+                        learning = results / f'{profile_name}-{repeat}-learn-{variant}.log'
+                        run(commands[variant], roots[variant], learning, extra)
+                        assert 'No work to do (Rust frontend)' in learning.read_text(), 'Learning ran actions'
+                        assert inventory(roots[variant], single=single) == reference
                 order = list(binaries) if repeat % 2 == 0 else list(reversed(binaries))
                 for variant in order:
                     if case == 'clean':
