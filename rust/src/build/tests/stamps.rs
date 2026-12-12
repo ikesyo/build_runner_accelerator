@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(target_os = "linux")]
 use crate::build::snapshot;
 use crate::build::{self, commit, transaction::PendingTransaction};
 use crate::digest::digest_bytes;
@@ -158,7 +157,195 @@ fn initial(
         &BTreeSet::new(),
         &mut Default::default(),
         &crate::snapshot::PhysicalScan::settled(workspace, Some(&state.assets)),
+        crate::snapshot::scan_parallelism(),
     )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parallel_generated_and_dependency_scans_mix_reuse_rehash_and_missing() -> io::Result<()> {
+    let (_temp, workspace) = crate::test_support::TempDir::workspace("parallel-assets", "app")?;
+    let mut builder = configured_builder("builder", "app:default", 0, 0);
+    Arc::make_mut(&mut builder.definition).build_to = BuildTo::Cache;
+    let config = dirty_test_config(&[builder]);
+    let mut action = ActionState {
+        builder: "builder".into(),
+        input: "app|lib/dep1".into(),
+        ..Default::default()
+    };
+    let cache = workspace.cache_path_for_asset("app|lib/gen1")?;
+    fs::create_dir_all(cache.parent().unwrap())?;
+    // A generated read error other than NotFound is also skipped.
+    fs::create_dir(workspace.cache_path_for_asset("app|lib/gen0")?)?;
+    // A generated cache entry must survive a subsequent dependency lookup
+    // even when a different file exists at the source location.
+    fs::write(
+        workspace.path_for_asset("app|lib/gen1")?,
+        b"source conflict",
+    )?;
+    action.reads.push("app|lib/gen1".into());
+    for i in 0..192 {
+        let output = format!("app|lib/gen{i}");
+        let dep = format!("app|lib/dep{i}");
+        action.outputs.extend([output.clone(), output.clone()]);
+        action.reads.push(dep.clone());
+        action
+            .resolver_reads
+            .extend([dep.clone(), format!("app|lib/absent{i}")]);
+        if i % 4 != 0 {
+            fs::write(workspace.cache_path_for_asset(&output)?, b"generated")?;
+            let path = if i % 2 == 0 {
+                workspace.cache_path_for_asset(&dep)?
+            } else {
+                workspace.path_for_asset(&dep)?
+            };
+            fs::write(path, b"dependency")?;
+        }
+    }
+    let mut state = GraphState {
+        actions: [("key".into(), action)].into(),
+        ..Default::default()
+    };
+    let scan = |state: &GraphState, parallelism| {
+        snapshot::scan_initial_with(
+            &workspace,
+            state,
+            &config,
+            &BTreeSet::new(),
+            &mut Default::default(),
+            &crate::snapshot::PhysicalScan::settled(&workspace, Some(&state.assets)),
+            parallelism,
+        )
+    };
+    let check = |actual: &Snapshot, expected: &Snapshot| {
+        assert_eq!(actual.len(), expected.len());
+        for (key, entry) in expected {
+            assert!(entry.persisted_eq(&actual[key]), "{key}");
+        }
+    };
+    let mut expected = scan(&state, 1)?;
+    check(&scan(&state, 8)?, &expected);
+    assert_eq!(expected.len(), 144 + 192 + 192);
+    assert!(!expected.contains_key("app|lib/gen0"));
+    assert_eq!(expected["app|lib/gen1"].digest, digest_bytes(b"generated"));
+    for key in ["app|lib/dep0", "app|lib/absent1"] {
+        assert!(!expected[key].exists);
+        assert_eq!(expected[key].stamp, None);
+        assert_eq!(expected[key].digest, digest_bytes(b"<missing>"));
+    }
+    state.assets = expected.clone();
+    // Exercise hits and misses in early and late chunks of both stages.
+    for kind in ["gen", "dep"] {
+        for i in [1, 2, 189, 190] {
+            let key = format!("app|lib/{kind}{i}");
+            let saved = state.assets.get_mut(&key).unwrap();
+            saved.digest = "sentinel".into();
+            if i % 2 == 0 {
+                saved.stamp.as_mut().unwrap()[1] ^= 1;
+            } else {
+                expected.get_mut(&key).unwrap().digest = "sentinel".into();
+            }
+        }
+    }
+    check(&scan(&state, 1)?, &expected);
+    check(&scan(&state, 8)?, &expected);
+    // The committed scan must ignore initial reuse evidence in both stages.
+    let (post, _, _) =
+        snapshot::scan_committed(&workspace, &state, &config, &BTreeSet::new(), None)?;
+    assert_eq!(post["app|lib/gen1"].digest, digest_bytes(b"generated"));
+    assert_eq!(post["app|lib/dep1"].digest, digest_bytes(b"dependency"));
+    Ok(())
+}
+
+#[test]
+fn generated_location_changes_apply_in_order_across_chunks() -> io::Result<()> {
+    let (_temp, workspace) = crate::test_support::TempDir::workspace("output-order", "app")?;
+    let source = configured_builder("source", "app:default", 0, 0);
+    let mut cache = configured_builder("cache", "app:default", 1, 0);
+    Arc::make_mut(&mut cache.definition).build_to = BuildTo::Cache;
+    let config = dirty_test_config(&[source, cache]);
+    let a = "app|lib/a";
+    let b = "app|lib/b";
+    for output in [a, b] {
+        fs::write(workspace.path_for_asset(output)?, b"source")?;
+        let path = workspace.cache_path_for_asset(output)?;
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, b"cache")?;
+    }
+    let mut state = GraphState::default();
+    for (index, builder) in ["source", "cache", "source"].into_iter().enumerate() {
+        let mut outputs = vec![a.into()];
+        if index < 2 {
+            outputs.push(b.into());
+        }
+        outputs.extend((0..64).map(|n| format!("app|lib/missing{index}_{n}")));
+        state.actions.insert(
+            index.to_string(),
+            ActionState {
+                builder: builder.into(),
+                input: a.into(),
+                outputs,
+                ..Default::default()
+            },
+        );
+    }
+    for parallelism in [1, 4] {
+        let assets = snapshot::scan_initial_with(
+            &workspace,
+            &state,
+            &config,
+            &BTreeSet::new(),
+            &mut Default::default(),
+            &crate::snapshot::PhysicalScan::new(&workspace, None),
+            parallelism,
+        )?;
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[a].digest, digest_bytes(b"source"));
+        assert_eq!(assets[b].digest, digest_bytes(b"cache"));
+    }
+    Ok(())
+}
+
+#[test]
+fn parallel_asset_errors_follow_enumeration_order_across_chunks() -> io::Result<()> {
+    let (_temp, workspace) = crate::test_support::TempDir::workspace("asset-errors", "app")?;
+    let config = dirty_test_config(&[configured_builder("builder", "app:default", 0, 0)]);
+    for generated in [true, false] {
+        let mut action = ActionState {
+            input: "app|lib/input".into(),
+            builder: "builder".into(),
+            ..Default::default()
+        };
+        let assets = if generated {
+            &mut action.outputs
+        } else {
+            &mut action.reads
+        };
+        assets.extend((0..160).map(|i| format!("app|lib/missing{i}")));
+        // The first error follows many reads. A later chunk starts with
+        // a lexicographically earlier error and may complete first.
+        assets[29] = "z-first-error".into();
+        assets[40] = "a-later-error".into();
+        let state = GraphState {
+            actions: [("key".into(), action)].into(),
+            ..Default::default()
+        };
+        for parallelism in [1, 4] {
+            let error = snapshot::scan_initial_with(
+                &workspace,
+                &state,
+                &config,
+                &BTreeSet::new(),
+                &mut Default::default(),
+                &crate::snapshot::PhysicalScan::new(&workspace, None),
+                parallelism,
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("z-first-error"), "{error}");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

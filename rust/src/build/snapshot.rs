@@ -6,9 +6,10 @@ use crate::plan::output_path;
 use crate::protocol::GlobRead;
 use crate::snapshot::{
     AssetSnapshot, PhysicalScan, Snapshot, SnapshotLookup, glob_asset_key, glob_digest,
+    is_descriptor_exhaustion, scan_items, scan_packages_with_parallelism, scan_parallelism,
 };
 use crate::workspace::Workspace;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::time::Instant;
 
@@ -38,6 +39,7 @@ pub(super) fn scan_initial(
         scanned_packages,
         filesystem_metrics,
         &PhysicalScan::new(workspace, Some(&state.assets)),
+        scan_parallelism(),
     )
 }
 
@@ -48,6 +50,7 @@ pub(super) fn scan_initial_with(
     scanned_packages: &BTreeSet<String>,
     filesystem_metrics: &mut FilesystemMetrics,
     physical: &PhysicalScan<'_>,
+    parallelism: usize,
 ) -> io::Result<Snapshot> {
     let scan = crate::wall::Span::new("workspace_scan");
     let scan_started = Instant::now();
@@ -55,7 +58,7 @@ pub(super) fn scan_initial_with(
     // before the build takes its own snapshot.
     workspace.clear_asset_caches()?;
     let mut current_snapshot =
-        crate::snapshot::scan_packages_reusing(workspace, scanned_packages, physical, None)?;
+        scan_packages_with_parallelism(workspace, scanned_packages, parallelism, physical, None)?;
     filesystem_metrics.initial_scan_us = scan_started.elapsed().as_micros();
     let (initial_scan_assets, initial_scan_bytes) = snapshot_summary(&current_snapshot);
     scan.attribute("scan.assets", initial_scan_assets as u64);
@@ -84,13 +87,20 @@ pub(super) fn scan_initial_with(
         state,
         &mut current_snapshot,
         build_config,
+        parallelism,
     )?;
     drop(timer);
     filesystem_metrics.initial_generated_us = stage_started.elapsed().as_micros();
 
     let stage_started = Instant::now();
     let timer = crate::wall::Span::new("initial_dependencies");
-    add_tracked_dependency_assets(workspace, physical, state, &mut current_snapshot)?;
+    add_tracked_dependency_assets(
+        workspace,
+        physical,
+        state,
+        &mut current_snapshot,
+        parallelism,
+    )?;
     drop(timer);
     filesystem_metrics.initial_dependencies_us = stage_started.elapsed().as_micros();
 
@@ -118,6 +128,7 @@ pub(super) fn scan_committed(
     let scan = crate::wall::Span::new("post_scan");
     let post_scan_started = Instant::now();
     let physical = PhysicalScan::new(workspace, None);
+    let parallelism = scan_parallelism();
     let globs = tracked_globs(state);
     let mut post_snapshot = if let Some(reuse_source) = reuse_source {
         // The glob node is computed from post-publication bytes, even when
@@ -126,9 +137,10 @@ pub(super) fn scan_committed(
         for glob in &globs {
             glob_members.extend(glob_matches(workspace, glob)?);
         }
-        crate::snapshot::scan_packages_reusing(
+        scan_packages_with_parallelism(
             workspace,
             scanned_packages,
+            parallelism,
             &physical,
             Some(&|asset| {
                 if glob_members.contains(asset) {
@@ -138,7 +150,7 @@ pub(super) fn scan_committed(
             }),
         )?
     } else {
-        crate::snapshot::scan_packages_reusing(workspace, scanned_packages, &physical, None)?
+        scan_packages_with_parallelism(workspace, scanned_packages, parallelism, &physical, None)?
     };
     let post_scan_us = post_scan_started.elapsed().as_micros();
 
@@ -151,8 +163,9 @@ pub(super) fn scan_committed(
         state,
         &mut post_snapshot,
         build_config,
+        parallelism,
     )?;
-    add_tracked_dependency_assets(workspace, &physical, state, &mut post_snapshot)?;
+    add_tracked_dependency_assets(workspace, &physical, state, &mut post_snapshot, parallelism)?;
     add_tracked_glob_assets(workspace, &physical, globs, &mut post_snapshot)?;
     let post_assets_us = post_assets_started.elapsed().as_micros();
 
@@ -165,20 +178,40 @@ fn add_current_generated_assets(
     state: &GraphState,
     snapshot: &mut Snapshot,
     config: &RustBuildConfig,
+    parallelism: usize,
 ) -> io::Result<()> {
-    let mut buffer = [0; 64 * 1024];
+    let mut outputs = Vec::new();
+    let mut locations = HashMap::new();
     for action in state.actions.values() {
         let Some(builder) = config.definition(&action.builder) else {
             continue;
         };
         for output in &action.outputs {
-            let path = output_path(workspace, builder, output)?;
-            if let Ok(entry) = physical.read(output, &path, &mut buffer) {
-                snapshot.insert(output.clone(), entry);
+            // Generated reads may replace a package scan entry. Keep location
+            // transitions in action order so the last successful read wins.
+            if locations.insert(output, builder.build_to) != Some(builder.build_to) {
+                outputs.push((output, builder));
             }
         }
     }
-    Ok(())
+    drop(locations);
+    scan_items(
+        outputs,
+        parallelism,
+        |&(output, builder), buffer, parallel| {
+            let path = output_path(workspace, builder, output)?;
+            match physical.read(output, &path, buffer) {
+                Ok(entry) => Ok(Some(entry)),
+                Err(error) if parallel && is_descriptor_exhaustion(&error) => Err(error),
+                Err(_) => Ok(None),
+            }
+        },
+        |(output, _), entry| {
+            if let Some(entry) = entry {
+                snapshot.insert(output.clone(), entry);
+            }
+        },
+    )
 }
 
 fn add_tracked_dependency_assets(
@@ -186,37 +219,40 @@ fn add_tracked_dependency_assets(
     physical: &PhysicalScan<'_>,
     state: &GraphState,
     snapshot: &mut Snapshot,
+    parallelism: usize,
 ) -> io::Result<()> {
-    let mut buffer = [0; 64 * 1024];
-    let dependencies = state.actions.values().flat_map(|action| {
-        std::iter::once(&action.input)
-            .chain(action.reads.iter())
-            .chain(action.resolver_reads.iter())
-    });
-    for asset in dependencies {
-        if snapshot.contains_key(asset) {
-            continue;
-        }
-        match workspace.read_source_or_cache(asset, |path| physical.read(asset, path, &mut buffer))
+    let mut seen = HashSet::new();
+    let dependencies = state
+        .actions
+        .values()
+        .flat_map(|action| {
+            std::iter::once(&action.input)
+                .chain(action.reads.iter())
+                .chain(action.resolver_reads.iter())
+        })
+        .filter(|&asset| seen.insert(asset) && !snapshot.contains_key(asset))
+        .collect();
+    drop(seen);
+    let missing = std::sync::LazyLock::new(|| digest_bytes(b"<missing>"));
+    scan_items(
+        dependencies,
+        parallelism,
+        |&asset, buffer, _| match workspace
+            .read_source_or_cache(asset, |path| physical.read(asset, path, buffer))
         {
-            Ok(entry) => {
-                snapshot.insert(asset.clone(), entry);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                snapshot.insert(
-                    asset.clone(),
-                    AssetSnapshot {
-                        stamp: None,
-                        exists: false,
-                        digest: digest_bytes(b"<missing>"),
-                        size: 0,
-                    },
-                );
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
+            Ok(entry) => Ok(entry),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AssetSnapshot {
+                stamp: None,
+                exists: false,
+                digest: missing.clone(),
+                size: 0,
+            }),
+            Err(error) => Err(error),
+        },
+        |asset, entry| {
+            snapshot.insert(asset.clone(), entry);
+        },
+    )
 }
 
 fn tracked_globs(state: &GraphState) -> BTreeSet<GlobRead> {

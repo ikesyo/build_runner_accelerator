@@ -74,7 +74,7 @@ fn scan_asset(
 /// Whether an error reports descriptor/handle exhaustion, using each
 /// platform's own codes: ENFILE (23) / EMFILE (24) on unix,
 /// ERROR_TOO_MANY_OPEN_FILES (4) on Windows.
-fn is_descriptor_exhaustion(error: &io::Error) -> bool {
+pub(crate) fn is_descriptor_exhaustion(error: &io::Error) -> bool {
     #[cfg(unix)]
     {
         matches!(error.raw_os_error(), Some(23) | Some(24))
@@ -90,34 +90,73 @@ fn is_descriptor_exhaustion(error: &io::Error) -> bool {
     }
 }
 
-/// Consume one package's file list and insert each entry directly, as the
-/// original sequential scan did: no cloned IDs or package-sized temporary.
-fn scan_package_into(
-    scan: &PhysicalScan<'_>,
-    snapshot: &mut Snapshot,
-    files: Vec<(String, std::path::PathBuf)>,
+/// Read contiguous chunks with a private buffer per worker. Apply results on
+/// the caller in input order, moving each item (including owned package IDs)
+/// only once. The last read argument is true during the parallel attempt, so
+/// optional reads can propagate descriptor exhaustion for a serial retry.
+pub(crate) fn scan_items<T: Sync, R: Send>(
+    items: Vec<T>,
+    parallelism: usize,
+    read: impl Fn(&T, &mut [u8], bool) -> io::Result<R> + Sync,
+    mut insert: impl FnMut(T, R),
 ) -> io::Result<()> {
-    let mut buffer = [0u8; 64 * 1024];
-    for (asset, path) in files {
-        let entry = scan_asset(scan, &asset, &path, &mut buffer)?;
-        snapshot.insert(asset, entry);
+    let workers = scan_worker_count(items.len(), parallelism);
+    if workers > 1 {
+        let scan_chunk = |chunk: &[T]| {
+            let mut buffer = [0; 64 * 1024];
+            let mut entries = Vec::with_capacity(chunk.len());
+            for item in chunk {
+                entries.push(read(item, &mut buffer, true)?);
+            }
+            Ok(entries)
+        };
+        let scanned = thread::scope(|scope| -> io::Result<Vec<_>> {
+            let mut handles = Vec::new();
+            let mut by_index = BTreeMap::new();
+            let scan_chunk = &scan_chunk;
+            for (index, chunk) in items.chunks(items.len().div_ceil(workers)).enumerate() {
+                // Thread creation failure must not fail an otherwise viable scan.
+                match thread::Builder::new().spawn_scoped(scope, move || scan_chunk(chunk)) {
+                    Ok(handle) => handles.push((index, handle)),
+                    Err(_) => {
+                        by_index.insert(index, scan_chunk(chunk));
+                    }
+                }
+            }
+            // Join every worker before selecting the first error in chunk order.
+            for (index, handle) in handles {
+                let result = handle
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("snapshot scan thread panicked")));
+                by_index.insert(index, result);
+            }
+            by_index.into_values().collect()
+        });
+        match scanned {
+            Ok(chunks) => {
+                for (item, entry) in items.into_iter().zip(chunks.into_iter().flatten()) {
+                    insert(item, entry);
+                }
+                return Ok(());
+            }
+            // Retry after all concurrent opens have been released.
+            Err(error) if is_descriptor_exhaustion(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // Small scans and retries insert directly without a temporary results vector.
+    let mut buffer = [0; 64 * 1024];
+    for item in items {
+        let entry = read(&item, &mut buffer, false)?;
+        insert(item, entry);
     }
     Ok(())
 }
 
-/// Scan one chunk, returning entries in file order. Asset IDs are not
-/// cloned: the caller zips the ordered entries back with the file list
-/// after every chunk succeeds.
-fn scan_chunk(
-    scan: &PhysicalScan<'_>,
-    files: &[(String, std::path::PathBuf)],
-) -> io::Result<Vec<AssetSnapshot>> {
-    let mut buffer = [0u8; 64 * 1024];
-    let mut scanned = Vec::with_capacity(files.len());
-    for (asset, path) in files {
-        scanned.push(scan_asset(scan, asset, path, &mut buffer)?);
-    }
-    Ok(scanned)
+pub(crate) fn scan_parallelism() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
 }
 
 fn scan_worker_count(file_count: usize, parallelism: usize) -> usize {
@@ -133,30 +172,19 @@ fn scan_worker_count(file_count: usize, parallelism: usize) -> usize {
 
 #[cfg(test)]
 pub fn scan_packages(workspace: &Workspace, packages: &BTreeSet<String>) -> io::Result<Snapshot> {
-    scan_packages_reusing(
+    scan_packages_with_parallelism(
         workspace,
         packages,
+        scan_parallelism(),
         &PhysicalScan::new(workspace, None),
         None,
     )
 }
 
-pub(crate) fn scan_packages_reusing(
-    workspace: &Workspace,
-    packages: &BTreeSet<String>,
-    scan: &PhysicalScan<'_>,
-    reuse: Option<SnapshotLookup<'_>>,
-) -> io::Result<Snapshot> {
-    let parallelism = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    scan_packages_with_parallelism(workspace, packages, parallelism, scan, reuse)
-}
-
 /// `parallelism` is the host parallelism the worker count derives from;
 /// tests pass explicit values so the parallel path is exercised even on
 /// single-CPU runners.
-fn scan_packages_with_parallelism(
+pub(crate) fn scan_packages_with_parallelism(
     workspace: &Workspace,
     packages: &BTreeSet<String>,
     parallelism: usize,
@@ -183,57 +211,14 @@ fn scan_packages_with_parallelism(
                 true
             });
         }
-        let worker_count = scan_worker_count(files.len(), parallelism);
-        if worker_count <= 1 {
-            scan_package_into(scan, &mut snapshot, files)?;
-        } else {
-            let chunk_size = files.len().div_ceil(worker_count);
-            let scanned = thread::scope(|scope| -> io::Result<Vec<_>> {
-                // `Scope::spawn` panics when the OS refuses a new thread, which
-                // must not fail a scan the sequential path could complete:
-                // chunks that cannot be spawned are scanned inline instead.
-                let mut handles = Vec::new();
-                let mut by_index: BTreeMap<usize, io::Result<Vec<AssetSnapshot>>> = BTreeMap::new();
-                for (index, chunk) in files.chunks(chunk_size).enumerate() {
-                    match thread::Builder::new()
-                        .spawn_scoped(scope, move || scan_chunk(scan, chunk))
-                    {
-                        Ok(handle) => handles.push((index, handle)),
-                        Err(_) => {
-                            by_index.insert(index, scan_chunk(scan, chunk));
-                        }
-                    }
-                }
-                for (index, handle) in handles {
-                    // A panicked worker becomes this chunk's error so the
-                    // first error in chunk order still wins, exactly as in
-                    // the sequential scan.
-                    let result = handle
-                        .join()
-                        .unwrap_or_else(|_| Err(io::Error::other("snapshot scan thread panicked")));
-                    by_index.insert(index, result);
-                }
-                by_index.into_values().collect()
-            });
-            match scanned {
-                Ok(chunks) => {
-                    // Chunks partition the file list contiguously and in
-                    // order, so zipping restores each asset's entry without
-                    // cloned IDs.
-                    let entries = chunks.into_iter().flatten();
-                    for ((asset, _), entry) in files.into_iter().zip(entries) {
-                        snapshot.insert(asset, entry);
-                    }
-                }
-                // Concurrent opens can exhaust file descriptors where a
-                // serial scan fits; retry this package serially before
-                // giving up.
-                Err(error) if is_descriptor_exhaustion(&error) => {
-                    scan_package_into(scan, &mut snapshot, files)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        scan_items(
+            files,
+            parallelism,
+            |(asset, path), buffer, _| scan_asset(scan, asset, path, buffer),
+            |(asset, _), entry| {
+                snapshot.insert(asset, entry);
+            },
+        )?;
         // Stock adds these IDs to the plan independently of filesystem sources.
         // A constant snapshot is primary-input evidence, not readable content.
         for path in crate::placeholders::PATHS {
@@ -278,6 +263,36 @@ mod tests {
         fn assert_sync<T: Sync>() {}
         assert_sync::<Workspace>();
     };
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn descriptor_exhaustion_retries_serially_before_inserting_any_results() -> io::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let retried = AtomicBool::new(false);
+        let mut inserted = Vec::new();
+        scan_items(
+            (0..128).collect(),
+            4,
+            |&index, _, parallel| {
+                if parallel && index == 64 {
+                    retried.store(true, Ordering::Relaxed);
+                    #[cfg(unix)]
+                    let code = libc::EMFILE;
+                    #[cfg(windows)]
+                    let code = 4;
+                    return Err(io::Error::from_raw_os_error(code));
+                }
+                Ok(parallel)
+            },
+            |index, parallel| {
+                assert!(!parallel);
+                inserted.push(index);
+            },
+        )?;
+        assert!(retried.load(Ordering::Relaxed));
+        assert_eq!(inserted, (0..128).collect::<Vec<_>>());
+        Ok(())
+    }
 
     #[test]
     fn scan_packages_matches_sequential_for_200_varied_files() {
@@ -519,9 +534,7 @@ mod tests {
         // Report the mode actually measured: on a single-CPU host the
         // production entry point selects the sequential path.
         let file_count = workspace.list_package_assets("app").unwrap().len();
-        let parallelism = thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
+        let parallelism = scan_parallelism();
         let worker_count = scan_worker_count(file_count, parallelism);
         let mode = if worker_count <= 1 {
             "sequential (host parallelism selects 1 worker)"
