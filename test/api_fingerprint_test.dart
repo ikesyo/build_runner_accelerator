@@ -470,7 +470,7 @@ int typed() {
     test('is SDK-only until the analyzer root is known', () {
       ApiFingerprintCache.sharedAnalyzerRoot = null;
       final sdk = Platform.version.split(' ').first;
-      expect(debugApiFingerprintStoreNamespace(), 'v5-$sdk');
+      expect(debugApiFingerprintStoreNamespace(), 'v6-$sdk');
     });
 
     test('carries the analyzer package directory once known', () {
@@ -479,7 +479,7 @@ int typed() {
       final sdk = Platform.version.split(' ').first;
       expect(
         debugApiFingerprintStoreNamespace(),
-        startsWith('v5-$sdk-analyzer-14.6.0-'),
+        startsWith('v6-$sdk-analyzer-14.6.0-'),
       );
     });
 
@@ -489,8 +489,8 @@ int typed() {
       final a = debugApiFingerprintStoreNamespace();
       ApiFingerprintCache.sharedAnalyzerRoot = 'file:///checkout-b/analyzer/';
       final b = debugApiFingerprintStoreNamespace();
-      expect(a, startsWith('v5-$sdk-analyzer-'));
-      expect(b, startsWith('v5-$sdk-analyzer-'));
+      expect(a, startsWith('v6-$sdk-analyzer-'));
+      expect(b, startsWith('v6-$sdk-analyzer-'));
       expect(a, isNot(b));
     });
   });

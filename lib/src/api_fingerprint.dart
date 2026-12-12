@@ -509,14 +509,15 @@ final class ApiFingerprintCache {
     : _store = store ?? _sharedStore();
 
   /// Store format version, bumped whenever the fingerprint
-  /// algorithm changes (v2: the language version override joined
-  /// the fingerprint; v3: the effective language version is a
-  /// component and entries are keyed by package language version;
-  /// v4: const primary constructor field initializers joined the
-  /// fingerprint; v5: the language version override is recorded
-  /// separately from the package version), so entries computed by
-  /// an older algorithm are never served for content they predate.
-  static const _packedVersion = 'v5';
+  /// algorithm or packed store format changes (v2: the language
+  /// version override joined the fingerprint; v3: the effective
+  /// language version is a component and entries are keyed by
+  /// package language version; v4: const primary constructor field
+  /// initializers joined the fingerprint; v5: the language version
+  /// override is recorded separately from the package version;
+  /// v6: packed store 64-bit word checksum format, ADR 0068), so
+  /// entries from older algorithms or formats are never shared.
+  static const _packedVersion = 'v6';
 
   /// Root URI of the resolved analyzer package, recorded from the
   /// project's package configuration by the worker's resolver setup,

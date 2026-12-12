@@ -79,6 +79,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0065](0065-quint-model-based-testing.md) | Quint and model-based testing for stateful protocols, with mise-pinned tool versions |
 | [0066](0066-closure-aware-analysis-single-flight.md) | Closure-aware single-flight cold analysis by default |
 | [0067](0067-initial-snapshot-stamps.md) | File stamps for initial snapshot digest reuse |
+| [0068](0068-packed-store-word-checksum.md) | Packed store 64-bit word checksum, direct value reads, and format namespace bump |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in

@@ -65,7 +65,7 @@ void main() {
       final path = '${dir.path}/bytes-$dataBudget';
       final bounded = IndexedBlobPack(
         path,
-        maxDataBytes: dataBudget ? 12 : 100,
+        maxDataBytes: dataBudget ? 18 : 100,
         maxJournalBytes: dataBudget ? 100 : 37,
       );
       expect(bounded.put('k', Uint8List(1)), isTrue);
@@ -97,7 +97,8 @@ void main() {
     // UTF-8 for kéy-1.
     const keyBytes = [0x6b, 0xc3, 0xa9, 0x79, 0x2d, 0x31];
     const valueBytes = [0x00, 0x7f, 0x80, 0xfe];
-    const valueFletcher16 = [0xfe, 0x7e];
+    // Independently computed 64-bit word checksum (little-endian).
+    const valueChecksum = [0x50, 0x76, 0x31, 0xb0, 0xda, 0xcf, 0x13, 0xbc];
     const entryCrc32 = [0x71, 0x0e, 0x41, 0x07];
     final value = Uint8List.sublistView(
       Uint8List.fromList([0x55, ...valueBytes, 0xaa]),
@@ -116,14 +117,14 @@ void main() {
       ...lengths.buffer.asUint8List(),
       ...keyBytes,
       ...valueBytes,
-      ...valueFletcher16,
+      ...valueChecksum,
     ]);
 
     const journalHeaderLength = 16;
     final journal = File('${generation.path}/data.index').readAsBytesSync();
     expect(
       ByteData.sublistView(journal).getUint32(0, Endian.little),
-      0x32494253,
+      0x33494253,
     );
     expect(journal.sublist(journalHeaderLength), [
       ...lengths.buffer.asUint8List(),
@@ -131,6 +132,161 @@ void main() {
       ...keyBytes,
       ...entryCrc32,
     ]);
+  });
+
+  test('golden word checksums match for multi-word and empty values', () {
+    final multiWordPath = '${dir.path}/golden-multi';
+    final multiWord = IndexedBlobPack(multiWordPath);
+    addTearDown(multiWord.close);
+    final multiValue = Uint8List.fromList(List.generate(13, (i) => i + 1));
+    expect(multiWord.put('word-key', multiValue), isTrue);
+    final multiBytes = File(multiWordPath).readAsBytesSync();
+    expect(multiBytes.sublist(multiBytes.length - 8), [
+      0xff,
+      0xbe,
+      0x15,
+      0xf1,
+      0x16,
+      0xf9,
+      0x70,
+      0xdf,
+    ]);
+    expect(multiWord.get('word-key'), multiValue);
+
+    final emptyPath = '${dir.path}/golden-empty';
+    final emptyPack = IndexedBlobPack(emptyPath);
+    addTearDown(emptyPack.close);
+    expect(emptyPack.put('empty', Uint8List(0)), isTrue);
+    final emptyBytes = File(emptyPath).readAsBytesSync();
+    expect(emptyBytes.sublist(emptyBytes.length - 8), [
+      0xce,
+      0x79,
+      0x47,
+      0x84,
+      0xb6,
+      0x07,
+      0x51,
+      0x77,
+    ]);
+    expect(emptyPack.get('empty'), isEmpty);
+  });
+
+  test('value byte flip causes a miss', () {
+    final value = Uint8List.fromList(List.generate(21, (i) => i + 1));
+    expect(store.put('k', value), isTrue);
+    final file = File('${dir.path}/store.bin');
+    final original = file.readAsBytesSync();
+    const valueOffset = 8 + 1; // header + 'k'
+    for (final index in [0, 7, 8, 15, 16, 20]) {
+      final tampered = Uint8List.fromList(original)
+        ..[valueOffset + index] ^= 0x01;
+      file.writeAsBytesSync(tampered);
+      expect(store.get('k'), isNull, reason: 'value byte $index flipped');
+    }
+    file.writeAsBytesSync(original);
+    expect(store.get('k'), value);
+  });
+
+  test('two top-bit flips in different words cause a miss', () {
+    // An odd-multiply-only word fold would preserve a top-bit-only
+    // difference, letting these two flips cancel deterministically.
+    final value = Uint8List(16);
+    expect(store.put('k', value), isTrue);
+    final file = File('${dir.path}/store.bin');
+    final tampered = Uint8List.fromList(file.readAsBytesSync());
+    const valueOffset = 8 + 1; // header + 'k'
+    tampered[valueOffset + 7] ^= 0x80;
+    tampered[valueOffset + 15] ^= 0x80;
+    file.writeAsBytesSync(tampered);
+    expect(store.get('k'), isNull);
+  });
+
+  test('BOM-prefixed keys are rejected instead of aliasing', () {
+    expect(store.put('\uFEFFabc', Uint8List.fromList([1])), isFalse);
+    expect(store.get('\uFEFFabc'), isNull);
+    expect(store.get('abc'), isNull);
+    expect(store.put('abc', Uint8List.fromList([2])), isTrue);
+    expect(store.get('abc'), [2]);
+  });
+
+  test('trailer byte flip causes a miss', () {
+    final value = Uint8List.fromList(List.generate(13, (i) => i + 10));
+    expect(store.put('k', value), isTrue);
+    final file = File('${dir.path}/store.bin');
+    final original = file.readAsBytesSync();
+    final trailerOffset = original.length - 8;
+    for (var i = 0; i < 8; i++) {
+      final tampered = Uint8List.fromList(original)
+        ..[trailerOffset + i] ^= 0x80;
+      file.writeAsBytesSync(tampered);
+      expect(store.get('k'), isNull, reason: 'trailer byte $i flipped');
+    }
+    file.writeAsBytesSync(original);
+    expect(store.get('k'), value);
+  });
+
+  test('forged journal entry pointing to another key record misses', () {
+    expect(store.put('alpha', Uint8List.fromList([1, 2, 3, 4])), isTrue);
+    final journalFile = File('${dir.path}/store.bin.index');
+    final journal = Uint8List.fromList(journalFile.readAsBytesSync());
+    // Replace key 'alpha' with same-length 'bravo' at offset 0 and recompute
+    // the journal entry's CRC32 so journal scanning accepts it.
+    const entryStart = 16;
+    const keyStart = entryStart + 16;
+    const keyLength = 5;
+    const crcOffset = keyStart + keyLength;
+    journal.setRange(keyStart, crcOffset, ascii.encode('bravo'));
+    var crc = 0xffffffff;
+    for (var i = entryStart; i < crcOffset; i++) {
+      crc ^= journal[i];
+      for (var bit = 0; bit < 8; bit++) {
+        crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xedb88320 : 0);
+      }
+    }
+    ByteData.sublistView(
+      journal,
+    ).setUint32(crcOffset, crc ^ 0xffffffff, Endian.little);
+    journalFile.writeAsBytesSync(journal);
+
+    final reader = IndexedBlobPack('${dir.path}/store.bin');
+    addTearDown(reader.close);
+    expect(reader.entryCount, 1);
+    expect(reader.get('bravo'), isNull);
+  });
+
+  test('empty and unaligned sublistView values round-trip identically', () {
+    final emptyView = Uint8List.sublistView(Uint8List(5), 3, 3);
+    expect(store.put('empty-view', emptyView), isTrue);
+    final gotEmpty = store.get('empty-view');
+    expect(gotEmpty, isNotNull);
+    expect(gotEmpty, isEmpty);
+
+    final payload = Uint8List.fromList(
+      List.generate(21, (i) => (i * 19) & 0xff),
+    );
+    final alignedPath = '${dir.path}/aligned.bin';
+    final alignedPack = IndexedBlobPack(alignedPath);
+    addTearDown(alignedPack.close);
+    expect(alignedPack.put('shared-key', payload), isTrue);
+    final alignedData = File(alignedPath).readAsBytesSync();
+
+    for (var offset = 1; offset < 8; offset++) {
+      final backing = Uint8List(offset + payload.length + 3)
+        ..fillRange(0, offset, 0xaa)
+        ..setRange(offset, offset + payload.length, payload)
+        ..fillRange(offset + payload.length, offset + payload.length + 3, 0x55);
+      final view = Uint8List.sublistView(
+        backing,
+        offset,
+        offset + payload.length,
+      );
+      final path = '${dir.path}/unaligned-$offset.bin';
+      final pack = IndexedBlobPack(path);
+      addTearDown(pack.close);
+      expect(pack.put('shared-key', view), isTrue);
+      expect(pack.get('shared-key'), payload);
+      expect(File(path).readAsBytesSync(), alignedData);
+    }
   });
 
   test('empty value is a hit', () {
@@ -197,7 +353,7 @@ void main() {
     expect(store.get('later'), [8]);
   });
 
-  for (final tailLength in [20, 21]) {
+  for (final tailLength in [26, 27]) {
     test('reader follows torn-tail repair after $tailLength invalid bytes', () {
       store.put('existing', Uint8List.fromList([1]));
       final reader = IndexedBlobPack('${dir.path}/store.bin');
@@ -355,7 +511,7 @@ void main() {
 
   test('different values under the same key remain updates', () {
     store.put('k', Uint8List.fromList([0, 0, 0]));
-    // Same length and Fletcher-16 checksum: equality must compare bytes.
+    // Same length: equality must compare bytes.
     store.put('k', Uint8List.fromList([255, 255, 255]));
     expect(store.get('k'), [255, 255, 255]);
     store.put('k', Uint8List.fromList([4]));
@@ -473,7 +629,7 @@ void main() {
           'shared-$round.resolved',
           for (var worker = 0; worker < 4; worker++) 'worker-$worker-$round',
         ]) {
-          expectedLength += 8 + utf8.encode(key).length + 1 + 2;
+          expectedLength += 8 + utf8.encode(key).length + 1 + 8;
         }
       }
       for (var worker = 0; worker < 4; worker++) {

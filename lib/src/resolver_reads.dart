@@ -46,7 +46,7 @@ class ResolverDependencyCache {
       p.join(
         acceleratorCacheDirectory(),
         'dep_parse',
-        'conditional-v2-${Platform.version.split(' ').first}',
+        'conditional-v3-${Platform.version.split(' ').first}',
         'store.bin',
       ),
     );

@@ -385,7 +385,7 @@ ByteStore sharedAnalysisByteStore(
   final dir = p.joinAll([
     acceleratorCacheDirectory(),
     'byte_store',
-    'v2',
+    'v3',
     fingerprint,
   ]);
   // The store does not create the directory itself; without it writes fail.
