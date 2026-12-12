@@ -11,7 +11,11 @@ pub(crate) fn stamp(path: &Path) -> io::Result<Stamp> {
     if !m.is_file() && !m.is_dir() {
         return Err(io::Error::other("unsupported link in validation snapshot"));
     }
-    Ok([
+    Ok(metadata_stamp(&m))
+}
+
+pub(crate) fn metadata_stamp(m: &fs::Metadata) -> Stamp {
+    [
         m.dev(),
         m.ino(),
         u64::from(m.mode()),
@@ -20,7 +24,7 @@ pub(crate) fn stamp(path: &Path) -> io::Result<Stamp> {
         m.mtime_nsec() as u64,
         m.ctime() as u64,
         m.ctime_nsec() as u64,
-    ])
+    ]
 }
 
 /// Snapshot kernel mount types once per validation. Supported local and overlay

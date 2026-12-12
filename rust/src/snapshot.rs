@@ -1,3 +1,6 @@
+mod physical;
+pub(crate) use physical::PhysicalScan;
+
 use crate::digest::digest_bytes;
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +25,7 @@ fn scan_packages_sequential(
 ) -> io::Result<Snapshot> {
     let mut snapshot = Snapshot::new();
     let virtual_primary = std::cell::LazyCell::new(|| AssetSnapshot {
+        stamp: None,
         exists: true,
         digest: digest_bytes(b"<virtual-primary>"),
         size: 0,
@@ -37,6 +41,7 @@ fn scan_packages_sequential(
             snapshot.insert(
                 asset,
                 AssetSnapshot {
+                    stamp: None,
                     exists: true,
                     digest: digest_bytes(&bytes),
                     size: bytes.len() as u64,
@@ -52,40 +57,18 @@ fn scan_packages_sequential(
     Ok(snapshot)
 }
 
-fn scan_asset(asset: &str, path: &Path, buffer: &mut [u8]) -> io::Result<AssetSnapshot> {
+fn scan_asset(
+    scan: &PhysicalScan<'_>,
+    asset: &str,
+    path: &Path,
+    buffer: &mut [u8],
+) -> io::Result<AssetSnapshot> {
     if crate::placeholders::is_placeholder_asset(asset) {
         return Err(io::Error::other(format!(
             "Unsupported native source at a virtual primary path: {asset}"
         )));
     }
-    // Stream through the hasher with a caller-owned buffer: parallel workers
-    // must not each hold a whole asset in memory, and the buffer is reused
-    // across files. The streamed BLAKE3 digest and the counted size are
-    // identical to hashing `std::fs::read` bytes with `digest_bytes` (same
-    // `b3-` prefixed hex form).
-    use std::io::Read as _;
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut size: u64 = 0;
-    loop {
-        // `std::fs::read` retries interrupted reads internally; match that
-        // behavior so a transient signal cannot fail the scan.
-        let read = match file.read(buffer) {
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size += read as u64;
-    }
-    Ok(AssetSnapshot {
-        exists: true,
-        digest: format!("b3-{}", hasher.finalize().to_hex()),
-        size,
-    })
+    scan.read(asset, path, buffer)
 }
 
 /// Whether an error reports descriptor/handle exhaustion, using each
@@ -110,12 +93,13 @@ fn is_descriptor_exhaustion(error: &io::Error) -> bool {
 /// Consume one package's file list and insert each entry directly, as the
 /// original sequential scan did: no cloned IDs or package-sized temporary.
 fn scan_package_into(
+    scan: &PhysicalScan<'_>,
     snapshot: &mut Snapshot,
     files: Vec<(String, std::path::PathBuf)>,
 ) -> io::Result<()> {
     let mut buffer = [0u8; 64 * 1024];
     for (asset, path) in files {
-        let entry = scan_asset(&asset, &path, &mut buffer)?;
+        let entry = scan_asset(scan, &asset, &path, &mut buffer)?;
         snapshot.insert(asset, entry);
     }
     Ok(())
@@ -124,11 +108,14 @@ fn scan_package_into(
 /// Scan one chunk, returning entries in file order. Asset IDs are not
 /// cloned: the caller zips the ordered entries back with the file list
 /// after every chunk succeeds.
-fn scan_chunk(files: &[(String, std::path::PathBuf)]) -> io::Result<Vec<AssetSnapshot>> {
+fn scan_chunk(
+    scan: &PhysicalScan<'_>,
+    files: &[(String, std::path::PathBuf)],
+) -> io::Result<Vec<AssetSnapshot>> {
     let mut buffer = [0u8; 64 * 1024];
     let mut scanned = Vec::with_capacity(files.len());
     for (asset, path) in files {
-        scanned.push(scan_asset(asset, path, &mut buffer)?);
+        scanned.push(scan_asset(scan, asset, path, &mut buffer)?);
     }
     Ok(scanned)
 }
@@ -144,19 +131,26 @@ fn scan_worker_count(file_count: usize, parallelism: usize) -> usize {
     }
 }
 
+#[cfg(test)]
 pub fn scan_packages(workspace: &Workspace, packages: &BTreeSet<String>) -> io::Result<Snapshot> {
-    scan_packages_reusing(workspace, packages, None)
+    scan_packages_reusing(
+        workspace,
+        packages,
+        &PhysicalScan::new(workspace, None),
+        None,
+    )
 }
 
 pub(crate) fn scan_packages_reusing(
     workspace: &Workspace,
     packages: &BTreeSet<String>,
+    scan: &PhysicalScan<'_>,
     reuse: Option<SnapshotLookup<'_>>,
 ) -> io::Result<Snapshot> {
     let parallelism = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    scan_packages_with_parallelism(workspace, packages, parallelism, reuse)
+    scan_packages_with_parallelism(workspace, packages, parallelism, scan, reuse)
 }
 
 /// `parallelism` is the host parallelism the worker count derives from;
@@ -166,10 +160,12 @@ fn scan_packages_with_parallelism(
     workspace: &Workspace,
     packages: &BTreeSet<String>,
     parallelism: usize,
+    scan: &PhysicalScan<'_>,
     reuse: Option<SnapshotLookup<'_>>,
 ) -> io::Result<Snapshot> {
     let mut snapshot = Snapshot::new();
     let virtual_primary = std::cell::LazyCell::new(|| AssetSnapshot {
+        stamp: None,
         exists: true,
         digest: digest_bytes(b"<virtual-primary>"),
         size: 0,
@@ -189,7 +185,7 @@ fn scan_packages_with_parallelism(
         }
         let worker_count = scan_worker_count(files.len(), parallelism);
         if worker_count <= 1 {
-            scan_package_into(&mut snapshot, files)?;
+            scan_package_into(scan, &mut snapshot, files)?;
         } else {
             let chunk_size = files.len().div_ceil(worker_count);
             let scanned = thread::scope(|scope| -> io::Result<Vec<_>> {
@@ -199,10 +195,12 @@ fn scan_packages_with_parallelism(
                 let mut handles = Vec::new();
                 let mut by_index: BTreeMap<usize, io::Result<Vec<AssetSnapshot>>> = BTreeMap::new();
                 for (index, chunk) in files.chunks(chunk_size).enumerate() {
-                    match thread::Builder::new().spawn_scoped(scope, move || scan_chunk(chunk)) {
+                    match thread::Builder::new()
+                        .spawn_scoped(scope, move || scan_chunk(scan, chunk))
+                    {
                         Ok(handle) => handles.push((index, handle)),
                         Err(_) => {
-                            by_index.insert(index, scan_chunk(chunk));
+                            by_index.insert(index, scan_chunk(scan, chunk));
                         }
                     }
                 }
@@ -231,7 +229,7 @@ fn scan_packages_with_parallelism(
                 // serial scan fits; retry this package serially before
                 // giving up.
                 Err(error) if is_descriptor_exhaustion(&error) => {
-                    scan_package_into(&mut snapshot, files)?;
+                    scan_package_into(scan, &mut snapshot, files)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -311,8 +309,34 @@ mod tests {
         let actual = scan_packages(&workspace, &packages).unwrap();
         assert_eq!(actual, expected);
         // Force the parallel path regardless of host CPU count.
-        let forced = scan_packages_with_parallelism(&workspace, &packages, 8, None).unwrap();
+        let forced = scan_packages_with_parallelism(
+            &workspace,
+            &packages,
+            8,
+            &PhysicalScan::new(&workspace, None),
+            None,
+        )
+        .unwrap();
         assert_eq!(forced, expected);
+        #[cfg(target_os = "linux")]
+        {
+            let scan = PhysicalScan::settled(&workspace, None);
+            let serial =
+                scan_packages_with_parallelism(&workspace, &packages, 1, &scan, None).unwrap();
+            let parallel =
+                scan_packages_with_parallelism(&workspace, &packages, 8, &scan, None).unwrap();
+            assert_eq!(serial, expected);
+            assert!(serial.values().any(|entry| entry.stamp.is_some()));
+            let reuse = PhysicalScan::settled(&workspace, Some(&serial));
+            let reused =
+                scan_packages_with_parallelism(&workspace, &packages, 8, &reuse, None).unwrap();
+            for snapshot in [parallel, reused] {
+                assert_eq!(snapshot, serial);
+                for (asset, entry) in &serial {
+                    assert!(entry.persisted_eq(&snapshot[asset]));
+                }
+            }
+        }
 
         // The sequential oracle uses `fs::read` + `digest_bytes`, so the
         // equality checks above already cross-validate the streaming path;
@@ -377,9 +401,14 @@ mod tests {
             );
             // Force each worker-count shape regardless of host CPU count.
             for parallelism in [1_usize, 4] {
-                let forced =
-                    scan_packages_with_parallelism(&workspace, &packages, parallelism, None)
-                        .unwrap();
+                let forced = scan_packages_with_parallelism(
+                    &workspace,
+                    &packages,
+                    parallelism,
+                    &PhysicalScan::new(&workspace, None),
+                    None,
+                )
+                .unwrap();
                 assert_eq!(
                     forced, expected,
                     "mismatch for lib_file_count={lib_file_count} parallelism={parallelism}"
@@ -424,7 +453,14 @@ mod tests {
 
         let packages = BTreeSet::from(["app".to_owned()]);
         let seq_err = scan_packages_sequential(&workspace, &packages).unwrap_err();
-        let par_err = scan_packages_with_parallelism(&workspace, &packages, 4, None).unwrap_err();
+        let par_err = scan_packages_with_parallelism(
+            &workspace,
+            &packages,
+            4,
+            &PhysicalScan::new(&workspace, None),
+            None,
+        )
+        .unwrap_err();
 
         assert!(
             par_err.to_string().contains("app|lib/$lib$"),
@@ -506,6 +542,7 @@ mod tests {
     #[test]
     fn asset_digests_exclude_outputs_globs_placeholders_and_missing() {
         let entry = |digest: &str| AssetSnapshot {
+            stamp: None,
             exists: true,
             digest: digest.to_owned(),
             size: 1,
@@ -524,6 +561,7 @@ mod tests {
             (
                 "pkg|lib/gone.dart".to_owned(),
                 AssetSnapshot {
+                    stamp: None,
                     exists: false,
                     digest: "b3-eeee".to_owned(),
                     size: 0,

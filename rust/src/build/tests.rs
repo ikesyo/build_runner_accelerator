@@ -1,3 +1,5 @@
+mod stamps;
+
 use super::dirty::{expand_dirty_dependents, expand_dirty_dependents_with_removed};
 use super::execution::execution_order;
 use super::part_directive::declares_part_directive;
@@ -1414,6 +1416,7 @@ fn removing_target_with_shared_builder_invalidates_glob_consumer() -> io::Result
         snapshot.insert(
             format!("app|lib/{path}"),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: digest_bytes(b"unchanged"),
                 size: 9,
@@ -1425,6 +1428,7 @@ fn removing_target_with_shared_builder_invalidates_glob_consumer() -> io::Result
     snapshot.insert(
         glob_asset_key(&glob),
         AssetSnapshot {
+            stamp: None,
             exists: true,
             digest: digest_bytes(b"lib/a.stage"),
             size: 1,
@@ -1949,6 +1953,7 @@ fn planning_fixture(
             (
                 format!("app|lib/input_{i:05}.txt"),
                 AssetSnapshot {
+                    stamp: None,
                     exists: true,
                     digest: "source".into(),
                     size: 6,
@@ -2020,6 +2025,7 @@ impl CutoffCase {
             old_snapshot.insert(
                 (*asset).into(),
                 AssetSnapshot {
+                    stamp: None,
                     exists: true,
                     digest: "v1".into(),
                     size: 2,
@@ -2115,6 +2121,7 @@ fn api_cutoff_evidence_waives_resolver_only_dirtiness() -> io::Result<()> {
         case.old_snapshot.insert(
             output.clone(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: output_digest.clone(),
                 size: 3,
@@ -2455,6 +2462,7 @@ fn api_cutoff_blocked_notice_on_query_empty_generated_majority() -> io::Result<(
         case.old_snapshot.insert(
             input.clone(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: "v1".into(),
                 size: 2,
@@ -2883,6 +2891,7 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
         old_snapshot.insert(
             asset.into(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: "v1".into(),
                 size: 2,
@@ -3235,6 +3244,7 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
         state.assets.insert(
             transitioned.into(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: "v1".into(),
                 size: 2,
@@ -3290,6 +3300,7 @@ fn api_cutoff_generated_asset_stability_inheritance() -> io::Result<()> {
         state.assets.insert(
             transitioned.into(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: "v1".into(),
                 size: 2,
@@ -3390,6 +3401,7 @@ impl DeferredCutoffFixture {
                 state.assets.insert(
                     asset.clone(),
                     crate::snapshot::AssetSnapshot {
+                        stamp: None,
                         exists: true,
                         digest: crate::digest::digest_bytes(asset.as_bytes()),
                         size: asset.len() as u64,
@@ -3672,6 +3684,7 @@ fn api_cutoff_assess_and_evaluate_edge_cases() -> io::Result<()> {
         fixture.state.assets.insert(
             other_source.into(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: old_digest.clone(),
                 size: 9,
@@ -3680,6 +3693,7 @@ fn api_cutoff_assess_and_evaluate_edge_cases() -> io::Result<()> {
         fixture.snapshot.insert(
             other_source.into(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: new_digest,
                 size: 9,
@@ -3743,6 +3757,7 @@ fn api_cutoff_assess_and_evaluate_edge_cases() -> io::Result<()> {
         for asset in [idle_input, extra_gen] {
             let digest = crate::digest::digest_bytes(asset.as_bytes());
             let entry = AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: digest.clone(),
                 size: asset.len() as u64,
@@ -3808,6 +3823,7 @@ fn api_cutoff_assess_and_evaluate_edge_cases() -> io::Result<()> {
         for asset in [dep_a, dep_b] {
             let digest = crate::digest::digest_bytes(asset.as_bytes());
             let entry = AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: digest.clone(),
                 size: asset.len() as u64,
@@ -3869,6 +3885,7 @@ fn api_cutoff_assess_and_evaluate_edge_cases() -> io::Result<()> {
         let second_spec = build_spec(&second_builder, CUTOFF_SOURCE, &[second_part]);
         let digest = crate::digest::digest_bytes(second_part.as_bytes());
         let entry = AssetSnapshot {
+            stamp: None,
             exists: true,
             digest: digest.clone(),
             size: second_part.len() as u64,
@@ -4116,6 +4133,7 @@ fn api_cutoff_defers_only_verified_leaves() -> io::Result<()> {
             .assets
             .entry(asset.into())
             .or_insert(crate::snapshot::AssetSnapshot {
+                stamp: None,
                 digest: digest.clone(),
                 exists: true,
                 size: 1,
@@ -4351,6 +4369,7 @@ fn api_cutoff_deferral_respects_shared_parts_per_action() -> io::Result<()> {
             fixture.state.assets.insert(
                 asset.into(),
                 AssetSnapshot {
+                    stamp: None,
                     exists: true,
                     digest: "shared-digest".into(),
                     size: 1,
@@ -5617,6 +5636,7 @@ fn planning_declared_outputs_feed_later_phases_with_absent_missing_or_present_ev
             current.insert(
                 intermediate.into(),
                 crate::snapshot::AssetSnapshot {
+                    stamp: None,
                     exists,
                     digest: crate::digest::digest_bytes(b"previous evidence"),
                     size: 17,
@@ -6299,6 +6319,7 @@ fn filtered_retention_preserves_bytes_without_recording_implicit_history() -> io
         let initial = BTreeMap::from([(
             output.clone(),
             AssetSnapshot {
+                stamp: None,
                 exists: true,
                 digest: digest.clone(),
                 size: 9,
@@ -6347,6 +6368,7 @@ fn filtered_retention_preserves_bytes_without_recording_implicit_history() -> io
             b"manual edit"
         );
         assert_eq!(state.assets[&output].digest, digest);
+        assert_eq!(state.assets[&output].stamp, None);
         assert_eq!(state.retained_output_state, explicit_keep || prior_history);
         assert_eq!(super::recovery::recover_and_load(&path)?, state);
     }
