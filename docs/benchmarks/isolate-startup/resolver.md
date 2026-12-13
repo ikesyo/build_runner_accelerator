@@ -26,16 +26,35 @@ alternates order and keeps separate warm tool caches. Clean removes generated
 outputs and graph while retaining the worker, SDK summary and analysis caches.
 One-file and broad append comments to one or all ten inputs respectively.
 
-From the candidate checkout with the fixture dependencies resolved and
-the baseline checked out at `$BASE`:
+Run from the repository root with the PR history available, Dart and Cargo
+on PATH, and PUB_CACHE pointing to the populated pub cache. The original
+candidate was local. Reconstruct its v2 tree by applying the implementation
+patch to the pinned baseline with the original store directory. The harness
+compares committed trees, so commit the patch in the detached worktree.
 
 ```bash
-sed "s/'json_serializable_10_app', 'freezed_app', 'riverpod_app'/'json_serializable_10_app'/" \
-  scripts/benchmark_resolver_comparison.py >/tmp/compare.py
-bin=$PWD/rust/target/release/build_runner_accelerator
-env -u HOME python3 /tmp/compare.py --baseline-root "$BASE" --candidate-root "$PWD" \
-  --baseline-bin "$bin" --candidate-bin "$bin" --dart "$PWD/.toolchains/dart/dart-sdk/bin/dart" \
-  --jobs 1 --repeats 7 --results /tmp/ab
+set -euo pipefail
+base=5069081c7780fb864acf16f443fb5ef77f50d5f8
+impl=f480e330de87f895af409dd98d68b028b7efab82
+run=$(mktemp -d)
+git show "$base:scripts/benchmark_resolver_comparison.py" |
+  sed "s/'json_serializable_10_app', 'freezed_app', 'riverpod_app'/'json_serializable_10_app'/" >"$run/compare.py"
+grep -Fq "for fixture_name in ['json_serializable_10_app']:" "$run/compare.py"
+git worktree add --detach "$run/base" "$base"
+git worktree add --detach "$run/candidate" "$base"
+git diff "$impl^" "$impl" -- lib/src |
+  sed "s/'v3'/'v2'/g" | git -C "$run/candidate" apply --index
+git -C "$run/candidate" commit -m 'Reconstruct v2 fingerprint comparison'
+(cd "$run/candidate/fixtures/json_serializable_10_app" && env -u HOME dart pub get --offline)
+(cd "$run/base" && cargo build --locked --release --manifest-path rust/Cargo.toml)
+bin=$run/base/rust/target/release/build_runner_accelerator
+env -u HOME python3 "$run/compare.py" --baseline-root "$run/base" --candidate-root "$run/candidate" \
+  --baseline-bin "$bin" --candidate-bin "$bin" --dart "$(command -v dart)" \
+  --jobs 1 --repeats 7 --results "$run/results"
+test -s "$run/results/summary.json"
+echo "$run/results"
+git worktree remove "$run/base"
+git worktree remove "$run/candidate"
 ```
 
 Median wall time in ms across seven runs per variant. The driver column
