@@ -20,6 +20,9 @@ pub(super) fn record_missing_primary_input(
     spec: &BuildSpec,
     pending: &mut PendingTransaction,
 ) -> io::Result<()> {
+    // Journal candidates first: replace_action_outputs discards the
+    // pending previous outputs that are part of the superset.
+    pending.record_action_visibility_candidates(state, spec, &[]);
     let key = spec.action_key();
     pending.replace_action_outputs(spec);
     let mut outputs_to_delete = if let Some(previous) = state.actions.get(&key) {
@@ -85,6 +88,18 @@ pub(super) fn record_build_result(
     result: BuildResult,
     pending: &mut PendingTransaction,
 ) -> io::Result<()> {
+    // Journal candidates first, before validation and
+    // replace_action_outputs: recording a superset for a result that
+    // then fails validation is harmless, missing one is not.
+    if pending.visibility_journal.is_some() {
+        let additional: Vec<&str> = result
+            .outputs
+            .iter()
+            .map(|output| output.asset.as_str())
+            .chain(result.deleted.iter().map(String::as_str))
+            .collect();
+        pending.record_action_visibility_candidates(state, spec, &additional);
+    }
     let builder = spec.instance.builder.as_ref();
     if builder.adds_to_library && result.status == "success" && result.shared_part.is_none() {
         return Err(io::Error::other(

@@ -111,6 +111,21 @@ pub(super) struct PendingTransaction {
     // Resolver walks can report edges independently of API fingerprints.
     pub(super) reported_deps: HashSet<String>,
     pub(super) resolver: ResolverChanges,
+    // Visibility journal: a superset of the assets whose overlay /
+    // deleted_overlay / deleted_notify membership may have changed since
+    // the journal was enabled. The workspace scheduler uses it to skip
+    // baseline revalidation when every candidate since a phase cache last
+    // verified is hidden from that phase. Only the workspace scheduler
+    // enables it; other execution paths leave it `None` and pay nothing.
+    //
+    // Invariant: every write to overlay / deleted_overlay / deleted_notify
+    // that can happen while the journal is enabled must have its asset
+    // recorded here first, at the entry of the function that owns the
+    // mutation (`activate`, `record_build_result`,
+    // `record_missing_primary_input`). A missing candidate would let a
+    // stale baseline be reused, so adding a new write to those sets in
+    // result recording requires extending the candidate collection too.
+    pub(super) visibility_journal: Option<Vec<String>>,
 }
 
 /// Own the digest of the final staged bytes, shared by graph and publication.
@@ -183,8 +198,51 @@ impl PendingTransaction {
         self.deleted_notify.extend(action.outputs.iter().cloned());
     }
 
+    /// Starts recording visibility journal candidates. Must be called
+    /// before any scheduler mutation whose effect a baseline cache might
+    /// later skip revalidating; the initial seeding in `new` happens
+    /// before any cache exists, so it needs no candidates.
+    pub(super) fn enable_visibility_journal(&mut self) {
+        if self.visibility_journal.is_none() {
+            self.visibility_journal = Some(Vec::new());
+        }
+    }
+
+    fn record_visibility_candidates<'a>(&mut self, assets: impl IntoIterator<Item = &'a String>) {
+        if let Some(journal) = self.visibility_journal.as_mut() {
+            journal.extend(assets.into_iter().cloned());
+        }
+    }
+
+    /// Records the candidate superset for recording one action's result
+    /// (or its missing-primary skip): the declared outputs, any dynamic
+    /// outputs/deletions in `additional`, and the action's previous
+    /// outputs from both the graph and this transaction. Must run before
+    /// `replace_action_outputs`, which discards the pending previous
+    /// outputs. Duplicates are harmless; they only lengthen the scan.
+    pub(super) fn record_action_visibility_candidates(
+        &mut self,
+        state: &GraphState,
+        spec: &BuildSpec,
+        additional: &[&str],
+    ) {
+        let Some(journal) = self.visibility_journal.as_mut() else {
+            return;
+        };
+        journal.extend(spec.outputs.iter().cloned());
+        journal.extend(additional.iter().map(|asset| (*asset).to_owned()));
+        let key = spec.action_key();
+        if let Some(previous) = state.actions.get(&key) {
+            journal.extend(previous.outputs.iter().cloned());
+        }
+        if let Some(previous) = self.pending_actions.get(&key) {
+            journal.extend(previous.outputs.iter().cloned());
+        }
+    }
+
     pub(super) fn activate(&mut self, state: &GraphState, spec: &BuildSpec) {
         if let Some(action) = state.actions.get(&spec.action_key()) {
+            self.record_visibility_candidates(&action.outputs);
             self.mask_previous_outputs(action);
             for asset in &action.outputs {
                 self.resolver
@@ -301,6 +359,7 @@ impl PendingTransaction {
             deleted_actions: Vec::new(),
             reported_deps: HashSet::new(),
             resolver: ResolverChanges::default(),
+            visibility_journal: None,
         };
         for action in dirty
             .iter()
