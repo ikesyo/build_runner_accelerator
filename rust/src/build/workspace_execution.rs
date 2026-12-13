@@ -25,7 +25,8 @@ use crate::worker::{
     shared_analysis_cache_enabled,
 };
 use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::Arc;
 
@@ -297,52 +298,69 @@ impl SpeculativeGuard {
         earlier_unfinished.then_some(producer)
     }
 
-    fn check_asset(
-        &self,
-        builders: &[ConfiguredBuilder],
-        consumer: usize,
-        captured_at: u64,
-        asset: &str,
-    ) -> io::Result<()> {
-        if let Some(producer) = self.at_risk_producer(builders, consumer, captured_at, asset) {
-            return Err(unsafe_speculative_observation(
-                &builders[consumer],
-                asset,
-                &builders[producer],
-            ));
-        }
-        Ok(())
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn validate_lease(
         &self,
         builders: &[ConfiguredBuilder],
         consumer: usize,
         captured_at: u64,
+        specs: &[BuildSpec],
         results: &[BuildResult],
         lease_dep_graph: &BTreeMap<String, Vec<String>>,
         existing_dep_graph: &BTreeMap<String, Vec<String>>,
     ) -> io::Result<()> {
+        if specs.len() != results.len() {
+            return Err(io::Error::other(
+                "workspace lease spec/result count mismatch",
+            ));
+        }
         if self.planned_outputs.is_empty() {
             return Ok(());
         }
         let mut any_success = false;
-        let mut resolver_stack: Vec<&str> = Vec::new();
-        for result in results {
+        let mut action_seeds: Vec<ResolverSeed<'_>> = Vec::new();
+        for (spec, result) in specs.iter().zip(results) {
             if result.status != "success" && result.status != "not_triggered" {
                 continue;
             }
             any_success = true;
+            let action = ReportingAction {
+                input: &spec.input,
+                builder: &spec.instance.builder.id,
+            };
             for asset in &result.reads {
-                self.check_asset(builders, consumer, captured_at, asset)?;
+                if let Some(producer) =
+                    self.at_risk_producer(builders, consumer, captured_at, asset)
+                {
+                    return Err(unsafe_speculative_observation(
+                        &builders[consumer],
+                        asset,
+                        &builders[producer],
+                        Observation::Reported {
+                            field: ReportedField::Reads,
+                            action,
+                        },
+                    ));
+                }
             }
-            for asset in result
-                .resolver_reads
-                .iter()
-                .chain(&result.resolver_content_reads)
-                .chain(&result.resolver_entrypoints)
-            {
-                resolver_stack.push(asset.as_str());
+            for (field, assets) in [
+                (ReportedField::ResolverReads, &result.resolver_reads),
+                (
+                    ReportedField::ResolverContentReads,
+                    &result.resolver_content_reads,
+                ),
+                (
+                    ReportedField::ResolverEntrypoints,
+                    &result.resolver_entrypoints,
+                ),
+            ] {
+                for asset in assets {
+                    action_seeds.push(ResolverSeed::Action {
+                        asset,
+                        field,
+                        action,
+                    });
+                }
             }
             for glob in &result.glob_reads {
                 for asset in glob_candidates(&self.planned_outputs, &glob.package, &glob.pattern) {
@@ -354,6 +372,11 @@ impl SpeculativeGuard {
                             &builders[consumer],
                             asset,
                             &builders[producer],
+                            Observation::Glob {
+                                package: &glob.package,
+                                pattern: &glob.pattern,
+                                action,
+                            },
                         ));
                     }
                 }
@@ -362,25 +385,132 @@ impl SpeculativeGuard {
         if !any_success {
             return Ok(());
         }
-        for (asset, deps) in lease_dep_graph {
-            resolver_stack.push(asset.as_str());
-            for dep in deps {
-                resolver_stack.push(dep.as_str());
+        // Action-reported resolver evidence is checked before lease dep graph
+        // entries so a rejection is attributed to the reporting action when
+        // one exists. Assets only reachable from the lease dep graph were not
+        // reported by any validated action in the lease, which is the signal
+        // that separates stale or misattributed resolver evidence from a
+        // genuine missing dependency. Seeding only lease dep graph keys covers
+        // their values too because every visited key expands through
+        // `lease_dep_graph` before falling back to `existing_dep_graph`. The
+        // set of rejected assets is unchanged; only which violation is
+        // reported first can differ.
+        if action_seeds.is_empty() && lease_dep_graph.is_empty() {
+            return Ok(());
+        }
+        let mut visited: BTreeMap<&str, ResolverVisit<'_>> = BTreeMap::new();
+        let mut queue: VecDeque<(&str, usize)> = VecDeque::new();
+        if !action_seeds.is_empty() {
+            self.check_resolver_seeds(
+                builders,
+                consumer,
+                captured_at,
+                &action_seeds,
+                lease_dep_graph,
+                existing_dep_graph,
+                &mut visited,
+                &mut queue,
+            )?;
+        }
+        if !lease_dep_graph.is_empty() {
+            let lease_seeds: Vec<ResolverSeed<'_>> = lease_dep_graph
+                .keys()
+                .map(|asset| ResolverSeed::LeaseDepGraph {
+                    asset: asset.as_str(),
+                })
+                .collect();
+            self.check_resolver_seeds(
+                builders,
+                consumer,
+                captured_at,
+                &lease_seeds,
+                lease_dep_graph,
+                existing_dep_graph,
+                &mut visited,
+                &mut queue,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_resolver_seeds<'a>(
+        &self,
+        builders: &[ConfiguredBuilder],
+        consumer: usize,
+        captured_at: u64,
+        seeds: &[ResolverSeed<'a>],
+        lease_dep_graph: &'a BTreeMap<String, Vec<String>>,
+        existing_dep_graph: &'a BTreeMap<String, Vec<String>>,
+        visited: &mut BTreeMap<&'a str, ResolverVisit<'a>>,
+        queue: &mut VecDeque<(&'a str, usize)>,
+    ) -> io::Result<()> {
+        queue.clear();
+        for (seed_index, seed) in seeds.iter().enumerate() {
+            if let Entry::Vacant(slot) = visited.entry(seed.asset()) {
+                slot.insert(ResolverVisit {
+                    parent: None,
+                    cached_edge: false,
+                });
+                queue.push_back((seed.asset(), seed_index));
             }
         }
-        if !resolver_stack.is_empty() {
-            let mut visited = BTreeSet::new();
-            while let Some(asset) = resolver_stack.pop() {
-                if !visited.insert(asset) {
-                    continue;
+        while let Some((asset, seed_index)) = queue.pop_front() {
+            if let Some(producer) = self.at_risk_producer(builders, consumer, captured_at, asset) {
+                let mut path = vec![asset];
+                let mut cached_edges = false;
+                let mut current = asset;
+                loop {
+                    let visit = &visited[current];
+                    cached_edges |= visit.cached_edge;
+                    match visit.parent {
+                        Some(parent) => {
+                            path.push(parent);
+                            current = parent;
+                        }
+                        None => break,
+                    }
                 }
-                self.check_asset(builders, consumer, captured_at, asset)?;
-                if let Some(deps) = lease_dep_graph
-                    .get(asset)
-                    .or_else(|| existing_dep_graph.get(asset))
-                {
-                    for dep in deps {
-                        resolver_stack.push(dep.as_str());
+                path.reverse();
+                let observation = match &seeds[seed_index] {
+                    ResolverSeed::Action { field, action, .. } if path.len() == 1 => {
+                        Observation::Reported {
+                            field: *field,
+                            action: *action,
+                        }
+                    }
+                    ResolverSeed::Action { field, action, .. } => Observation::ResolverClosure {
+                        field: *field,
+                        action: *action,
+                        path,
+                        cached_edges,
+                    },
+                    ResolverSeed::LeaseDepGraph { .. } if path.len() == 1 => {
+                        Observation::LeaseDepGraphEntry
+                    }
+                    ResolverSeed::LeaseDepGraph { .. } => {
+                        Observation::LeaseDepGraphClosure { path, cached_edges }
+                    }
+                };
+                return Err(unsafe_speculative_observation(
+                    &builders[consumer],
+                    asset,
+                    &builders[producer],
+                    observation,
+                ));
+            }
+            let (deps, cached) = match lease_dep_graph.get(asset) {
+                Some(deps) => (Some(deps), false),
+                None => (existing_dep_graph.get(asset), true),
+            };
+            if let Some(deps) = deps {
+                for dep in deps {
+                    if let Entry::Vacant(slot) = visited.entry(dep.as_str()) {
+                        slot.insert(ResolverVisit {
+                            parent: Some(asset),
+                            cached_edge: cached,
+                        });
+                        queue.push_back((dep.as_str(), seed_index));
                     }
                 }
             }
@@ -389,13 +519,172 @@ impl SpeculativeGuard {
     }
 }
 
+/// The result field an observation was reported in, named after the wire
+/// field so a rejection message can be traced back to the reporting code.
+#[derive(Clone, Copy)]
+enum ReportedField {
+    Reads,
+    ResolverReads,
+    ResolverContentReads,
+    ResolverEntrypoints,
+}
+
+impl ReportedField {
+    fn name(self) -> &'static str {
+        match self {
+            ReportedField::Reads => "reads",
+            ReportedField::ResolverReads => "resolver_reads",
+            ReportedField::ResolverContentReads => "resolver_content_reads",
+            ReportedField::ResolverEntrypoints => "resolver_entrypoints",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReportingAction<'a> {
+    input: &'a str,
+    builder: &'a str,
+}
+
+/// How the rejected asset was observed, for the rejection message.
+enum Observation<'a> {
+    Reported {
+        field: ReportedField,
+        action: ReportingAction<'a>,
+    },
+    Glob {
+        package: &'a str,
+        pattern: &'a str,
+        action: ReportingAction<'a>,
+    },
+    ResolverClosure {
+        field: ReportedField,
+        action: ReportingAction<'a>,
+        path: Vec<&'a str>,
+        cached_edges: bool,
+    },
+    LeaseDepGraphEntry,
+    LeaseDepGraphClosure {
+        path: Vec<&'a str>,
+        cached_edges: bool,
+    },
+}
+
+enum ResolverSeed<'a> {
+    Action {
+        asset: &'a str,
+        field: ReportedField,
+        action: ReportingAction<'a>,
+    },
+    LeaseDepGraph {
+        asset: &'a str,
+    },
+}
+
+impl<'a> ResolverSeed<'a> {
+    fn asset(&self) -> &'a str {
+        match self {
+            ResolverSeed::Action { asset, .. } | ResolverSeed::LeaseDepGraph { asset } => asset,
+        }
+    }
+}
+
+struct ResolverVisit<'a> {
+    parent: Option<&'a str>,
+    cached_edge: bool,
+}
+
+fn format_dep_path(path: &[&str]) -> String {
+    let shown: Vec<String> = if path.len() <= 12 {
+        path.iter().map(|asset| format!("`{asset}`")).collect()
+    } else {
+        let mut shown: Vec<String> = path[..5].iter().map(|asset| format!("`{asset}`")).collect();
+        shown.push("…".to_owned());
+        shown.extend(
+            path[path.len() - 5..]
+                .iter()
+                .map(|asset| format!("`{asset}`")),
+        );
+        shown
+    };
+    shown.join(" -> ")
+}
+
+fn dep_path_note(path: &[&str], cached_edges: bool) -> String {
+    let edges = path.len() - 1;
+    format!(
+        "{} ({} edge{}{})",
+        format_dep_path(path),
+        edges,
+        if edges == 1 { "" } else { "s" },
+        if cached_edges {
+            ", using cached dep graph"
+        } else {
+            ""
+        }
+    )
+}
+
 fn unsafe_speculative_observation(
     consumer: &ConfiguredBuilder,
     asset: &str,
     producer: &ConfiguredBuilder,
+    observation: Observation<'_>,
 ) -> io::Error {
+    const DEPENDENCY_REMEDIATION: &str = "add a package or target dependency or unset BUILD_RUNNER_ACCELERATOR_EXPERIMENTAL_WORKSPACE_NORMAL_DAG";
+    const LEASE_ONLY_REMEDIATION: &str = "if no action in this lease should observe it, this may indicate stale or misattributed resolver evidence; please report it with this message, or unset BUILD_RUNNER_ACCELERATOR_EXPERIMENTAL_WORKSPACE_NORMAL_DAG";
+    let (observation, remediation) = match observation {
+        Observation::Reported { field, action } => (
+            format!(
+                "reported in {} by action `{}` using builder `{}`",
+                field.name(),
+                action.input,
+                action.builder
+            ),
+            DEPENDENCY_REMEDIATION,
+        ),
+        Observation::Glob {
+            package,
+            pattern,
+            action,
+        } => (
+            format!(
+                "matched by glob_reads entry package `{package}` pattern `{pattern}` reported by action `{}` using builder `{}`",
+                action.input, action.builder
+            ),
+            DEPENDENCY_REMEDIATION,
+        ),
+        Observation::ResolverClosure {
+            field,
+            action,
+            path,
+            cached_edges,
+        } => (
+            format!(
+                "reached from {} entry `{}` reported by action `{}` using builder `{}` via resolver dep graph: {}",
+                field.name(),
+                path[0],
+                action.input,
+                action.builder,
+                dep_path_note(&path, cached_edges)
+            ),
+            DEPENDENCY_REMEDIATION,
+        ),
+        Observation::LeaseDepGraphEntry => (
+            "reported only in this lease's resolver dep graph as an entry, not by any validated action in the lease".to_owned(),
+            LEASE_ONLY_REMEDIATION,
+        ),
+        Observation::LeaseDepGraphClosure { path, cached_edges } => (
+            format!(
+                "reached only from this lease's resolver dep graph entry `{}`, not reported by any validated action in the lease; path: {}",
+                path[0],
+                dep_path_note(&path, cached_edges)
+            ),
+            LEASE_ONLY_REMEDIATION,
+        ),
+    };
     io::Error::other(format!(
-        "experimental workspace normal DAG rejected speculative observation of `{asset}` by {} (phase {}) before earlier producer {} (phase {}) completed; add a package or target dependency or unset BUILD_RUNNER_ACCELERATOR_EXPERIMENTAL_WORKSPACE_NORMAL_DAG",
+        "experimental workspace normal DAG rejected speculative observation of `{asset}` ({observation}, target {} phase {}) before earlier producer {} (phase {}) completed; {remediation}",
         consumer.target, consumer.phase, producer.target, producer.phase
     ))
 }
@@ -736,15 +1025,14 @@ impl Schedule<'_> {
                 }
                 if is_normal_group
                     && let Some(guard) = guard.as_ref()
-                    && let Some(captured_at) = applications[completed.application]
-                        .prepared
-                        .as_ref()
-                        .and_then(|prepared| prepared.baseline_capture)
+                    && let Some(prepared) = applications[completed.application].prepared.as_ref()
+                    && let Some(captured_at) = prepared.baseline_capture
                 {
                     guard.validate_lease(
                         builders,
                         completed.application,
                         captured_at,
+                        &prepared.specs[completed.range.clone()],
                         &results,
                         &completed.dep_graph,
                         &self.state.resolver_dep_graph,
@@ -1310,6 +1598,7 @@ mod tests {
 
         let mut guard = SpeculativeGuard::new(&builders, &dirty, &pending);
         let empty_graph = BTreeMap::new();
+        let consumer_specs = [spec(&builders[2], "c|lib/c.dart")];
 
         // Producer 1 finishes before consumer 2 captures its immutable baseline.
         guard.mark_completed(1);
@@ -1347,6 +1636,7 @@ mod tests {
                     &builders,
                     2,
                     captured_at,
+                    &consumer_specs,
                     &[safe],
                     &safe_dep_graph,
                     &empty_graph,
@@ -1362,6 +1652,7 @@ mod tests {
                 &builders,
                 2,
                 captured_at,
+                &consumer_specs,
                 &[direct],
                 &empty_graph,
                 &empty_graph,
@@ -1369,6 +1660,10 @@ mod tests {
             .unwrap_err();
         let message = err.to_string();
         assert!(message.contains("a|lib/a.g.dart"), "{message}");
+        assert!(
+            message.contains("reported in reads by action `c|lib/c.dart` using builder `copy`"),
+            "{message}"
+        );
         assert!(message.contains("dependency"), "{message}");
         assert!(
             message.contains("BUILD_RUNNER_ACCELERATOR_EXPERIMENTAL_WORKSPACE_NORMAL_DAG"),
@@ -1380,17 +1675,23 @@ mod tests {
         fresh_resolver.resolver_entrypoints = vec!["c|lib/c.dart".into()];
         let fresh_dep_graph =
             BTreeMap::from([("c|lib/c.dart".into(), vec!["a|lib/a.g.dart".into()])]);
+        let message = guard
+            .validate_lease(
+                &builders,
+                2,
+                captured_at,
+                &consumer_specs,
+                &[fresh_resolver],
+                &fresh_dep_graph,
+                &empty_graph,
+            )
+            .unwrap_err()
+            .to_string();
         assert!(
-            guard
-                .validate_lease(
-                    &builders,
-                    2,
-                    captured_at,
-                    &[fresh_resolver],
-                    &fresh_dep_graph,
-                    &empty_graph,
-                )
-                .is_err()
+            message.contains(
+                "reached from resolver_entrypoints entry `c|lib/c.dart` reported by action `c|lib/c.dart` using builder `copy` via resolver dep graph: `c|lib/c.dart` -> `a|lib/a.g.dart` (1 edge)"
+            ),
+            "{message}"
         );
 
         // Cached resolver path via existing dep_graph fails even with an empty lease dep_graph.
@@ -1400,17 +1701,23 @@ mod tests {
             ("c|lib/c.dart".into(), vec!["x|lib/x.dart".into()]),
             ("x|lib/x.dart".into(), vec!["a|lib/a.g.dart".into()]),
         ]);
+        let message = guard
+            .validate_lease(
+                &builders,
+                2,
+                captured_at,
+                &consumer_specs,
+                &[cached_resolver],
+                &empty_graph,
+                &existing_dep_graph,
+            )
+            .unwrap_err()
+            .to_string();
         assert!(
-            guard
-                .validate_lease(
-                    &builders,
-                    2,
-                    captured_at,
-                    &[cached_resolver],
-                    &empty_graph,
-                    &existing_dep_graph,
-                )
-                .is_err()
+            message.contains(
+                "`c|lib/c.dart` -> `x|lib/x.dart` -> `a|lib/a.g.dart` (2 edges, using cached dep graph)"
+            ),
+            "{message}"
         );
 
         // Glob matching producer 0's output fails.
@@ -1419,17 +1726,23 @@ mod tests {
             package: "a".into(),
             pattern: "lib/*.g.dart".into(),
         }];
+        let message = guard
+            .validate_lease(
+                &builders,
+                2,
+                captured_at,
+                &consumer_specs,
+                &[glob_hit],
+                &empty_graph,
+                &empty_graph,
+            )
+            .unwrap_err()
+            .to_string();
         assert!(
-            guard
-                .validate_lease(
-                    &builders,
-                    2,
-                    captured_at,
-                    &[glob_hit],
-                    &empty_graph,
-                    &empty_graph,
-                )
-                .is_err()
+            message.contains(
+                "matched by glob_reads entry package `a` pattern `lib/*.g.dart` reported by action `c|lib/c.dart` using builder `copy`"
+            ),
+            "{message}"
         );
 
         // A genuinely failing action is left to the normal failure/rollback path.
@@ -1441,6 +1754,7 @@ mod tests {
                     &builders,
                     2,
                     captured_at,
+                    &consumer_specs,
                     &[failed],
                     &empty_graph,
                     &empty_graph,
@@ -1458,11 +1772,307 @@ mod tests {
                     &builders,
                     2,
                     later_capture,
+                    &consumer_specs,
                     &[later_read],
                     &empty_graph,
                     &empty_graph,
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn speculative_guard_rejection_messages_include_observation_provenance() {
+        let builders = vec![builder("a", 0, 0), builder("c", 1, 1)];
+        let dirty = vec![spec_with_outputs(
+            &builders[0],
+            "a|lib/a.dart",
+            &["a|lib/a.g.dart"],
+        )];
+        let guard = SpeculativeGuard::new(&builders, &dirty, &DeferredActions::new());
+        let empty_graph = BTreeMap::new();
+        let consumer_specs = [spec(&builders[1], "c|lib/c.dart")];
+        let rejection =
+            |specs: &[BuildSpec],
+             results: &[BuildResult],
+             lease_dep_graph: &BTreeMap<String, Vec<String>>,
+             existing_dep_graph: &BTreeMap<String, Vec<String>>| {
+                guard
+                    .validate_lease(
+                        &builders,
+                        1,
+                        0,
+                        specs,
+                        results,
+                        lease_dep_graph,
+                        existing_dep_graph,
+                    )
+                    .unwrap_err()
+                    .to_string()
+            };
+
+        // Direct resolver reports name the field and the reporting action.
+        for field in [
+            "resolver_reads",
+            "resolver_content_reads",
+            "resolver_entrypoints",
+        ] {
+            let mut result = build_result("success");
+            match field {
+                "resolver_reads" => result.resolver_reads = vec!["a|lib/a.g.dart".into()],
+                "resolver_content_reads" => {
+                    result.resolver_content_reads = vec!["a|lib/a.g.dart".into()]
+                }
+                _ => result.resolver_entrypoints = vec!["a|lib/a.g.dart".into()],
+            }
+            let message = rejection(&consumer_specs, &[result], &empty_graph, &empty_graph);
+            assert!(
+                message.contains(&format!(
+                    "reported in {field} by action `c|lib/c.dart` using builder `copy`"
+                )),
+                "{message}"
+            );
+        }
+
+        // An asset no validated action reported, reached from a lease dep
+        // graph entry, is called out as lease-only instead of blaming an
+        // action: this is the stale/misattributed evidence signal.
+        let lease_dep_graph =
+            BTreeMap::from([("k|lib/k.dart".into(), vec!["a|lib/a.g.dart".into()])]);
+        let message = rejection(
+            &consumer_specs,
+            &[build_result("success")],
+            &lease_dep_graph,
+            &empty_graph,
+        );
+        assert!(
+            message.contains(
+                "reached only from this lease's resolver dep graph entry `k|lib/k.dart`, not reported by any validated action in the lease; path: `k|lib/k.dart` -> `a|lib/a.g.dart` (1 edge)"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("stale or misattributed resolver evidence"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("add a package or target dependency"),
+            "{message}"
+        );
+
+        // When the asset is a lease dep graph entry itself, report it as an
+        // entry rather than a closure path.
+        let lease_dep_graph =
+            BTreeMap::from([("a|lib/a.g.dart".into(), vec!["x|lib/x.dart".into()])]);
+        let message = rejection(
+            &consumer_specs,
+            &[build_result("success")],
+            &lease_dep_graph,
+            &empty_graph,
+        );
+        assert!(
+            message.contains(
+                "reported only in this lease's resolver dep graph as an entry, not by any validated action in the lease"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("stale or misattributed resolver evidence"),
+            "{message}"
+        );
+
+        // When multiple lease dep graph entries reach the asset, BFS names
+        // the closest entry (shortest path) rather than an arbitrary
+        // alphabetically-earlier importer; when the remaining hops are in
+        // existing_dep_graph, the multi-edge path flags cached edges.
+        let lease_dep_graph = BTreeMap::from([
+            ("k|lib/k.dart".into(), vec!["x|lib/x.dart".into()]),
+            ("x|lib/x.dart".into(), vec!["a|lib/a.g.dart".into()]),
+        ]);
+        let message = rejection(
+            &consumer_specs,
+            &[build_result("success")],
+            &lease_dep_graph,
+            &empty_graph,
+        );
+        assert!(
+            message.contains(
+                "reached only from this lease's resolver dep graph entry `x|lib/x.dart`, not reported by any validated action in the lease; path: `x|lib/x.dart` -> `a|lib/a.g.dart` (1 edge)"
+            ),
+            "{message}"
+        );
+        let lease_dep_graph =
+            BTreeMap::from([("k|lib/k.dart".into(), vec!["x|lib/x.dart".into()])]);
+        let existing_dep_graph =
+            BTreeMap::from([("x|lib/x.dart".into(), vec!["a|lib/a.g.dart".into()])]);
+        let message = rejection(
+            &consumer_specs,
+            &[build_result("success")],
+            &lease_dep_graph,
+            &existing_dep_graph,
+        );
+        assert!(
+            message.contains(
+                "reached only from this lease's resolver dep graph entry `k|lib/k.dart`, not reported by any validated action in the lease; path: `k|lib/k.dart` -> `x|lib/x.dart` -> `a|lib/a.g.dart` (2 edges, using cached dep graph)"
+            ),
+            "{message}"
+        );
+
+        // Single-edge cached path uses singular "edge" with number-neutral
+        // cached dep graph phrasing.
+        let mut result = build_result("success");
+        result.resolver_entrypoints = vec!["c|lib/c.dart".into()];
+        let existing_dep_graph =
+            BTreeMap::from([("c|lib/c.dart".into(), vec!["a|lib/a.g.dart".into()])]);
+        let message = rejection(
+            &consumer_specs,
+            &[result],
+            &empty_graph,
+            &existing_dep_graph,
+        );
+        assert!(
+            message.contains("`c|lib/c.dart` -> `a|lib/a.g.dart` (1 edge, using cached dep graph)"),
+            "{message}"
+        );
+
+        // Multi-edge action closure purely within lease_dep_graph reports all
+        // hops without flagging cached edges.
+        let mut result = build_result("success");
+        result.resolver_entrypoints = vec!["c|lib/c.dart".into()];
+        let lease_dep_graph = BTreeMap::from([
+            ("c|lib/c.dart".into(), vec!["x|lib/x.dart".into()]),
+            ("x|lib/x.dart".into(), vec!["a|lib/a.g.dart".into()]),
+        ]);
+        let message = rejection(&consumer_specs, &[result], &lease_dep_graph, &empty_graph);
+        assert!(
+            message.contains(
+                "reached from resolver_entrypoints entry `c|lib/c.dart` reported by action `c|lib/c.dart` using builder `copy` via resolver dep graph: `c|lib/c.dart` -> `x|lib/x.dart` -> `a|lib/a.g.dart` (2 edges)"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("cached"), "{message}");
+
+        // When an action did report the entrypoint, attribution goes to that
+        // action even though the lease dep graph also contains the asset.
+        let mut result = build_result("success");
+        result.resolver_entrypoints = vec!["c|lib/c.dart".into()];
+        let lease_dep_graph = BTreeMap::from([
+            ("c|lib/c.dart".into(), vec!["a|lib/a.g.dart".into()]),
+            ("k|lib/k.dart".into(), vec!["a|lib/a.g.dart".into()]),
+        ]);
+        let message = rejection(&consumer_specs, &[result], &lease_dep_graph, &empty_graph);
+        assert!(
+            message.contains("reached from resolver_entrypoints entry `c|lib/c.dart`"),
+            "{message}"
+        );
+        assert!(!message.contains("misattributed"), "{message}");
+
+        // With several actions in the lease, the reporting action's input is
+        // the one named; a direct resolver report also wins over an indirect
+        // closure from an earlier action.
+        let specs = [
+            spec(&builders[1], "c|lib/first.dart"),
+            spec(&builders[1], "c|lib/second.dart"),
+        ];
+        let mut first = build_result("success");
+        first.resolver_entrypoints = vec!["c|lib/first.dart".into()];
+        let mut second = build_result("success");
+        second.resolver_reads = vec!["a|lib/a.g.dart".into()];
+        let lease_dep_graph =
+            BTreeMap::from([("c|lib/first.dart".into(), vec!["a|lib/a.g.dart".into()])]);
+        let message = rejection(&specs, &[first, second], &lease_dep_graph, &empty_graph);
+        assert!(
+            message.contains(
+                "reported in resolver_reads by action `c|lib/second.dart` using builder `copy`"
+            ),
+            "{message}"
+        );
+
+        // Equal-distance tie converging on a shared intermediate asset
+        // attributes to the earlier action, its reporting field, and full path.
+        let mut first = build_result("success");
+        first.resolver_reads = vec!["c|lib/first.dart".into()];
+        let mut second = build_result("success");
+        second.resolver_entrypoints = vec!["c|lib/second.dart".into()];
+        let lease_dep_graph = BTreeMap::from([
+            ("c|lib/first.dart".into(), vec!["x|lib/shared.dart".into()]),
+            ("c|lib/second.dart".into(), vec!["x|lib/shared.dart".into()]),
+            ("x|lib/shared.dart".into(), vec!["a|lib/a.g.dart".into()]),
+        ]);
+        let message = rejection(&specs, &[first, second], &lease_dep_graph, &empty_graph);
+        assert!(
+            message.contains(
+                "reached from resolver_reads entry `c|lib/first.dart` reported by action `c|lib/first.dart` using builder `copy` via resolver dep graph: `c|lib/first.dart` -> `x|lib/shared.dart` -> `a|lib/a.g.dart` (2 edges)"
+            ),
+            "{message}"
+        );
+
+        // Duplicate seed reported by two actions with different fields
+        // attributes to the first report (both directly and through closure).
+        let mut first = build_result("success");
+        first.resolver_content_reads = vec!["x|lib/shared.dart".into()];
+        let mut second = build_result("success");
+        second.resolver_entrypoints = vec!["x|lib/shared.dart".into()];
+        let lease_dep_graph =
+            BTreeMap::from([("x|lib/shared.dart".into(), vec!["a|lib/a.g.dart".into()])]);
+        let message = rejection(&specs, &[first, second], &lease_dep_graph, &empty_graph);
+        assert!(
+            message.contains(
+                "reached from resolver_content_reads entry `x|lib/shared.dart` reported by action `c|lib/first.dart` using builder `copy` via resolver dep graph: `x|lib/shared.dart` -> `a|lib/a.g.dart` (1 edge)"
+            ),
+            "{message}"
+        );
+
+        let mut first = build_result("success");
+        first.resolver_content_reads = vec!["a|lib/a.g.dart".into()];
+        let mut second = build_result("success");
+        second.resolver_reads = vec!["a|lib/a.g.dart".into()];
+        let message = rejection(&specs, &[first, second], &empty_graph, &empty_graph);
+        assert!(
+            message.contains(
+                "reported in resolver_content_reads by action `c|lib/first.dart` using builder `copy`"
+            ),
+            "{message}"
+        );
+
+        // Paths up to 12 nodes are shown in full; longer paths are truncated
+        // in the middle while keeping the origin, rejected asset, and exact
+        // edge count.
+        let mut result = build_result("success");
+        result.resolver_entrypoints = vec!["c|lib/c.dart".into()];
+        let mut twelve_node_graph = BTreeMap::new();
+        let mut previous = "c|lib/c.dart".to_owned();
+        for index in 0..10 {
+            let next = format!("x|lib/x{index}.dart");
+            twelve_node_graph.insert(previous, vec![next.clone()]);
+            previous = next;
+        }
+        twelve_node_graph.insert(previous, vec!["a|lib/a.g.dart".into()]);
+        let message = rejection(
+            &consumer_specs,
+            std::slice::from_ref(&result),
+            &empty_graph,
+            &twelve_node_graph,
+        );
+        assert!(!message.contains("…"), "{message}");
+        assert!(message.contains("(11 edges"), "{message}");
+
+        let mut existing_dep_graph = BTreeMap::new();
+        let mut previous = "c|lib/c.dart".to_owned();
+        for index in 0..12 {
+            let next = format!("x|lib/x{index}.dart");
+            existing_dep_graph.insert(previous, vec![next.clone()]);
+            previous = next;
+        }
+        existing_dep_graph.insert(previous, vec!["a|lib/a.g.dart".into()]);
+        let message = rejection(
+            &consumer_specs,
+            &[result],
+            &empty_graph,
+            &existing_dep_graph,
+        );
+        assert!(message.contains("…"), "{message}");
+        assert!(message.contains("`c|lib/c.dart` ->"), "{message}");
+        assert!(message.contains("`a|lib/a.g.dart` (13 edges"), "{message}");
     }
 }
