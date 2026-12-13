@@ -3,8 +3,9 @@ use crate::graph::{ActionState, GraphState};
 use crate::metrics::FilesystemMetrics;
 use crate::plan::{BuildSpec, output_digest, output_path};
 use crate::workspace::Workspace;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Mutex;
 use std::thread;
@@ -636,6 +637,67 @@ pub(super) fn expand_dirty_dependents_with_removed(
     );
 }
 
+#[cfg(test)]
+pub(super) fn expand_dirty_dependents_with_source_changes(
+    dirty: &mut Vec<crate::plan::BuildSpec>,
+    specs: &[crate::plan::BuildSpec],
+    state: &GraphState,
+    removed_outputs: &[(String, u32, BuilderKind)],
+    changed_sources: &BTreeSet<String>,
+    cutoff: Option<&CutoffEvidence>,
+) {
+    expand_with_source_changes(
+        dirty,
+        specs,
+        state,
+        removed_outputs,
+        changed_sources,
+        None,
+        cutoff,
+        None,
+    );
+}
+
+#[cfg(test)]
+pub(super) fn expand_dirty_dependents_legacy(
+    dirty: &mut Vec<crate::plan::BuildSpec>,
+    specs: &[crate::plan::BuildSpec],
+    state: &GraphState,
+    removed_outputs: &[(String, u32, BuilderKind)],
+    changed_sources: &BTreeSet<String>,
+    cutoff: Option<&CutoffEvidence>,
+) {
+    if dirty.is_empty() && removed_outputs.is_empty() && changed_sources.is_empty() {
+        return;
+    }
+    let specs_by_key = specs
+        .iter()
+        .map(|spec| (spec.action_key(), spec))
+        .collect::<BTreeMap<_, _>>();
+    let actions = ActionStates {
+        committed: &state.actions,
+        staged: None,
+    };
+    let dependents = Dependents::new(
+        &specs_by_key,
+        &actions,
+        cutoff.is_some_and(|e| !e.deferred.is_empty()),
+    );
+    let parents_by_asset = crate::graph::reverse_resolver_deps(&state.resolver_dep_graph);
+    let required = required_if_undemanded(dirty, specs, state, &actions);
+    expand_legacy(
+        dirty,
+        &specs_by_key,
+        &actions,
+        &dependents,
+        &parents_by_asset,
+        &required,
+        removed_outputs,
+        changed_sources,
+        cutoff,
+    );
+}
+
 /// A source directive edit is visible to every phase; current pass results
 /// override committed edges so newly discovered optional reads are included.
 pub(super) fn replay_after_source_edits(
@@ -879,33 +941,583 @@ pub(super) fn non_leaf_candidates(
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expand_with_source_changes(
-    dirty: &mut Vec<BuildSpec>,
+fn required_if_undemanded(
+    dirty: &[BuildSpec],
     specs: &[BuildSpec],
     state: &GraphState,
+    actions: &ActionStates<'_>,
+) -> BTreeSet<String> {
+    if dirty.iter().any(|spec| {
+        actions
+            .get(spec.action_key().as_str())
+            .is_some_and(|action| action.status == "undemanded")
+    }) {
+        required_by_dirty_normal(dirty, specs, state, actions)
+    } else {
+        BTreeSet::new()
+    }
+}
+
+fn is_impact_visible(spec: &BuildSpec, visibility: ChangeVisibility) -> bool {
+    spec.instance.builder.kind == BuilderKind::PostProcess
+        || match visibility {
+            ChangeVisibility::All => true,
+            ChangeVisibility::After(phase) => phase < spec.instance.phase,
+            ChangeVisibility::PostProcessOnly => false,
+        }
+}
+
+fn dirty_action_impacts(
+    source: &BuildSpec,
+    source_key: &str,
+    specs_by_key: &BTreeMap<String, &BuildSpec>,
+    actions: &ActionStates<'_>,
+    required: &BTreeSet<String>,
+) -> Vec<AssetImpact> {
+    let source_outputs = match actions.get(source_key) {
+        Some(action) if action.status == "undemanded" && !required.contains(source_key) => {
+            Vec::new()
+        }
+        Some(action) if !action.outputs.is_empty() => action
+            .outputs
+            .iter()
+            .cloned()
+            .chain(
+                specs_by_key
+                    .get(source_key)
+                    .into_iter()
+                    .flat_map(|spec| spec.outputs.iter().cloned()),
+            )
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        // Use planned outputs when the prior action did not record any:
+        // a dirty producer may emit them now, so skipped consumers need a
+        // chance to check whether their primary input became available.
+        Some(action)
+            if matches!(
+                action.status.as_str(),
+                "not_triggered" | "success" | "undemanded"
+            ) =>
+        {
+            specs_by_key
+                .get(source_key)
+                .map(|spec| spec.outputs.clone())
+                .unwrap_or_default()
+        }
+        // Missing-primary-input actions are also committed after an
+        // otherwise successful build, so this arm remains reachable.
+        Some(_) => Vec::new(),
+        None => specs_by_key
+            .get(source_key)
+            .map(|spec| spec.outputs.clone())
+            .unwrap_or_default(),
+    };
+    let mut impacts: Vec<_> = source_outputs
+        .into_iter()
+        .map(|asset| {
+            AssetImpact::output(
+                asset,
+                source.instance.phase,
+                source.instance.builder.kind,
+                false,
+            )
+        })
+        .collect();
+    if source.instance.builder.adds_to_library {
+        if let Some(part) = super::shared_parts::part_id(&source.input) {
+            if !impacts.iter().any(|impact| impact.asset == part) {
+                impacts.push(AssetImpact::output(
+                    part.clone(),
+                    source.instance.phase,
+                    BuilderKind::Normal,
+                    false,
+                ));
+            }
+            for impact in &mut impacts {
+                if impact.asset == part {
+                    impact.visibility = ChangeVisibility::After(source.instance.phase);
+                }
+            }
+        }
+        impacts.push(AssetImpact {
+            asset: source.input.clone(),
+            visibility: ChangeVisibility::After(source.instance.phase),
+            glob_phase: None,
+            resolver_only: true,
+        });
+    }
+    impacts
+}
+
+/// Seed-bitset attribution for exact obligation impacts.
+///
+/// Only exact impacts (matching an obligation `(producer, asset)`, `All`
+/// visibility, and not `resolver_only`) can waive a deferred consumer.
+/// Propagating one bit per distinct obligation pair across an indexed reverse
+/// resolver graph avoids per-impact ancestor re-walks and key materialization;
+/// deferred consumers become dirty at round end if any reached bit falls
+/// outside their waived bitset.
+struct ObligationAttribution<'a> {
+    words: usize,
+    exact_seeds: HashMap<&'a str, Vec<(&'a str, usize)>>,
+    seed_node: Vec<Option<usize>>,
+    deferred_index: HashMap<&'a str, usize>,
+    deferred_specs: Vec<(&'a str, &'a BuildSpec)>,
+    deferred_waived: Vec<u64>,
+    deferred_accum: Vec<u64>,
+    remaining_deferred: Vec<usize>,
+    node_parent_ranges: Vec<Range<usize>>,
+    parent_edges: Vec<usize>,
+    node_deferred_ranges: Vec<Range<usize>>,
+    deferred_entrypoint_ids: Vec<usize>,
+    node_non_deferred_ranges: Vec<Range<usize>>,
+    non_deferred_entrypoint_specs: Vec<(&'a str, &'a BuildSpec)>,
+    node_bits: Vec<u64>,
+    pending_bits: Vec<u64>,
+    non_deferred_emitted: Vec<bool>,
+    in_queue: Vec<bool>,
+    queue: VecDeque<usize>,
+    delta_scratch: Vec<u64>,
+}
+
+impl<'a> ObligationAttribution<'a> {
+    fn new(
+        evidence: &'a CutoffEvidence,
+        specs_by_key: &BTreeMap<String, &'a BuildSpec>,
+        dependents: &Dependents<'a>,
+        parents_by_asset: &BTreeMap<&str, Vec<&str>>,
+    ) -> Option<Self> {
+        let mut deferred_index = HashMap::with_capacity(evidence.deferred.len());
+        let mut deferred_specs = Vec::with_capacity(evidence.deferred.len());
+        let mut deferred_proofs = Vec::with_capacity(evidence.deferred.len());
+        let mut total_obligations = 0usize;
+        for (key, proof) in &evidence.deferred {
+            let Some(&spec) = specs_by_key.get(key) else {
+                continue;
+            };
+            let id = deferred_specs.len();
+            deferred_index.insert(key.as_str(), id);
+            deferred_specs.push((key.as_str(), spec));
+            deferred_proofs.push(proof);
+            total_obligations += proof.obligations.len();
+        }
+        if total_obligations == 0 {
+            return None;
+        }
+
+        let mut pair_to_seed: HashMap<(&'a str, &'a str), usize> = HashMap::new();
+        let mut seed_pairs: Vec<(&'a str, &'a str)> = Vec::new();
+        let mut waived_pairs: Vec<(usize, usize)> = Vec::with_capacity(total_obligations);
+        for (deferred_id, proof) in deferred_proofs.into_iter().enumerate() {
+            for obligation in &proof.obligations {
+                let pair = (obligation.producer.as_str(), obligation.asset.as_str());
+                let seed_id = match pair_to_seed.get(&pair) {
+                    Some(&id) => id,
+                    None => {
+                        let id = seed_pairs.len();
+                        pair_to_seed.insert(pair, id);
+                        seed_pairs.push(pair);
+                        id
+                    }
+                };
+                waived_pairs.push((deferred_id, seed_id));
+            }
+        }
+
+        let words = seed_pairs.len().div_ceil(64);
+        let mut deferred_waived = vec![0u64; deferred_specs.len() * words];
+        for (deferred_id, seed_id) in waived_pairs {
+            deferred_waived[deferred_id * words + (seed_id >> 6)] |= 1u64 << (seed_id & 63);
+        }
+
+        let mut exact_seeds: HashMap<&'a str, Vec<(&'a str, usize)>> = HashMap::new();
+        for (seed_id, &(producer, asset)) in seed_pairs.iter().enumerate() {
+            exact_seeds
+                .entry(producer)
+                .or_default()
+                .push((asset, seed_id));
+        }
+
+        // Only assets with outgoing parent edges or entrypoint consumers can
+        // contribute to an ancestor walk; dead-end assets need no node slot.
+        let mut node_index: HashMap<&str, usize> =
+            HashMap::with_capacity(parents_by_asset.len() + dependents.entrypoints.len());
+        for (&asset, parents) in parents_by_asset {
+            if !parents.is_empty() {
+                let next = node_index.len();
+                node_index.entry(asset).or_insert(next);
+            }
+        }
+        for (&asset, consumers) in &dependents.entrypoints {
+            if !consumers.is_empty() {
+                let next = node_index.len();
+                node_index.entry(asset).or_insert(next);
+            }
+        }
+        let num_nodes = node_index.len();
+
+        let seed_node = seed_pairs
+            .iter()
+            .map(|&(_, asset)| node_index.get(asset).copied())
+            .collect();
+
+        let mut node_parent_ranges = vec![0..0; num_nodes];
+        let mut parent_edges = Vec::new();
+        for (&asset, parents) in parents_by_asset {
+            if parents.is_empty() {
+                continue;
+            }
+            let node = node_index[asset];
+            let start = parent_edges.len();
+            for &parent in parents {
+                if let Some(&parent_node) = node_index.get(parent) {
+                    parent_edges.push(parent_node);
+                }
+            }
+            node_parent_ranges[node] = start..parent_edges.len();
+        }
+
+        let mut node_deferred_ranges = vec![0..0; num_nodes];
+        let mut deferred_entrypoint_ids = Vec::new();
+        let mut node_non_deferred_ranges = vec![0..0; num_nodes];
+        let mut non_deferred_entrypoint_specs = Vec::new();
+        for (&asset, consumers) in &dependents.entrypoints {
+            if consumers.is_empty() {
+                continue;
+            }
+            let node = node_index[asset];
+            let deferred_start = deferred_entrypoint_ids.len();
+            let non_deferred_start = non_deferred_entrypoint_specs.len();
+            for &consumer_key in consumers {
+                if let Some(&d) = deferred_index.get(consumer_key) {
+                    deferred_entrypoint_ids.push(d);
+                } else if let Some(&spec) = specs_by_key.get(consumer_key) {
+                    non_deferred_entrypoint_specs.push((consumer_key, spec));
+                }
+            }
+            node_deferred_ranges[node] = deferred_start..deferred_entrypoint_ids.len();
+            node_non_deferred_ranges[node] =
+                non_deferred_start..non_deferred_entrypoint_specs.len();
+        }
+
+        let num_deferred = deferred_specs.len();
+        Some(Self {
+            words,
+            exact_seeds,
+            seed_node,
+            deferred_index,
+            deferred_specs,
+            deferred_waived,
+            deferred_accum: vec![0u64; num_deferred * words],
+            remaining_deferred: (0..num_deferred).collect(),
+            node_parent_ranges,
+            parent_edges,
+            node_deferred_ranges,
+            deferred_entrypoint_ids,
+            node_non_deferred_ranges,
+            non_deferred_entrypoint_specs,
+            node_bits: vec![0u64; num_nodes * words],
+            pending_bits: vec![0u64; num_nodes * words],
+            non_deferred_emitted: vec![false; num_nodes],
+            in_queue: vec![false; num_nodes],
+            queue: VecDeque::new(),
+            delta_scratch: vec![0u64; words],
+        })
+    }
+
+    fn exact_seed(&self, producer: &str, asset: &str) -> Option<usize> {
+        self.exact_seeds.get(producer).and_then(|assets| {
+            assets
+                .iter()
+                .find_map(|&(seed_asset, seed_id)| (seed_asset == asset).then_some(seed_id))
+        })
+    }
+
+    fn record_deferred_seed(&mut self, deferred_id: usize, seed_id: usize) {
+        self.deferred_accum[deferred_id * self.words + (seed_id >> 6)] |= 1u64 << (seed_id & 63);
+    }
+
+    fn activate_seed(&mut self, seed_id: usize) {
+        let Some(node) = self.seed_node[seed_id] else {
+            return;
+        };
+        let word = seed_id >> 6;
+        let mask = 1u64 << (seed_id & 63);
+        let offset = node * self.words + word;
+        if self.node_bits[offset] & mask == 0 {
+            self.node_bits[offset] |= mask;
+            self.pending_bits[offset] |= mask;
+            if !self.in_queue[node] {
+                self.in_queue[node] = true;
+                self.queue.push_back(node);
+            }
+        }
+    }
+
+    fn propagate(&mut self, dirty_keys: &mut HashSet<String>, dirty: &mut Vec<BuildSpec>) {
+        let words = self.words;
+        while let Some(node) = self.queue.pop_front() {
+            self.in_queue[node] = false;
+            let node_offset = node * words;
+            let pending_slice = &mut self.pending_bits[node_offset..node_offset + words];
+            self.delta_scratch.copy_from_slice(pending_slice);
+            pending_slice.fill(0);
+
+            // All exact impacts have ChangeVisibility::All, so non-deferred
+            // entrypoint consumers at a node only need to be emitted once.
+            if !self.non_deferred_emitted[node] {
+                self.non_deferred_emitted[node] = true;
+                let range = self.node_non_deferred_ranges[node].clone();
+                for &(key, spec) in &self.non_deferred_entrypoint_specs[range] {
+                    if !dirty_keys.contains(key) {
+                        dirty_keys.insert(key.to_owned());
+                        dirty.push(spec.clone());
+                    }
+                }
+            }
+
+            let deferred_range = self.node_deferred_ranges[node].clone();
+            for &d in &self.deferred_entrypoint_ids[deferred_range] {
+                let accum_offset = d * words;
+                let accum_slice = &mut self.deferred_accum[accum_offset..accum_offset + words];
+                for (accum_word, &delta_word) in accum_slice.iter_mut().zip(&self.delta_scratch) {
+                    *accum_word |= delta_word;
+                }
+            }
+
+            let parent_range = self.node_parent_ranges[node].clone();
+            for &parent in &self.parent_edges[parent_range] {
+                let parent_offset = parent * words;
+                let mut gained = false;
+                for w in 0..words {
+                    let new_bits = self.delta_scratch[w] & !self.node_bits[parent_offset + w];
+                    if new_bits != 0 {
+                        self.node_bits[parent_offset + w] |= new_bits;
+                        self.pending_bits[parent_offset + w] |= new_bits;
+                        gained = true;
+                    }
+                }
+                if gained && !self.in_queue[parent] {
+                    self.in_queue[parent] = true;
+                    self.queue.push_back(parent);
+                }
+            }
+        }
+    }
+
+    fn drain_newly_dirty_deferred(
+        &mut self,
+        dirty_keys: &mut HashSet<String>,
+        dirty: &mut Vec<BuildSpec>,
+    ) {
+        let words = self.words;
+        let deferred_specs = &self.deferred_specs;
+        let deferred_accum = &self.deferred_accum;
+        let deferred_waived = &self.deferred_waived;
+        self.remaining_deferred.retain(|&d| {
+            let (key, spec) = deferred_specs[d];
+            if dirty_keys.contains(key) {
+                return false;
+            }
+            let offset = d * words;
+            let unwaived = (0..words)
+                .any(|w| (deferred_accum[offset + w] & !deferred_waived[offset + w]) != 0);
+            if unwaived {
+                dirty_keys.insert(key.to_owned());
+                dirty.push(spec.clone());
+                return false;
+            }
+            true
+        });
+    }
+}
+
+fn emit_dirty_if_visible(
+    key: &str,
+    visibility: ChangeVisibility,
+    specs_by_key: &BTreeMap<String, &BuildSpec>,
+    dirty_keys: &mut HashSet<String>,
+    dirty: &mut Vec<BuildSpec>,
+) {
+    let Some(spec) = specs_by_key.get(key) else {
+        return;
+    };
+    if is_impact_visible(spec, visibility) && !dirty_keys.contains(key) {
+        dirty_keys.insert(key.to_owned());
+        dirty.push((*spec).clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_with_bitset_attribution<'a>(
+    dirty: &mut Vec<BuildSpec>,
+    specs_by_key: &BTreeMap<String, &'a BuildSpec>,
+    actions: &ActionStates<'a>,
+    dependents: &Dependents<'a>,
+    parents_by_asset: &BTreeMap<&str, Vec<&str>>,
+    required: &BTreeSet<String>,
+    removed_outputs: &[(String, u32, BuilderKind)],
+    mut attribution: ObligationAttribution<'a>,
+) {
+    let mut dirty_keys = dirty
+        .iter()
+        .map(|spec| spec.action_key())
+        .collect::<HashSet<_>>();
+    // Ordinary impacts never waive deferred consumers, so they can share one
+    // visibility-threshold memo isolated from exact seed propagation.
+    let mut ancestor_memo = HashMap::<String, i64>::new();
+    let mut cursor = 0;
+    let mut removed_cursor = 0;
+
+    loop {
+        while cursor < dirty.len() || removed_cursor < removed_outputs.len() {
+            let (impacts, producer) = if cursor < dirty.len() {
+                let source_key = dirty[cursor].action_key();
+                let impacts = dirty_action_impacts(
+                    &dirty[cursor],
+                    &source_key,
+                    specs_by_key,
+                    actions,
+                    required,
+                );
+                cursor += 1;
+                (impacts, Some(source_key))
+            } else {
+                let (asset, phase, kind) = &removed_outputs[removed_cursor];
+                removed_cursor += 1;
+                (
+                    vec![AssetImpact::output(asset.clone(), *phase, *kind, true)],
+                    None,
+                )
+            };
+            for impact in &impacts {
+                let output = impact.asset.as_str();
+                let exact_seed = if !impact.resolver_only
+                    && matches!(impact.visibility, ChangeVisibility::All)
+                {
+                    producer
+                        .as_deref()
+                        .and_then(|producer_key| attribution.exact_seed(producer_key, output))
+                } else {
+                    None
+                };
+
+                // Direct reads, primary-deferred, and glob matches are never
+                // waived by obligations.
+                if !impact.resolver_only {
+                    if let Some(readers) = dependents.reads.get(output) {
+                        for &key in readers {
+                            emit_dirty_if_visible(
+                                key,
+                                impact.visibility,
+                                specs_by_key,
+                                &mut dirty_keys,
+                                dirty,
+                            );
+                        }
+                    }
+                    if let Some(primaries) = dependents.primary.get(output) {
+                        for &key in primaries {
+                            if attribution.deferred_index.contains_key(key) {
+                                emit_dirty_if_visible(
+                                    key,
+                                    impact.visibility,
+                                    specs_by_key,
+                                    &mut dirty_keys,
+                                    dirty,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(source_phase) = impact.glob_phase {
+                    for key in dependents.matching_globs(output, source_phase) {
+                        emit_dirty_if_visible(
+                            key,
+                            impact.visibility,
+                            specs_by_key,
+                            &mut dirty_keys,
+                            dirty,
+                        );
+                    }
+                }
+
+                if let Some(seed_id) = exact_seed {
+                    if let Some(readers) = dependents.resolver_reads.get(output) {
+                        for &reader_key in readers {
+                            if let Some(&deferred_id) = attribution.deferred_index.get(reader_key) {
+                                attribution.record_deferred_seed(deferred_id, seed_id);
+                            } else {
+                                emit_dirty_if_visible(
+                                    reader_key,
+                                    ChangeVisibility::All,
+                                    specs_by_key,
+                                    &mut dirty_keys,
+                                    dirty,
+                                );
+                            }
+                        }
+                    }
+                    attribution.activate_seed(seed_id);
+                } else {
+                    if !impact.resolver_only
+                        && let Some(readers) = dependents.resolver_reads.get(output)
+                    {
+                        for &key in readers {
+                            emit_dirty_if_visible(
+                                key,
+                                impact.visibility,
+                                specs_by_key,
+                                &mut dirty_keys,
+                                dirty,
+                            );
+                        }
+                    }
+                    let threshold = match impact.visibility {
+                        ChangeVisibility::All => -1,
+                        ChangeVisibility::After(phase) => i64::from(phase),
+                        ChangeVisibility::PostProcessOnly => i64::MAX,
+                    };
+                    for key in dependents.entrypoint_consumers_memo(
+                        output,
+                        parents_by_asset,
+                        &mut ancestor_memo,
+                        threshold,
+                    ) {
+                        emit_dirty_if_visible(
+                            key,
+                            impact.visibility,
+                            specs_by_key,
+                            &mut dirty_keys,
+                            dirty,
+                        );
+                    }
+                }
+            }
+        }
+
+        let before_len = dirty.len();
+        attribution.propagate(&mut dirty_keys, dirty);
+        attribution.drain_newly_dirty_deferred(&mut dirty_keys, dirty);
+        if dirty.len() == before_len {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_legacy(
+    dirty: &mut Vec<BuildSpec>,
+    specs_by_key: &BTreeMap<String, &BuildSpec>,
+    actions: &ActionStates<'_>,
+    dependents: &Dependents<'_>,
+    parents_by_asset: &BTreeMap<&str, Vec<&str>>,
+    required: &BTreeSet<String>,
     removed_outputs: &[(String, u32, BuilderKind)],
     changed_sources: &BTreeSet<String>,
-    staged: Option<&BTreeMap<String, ActionState>>,
     cutoff: Option<&CutoffEvidence>,
-    reverse_deps: Option<&BTreeMap<&str, Vec<&str>>>,
 ) {
-    if dirty.is_empty() && removed_outputs.is_empty() && changed_sources.is_empty() {
-        return;
-    }
-    let specs_by_key = specs
-        .iter()
-        .map(|spec| (spec.action_key(), spec))
-        .collect::<BTreeMap<_, _>>();
-    let actions = ActionStates {
-        committed: &state.actions,
-        staged,
-    };
-    let dependents = Dependents::new(
-        &specs_by_key,
-        &actions,
-        cutoff.is_some_and(|e| !e.deferred.is_empty()),
-    );
     // Producers named by a deferred obligation: only their impacts need
     // per-output ancestor walks (see the clear in the impact loop).
     let obligated_producers: BTreeSet<&str> = cutoff
@@ -922,24 +1534,6 @@ fn expand_with_source_changes(
                 .collect()
         })
         .unwrap_or_default();
-    let owned_parents;
-    let parents_by_asset = match reverse_deps {
-        Some(parents) => parents,
-        None => {
-            owned_parents = crate::graph::reverse_resolver_deps(&state.resolver_dep_graph);
-            &owned_parents
-        }
-    };
-
-    let required = if dirty.iter().any(|spec| {
-        actions
-            .get(spec.action_key().as_str())
-            .is_some_and(|action| action.status == "undemanded")
-    }) {
-        required_by_dirty_normal(dirty, specs, state, &actions)
-    } else {
-        BTreeSet::new()
-    };
     let mut dirty_keys = dirty
         .iter()
         .map(|spec| spec.action_key())
@@ -954,82 +1548,8 @@ fn expand_with_source_changes(
     {
         let (impacts, api_keyed, producer) = if cursor < dirty.len() {
             let source_key = dirty[cursor].action_key();
-            let source_outputs = match actions.get(source_key.as_str()) {
-                Some(action)
-                    if action.status == "undemanded" && !required.contains(&source_key) =>
-                {
-                    Vec::new()
-                }
-                Some(action) if !action.outputs.is_empty() => action
-                    .outputs
-                    .iter()
-                    .cloned()
-                    .chain(
-                        specs_by_key
-                            .get(&source_key)
-                            .into_iter()
-                            .flat_map(|spec| spec.outputs.iter().cloned()),
-                    )
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                // Use planned outputs when the prior action did not record any:
-                // a dirty producer may emit them now, so skipped consumers need a
-                // chance to check whether their primary input became available.
-                Some(action)
-                    if matches!(
-                        action.status.as_str(),
-                        "not_triggered" | "success" | "undemanded"
-                    ) =>
-                {
-                    specs_by_key
-                        .get(&source_key)
-                        .map(|spec| spec.outputs.clone())
-                        .unwrap_or_default()
-                }
-                // Missing-primary-input actions are also committed after an
-                // otherwise successful build, so this arm remains reachable.
-                Some(_) => Vec::new(),
-                None => specs_by_key
-                    .get(&source_key)
-                    .map(|spec| spec.outputs.clone())
-                    .unwrap_or_default(),
-            };
-            let source = &dirty[cursor];
-            let mut impacts: Vec<_> = source_outputs
-                .into_iter()
-                .map(|asset| {
-                    AssetImpact::output(
-                        asset,
-                        source.instance.phase,
-                        source.instance.builder.kind,
-                        false,
-                    )
-                })
-                .collect();
-            if source.instance.builder.adds_to_library {
-                if let Some(part) = super::shared_parts::part_id(&source.input) {
-                    if !impacts.iter().any(|impact| impact.asset == part) {
-                        impacts.push(AssetImpact::output(
-                            part.clone(),
-                            source.instance.phase,
-                            BuilderKind::Normal,
-                            false,
-                        ));
-                    }
-                    for impact in &mut impacts {
-                        if impact.asset == part {
-                            impact.visibility = ChangeVisibility::After(source.instance.phase);
-                        }
-                    }
-                }
-                impacts.push(AssetImpact {
-                    asset: source.input.clone(),
-                    visibility: ChangeVisibility::After(source.instance.phase),
-                    glob_phase: None,
-                    resolver_only: true,
-                });
-            }
+            let impacts =
+                dirty_action_impacts(&dirty[cursor], &source_key, specs_by_key, actions, required);
             cursor += 1;
             (impacts, false, Some(source_key))
         } else if removed_cursor < removed_outputs.len() {
@@ -1135,16 +1655,83 @@ fn expand_with_source_changes(
                 let Some(spec) = specs_by_key.get(dependent_key) else {
                     continue;
                 };
-                let visible = spec.instance.builder.kind == BuilderKind::PostProcess
-                    || match impact.visibility {
-                        ChangeVisibility::All => true,
-                        ChangeVisibility::After(phase) => phase < spec.instance.phase,
-                        ChangeVisibility::PostProcessOnly => false,
-                    };
-                if visible && dirty_keys.insert(dependent_key.to_owned()) {
+                if is_impact_visible(spec, impact.visibility)
+                    && dirty_keys.insert(dependent_key.to_owned())
+                {
                     dirty.push((*spec).clone());
                 }
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_with_source_changes(
+    dirty: &mut Vec<BuildSpec>,
+    specs: &[BuildSpec],
+    state: &GraphState,
+    removed_outputs: &[(String, u32, BuilderKind)],
+    changed_sources: &BTreeSet<String>,
+    staged: Option<&BTreeMap<String, ActionState>>,
+    cutoff: Option<&CutoffEvidence>,
+    reverse_deps: Option<&BTreeMap<&str, Vec<&str>>>,
+) {
+    if dirty.is_empty() && removed_outputs.is_empty() && changed_sources.is_empty() {
+        return;
+    }
+    let specs_by_key = specs
+        .iter()
+        .map(|spec| (spec.action_key(), spec))
+        .collect::<BTreeMap<_, _>>();
+    let actions = ActionStates {
+        committed: &state.actions,
+        staged,
+    };
+    let dependents = Dependents::new(
+        &specs_by_key,
+        &actions,
+        cutoff.is_some_and(|e| !e.deferred.is_empty()),
+    );
+    let owned_parents;
+    let parents_by_asset = match reverse_deps {
+        Some(parents) => parents,
+        None => {
+            owned_parents = crate::graph::reverse_resolver_deps(&state.resolver_dep_graph);
+            &owned_parents
+        }
+    };
+    let required = required_if_undemanded(dirty, specs, state, &actions);
+
+    // Keep cutoff-free, deferred-empty, and api-keyed source-change expansions
+    // on the existing path; only deferred obligation attribution uses bitsets.
+    if changed_sources.is_empty()
+        && let Some(evidence) = cutoff
+        && !evidence.deferred.is_empty()
+        && let Some(attribution) =
+            ObligationAttribution::new(evidence, &specs_by_key, &dependents, parents_by_asset)
+    {
+        expand_with_bitset_attribution(
+            dirty,
+            &specs_by_key,
+            &actions,
+            &dependents,
+            parents_by_asset,
+            &required,
+            removed_outputs,
+            attribution,
+        );
+        return;
+    }
+
+    expand_legacy(
+        dirty,
+        &specs_by_key,
+        &actions,
+        &dependents,
+        parents_by_asset,
+        &required,
+        removed_outputs,
+        changed_sources,
+        cutoff,
+    );
 }
