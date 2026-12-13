@@ -197,6 +197,91 @@ fn ready_priorities(
 struct PhaseBaselineCache {
     hidden: Arc<Vec<String>>,
     baseline: Option<Arc<WorkspaceBaseline>>,
+    // Journal position up to which this cache's baseline has been
+    // verified against the transaction's visibility journal.
+    verified_journal_pos: usize,
+}
+
+/// Shadow verification re-runs `matches()` on every journal skip and
+/// asserts it would have agreed. Always on in debug builds; release
+/// builds opt in with BUILD_RUNNER_ACCELERATOR_VERIFY_BASELINE_JOURNAL=1.
+fn baseline_journal_shadow_enabled() -> bool {
+    if cfg!(debug_assertions) {
+        return true;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("BUILD_RUNNER_ACCELERATOR_VERIFY_BASELINE_JOURNAL")
+            .is_ok_and(|value| value == "1")
+    })
+}
+
+impl PhaseBaselineCache {
+    fn new(hidden: Arc<Vec<String>>) -> Self {
+        Self {
+            hidden,
+            baseline: None,
+            verified_journal_pos: 0,
+        }
+    }
+
+    /// Captures the phase-visible baseline, reusing the cached one when
+    /// it still matches. When every visibility-journal candidate since
+    /// the last verification is hidden from this phase, the visible
+    /// overlay / deleted / derived notify view cannot have changed
+    /// (the journal is a superset of changed assets; see
+    /// `PendingTransaction::visibility_journal`), so the full
+    /// `matches()` walk is skipped.
+    fn capture(
+        &mut self,
+        transaction: &PendingTransaction,
+        visibility: &crate::visibility::AssetVisibility,
+    ) -> Arc<WorkspaceBaseline> {
+        let journal = transaction.visibility_journal.as_deref();
+        let reusable = self.baseline.as_ref().is_some_and(|baseline| {
+            let all_hidden = journal.is_some_and(|journal| {
+                // The journal is append-only within an attempt and caches
+                // never cross transactions, so the verified position is
+                // always within bounds.
+                journal[self.verified_journal_pos..]
+                    .iter()
+                    .all(|candidate| self.hidden.binary_search(candidate).is_ok())
+            });
+            if all_hidden {
+                if baseline_journal_shadow_enabled() {
+                    assert!(
+                        baseline.matches(
+                            &transaction.overlay,
+                            &transaction.deleted_overlay,
+                            &transaction.deleted_notify,
+                            &self.hidden,
+                        ),
+                        "visibility journal skipped baseline revalidation \
+                         but the visible view changed"
+                    );
+                }
+                true
+            } else {
+                baseline.matches(
+                    &transaction.overlay,
+                    &transaction.deleted_overlay,
+                    &transaction.deleted_notify,
+                    &self.hidden,
+                )
+            }
+        });
+        if !reusable {
+            self.baseline = Some(WorkspaceBaseline::new(
+                &transaction.overlay,
+                &transaction.deleted_overlay,
+                &transaction.deleted_notify,
+                visibility,
+                &self.hidden,
+            ));
+        }
+        self.verified_journal_pos = journal.map_or(0, <[String]>::len);
+        self.baseline.clone().expect("baseline captured above")
+    }
 }
 
 fn finish_phase(
@@ -923,32 +1008,14 @@ impl Schedule<'_> {
                         if prepared.baseline.is_none() {
                             let builder = &self.builders[index];
                             let cache = phase_baselines.entry(builder.phase).or_insert_with(|| {
-                                PhaseBaselineCache {
-                                    hidden: self.plan.visibility.blocked_assets_cached(
-                                        builder.phase,
-                                        builder.definition.kind,
-                                        &BTreeSet::new(),
-                                    ),
-                                    baseline: None,
-                                }
+                                PhaseBaselineCache::new(self.plan.visibility.blocked_assets_cached(
+                                    builder.phase,
+                                    builder.definition.kind,
+                                    &BTreeSet::new(),
+                                ))
                             });
-                            if !cache.baseline.as_ref().is_some_and(|baseline| {
-                                baseline.matches(
-                                    &self.transaction.overlay,
-                                    &self.transaction.deleted_overlay,
-                                    &self.transaction.deleted_notify,
-                                    &cache.hidden,
-                                )
-                            }) {
-                                cache.baseline = Some(WorkspaceBaseline::new(
-                                    &self.transaction.overlay,
-                                    &self.transaction.deleted_overlay,
-                                    &self.transaction.deleted_notify,
-                                    &self.plan.visibility,
-                                    &cache.hidden,
-                                ));
-                            }
-                            prepared.baseline = cache.baseline.clone();
+                            prepared.baseline =
+                                Some(cache.capture(self.transaction, &self.plan.visibility));
                             prepared.baseline_capture = if is_normal_group
                                 && let Some(guard) = guard.as_ref()
                                 && phase_remaining
@@ -1135,6 +1202,9 @@ pub(super) fn run(
     } = dirty_plan;
     eprintln!("Rust frontend: {} build action(s)", dirty.len());
     let mut transaction = PendingTransaction::new(&dirty, state, deleted_actions);
+    // The workspace scheduler is the only path with phase baseline
+    // caches; enable candidate recording before any scheduler mutation.
+    transaction.enable_visibility_journal();
     let mut part_filtered_actions = 0;
     let mut pool_metrics = None;
     let mut scheduler_metrics = None;
@@ -1205,6 +1275,9 @@ pub(super) fn run(
         )?);
         pool_metrics = Some(active_pool.metrics());
     }
+    // Phase caches are gone once scheduling finishes; release the
+    // journal instead of carrying it into commit.
+    transaction.visibility_journal = None;
     print_execution_metrics(&boundary_metrics, &dispatch_metrics);
     Ok(ExecutionResult {
         transaction,
@@ -2074,5 +2147,434 @@ mod tests {
         assert!(message.contains("…"), "{message}");
         assert!(message.contains("`c|lib/c.dart` ->"), "{message}");
         assert!(message.contains("`a|lib/a.g.dart` (13 edges"), "{message}");
+    }
+    /// Differential test: random sequences through the real result
+    /// recording paths must never let the journal skip a capture whose
+    /// visible view actually changed. Covers pending replacement,
+    /// missing primary inputs, part-filter empty results, post-process
+    /// dynamic outputs and primary deletion, notify seeding from
+    /// on-disk expected outputs, and several phase caches with
+    /// different hidden sets capturing against one journal.
+    #[test]
+    fn visibility_journal_skip_agrees_with_matches_on_random_sequences() -> io::Result<()> {
+        use crate::graph::ActionState;
+        use crate::protocol::BuildOutput;
+
+        let (_dir, workspace) =
+            crate::test_support::TempDir::workspace("visibility-journal", "app")?;
+
+        let normal0 = builder("app", 0, 0);
+        let normal1 = builder("app", 0, 1);
+        let mut post = builder("app", 0, 0);
+        Arc::make_mut(&mut post.definition).kind = BuilderKind::PostProcess;
+        Arc::make_mut(&mut post.definition).id = "post".into();
+
+        // Six normal actions alternating phases, each with a declared
+        // output and a stale graph output the plan no longer declares,
+        // plus a post-process action per generated output.
+        let mut normal_specs = Vec::new();
+        let mut post_specs = Vec::new();
+        let mut actions = BTreeMap::new();
+        for i in 0..6 {
+            let input = format!("app|lib/in{i}.dart");
+            let output = format!("app|lib/out{i}.g.dart");
+            let stale = format!("app|lib/old{i}.g.dart");
+            let spec = spec_with_outputs(
+                if i % 2 == 0 { &normal0 } else { &normal1 },
+                &input,
+                &[&output],
+            );
+            actions.insert(
+                spec.action_key(),
+                ActionState {
+                    builder: spec.instance.builder.id.clone(),
+                    input: input.clone(),
+                    outputs: vec![output.clone(), stale],
+                    status: "success".into(),
+                    ..ActionState::default()
+                },
+            );
+            normal_specs.push(spec);
+            let post_output = format!("app|lib/post{i}.txt");
+            let post_spec = spec_with_outputs(&post, &output, &[]);
+            actions.insert(
+                post_spec.action_key(),
+                ActionState {
+                    builder: post_spec.instance.builder.id.clone(),
+                    input: output,
+                    outputs: vec![post_output],
+                    status: "success".into(),
+                    ..ActionState::default()
+                },
+            );
+            post_specs.push(post_spec);
+            // Half the declared outputs exist on disk, so empty results
+            // and missing-primary skips seed deleted_notify for them.
+            if i % 2 == 0 {
+                std::fs::write(
+                    workspace.path_for_asset(&format!("app|lib/out{i}.g.dart"))?,
+                    b"on disk",
+                )?;
+            }
+        }
+        let state = GraphState {
+            actions,
+            ..GraphState::default()
+        };
+        let visibility = crate::visibility::AssetVisibility::default();
+
+        // Phase caches with different hidden sets: phase-0 outputs,
+        // phase-1 outputs plus stale outputs, and nothing hidden.
+        let hidden_sets: Vec<Vec<String>> = vec![
+            (0..6)
+                .step_by(2)
+                .map(|i| format!("app|lib/out{i}.g.dart"))
+                .collect(),
+            (0..6)
+                .flat_map(|i| {
+                    [
+                        format!("app|lib/old{i}.g.dart"),
+                        format!("app|lib/out{i}.g.dart"),
+                    ]
+                })
+                .filter(|asset| asset.contains("old") || asset.contains(['1', '3', '5']))
+                .collect(),
+            Vec::new(),
+        ];
+
+        for seed in [1u64, 42, 0x9e37_79b9_7f4a_7c15] {
+            let mut rng = seed;
+            let mut next = move || {
+                // xorshift64, deterministic across runs and platforms.
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+            transaction.enable_visibility_journal();
+            let mut caches: Vec<PhaseBaselineCache> = hidden_sets
+                .iter()
+                .map(|hidden| {
+                    let mut hidden = hidden.clone();
+                    hidden.sort();
+                    hidden.dedup();
+                    PhaseBaselineCache::new(Arc::new(hidden))
+                })
+                .collect();
+            let mut version = 0u64;
+            let mut skips = 0usize;
+            for _step in 0..300 {
+                let i = (next() % 6) as usize;
+                match next() % 6 {
+                    0 => transaction.activate(&state, &normal_specs[i]),
+                    1 => {
+                        // Ordinary result; repeats exercise pending
+                        // replacement of the earlier staged output.
+                        version += 1;
+                        let mut result = empty_build_result(&normal_specs[i]);
+                        result.outputs.push(BuildOutput {
+                            asset: normal_specs[i].outputs[0].clone(),
+                            bytes: Arc::from(format!("v{version}").into_bytes()),
+                        });
+                        record_build_result(
+                            &workspace,
+                            &state,
+                            &normal_specs[i],
+                            result,
+                            &mut transaction,
+                        )?;
+                    }
+                    2 => {
+                        // Part-filter / no-output result.
+                        record_build_result(
+                            &workspace,
+                            &state,
+                            &normal_specs[i],
+                            empty_build_result(&normal_specs[i]),
+                            &mut transaction,
+                        )?;
+                    }
+                    3 => record_missing_primary_input(
+                        &workspace,
+                        &state,
+                        &normal_specs[i],
+                        &mut transaction,
+                    )?,
+                    4 => {
+                        // Post-process dynamic output, optionally
+                        // deleting its primary input.
+                        version += 1;
+                        let mut result = empty_build_result(&post_specs[i]);
+                        if next() % 2 == 0 {
+                            result.outputs.push(BuildOutput {
+                                asset: format!("app|lib/post{i}.txt"),
+                                bytes: Arc::from(format!("p{version}").into_bytes()),
+                            });
+                        }
+                        if next() % 2 == 0 {
+                            result.deleted.push(post_specs[i].input.clone());
+                        }
+                        record_build_result(
+                            &workspace,
+                            &state,
+                            &post_specs[i],
+                            result,
+                            &mut transaction,
+                        )?;
+                    }
+                    _ => transaction.activate(&state, &post_specs[i]),
+                }
+                // Capture from every cache after most steps; the skip
+                // decision must agree with a real matches() call.
+                if next() % 4 == 0 {
+                    continue;
+                }
+                for cache in &mut caches {
+                    let journal = transaction.visibility_journal.as_deref().unwrap();
+                    let skippable = cache.baseline.is_some()
+                        && journal[cache.verified_journal_pos..]
+                            .iter()
+                            .all(|c| cache.hidden.binary_search(c).is_ok());
+                    let previous = cache.baseline.clone();
+                    if let Some(baseline) = &previous {
+                        let matches = baseline.matches(
+                            &transaction.overlay,
+                            &transaction.deleted_overlay,
+                            &transaction.deleted_notify,
+                            &cache.hidden,
+                        );
+                        assert!(
+                            !skippable || matches,
+                            "journal would skip a changed visible view (seed {seed})"
+                        );
+                        if skippable {
+                            skips += 1;
+                        }
+                    }
+                    let captured = cache.capture(&transaction, &visibility);
+                    assert!(captured.matches(
+                        &transaction.overlay,
+                        &transaction.deleted_overlay,
+                        &transaction.deleted_notify,
+                        &cache.hidden,
+                    ));
+                    if skippable {
+                        assert!(Arc::ptr_eq(&captured, previous.as_ref().unwrap()));
+                    }
+                }
+            }
+            // The sequences must actually exercise the skip path, or the
+            // assertions above prove nothing.
+            assert!(skips > 0, "no journal skips exercised (seed {seed})");
+        }
+        Ok(())
+    }
+    /// Each candidate source must be load-bearing on its own: in every
+    /// scenario below, removing that one source from the journal would
+    /// leave only hidden (or no) candidates while the visible view
+    /// changed, which the assertions reject.
+    #[test]
+    fn visibility_journal_each_candidate_source_is_load_bearing() -> io::Result<()> {
+        use crate::graph::ActionState;
+        use crate::protocol::BuildOutput;
+
+        let (_dir, workspace) =
+            crate::test_support::TempDir::workspace("visibility-journal-sources", "app")?;
+        let visibility = crate::visibility::AssetVisibility::default();
+        let normal = builder("app", 0, 0);
+        let mut post = builder("app", 0, 0);
+        Arc::make_mut(&mut post.definition).kind = BuilderKind::PostProcess;
+        Arc::make_mut(&mut post.definition).id = "post".into();
+
+        // Returns (skippable, matches) for the cache's current baseline.
+        fn decision(cache: &PhaseBaselineCache, transaction: &PendingTransaction) -> (bool, bool) {
+            let journal = transaction.visibility_journal.as_deref().unwrap();
+            let skippable = journal[cache.verified_journal_pos..]
+                .iter()
+                .all(|c| cache.hidden.binary_search(c).is_ok());
+            let matches = cache.baseline.as_ref().unwrap().matches(
+                &transaction.overlay,
+                &transaction.deleted_overlay,
+                &transaction.deleted_notify,
+                &cache.hidden,
+            );
+            (skippable, matches)
+        }
+        fn fresh_cache(hidden: &[&str]) -> PhaseBaselineCache {
+            let mut hidden: Vec<String> = hidden.iter().map(|s| (*s).to_owned()).collect();
+            hidden.sort();
+            PhaseBaselineCache::new(Arc::new(hidden))
+        }
+
+        // Declared outputs only: no graph action, empty result for an
+        // on-disk declared output seeds deleted + notify.
+        {
+            let spec = spec_with_outputs(&normal, "app|lib/a.dart", &["app|lib/a.g.dart"]);
+            std::fs::write(workspace.path_for_asset("app|lib/a.g.dart")?, b"disk")?;
+            let state = GraphState::default();
+            let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+            transaction.enable_visibility_journal();
+            let mut cache = fresh_cache(&[]);
+            cache.capture(&transaction, &visibility);
+            record_build_result(
+                &workspace,
+                &state,
+                &spec,
+                empty_build_result(&spec),
+                &mut transaction,
+            )?;
+            assert_eq!(decision(&cache, &transaction), (false, false));
+        }
+
+        // Notify only: the declared output is already deleted (not on
+        // disk, so no notify); once it exists on disk, an empty result
+        // adds only the notify membership.
+        {
+            let spec = spec_with_outputs(&normal, "app|lib/b.dart", &["app|lib/b.g.dart"]);
+            let state = GraphState::default();
+            let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+            transaction.enable_visibility_journal();
+            record_build_result(
+                &workspace,
+                &state,
+                &spec,
+                empty_build_result(&spec),
+                &mut transaction,
+            )?;
+            let mut cache = fresh_cache(&[]);
+            cache.capture(&transaction, &visibility);
+            std::fs::write(workspace.path_for_asset("app|lib/b.g.dart")?, b"disk")?;
+            record_build_result(
+                &workspace,
+                &state,
+                &spec,
+                empty_build_result(&spec),
+                &mut transaction,
+            )?;
+            assert_eq!(decision(&cache, &transaction), (false, false));
+        }
+
+        // Dynamic post-process output only: no graph action, no
+        // declared outputs.
+        {
+            let spec = spec_with_outputs(&post, "app|lib/c.g.dart", &[]);
+            let state = GraphState::default();
+            let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+            transaction.enable_visibility_journal();
+            let mut cache = fresh_cache(&[]);
+            cache.capture(&transaction, &visibility);
+            let mut result = empty_build_result(&spec);
+            result.outputs.push(BuildOutput {
+                asset: "app|lib/c.txt".into(),
+                bytes: Arc::from(&b"dyn"[..]),
+            });
+            record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+            assert_eq!(decision(&cache, &transaction), (false, false));
+        }
+
+        // Post-process primary deletion only: the graph previous output
+        // is hidden from this cache, so only the deleted candidate is
+        // visible.
+        {
+            let spec = spec_with_outputs(&post, "app|lib/d.g.dart", &[]);
+            let state = GraphState {
+                actions: BTreeMap::from([(
+                    spec.action_key(),
+                    ActionState {
+                        outputs: vec!["app|lib/d.txt".into()],
+                        status: "success".into(),
+                        ..ActionState::default()
+                    },
+                )]),
+                ..GraphState::default()
+            };
+            let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+            transaction.enable_visibility_journal();
+            let mut cache = fresh_cache(&["app|lib/d.txt"]);
+            cache.capture(&transaction, &visibility);
+            let mut result = empty_build_result(&spec);
+            result.deleted.push("app|lib/d.g.dart".into());
+            record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+            assert_eq!(decision(&cache, &transaction), (false, false));
+        }
+
+        // Pending previous output only: a second dynamic output (hidden
+        // from this cache) replaces the first (visible). Only the
+        // pending-action candidate is visible.
+        {
+            let spec = spec_with_outputs(&post, "app|lib/e.g.dart", &[]);
+            let state = GraphState::default();
+            let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+            transaction.enable_visibility_journal();
+            let mut result = empty_build_result(&spec);
+            result.outputs.push(BuildOutput {
+                asset: "app|lib/e1.txt".into(),
+                bytes: Arc::from(&b"one"[..]),
+            });
+            record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+            let mut cache = fresh_cache(&["app|lib/e2.txt"]);
+            cache.capture(&transaction, &visibility);
+            let mut result = empty_build_result(&spec);
+            result.outputs.push(BuildOutput {
+                asset: "app|lib/e2.txt".into(),
+                bytes: Arc::from(&b"two"[..]),
+            });
+            record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+            assert_eq!(decision(&cache, &transaction), (false, false));
+        }
+
+        // Graph previous output only, via activate: the stale output is
+        // not declared by the current spec.
+        {
+            let spec = spec_with_outputs(&normal, "app|lib/f.dart", &["app|lib/f.g.dart"]);
+            let state = GraphState {
+                actions: BTreeMap::from([(
+                    spec.action_key(),
+                    ActionState {
+                        outputs: vec!["app|lib/f.old.dart".into()],
+                        status: "success".into(),
+                        ..ActionState::default()
+                    },
+                )]),
+                ..GraphState::default()
+            };
+            let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+            transaction.enable_visibility_journal();
+            // Declared output hidden, so only the graph candidate shows.
+            let mut cache = fresh_cache(&["app|lib/f.g.dart"]);
+            cache.capture(&transaction, &visibility);
+            transaction.activate(&state, &spec);
+            assert_eq!(decision(&cache, &transaction), (false, false));
+        }
+        // Graph previous output only, via result recording: same stale
+        // output, but through record_build_result's candidate lookup.
+        {
+            let spec = spec_with_outputs(&normal, "app|lib/g.dart", &["app|lib/g.g.dart"]);
+            let state = GraphState {
+                actions: BTreeMap::from([(
+                    spec.action_key(),
+                    ActionState {
+                        outputs: vec!["app|lib/g.old.dart".into()],
+                        status: "success".into(),
+                        ..ActionState::default()
+                    },
+                )]),
+                ..GraphState::default()
+            };
+            let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+            transaction.enable_visibility_journal();
+            let mut cache = fresh_cache(&["app|lib/g.g.dart"]);
+            cache.capture(&transaction, &visibility);
+            record_build_result(
+                &workspace,
+                &state,
+                &spec,
+                empty_build_result(&spec),
+                &mut transaction,
+            )?;
+            assert_eq!(decision(&cache, &transaction), (false, false));
+        }
+        Ok(())
     }
 }
