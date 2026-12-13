@@ -19,6 +19,7 @@ class WorkerStepResolver implements ReleasableResolver {
     this._delegate, {
     this.startupGate,
     this.closureOf,
+    this.isDriverPoisoned,
     required this.timingEnabled,
     required this.primaryInput,
     this.readerWriter,
@@ -30,7 +31,18 @@ class WorkerStepResolver implements ReleasableResolver {
   /// Computes the transitive library closure of a linking entrypoint, so the
   /// startup gate waits only for an owner that covers it (ADR 0066).
   final Future<Iterable<AssetId>> Function(AssetId entrypoint)? closureOf;
+
+  /// Reports whether the underlying analysis driver has been poisoned by a
+  /// failed update, blocking any further resolution on this step resolver
+  /// (including after a builder catches an earlier exception).
+  final bool Function()? isDriverPoisoned;
   final bool timingEnabled;
+
+  void _checkNotPoisoned() {
+    if (isDriverPoisoned?.call() == true) {
+      throw StateError('Analysis driver is poisoned by a failed update');
+    }
+  }
 
   /// The action's reader/writer, used to attribute the delegate's
   /// internal readability probes to the resolver channel (ADR 0056):
@@ -133,13 +145,17 @@ class WorkerStepResolver implements ReleasableResolver {
     bool links = false,
     AssetId? entrypoint,
   }) async {
+    _checkNotPoisoned();
     final timer = timingEnabled ? (Stopwatch()..start()) : null;
     if (links) _linkingCalls++;
     try {
       if (links && startupGate?.isReady == false) {
         await _ensureAnalysisStarted(entrypoint: entrypoint);
+        _checkNotPoisoned();
       }
-      return await call();
+      final result = await call();
+      _checkNotPoisoned();
+      return result;
     } finally {
       if (links) _finishLinking();
       if (timer != null) {
@@ -161,18 +177,24 @@ class WorkerStepResolver implements ReleasableResolver {
 
   @override
   Stream<LibraryElement> get libraries async* {
+    _checkNotPoisoned();
     final timer = timingEnabled ? (Stopwatch()..start()) : null;
     StreamIterator<LibraryElement>? iterator;
     try {
       while (true) {
+        _checkNotPoisoned();
         _linkingCalls++;
         bool hasNext;
         try {
-          if (startupGate?.isReady == false) await _ensureAnalysisStarted();
+          if (startupGate?.isReady == false) {
+            await _ensureAnalysisStarted();
+            _checkNotPoisoned();
+          }
           // Listening can start analysis. Subscribe only after ownership has
           // been acquired, and pause between events until the next acquire.
           iterator ??= StreamIterator(_delegate.libraries);
           hasNext = await iterator.moveNext();
+          _checkNotPoisoned();
         } finally {
           _finishLinking();
         }
@@ -202,6 +224,7 @@ class WorkerStepResolver implements ReleasableResolver {
 
   @override
   Future<AstNode?> astNodeFor(Fragment fragment, {bool resolve = false}) async {
+    _checkNotPoisoned();
     await _recordFragmentLibrary(fragment);
     return _time(
       'astNodeFor',
@@ -258,7 +281,8 @@ class WorkerStepResolver implements ReleasableResolver {
   Future<CompilationUnit> compilationUnitFor(
     AssetId assetId, {
     bool allowSyntaxErrors = false,
-  }) {
+  }) async {
+    _checkNotPoisoned();
     if (assetId != primaryInput) contentReads.add(assetId);
     return _time(
       'compilationUnitFor',

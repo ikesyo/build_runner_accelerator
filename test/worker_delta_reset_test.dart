@@ -64,6 +64,9 @@ class _ApplyProbe implements WorkerResolversImpl {
   bool failRestart = false;
 
   @override
+  bool get isPoisoned => delegate.isPoisoned;
+
+  @override
   PhasedAssetDeps phasedAssetDeps() => delegate.phasedAssetDeps();
 
   @override

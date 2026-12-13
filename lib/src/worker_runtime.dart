@@ -106,9 +106,7 @@ class WorkerRuntime {
     this.sharedPartEncoder,
     this.sharedPartStepFactory,
   }) : resolver = createResolver(packageConfig, resolverProfile) {
-    resolver.onBeforeUse = syncShadowEnabled
-        ? _beforeResolverUse
-        : ensureResolverCurrent;
+    _bindResolverHooks();
   }
 
   final WorkerTransportState transport = WorkerTransportState();
@@ -221,14 +219,13 @@ class WorkerRuntime {
     Map<String, String?> assetDigestUpdates = const <String, String?>{},
     bool preserveState = false,
   }) async {
-    final initialized =
-        _buildStarted ||
-        (resetState.resolverPoisoned && currentPackage != null);
+    final poisoned = resetState.resolverPoisoned || resolver.isPoisoned;
+    final initialized = _buildStarted || (poisoned && currentPackage != null);
     if (!initialized) {
       throw StateError('set_package requires a completed initialize');
     }
-    if (preserveState && _buildStarted && !resetState.resolverPoisoned) {
-      final nextBuildPackages = _buildPackagesFor(package);
+    final nextBuildPackages = _buildPackagesFor(package);
+    if (preserveState && _buildStarted && !poisoned) {
       transport.applyAssetDigestUpdates(assetDigestUpdates);
       await resourceManager.disposeAll();
       builders.clear();
@@ -248,20 +245,28 @@ class WorkerRuntime {
       return true;
     }
     transport.applyAssetDigestUpdates(assetDigestUpdates);
-    await _switchToPackage(package, reuseResolverIfHealthy: true);
+    await _switchToPackage(
+      package,
+      reuseResolverIfHealthy: true,
+      nextBuildPackages: nextBuildPackages,
+    );
     return false;
   }
 
   Future<void> _switchToPackage(
     String package, {
     required bool reuseResolverIfHealthy,
+    BuildPackages? nextBuildPackages,
   }) async {
-    if (_buildStarted || resetState.resolverPoisoned) {
+    final resolvedBuildPackages =
+        nextBuildPackages ?? _buildPackagesFor(package);
+    final poisoned = resetState.resolverPoisoned || resolver.isPoisoned;
+    if (_buildStarted || poisoned) {
       await resourceManager.disposeAll();
       // A poisoned resolver may hold inconsistent analyzer state from a failed
-      // reset apply, so replace it; check before _clearPerBuildState clears
-      // the poison flag.
-      if (reuseResolverIfHealthy && !resetState.resolverPoisoned) {
+      // reset apply or driver update, so replace it; check before
+      // _clearPerBuildState clears the poison flag.
+      if (reuseResolverIfHealthy && !poisoned) {
         resolver.reset(clearGraph: true);
       } else {
         _replaceResolver();
@@ -271,7 +276,7 @@ class WorkerRuntime {
     currentPackage = package;
     _clearPerBuildState();
     resetState.receivedBaseline.advanceEpoch();
-    await _startBuild();
+    await _startBuild(nextBuildPackages: resolvedBuildPackages);
   }
 
   /// Answers an ADR 0056 preflight query: for each unit, reads the
@@ -388,7 +393,11 @@ class WorkerRuntime {
   /// filesystem while retaining Resource identity and reusable read caches only
   /// where current worker semantics allow it.
   Future<void> reset() async {
-    if (!_buildStarted) return;
+    if (!_buildStarted &&
+        !resetState.resolverPoisoned &&
+        !resolver.isPoisoned) {
+      return;
+    }
     await resourceManager.disposeAll();
     _replaceResolver();
     _buildStarted = false;
@@ -468,6 +477,9 @@ class WorkerRuntime {
   Future<void> ensureResolverCurrent() {
     final inFlight = _pendingApplyFuture;
     if (inFlight != null) return inFlight;
+    if (resolver.isPoisoned) {
+      resetState.resolverPoisoned = true;
+    }
     if (resetState.pendingReset == null && !resetState.resolverPoisoned) {
       return Future<void>.value();
     }
@@ -606,9 +618,16 @@ class WorkerRuntime {
     if (resolverProfile.enabled) resolverProfile.resolverReplacements++;
     resolver.reset();
     resolver = createResolver(packageConfig, resolverProfile);
+    _bindResolverHooks();
+  }
+
+  void _bindResolverHooks() {
     resolver.onBeforeUse = syncShadowEnabled
         ? _beforeResolverUse
         : ensureResolverCurrent;
+    resolver.model.onDriverPoisoned = () {
+      resetState.resolverPoisoned = true;
+    };
   }
 
   void _clearPerBuildState() {
@@ -633,13 +652,13 @@ class WorkerRuntime {
     _lastDepDrainPhase = -1;
   }
 
-  Future<void> _startBuild() async {
+  Future<void> _startBuild({BuildPackages? nextBuildPackages}) async {
     visibleAssetsCache.clear();
     final package = currentPackage;
     if (package == null) {
       throw StateError('Worker build started without an initialized package');
     }
-    buildPackages = _buildPackagesFor(package);
+    buildPackages = nextBuildPackages ?? _buildPackagesFor(package);
     io = RemoteAssetReaderWriter(
       readCache: readCache,
       readableCache: readableCache,

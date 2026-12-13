@@ -92,6 +92,87 @@ void main() {
   });
 
   test(
+    'setPackage rejects unknown target before clearing poisoned recovery state',
+    () async {
+      final (:runtime, :profile) = await createStartedRuntime();
+      final initialResolver = runtime.resolver;
+      final initialEpoch = runtime.resetState.receivedBaseline.epoch;
+      runtime.transport.applyAssetDigestUpdates(const {
+        'build_runner_accelerator|lib/existing.dart': 'd1',
+      });
+      runtime.resetState.resolverPoisoned = true;
+
+      await expectLater(
+        () => runtime.setPackage(
+          'unknown_package',
+          assetDigestUpdates: const {'unknown_package|lib/a.dart': 'd2'},
+          preserveState: true,
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      // Failed validation must leave poison, resolver, build, and transport
+      // state intact so a corrected retry can still recover.
+      expect(identical(runtime.resolver, initialResolver), isTrue);
+      expect(profile.resolverReplacements, 0);
+      expect(runtime.resetState.resolverPoisoned, isTrue);
+      expect(runtime.currentPackage, 'build_runner_accelerator');
+      expect(runtime.buildStarted, isTrue);
+      expect(runtime.resetState.receivedBaseline.epoch, initialEpoch);
+      expect(runtime.transport.assetDigests, {
+        'build_runner_accelerator|lib/existing.dart': 'd1',
+      });
+
+      final preserved = await runtime.setPackage('build', preserveState: true);
+      expect(preserved, isFalse);
+      expect(identical(runtime.resolver, initialResolver), isFalse);
+      expect(profile.resolverReplacements, 1);
+      expect(runtime.resetState.resolverPoisoned, isFalse);
+      expect(runtime.currentPackage, 'build');
+      expect(runtime.buildStarted, isTrue);
+      expect(runtime.resetState.receivedBaseline.epoch, initialEpoch + 1);
+    },
+  );
+
+  test(
+    'setPackage rejects unknown target on healthy non-preserve switch without losing state',
+    () async {
+      final (:runtime, :profile) = await createStartedRuntime();
+      final initialResolver = runtime.resolver;
+      final initialEpoch = runtime.resetState.receivedBaseline.epoch;
+      final cached = AssetId('build_runner_accelerator', 'lib/cached.dart');
+      runtime.readCache[cached] = utf8.encode('cached');
+      runtime.transport.applyAssetDigestUpdates(const {
+        'build_runner_accelerator|lib/existing.dart': 'd1',
+      });
+
+      await expectLater(
+        () => runtime.setPackage(
+          'unknown_package',
+          assetDigestUpdates: const {'unknown_package|lib/a.dart': 'd2'},
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      expect(identical(runtime.resolver, initialResolver), isTrue);
+      expect(profile.resolverReplacements, 0);
+      expect(runtime.currentPackage, 'build_runner_accelerator');
+      expect(runtime.buildStarted, isTrue);
+      expect(runtime.resetState.receivedBaseline.epoch, initialEpoch);
+      expect(utf8.decode(runtime.readCache[cached]!), 'cached');
+      expect(runtime.transport.assetDigests, {
+        'build_runner_accelerator|lib/existing.dart': 'd1',
+      });
+
+      expect(await runtime.setPackage('build'), isFalse);
+      expect(identical(runtime.resolver, initialResolver), isTrue);
+      expect(profile.resolverReplacements, 0);
+      expect(runtime.currentPackage, 'build');
+      expect(runtime.buildStarted, isTrue);
+    },
+  );
+
+  test(
     'setPackage discards unapplied pending reset without replacing a healthy resolver',
     () async {
       final (:runtime, :profile) = await createStartedRuntime();
