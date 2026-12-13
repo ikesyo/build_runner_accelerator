@@ -24,7 +24,18 @@ import 'package:build_runner/src/build/library_cycle_graph/phased_asset_deps.dar
 // ignore: implementation_imports
 import 'package:build_runner/src/build/library_cycle_graph/phased_value.dart';
 // ignore: implementation_imports
+import 'package:analyzer/src/dart/analysis/driver.dart'
+    show AnalysisDriver, AnalysisDriverPriority;
+// ignore: implementation_imports
 import 'package:analyzer/src/dart/analysis/file_content_cache.dart';
+// ignore: implementation_imports
+import 'package:analyzer/src/dart/analysis/file_state.dart'
+    show FileState, LibraryFileKind;
+// ignore: implementation_imports
+import 'package:analyzer/src/dart/analysis/uri_converter.dart'
+    show DriverBasedUriConverter;
+// ignore: implementation_imports
+import 'package:analyzer/src/util/file_paths.dart' as file_paths;
 // ignore: implementation_imports
 import 'package:build_runner/src/build/resolver/analysis_driver_filesystem.dart';
 // ignore: implementation_imports
@@ -45,6 +56,18 @@ typedef ApiFingerprintLedgerSnapshot = ({
   Map<String, LearnedApiFingerprint> learned,
   Map<String, String> learnedContents,
   Map<String, String> learnedDigests,
+});
+
+/// Diagnostic snapshot reported to [WorkerAnalysisDriverModel.onDriverUpdateForTesting]
+/// after applying a non-empty `changedPaths` set.
+typedef DriverUpdateSummary = ({
+  bool fastPathEligible,
+  bool fellBackToStock,
+  int totalChanged,
+  int unseenSkipped,
+  int unchangedSkipped,
+  int batchedCount,
+  int stockNotifiedCount,
 });
 
 /// Per-instance ledger of API fingerprints learned during dependency walks
@@ -248,19 +271,34 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
   final LibraryCycleGraphLoader _workerGraphLoader = LibraryCycleGraphLoader();
   final ApiFingerprintLedger _fingerprintLedger = ApiFingerprintLedger();
 
-  /// Last `(exists, contentHash)` returned to the analysis driver through
-  /// `FileContentCache.get`, keyed by normalized in-memory path. Populated
-  /// when full metrics (or driver-change filtering) tracks driver reads.
-  final Map<String, ({bool exists, String contentHash})> _driverObserved =
-      <String, ({bool exists, String contentHash})>{};
+  bool _driverPoisoned = false;
 
-  /// Records the [content] snapshot observed by the analysis driver for
-  /// [path].
-  void recordDriverFileContent(String path, FileContent content) {
-    _driverObserved[path] = (
-      exists: content.exists,
-      contentHash: content.contentHash,
-    );
+  /// Whether a previous driver-update failure left the underlying analysis
+  /// driver in a potentially partially mutated state.
+  ///
+  /// Once poisoned, this model refuses further driver updates until the
+  /// owning resolver and driver are replaced.
+  bool get isPoisoned => _driverPoisoned;
+
+  /// Callback invoked when a failed driver update poisons this model, allowing
+  /// [WorkerRuntime] to latch its own `resolverPoisoned` recovery boundary.
+  void Function()? onDriverPoisoned;
+
+  /// Test-only hook invoked immediately before each direct `FileState.refresh`
+  /// in the batched invalidation path (used for fault-injection tests).
+  void Function(String path, int index)? debugBeforeBatchFileRefresh;
+
+  /// Test-only switch that forces every driver update through the full
+  /// unfiltered stock `changeFile` + `applyPendingFileChanges` path (used by
+  /// retained stock-versus-optimized differential tests).
+  bool debugForceStockFileChanges = false;
+
+  /// Test-only observer invoked after applying a non-empty `changedPaths` set.
+  void Function(DriverUpdateSummary summary)? onDriverUpdateForTesting;
+
+  void _poisonDriver() {
+    _driverPoisoned = true;
+    onDriverPoisoned?.call();
   }
 
   @override
@@ -437,6 +475,9 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
     required AssetId entrypoint,
     required bool transitive,
   }) async {
+    if (_driverPoisoned) {
+      throw StateError('Analysis driver is poisoned by a failed update');
+    }
     if (transitive) {
       await TimedActivity.resolve.runAsync(() async {
         final nodeLoader = _CachingAssetDepsLoader(
@@ -465,6 +506,9 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
     }
 
     await withDriver((driver) async {
+      if (_driverPoisoned) {
+        throw StateError('Analysis driver is poisoned by a failed update');
+      }
       final metricsEnabled = resolverActionMetrics.enabled;
       final prePhaseChangedCount = metricsEnabled
           ? filesystem.changedPaths.length
@@ -479,8 +523,9 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
       });
 
       if (filesystem.changedPaths.isNotEmpty) {
+        final changedPaths = filesystem.changedPaths.toList();
         if (metricsEnabled) {
-          final total = filesystem.changedPaths.length;
+          final total = changedPaths.length;
           resolverActionMetrics.add(ActionMetric.changedPathsTotal, total);
           final fromPhase = total - prePhaseChangedCount;
           if (fromPhase > 0) {
@@ -489,48 +534,307 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
               fromPhase,
             );
           }
-          for (final path in filesystem.changedPaths) {
-            final observed = _driverObserved[path];
-            if (observed == null) {
-              resolverActionMetrics.add(ActionMetric.changedPathsUnseen);
-            } else {
-              final current = filesystem.get(path);
-              if (observed.exists == current.exists &&
-                  observed.contentHash == current.contentHash) {
-                resolverActionMetrics.add(ActionMetric.changedPathsUnchanged);
-              } else if (!observed.exists && current.exists) {
-                resolverActionMetrics.add(
-                  ActionMetric.changedPathsNewlyVisible,
-                );
-              } else if (observed.exists && !current.exists) {
-                resolverActionMetrics.add(
-                  ActionMetric.changedPathsVisibilityLost,
-                );
-              } else {
-                resolverActionMetrics.add(
-                  ActionMetric.changedPathsContentChanged,
-                );
-              }
+        }
+        filesystem.clearChangedPaths();
+
+        final DriverUpdateSummary summary;
+        try {
+          summary = await _applyDriverFileChanges(
+            driver,
+            changedPaths,
+            metricsEnabled: metricsEnabled,
+          );
+        } catch (_) {
+          _poisonDriver();
+          rethrow;
+        }
+        onDriverUpdateForTesting?.call(summary);
+      }
+    });
+  }
+
+  /// Applies [changedPaths] to [driver].
+  ///
+  /// Fast-path eligibility is established before either skip filtering or
+  /// batching by inspecting the underlying [AnalysisDriver] directly:
+  /// - the session's `uriConverter` unwraps to an [AnalysisDriver] whose
+  ///   `resourceProvider` is this model's [filesystem];
+  /// - the driver has no pending file changes, no `addedFiles`, no
+  ///   `priorityFiles`, and `workPriority == AnalysisDriverPriority.nothing`.
+  ///
+  /// Serialized driver access is enforced by `BuildResolver`'s single-slot
+  /// `_driverPool`; the worker never registers `addedFiles` or `priorityFiles`
+  /// and never schedules background error production (so omitting
+  /// `_lastProducedSignatures` / `_lastProducedDiagnosticIds` removal on the
+  /// first K - 1 batched paths is benign). Any unsupported driver shape, busy
+  /// driver state, or unexpected discrepancy between `fsState` and
+  /// `knownFilePaths` / URI eligibility falls back conservatively to forwarding
+  /// the full unfiltered [changedPaths] through stock `changeFile` +
+  /// `applyPendingFileChanges`.
+  ///
+  /// Skip decisions consult `fsState.getExistingFromPath(path)` (`FileState`
+  /// `exists` and `contentHash`) directly instead of maintaining a duplicate
+  /// observation map on `FileContentCache`, avoiding per-read wrapper overhead,
+  /// unbounded path retention across package switches, and pre-refresh cache
+  /// drift.
+  ///
+  /// Stock `AnalysisDriver._applyPendingFileChanges` runs
+  /// `_removePotentiallyAffectedLibraries` per changed path, which becomes
+  /// O(K * (N + E)) when K newly visible generated parts all sit in an
+  /// N-library cycle with E reverse-reference edges (also re-evicting the same
+  /// library URIs and formatting the full URI set for the analyzer log ring K
+  /// times). When multiple relevant Dart paths change together on an eligible
+  /// idle driver, collect `affected` and evict `libraryContext` / library
+  /// cycles once in O(K + N + E), refresh the first K - 1 `FileState`s
+  /// directly, and route the final path through `driver.changeFile` +
+  /// `applyPendingFileChanges` so private driver caches
+  /// (`_resolvedLibraryCache`, `_priorityResults`) and the session are updated
+  /// through the driver's own path.
+  ///
+  /// Any exception after `filesystem.changedPaths` is cleared poisons this
+  /// model via [_poisonDriver] so neither the current step nor later resets or
+  /// package switches can reuse a partially updated driver.
+  Future<DriverUpdateSummary> _applyDriverFileChanges(
+    AnalysisDriverForPackageBuild driver,
+    List<String> changedPaths, {
+    required bool metricsEnabled,
+  }) async {
+    final internalDriver = debugForceStockFileChanges
+        ? null
+        : _eligibleInternalDriver(driver);
+    if (internalDriver == null) {
+      await _applyStockDriverFileChanges(driver, changedPaths);
+      return (
+        fastPathEligible: false,
+        fellBackToStock: true,
+        totalChanged: changedPaths.length,
+        unseenSkipped: 0,
+        unchangedSkipped: 0,
+        batchedCount: 0,
+        stockNotifiedCount: changedPaths.length,
+      );
+    }
+
+    final fsState = internalDriver.fsState;
+    final pathContext = internalDriver.resourceProvider.pathContext;
+    final relevantPaths = <String>[];
+    var unseenSkipped = 0;
+    var unchangedSkipped = 0;
+    var newlyVisible = 0;
+    var visibilityLost = 0;
+    var contentChanged = 0;
+    var unexpectedDiscrepancy = false;
+
+    for (final path in changedPaths) {
+      final existing = fsState.getExistingFromPath(path);
+      if (existing == null) {
+        if (fsState.knownFilePaths.contains(path)) {
+          // Path is known to the driver without an active FileState (e.g.
+          // evicted externally): fall back conservatively to stock replay.
+          unexpectedDiscrepancy = true;
+          break;
+        }
+        unseenSkipped++;
+        continue;
+      }
+      if (!fsState.knownFilePaths.contains(path) ||
+          !fsState.hasUri(path) ||
+          !file_paths.isDart(pathContext, path)) {
+        unexpectedDiscrepancy = true;
+        break;
+      }
+      final current = filesystem.get(path);
+      if (existing.exists == current.exists &&
+          existing.contentHash == current.contentHash) {
+        unchangedSkipped++;
+        continue;
+      }
+      if (!existing.exists && current.exists) {
+        newlyVisible++;
+      } else if (existing.exists && !current.exists) {
+        visibilityLost++;
+      } else {
+        contentChanged++;
+      }
+      relevantPaths.add(path);
+    }
+
+    if (unexpectedDiscrepancy) {
+      await _applyStockDriverFileChanges(driver, changedPaths);
+      return (
+        fastPathEligible: true,
+        fellBackToStock: true,
+        totalChanged: changedPaths.length,
+        unseenSkipped: 0,
+        unchangedSkipped: 0,
+        batchedCount: 0,
+        stockNotifiedCount: changedPaths.length,
+      );
+    }
+
+    if (metricsEnabled) {
+      if (unseenSkipped > 0) {
+        resolverActionMetrics.add(
+          ActionMetric.changedPathsUnseen,
+          unseenSkipped,
+        );
+      }
+      if (unchangedSkipped > 0) {
+        resolverActionMetrics.add(
+          ActionMetric.changedPathsUnchanged,
+          unchangedSkipped,
+        );
+      }
+      final totalSkipped = unseenSkipped + unchangedSkipped;
+      if (totalSkipped > 0) {
+        resolverActionMetrics.add(
+          ActionMetric.changedPathsSkipped,
+          totalSkipped,
+        );
+      }
+      if (newlyVisible > 0) {
+        resolverActionMetrics.add(
+          ActionMetric.changedPathsNewlyVisible,
+          newlyVisible,
+        );
+      }
+      if (visibilityLost > 0) {
+        resolverActionMetrics.add(
+          ActionMetric.changedPathsVisibilityLost,
+          visibilityLost,
+        );
+      }
+      if (contentChanged > 0) {
+        resolverActionMetrics.add(
+          ActionMetric.changedPathsContentChanged,
+          contentChanged,
+        );
+      }
+    }
+
+    if (relevantPaths.isEmpty) {
+      return (
+        fastPathEligible: true,
+        fellBackToStock: false,
+        totalChanged: changedPaths.length,
+        unseenSkipped: unseenSkipped,
+        unchangedSkipped: unchangedSkipped,
+        batchedCount: 0,
+        stockNotifiedCount: 0,
+      );
+    }
+
+    if (relevantPaths.length >= 2) {
+      if (metricsEnabled) {
+        resolverActionMetrics.add(
+          ActionMetric.changedPathsBatched,
+          relevantPaths.length,
+        );
+      }
+      final pendingTimer = resolverActionMetrics.startTimer();
+      await TimedActivity.analyze.runAsync(() async {
+        final affected = <FileState>{};
+        for (final path in relevantPaths) {
+          fsState.collectAffected(path, affected);
+        }
+        if (affected.isNotEmpty) {
+          final removedKeys = <String>{};
+          internalDriver.libraryContext.remove(affected, removedKeys);
+          for (final file in affected) {
+            final kind = file.kind;
+            if (kind is LibraryFileKind) {
+              kind.disposeLibraryCycle();
             }
           }
         }
-        final changeFileTimer = resolverActionMetrics.startTimer();
-        for (final path in filesystem.changedPaths) {
-          driver.changeFile(path);
+        for (final path in relevantPaths) {
+          fsState
+              .getExistingFromPath(path)
+              ?.kind
+              .library
+              ?.invalidateDiagnosticsBundleKey();
         }
-        resolverActionMetrics.stopTimer(
-          ActionMetric.applyPendingChangeFileUs,
-          changeFileTimer,
-        );
-        filesystem.clearChangedPaths();
-        final pendingTimer = resolverActionMetrics.startTimer();
-        await TimedActivity.analyze.runAsync(driver.applyPendingFileChanges);
-        resolverActionMetrics.stopTimer(
-          ActionMetric.applyPendingChangesUs,
-          pendingTimer,
-        );
-      }
-    });
+        for (var i = 0; i < relevantPaths.length - 1; i++) {
+          final path = relevantPaths[i];
+          debugBeforeBatchFileRefresh?.call(path, i);
+          final file = fsState.getExistingFromPath(path);
+          if (file == null) {
+            throw StateError(
+              'Expected FileState for batched path $path during refresh',
+            );
+          }
+          file.refresh();
+        }
+        driver.changeFile(relevantPaths.last);
+        await driver.applyPendingFileChanges();
+      });
+      resolverActionMetrics.stopTimer(
+        ActionMetric.applyPendingChangesUs,
+        pendingTimer,
+      );
+      return (
+        fastPathEligible: true,
+        fellBackToStock: false,
+        totalChanged: changedPaths.length,
+        unseenSkipped: unseenSkipped,
+        unchangedSkipped: unchangedSkipped,
+        batchedCount: relevantPaths.length,
+        stockNotifiedCount: 0,
+      );
+    }
+
+    await _applyStockDriverFileChanges(driver, relevantPaths);
+    return (
+      fastPathEligible: true,
+      fellBackToStock: false,
+      totalChanged: changedPaths.length,
+      unseenSkipped: unseenSkipped,
+      unchangedSkipped: unchangedSkipped,
+      batchedCount: 0,
+      stockNotifiedCount: relevantPaths.length,
+    );
+  }
+
+  Future<void> _applyStockDriverFileChanges(
+    AnalysisDriverForPackageBuild driver,
+    List<String> paths,
+  ) async {
+    final changeFileTimer = resolverActionMetrics.startTimer();
+    for (final path in paths) {
+      driver.changeFile(path);
+    }
+    resolverActionMetrics.stopTimer(
+      ActionMetric.applyPendingChangeFileUs,
+      changeFileTimer,
+    );
+    final pendingTimer = resolverActionMetrics.startTimer();
+    await TimedActivity.analyze.runAsync(driver.applyPendingFileChanges);
+    resolverActionMetrics.stopTimer(
+      ActionMetric.applyPendingChangesUs,
+      pendingTimer,
+    );
+  }
+
+  AnalysisDriver? _eligibleInternalDriver(
+    AnalysisDriverForPackageBuild driver,
+  ) {
+    final internalDriver = _unwrapAnalysisDriver(driver);
+    if (internalDriver == null) return null;
+    if (!identical(internalDriver.resourceProvider, filesystem)) return null;
+    if (internalDriver.hasPendingFileChanges) return null;
+    if (internalDriver.addedFiles.isNotEmpty) return null;
+    if (internalDriver.priorityFiles.isNotEmpty) return null;
+    if (internalDriver.workPriority != AnalysisDriverPriority.nothing) {
+      return null;
+    }
+    return internalDriver;
+  }
+
+  static AnalysisDriver? _unwrapAnalysisDriver(
+    AnalysisDriverForPackageBuild driver,
+  ) {
+    final converter = driver.currentSession.uriConverter;
+    return converter is DriverBasedUriConverter ? converter.driver : null;
   }
 }
 

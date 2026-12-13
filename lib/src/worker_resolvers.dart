@@ -71,8 +71,12 @@ class WorkerResolversImpl implements Resolvers {
   /// Guards initialization of this class.
   final _initializationPool = Pool(1);
 
-  /// Guards access to the analysis driver.
-  final _driverPool = Pool(1);
+  /// Guards access to the analysis driver and rejects queued or new entries
+  /// once the driver model is poisoned.
+  late final Pool _driverPool = _PoisonGuardedPool(
+    1,
+    isPoisoned: () => _analysisDriverModel.isPoisoned,
+  );
 
   /// The main build resolver backed by an analysis driver.
   BuildResolver? _buildResolver;
@@ -133,6 +137,9 @@ class WorkerResolversImpl implements Resolvers {
     // Apply any deferred resolver reset immediately before the resolver is
     // actually used.
     await onBeforeUse?.call();
+    if (_analysisDriverModel.isPoisoned) {
+      throw StateError('Analysis driver is poisoned by a failed update');
+    }
     await _initializationPool.withResource(() async {
       if (_buildResolver != null) return;
       _warnOnLanguageVersionMismatch();
@@ -186,6 +193,9 @@ class WorkerResolversImpl implements Resolvers {
         _profile?.buildResolverCtorUs = buildResolverTimer.elapsedMicroseconds;
       }
     });
+    if (_analysisDriverModel.isPoisoned) {
+      throw StateError('Analysis driver is poisoned by a failed update');
+    }
 
     final stepResolver = BuildStepResolver(
       _buildResolver!,
@@ -205,6 +215,7 @@ class WorkerResolversImpl implements Resolvers {
       // read an unbuilt earlier-phase output whose action resolves through
       // this same pool.
       closureOf: (entrypoint) => model.resolverClosureOf(buildStep, entrypoint),
+      isDriverPoisoned: () => model.isPoisoned,
       timingEnabled: _profile?.enabled == true,
       primaryInput: buildStep.inputId,
       readerWriter: stepFilesystem is RemoteBuilderFilesystem
@@ -224,6 +235,10 @@ class WorkerResolversImpl implements Resolvers {
   /// The underlying analysis driver model, used by the worker runtime to
   /// manage fingerprints, dep-load draining, and preflight queries.
   WorkerAnalysisDriverModel get model => _analysisDriverModel;
+
+  /// Whether the underlying analysis driver model has been poisoned by a
+  /// failed driver update and must be replaced before further resolution.
+  bool get isPoisoned => _analysisDriverModel.isPoisoned;
 
   /// Starts a build.
   ///
@@ -253,6 +268,43 @@ class WorkerResolversImpl implements Resolvers {
   }
 }
 
+/// A [Pool] that refuses to enter driver operations once [isPoisoned] becomes
+/// true, including requests already queued on the pool or skipping
+/// `updateDriver` after a concurrent entrypoint failure.
+class _PoisonGuardedPool extends Pool {
+  _PoisonGuardedPool(super.maxAllocatedResources, {required this.isPoisoned});
+
+  final bool Function() isPoisoned;
+
+  void _checkNotPoisoned() {
+    if (isPoisoned()) {
+      throw StateError('Analysis driver is poisoned by a failed update');
+    }
+  }
+
+  @override
+  Future<PoolResource> request() async {
+    _checkNotPoisoned();
+    final resource = await super.request();
+    if (isPoisoned()) {
+      resource.release();
+      throw StateError('Analysis driver is poisoned by a failed update');
+    }
+    return resource;
+  }
+
+  @override
+  Future<T> withResource<T>(FutureOr<T> Function() callback) async {
+    _checkNotPoisoned();
+    return super.withResource(() async {
+      _checkNotPoisoned();
+      final result = await callback();
+      _checkNotPoisoned();
+      return result;
+    });
+  }
+}
+
 /// Builds an [AnalysisDriverForPackageBuild] backed by a summary SDK and a
 /// shared on-disk byte store.
 ///
@@ -264,25 +316,20 @@ AnalysisDriverForPackageBuild _analysisDriver(
   Uint8List sdkSummaryBytes,
   PackageConfig packageConfig,
   ByteStore byteStore,
-) {
-  return createAnalysisDriver(
-    analysisOptions: analysisOptions,
-    packages: _buildAnalyzerPackages(
-      packageConfig,
-      analysisDriverModel.filesystem,
-    ),
-    resourceProvider: analysisDriverModel.filesystem,
-    fileContentCache: resolverActionMetrics.enabled
-        ? _MetricsFileContentCache(
-            analysisDriverModel.filesystem,
-            onGet: analysisDriverModel.recordDriverFileContent,
-          )
-        : analysisDriverModel.filesystem,
-    sdkSummaryBytes: sdkSummaryBytes,
-    uriResolvers: [analysisDriverModel.filesystem],
-    byteStore: byteStore,
-  );
-}
+) => createAnalysisDriver(
+  analysisOptions: analysisOptions,
+  packages: _buildAnalyzerPackages(
+    packageConfig,
+    analysisDriverModel.filesystem,
+  ),
+  resourceProvider: analysisDriverModel.filesystem,
+  fileContentCache: resolverActionMetrics.enabled
+      ? _MetricsFileContentCache(analysisDriverModel.filesystem)
+      : analysisDriverModel.filesystem,
+  sdkSummaryBytes: sdkSummaryBytes,
+  uriResolvers: [analysisDriverModel.filesystem],
+  byteStore: byteStore,
+);
 
 /// Records the process-wide fingerprint context (ADR 0056) from
 /// [packageConfig]: the resolved analyzer's root, which namespaces
@@ -464,10 +511,9 @@ class _MetricsByteStore implements ByteStore {
 /// Times `FileContentCache.get` — the `AnalysisDriverFilesystem._data` reads
 /// that `FileState.refresh` performs inside `libraryFor`/`updateDriver`.
 class _MetricsFileContentCache implements FileContentCache {
-  _MetricsFileContentCache(this._delegate, {this.onGet});
+  _MetricsFileContentCache(this._delegate);
 
   final FileContentCache _delegate;
-  final void Function(String path, FileContent content)? onGet;
 
   @override
   FileContent get(String path) {
@@ -476,9 +522,7 @@ class _MetricsFileContentCache implements FileContentCache {
     }
     final timer = Stopwatch()..start();
     try {
-      final result = _delegate.get(path);
-      onGet?.call(path, result);
-      return result;
+      return _delegate.get(path);
     } finally {
       resolverActionMetrics
         ..add(ActionMetric.fileContentGets)

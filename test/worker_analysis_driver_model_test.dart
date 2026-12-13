@@ -1,11 +1,38 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:analyzer/dart/analysis/session.dart';
+import 'package:analyzer/dart/analysis/uri_converter.dart';
+import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/element/element.dart';
+import 'package:analyzer/src/clients/build_resolvers/build_resolvers.dart'
+    show AnalysisDriverForPackageBuild;
+import 'package:analyzer/src/dart/analysis/file_state.dart'
+    show LibraryFileKind;
+import 'package:analyzer/src/dart/analysis/uri_converter.dart'
+    show DriverBasedUriConverter;
 import 'package:build/build.dart';
+import 'package:build_runner/src/build/asset_content.dart' show AssetContent;
+import 'package:build_runner/src/build/build_step_impl.dart' show BuildStepImpl;
+import 'package:build_runner/src/build/input_tracker.dart' show InputTracker;
+import 'package:build_runner/src/build/resolver/analysis_driver_filesystem.dart'
+    show AssetIdExtensions;
+import 'package:build_runner/src/build_plan/build_inputs.dart' show BuildInputs;
 import 'package:build_runner_accelerator/src/api_fingerprint.dart';
+import 'package:build_runner_accelerator/src/asset_read_cache.dart';
 import 'package:build_runner_accelerator/src/blake3.dart';
+import 'package:build_runner_accelerator/src/current_build_runtime.dart';
 import 'package:build_runner_accelerator/src/indexed_blob_store.dart';
+import 'package:build_runner_accelerator/src/protocol.dart';
+import 'package:build_runner_accelerator/src/remote_build_step.dart';
+import 'package:build_runner_accelerator/src/resolver_host.dart'
+    show ResolverInitializationProfile;
+import 'package:build_runner_accelerator/src/worker_action_runner.dart';
 import 'package:build_runner_accelerator/src/worker_analysis_driver_model.dart';
+import 'package:build_runner_accelerator/src/worker_resolvers.dart';
+import 'package:build_runner_accelerator/src/worker_runtime.dart';
+import 'package:package_config/package_config.dart';
 import 'package:test/test.dart';
 
 void main() {
@@ -354,5 +381,2072 @@ void main() {
       model.restoreApiFingerprintLedger(saved);
       expect(model.learnedApiFingerprints(), {keyA: entryA});
     });
+
+    test(
+      'updateDriver falls back conservatively with full unfiltered paths on unsupported driver shape and poisons on failure',
+      () async {
+        final model = WorkerAnalysisDriverModel();
+        final summaries = <DriverUpdateSummary>[];
+        model.onDriverUpdateForTesting = summaries.add;
+        var poisonedCalls = 0;
+        model.onDriverPoisoned = () => poisonedCalls++;
+
+        final io = RemoteAssetReaderWriter(
+          readCache: AssetReadCache({
+            idA: utf8.encode(sourceA),
+            idB: utf8.encode(sourceB),
+          }),
+          readableCache: {idA, idB},
+        );
+        final packages = buildPackagesFor(
+          PackageConfig([Package('app', Uri.file('/app/'))]),
+          'app',
+        );
+        final buildState = RemoteBuildState(
+          {'app'},
+          phaseCount: 2,
+          committedContents: {
+            idA: AssetContent.string(sourceA),
+            idB: AssetContent.string(sourceB),
+          },
+        );
+        final fs = RemoteBuilderFilesystem(
+          buildPackages: packages,
+          buildState: buildState,
+          readerWriter: io,
+          inputRestrictions: const {},
+        );
+        await model.takeLockAndStartBuild(
+          builderFilesystem: fs,
+          buildInputs: cleanBuildInputs(),
+        );
+        addTearDown(() => model.endBuildAndUnlock());
+
+        final fakeDriver = _RecordingDriver();
+        Future<void> runUpdate(
+          RemoteBuilderFilesystem currentFs,
+          AssetId entrypoint,
+        ) {
+          io.beginAction(
+            rpc: _missingRpc(),
+            package: 'app',
+            primaryInput: null,
+            blockedAssets: const {},
+          );
+          final step = BuildStepImpl(
+            inputId: entrypoint,
+            expectedOutputs: const [],
+            inputTracker: InputTracker(
+              io.filesystem,
+              primaryInput: entrypoint,
+              builderLabel: 'test:builder',
+            ),
+            buildFilesystem: currentFs,
+            phase: 0,
+            resolvers: _UnusedResolvers(),
+            resourceManager: ResourceManager(),
+          );
+          return model
+              .updateDriver(
+                withDriver: (fn) => fn(fakeDriver),
+                buildStep: step,
+                entrypoint: entrypoint,
+                transitive: false,
+              )
+              .whenComplete(io.endAction);
+        }
+
+        // Unsupported driver shape (no DriverBasedUriConverter): must NOT skip
+        // either path and must forward the full unfiltered change set.
+        expect(
+          model.filesystem.changedPaths,
+          unorderedEquals([idA.asPath, idB.asPath]),
+        );
+        await runUpdate(fs, idA);
+        expect(
+          fakeDriver.changedPaths,
+          unorderedEquals([idA.asPath, idB.asPath]),
+        );
+        expect(fakeDriver.applyCount, 1);
+        expect(summaries, hasLength(1));
+        expect(summaries.single.fastPathEligible, isFalse);
+        expect(summaries.single.fellBackToStock, isTrue);
+        expect(summaries.single.unseenSkipped, 0);
+        expect(summaries.single.unchangedSkipped, 0);
+        expect(summaries.single.stockNotifiedCount, 2);
+
+        // If the stock apply throws after changedPaths was cleared, the model
+        // must poison itself and refuse subsequent updates.
+        model.endBuildAndUnlock(clearGraph: false);
+        final fs2 = RemoteBuilderFilesystem(
+          buildPackages: packages,
+          buildState: RemoteBuildState(
+            {'app'},
+            phaseCount: 2,
+            committedContents: {
+              idA: AssetContent.string('int alpha() => 2;\n'),
+            },
+          ),
+          readerWriter: io,
+          inputRestrictions: const {},
+        );
+        await model.takeLockAndStartBuild(
+          builderFilesystem: fs2,
+          buildInputs: cleanBuildInputs(),
+        );
+        fakeDriver.reset();
+        fakeDriver.throwOnApply = StateError('injected apply failure');
+
+        await expectLater(runUpdate(fs2, idA), throwsA(isA<StateError>()));
+        expect(model.isPoisoned, isTrue);
+        expect(poisonedCalls, 1);
+
+        // Subsequent update fails closed before touching the driver again.
+        fakeDriver.reset();
+        await expectLater(runUpdate(fs2, idA), throwsA(isA<StateError>()));
+        expect(fakeDriver.changedPaths, isEmpty);
+        expect(fakeDriver.applyCount, 0);
+      },
+    );
+
+    test(
+      'real driver falls back conservatively when priorityFiles, addedFiles, or evicted knownFilePaths are present',
+      () async {
+        final packageConfig = await loadPackageConfig(
+          File('.dart_tool/package_config.json').absolute,
+        );
+        const pkg = 'build_runner_accelerator';
+        final libA = AssetId(pkg, 'lib/_spike_fallback_a.dart');
+        final libB = AssetId(pkg, 'lib/_spike_fallback_b.dart');
+        const srcA = 'class FallbackA {}\n';
+        const srcB = 'class FallbackB {}\n';
+
+        final resolvers = WorkerResolversImpl.custom(
+          packageConfig: packageConfig,
+        );
+        final summaries = <DriverUpdateSummary>[];
+        resolvers.model.onDriverUpdateForTesting = summaries.add;
+
+        final buildPackages = buildPackagesFor(packageConfig, pkg);
+        final io = RemoteAssetReaderWriter(
+          readCache: AssetReadCache({
+            libA: utf8.encode(srcA),
+            libB: utf8.encode(srcB),
+          }),
+          readableCache: {libA, libB},
+        );
+        final resourceManager = ResourceManager();
+        addTearDown(resourceManager.disposeAll);
+        addTearDown(() => resolvers.reset());
+
+        Future<RemoteBuilderFilesystem> startClean(
+          Map<AssetId, AssetContent> committed,
+        ) async {
+          final state = RemoteBuildState(
+            buildPackages.packages.keys.toSet(),
+            phaseCount: 2,
+            committedContents: committed,
+          );
+          final fs = RemoteBuilderFilesystem(
+            buildPackages: buildPackages,
+            buildState: state,
+            readerWriter: io,
+            inputRestrictions: const {},
+          );
+          await resolvers.takeLockAndStartBuild(
+            builderFilesystem: fs,
+            buildInputs: cleanBuildInputs(),
+          );
+          return fs;
+        }
+
+        Future<LibraryElement> resolveLib(
+          RemoteBuilderFilesystem fs,
+          AssetId target,
+        ) async {
+          io.beginAction(
+            rpc: _missingRpc(),
+            package: pkg,
+            primaryInput: null,
+            blockedAssets: const {},
+          );
+          try {
+            final step = BuildStepImpl(
+              inputId: target,
+              expectedOutputs: const [],
+              inputTracker: InputTracker(
+                io.filesystem,
+                primaryInput: target,
+                builderLabel: 'test:builder',
+              ),
+              buildFilesystem: fs,
+              phase: 0,
+              resolvers: resolvers,
+              resourceManager: resourceManager,
+            );
+            final r = await resolvers.get(step);
+            try {
+              return await r.libraryFor(target);
+            } finally {
+              r.release();
+            }
+          } finally {
+            io.endAction();
+          }
+        }
+
+        final fs0 = await startClean({
+          libA: AssetContent.string(srcA),
+          libB: AssetContent.string(srcB),
+        });
+        final elemA = await resolveLib(fs0, libA);
+        final internalDriver =
+            (elemA.session.uriConverter as DriverBasedUriConverter).driver;
+
+        // 1. priorityFiles non-empty -> fast path ineligible -> full unfiltered
+        // stock notification (even though libA is unchanged and libB is unseen).
+        resolvers.reset(clearGraph: false);
+        final fs1 = await startClean({
+          libA: AssetContent.string(srcA),
+          libB: AssetContent.string(srcB),
+        });
+        expect(
+          resolvers.model.filesystem.changedPaths,
+          containsAll([libA.asPath, libB.asPath]),
+        );
+        internalDriver.priorityFiles = [libA.asPath];
+        summaries.clear();
+        await resolveLib(fs1, libA);
+        expect(summaries, hasLength(1));
+        expect(summaries.single.fastPathEligible, isFalse);
+        expect(summaries.single.fellBackToStock, isTrue);
+        expect(summaries.single.unseenSkipped, 0);
+        expect(summaries.single.unchangedSkipped, 0);
+        expect(
+          summaries.single.stockNotifiedCount,
+          summaries.single.totalChanged,
+        );
+        internalDriver.priorityFiles = const [];
+
+        // 2. addedFiles non-empty -> fast path ineligible -> full unfiltered
+        // stock notification.
+        resolvers.reset(clearGraph: false);
+        final fsAdded = await startClean({
+          libA: AssetContent.string(srcA),
+          libB: AssetContent.string(srcB),
+        });
+        internalDriver.addFile(libA.asPath);
+        await internalDriver.applyPendingFileChanges();
+        expect(internalDriver.addedFiles, contains(libA.asPath));
+        summaries.clear();
+        await resolveLib(fsAdded, libA);
+        expect(summaries, hasLength(1));
+        expect(summaries.single.fastPathEligible, isFalse);
+        expect(summaries.single.fellBackToStock, isTrue);
+        expect(summaries.single.unseenSkipped, 0);
+        expect(summaries.single.unchangedSkipped, 0);
+        expect(
+          summaries.single.stockNotifiedCount,
+          summaries.single.totalChanged,
+        );
+        internalDriver.removeFile(libA.asPath);
+        await internalDriver.applyPendingFileChanges();
+        // Reload libA into fsState after removeFile cleared files.
+        await resolveLib(fsAdded, libA);
+
+        // 3. Evicted path still in knownFilePaths without an active FileState ->
+        // unexpected discrepancy -> fall back to full unfiltered stock loop.
+        resolvers.reset(clearGraph: false);
+        final fs2 = await startClean({
+          libA: AssetContent.string(srcA),
+          libB: AssetContent.string(srcB),
+        });
+        internalDriver.fsState.changeFile(libA.asPath);
+        expect(internalDriver.fsState.getExistingFromPath(libA.asPath), isNull);
+        expect(
+          internalDriver.fsState.knownFilePaths.contains(libA.asPath),
+          isTrue,
+        );
+        summaries.clear();
+        final elemA2 = await resolveLib(fs2, libA);
+        expect(elemA2.classes.map((c) => c.name), ['FallbackA']);
+        expect(summaries, hasLength(1));
+        expect(summaries.single.fastPathEligible, isTrue);
+        expect(summaries.single.fellBackToStock, isTrue);
+        expect(
+          summaries.single.stockNotifiedCount,
+          summaries.single.totalChanged,
+        );
+
+        // 4. Reciprocal discrepancy: active FileState missing from
+        // knownFilePaths -> fall back to full unfiltered stock loop.
+        resolvers.reset(clearGraph: false);
+        final fs3 = await startClean({
+          libA: AssetContent.string(srcA),
+          libB: AssetContent.string(srcB),
+        });
+        expect(
+          internalDriver.fsState.getExistingFromPath(libA.asPath),
+          isNotNull,
+        );
+        internalDriver.fsState.knownFilePaths.remove(libA.asPath);
+        expect(
+          internalDriver.fsState.knownFilePaths.contains(libA.asPath),
+          isFalse,
+        );
+        summaries.clear();
+        final elemA3 = await resolveLib(fs3, libA);
+        expect(elemA3.classes.map((c) => c.name), ['FallbackA']);
+        expect(summaries, hasLength(1));
+        expect(summaries.single.fastPathEligible, isTrue);
+        expect(summaries.single.fellBackToStock, isTrue);
+        expect(summaries.single.unseenSkipped, 0);
+        expect(summaries.single.unchangedSkipped, 0);
+        expect(
+          summaries.single.stockNotifiedCount,
+          summaries.single.totalChanged,
+        );
+      },
+    );
+
+    test(
+      'real driver skips unseen and unchanged paths across clean restarts, delete/recreate, edit/restore, and package switches',
+      () async {
+        final packageConfig = await loadPackageConfig(
+          File('.dart_tool/package_config.json').absolute,
+        );
+        const pkg = 'build_runner_accelerator';
+        final libA = AssetId(pkg, 'lib/_spike_unchanged_a.dart');
+        final partA = AssetId(pkg, 'lib/_spike_unchanged_a.g.dart');
+        final libUnseen = AssetId(pkg, 'lib/_spike_unseen_u.dart');
+
+        const srcLibA = "part '_spike_unchanged_a.g.dart';\nclass OwnerA {}\n";
+        const srcPartAV1 =
+            "part of '_spike_unchanged_a.dart';\nclass PartV1 {}\n";
+        const srcPartAV2 =
+            "part of '_spike_unchanged_a.dart';\nclass PartV2 {}\n";
+        const srcUnseen = 'class NeverResolved {}\n';
+
+        final resolvers = WorkerResolversImpl.custom(
+          packageConfig: packageConfig,
+        );
+        final summaries = <DriverUpdateSummary>[];
+        resolvers.model.onDriverUpdateForTesting = summaries.add;
+
+        final buildPackages = buildPackagesFor(packageConfig, pkg);
+        final readableCache = <AssetId>{libA, partA, libUnseen};
+        final readCache = AssetReadCache({
+          libA: utf8.encode(srcLibA),
+          partA: utf8.encode(srcPartAV1),
+          libUnseen: utf8.encode(srcUnseen),
+        });
+        final io = RemoteAssetReaderWriter(
+          readCache: readCache,
+          readableCache: readableCache,
+        );
+        final resourceManager = ResourceManager();
+        addTearDown(resourceManager.disposeAll);
+        addTearDown(() => resolvers.reset());
+
+        Future<RemoteBuilderFilesystem> startPhase({
+          required Map<AssetId, AssetContent> committed,
+          required BuildInputs buildInputs,
+        }) async {
+          final state = RemoteBuildState(
+            buildPackages.packages.keys.toSet(),
+            phaseCount: 4,
+            committedContents: committed,
+          );
+          final fs = RemoteBuilderFilesystem(
+            buildPackages: buildPackages,
+            buildState: state,
+            readerWriter: io,
+            inputRestrictions: const {},
+          );
+          await resolvers.takeLockAndStartBuild(
+            builderFilesystem: fs,
+            buildInputs: buildInputs,
+          );
+          return fs;
+        }
+
+        Future<Set<String>> resolveClasses(
+          RemoteBuilderFilesystem fs,
+          AssetId target, {
+          int phase = 0,
+        }) async {
+          io.beginAction(
+            rpc: _missingRpc(),
+            package: pkg,
+            primaryInput: null,
+            blockedAssets: const {},
+          );
+          try {
+            final step = BuildStepImpl(
+              inputId: target,
+              expectedOutputs: const [],
+              inputTracker: InputTracker(
+                io.filesystem,
+                primaryInput: target,
+                builderLabel: 'test:builder',
+              ),
+              buildFilesystem: fs,
+              phase: phase,
+              resolvers: resolvers,
+              resourceManager: resourceManager,
+            );
+            final r = await resolvers.get(step);
+            try {
+              final lib = await r.libraryFor(target);
+              return {for (final c in lib.classes) c.name ?? ''};
+            } finally {
+              r.release();
+            }
+          } finally {
+            io.endAction();
+          }
+        }
+
+        // Initial resolve loads libA and partA, leaving libUnseen untouched.
+        final fs0 = await startPhase(
+          committed: {
+            libA: AssetContent.string(srcLibA),
+            partA: AssetContent.string(srcPartAV1),
+            libUnseen: AssetContent.string(srcUnseen),
+          },
+          buildInputs: cleanBuildInputs(),
+        );
+        expect(await resolveClasses(fs0, libA), {'OwnerA', 'PartV1'});
+
+        // 1. Clean filesystem restart on the same retained model with identical
+        // bytes: assert libA and partA ARE in changedPaths before updateDriver,
+        // and that the optimization actually skips both as unchanged (and
+        // skips libUnseen as unseen) with zero driver notifications!
+        resolvers.reset(clearGraph: false);
+        final fs1 = await startPhase(
+          committed: {
+            libA: AssetContent.string(srcLibA),
+            partA: AssetContent.string(srcPartAV1),
+            libUnseen: AssetContent.string(srcUnseen),
+          },
+          buildInputs: cleanBuildInputs(),
+        );
+        expect(
+          resolvers.model.filesystem.changedPaths,
+          containsAll([libA.asPath, partA.asPath, libUnseen.asPath]),
+        );
+        summaries.clear();
+        expect(await resolveClasses(fs1, libA), {'OwnerA', 'PartV1'});
+        expect(summaries, hasLength(1));
+        expect(summaries.single.fastPathEligible, isTrue);
+        expect(summaries.single.fellBackToStock, isFalse);
+        expect(summaries.single.unchangedSkipped, 2);
+        expect(summaries.single.unseenSkipped, 1);
+        expect(summaries.single.batchedCount, 0);
+        expect(summaries.single.stockNotifiedCount, 0);
+
+        // 2. visible -> missing -> visible with identical bytes across applied
+        // resets: deletion notifies visibility-lost, recreation with identical
+        // bytes notifies newly-visible (not skipped!).
+        resolvers.reset(clearGraph: false);
+        readableCache.remove(partA);
+        final fs2 = await startPhase(
+          committed: {libA: AssetContent.string(srcLibA)},
+          buildInputs: BuildInputs((b) {
+            b.cleanBuild = false;
+            b.deletedSources.add(partA);
+          }),
+        );
+        expect(resolvers.model.filesystem.changedPaths, contains(partA.asPath));
+        summaries.clear();
+        expect(await resolveClasses(fs2, libA, phase: 1), {'OwnerA'});
+        expect(summaries.single.stockNotifiedCount, 1);
+        expect(summaries.single.unchangedSkipped, 0);
+
+        resolvers.reset(clearGraph: false);
+        readableCache.add(partA);
+        final fs3 = await startPhase(
+          committed: {
+            libA: AssetContent.string(srcLibA),
+            partA: AssetContent.string(srcPartAV1),
+          },
+          buildInputs: BuildInputs((b) {
+            b.cleanBuild = false;
+            b.updatedSources.add(partA);
+          }),
+        );
+        expect(resolvers.model.filesystem.changedPaths, contains(partA.asPath));
+        summaries.clear();
+        expect(await resolveClasses(fs3, libA, phase: 1), {'OwnerA', 'PartV1'});
+        expect(summaries.single.stockNotifiedCount, 1);
+        expect(summaries.single.unchangedSkipped, 0);
+
+        // 3. Edit -> restore before the next driver update: driver still holds
+        // srcPartAV1, filesystem briefly changed to srcPartAV2 and back to
+        // srcPartAV1, so partA is in changedPaths but matches FileState -> skipped!
+        resolvers.reset(clearGraph: false);
+        await startPhase(
+          committed: {
+            libA: AssetContent.string(srcLibA),
+            partA: AssetContent.string(srcPartAV2),
+          },
+          buildInputs: BuildInputs((b) {
+            b.cleanBuild = false;
+            b.updatedSources.add(partA);
+          }),
+        );
+        resolvers.reset(clearGraph: false);
+        final fs4 = await startPhase(
+          committed: {
+            libA: AssetContent.string(srcLibA),
+            partA: AssetContent.string(srcPartAV1),
+          },
+          buildInputs: BuildInputs((b) {
+            b.cleanBuild = false;
+            b.updatedSources.add(partA);
+          }),
+        );
+        expect(resolvers.model.filesystem.changedPaths, contains(partA.asPath));
+        summaries.clear();
+        expect(await resolveClasses(fs4, libA, phase: 1), {'OwnerA', 'PartV1'});
+        expect(summaries.single.unchangedSkipped, 1);
+        expect(summaries.single.stockNotifiedCount, 0);
+        expect(summaries.single.batchedCount, 0);
+
+        // 4. Package switch (`setPackage`) with an unchanged shared dependency
+        // and a changed shared dependency on a retained driver.
+        final sharedUnchanged = AssetId('build', 'lib/_spike_shared_u.dart');
+        final sharedChanged = AssetId('build', 'lib/_spike_shared_c.dart');
+        final pkgAConsumer = AssetId(
+          'build_runner_accelerator',
+          'lib/_spike_pkg_a_consumer.dart',
+        );
+        final pkgBConsumer = AssetId('build', 'lib/_spike_pkg_b_consumer.dart');
+        const sharedUSrc = 'class SharedU { int u() => 1; }\n';
+        const sharedCSrcV1 = 'class SharedC1 {}\n';
+        const sharedCSrcV2 = 'class SharedC2 {}\n';
+        const consumerASrc =
+            "import 'package:build/_spike_shared_u.dart';\n"
+            "import 'package:build/_spike_shared_c.dart';\n"
+            'SharedU? u; SharedC1? c;\n';
+        const consumerBSrc =
+            "import 'package:build/_spike_shared_u.dart';\n"
+            "import 'package:build/_spike_shared_c.dart';\n"
+            'SharedU? u; SharedC2? c;\n';
+
+        final runtime = WorkerRuntime(
+          packageConfig,
+          ResolverInitializationProfile(enabled: true),
+        );
+        addTearDown(runtime.close);
+        await runtime.startBuild(
+          'build_runner_accelerator',
+          phaseCount: 2,
+          inputRestrictions: const {},
+        );
+        final switchSummaries = <DriverUpdateSummary>[];
+        runtime.resolver.model.onDriverUpdateForTesting = switchSummaries.add;
+        final initialResolver = runtime.resolver;
+
+        Future<LibraryElement> resolveInRuntime(AssetId target) async {
+          runtime.io.beginAction(
+            rpc: _missingRpc(),
+            package: runtime.currentPackage!,
+            primaryInput: null,
+            blockedAssets: const {},
+          );
+          try {
+            final step = BuildStepImpl(
+              inputId: target,
+              expectedOutputs: const [],
+              inputTracker: InputTracker(
+                runtime.io.filesystem,
+                primaryInput: target,
+                builderLabel: 'test:builder',
+              ),
+              buildFilesystem: runtime.buildFilesystem,
+              phase: 0,
+              resolvers: runtime.resolver,
+              resourceManager: runtime.resourceManager,
+            );
+            final r = await runtime.resolver.get(step);
+            try {
+              return await r.libraryFor(target);
+            } finally {
+              r.release();
+            }
+          } finally {
+            runtime.io.endAction();
+          }
+        }
+
+        runtime.readCache[sharedUnchanged] = utf8.encode(sharedUSrc);
+        runtime.readCache[sharedChanged] = utf8.encode(sharedCSrcV1);
+        runtime.readCache[pkgAConsumer] = utf8.encode(consumerASrc);
+        runtime.readableCache.addAll([
+          sharedUnchanged,
+          sharedChanged,
+          pkgAConsumer,
+        ]);
+
+        final libA0 = await resolveInRuntime(pkgAConsumer);
+        expect(
+          libA0.topLevelVariables
+              .firstWhere((v) => v.name == 'c')
+              .type
+              .getDisplayString(),
+          'SharedC1?',
+        );
+
+        // Switch package: retains the healthy driver and restarts filesystem
+        // with cleanBuildInputs (putting all previously loaded paths into
+        // changedPaths).
+        await runtime.setPackage('build');
+        expect(identical(runtime.resolver, initialResolver), isTrue);
+
+        runtime.readCache[sharedUnchanged] = utf8.encode(sharedUSrc);
+        runtime.readCache[sharedChanged] = utf8.encode(sharedCSrcV2);
+        runtime.readCache[pkgBConsumer] = utf8.encode(consumerBSrc);
+        runtime.readableCache.addAll([
+          sharedUnchanged,
+          sharedChanged,
+          pkgBConsumer,
+        ]);
+
+        expect(
+          runtime.resolver.model.filesystem.changedPaths,
+          containsAll([sharedUnchanged.asPath, sharedChanged.asPath]),
+        );
+        switchSummaries.clear();
+        final libB0 = await resolveInRuntime(pkgBConsumer);
+        expect(
+          libB0.topLevelVariables
+              .firstWhere((v) => v.name == 'u')
+              .type
+              .getDisplayString(),
+          'SharedU?',
+        );
+        expect(
+          libB0.topLevelVariables
+              .firstWhere((v) => v.name == 'c')
+              .type
+              .getDisplayString(),
+          'SharedC2?',
+        );
+        // sharedUnchanged was skipped as unchanged; sharedChanged (and the now
+        // missing pkgAConsumer) were notified!
+        expect(switchSummaries, hasLength(1));
+        expect(
+          switchSummaries.single.unchangedSkipped,
+          greaterThanOrEqualTo(1),
+        );
+        expect(
+          switchSummaries.single.batchedCount +
+              switchSummaries.single.stockNotifiedCount,
+          greaterThanOrEqualTo(1),
+        );
+      },
+    );
+
+    test(
+      'retained stock-versus-batch differential test matches after every transition while preserving untouched element identity on optimized side',
+      () async {
+        final packageConfig = await loadPackageConfig(
+          File('.dart_tool/package_config.json').absolute,
+        );
+        const pkg = 'build_runner_accelerator';
+        final libA = AssetId(pkg, 'lib/_spike_cycle_a.dart');
+        final partA = AssetId(pkg, 'lib/_spike_cycle_a.g.dart');
+        final partARenamed = AssetId(pkg, 'lib/_spike_cycle_a_v2.g.dart');
+        final libB = AssetId(pkg, 'lib/_spike_cycle_b.dart');
+        final partB = AssetId(pkg, 'lib/_spike_cycle_b.g.dart');
+        final libC = AssetId(pkg, 'lib/_spike_disjoint_c.dart');
+        final partC = AssetId(pkg, 'lib/_spike_disjoint_c.g.dart');
+        final libD = AssetId(pkg, 'lib/_spike_untouched_d.dart');
+        final libE = AssetId(pkg, 'lib/_spike_consumer_e.dart');
+        final libNamed = AssetId(pkg, 'lib/_spike_named_owner.dart');
+        final partNamed = AssetId(pkg, 'lib/_spike_named_part.dart');
+        final allLibraries = [libA, libB, libC, libD, libE, libNamed];
+
+        const srcA =
+            "import '_spike_cycle_b.dart';\n"
+            "part '_spike_cycle_a.g.dart';\n"
+            'class A { B? b; }\n';
+        const srcB =
+            "import '_spike_cycle_a.dart';\n"
+            "part '_spike_cycle_b.g.dart';\n"
+            'class B { A? a; }\n';
+        const srcC =
+            "part '_spike_disjoint_c.g.dart';\n"
+            'class C {}\n';
+        const srcD = 'class UntouchedD { int answer() => 42; }\n';
+        const srcE =
+            "import '_spike_cycle_a.dart';\n"
+            "import '_spike_cycle_b.dart';\n"
+            'final consumerA = makeA();\n'
+            'final consumerB = makeB();\n';
+        const srcNamedOwner =
+            'library spike.named;\n'
+            "import '_spike_cycle_a.dart';\n"
+            "part '_spike_named_part.dart';\n"
+            'final namedFromA = makeA();\n';
+        const srcNamedPart =
+            'part of spike.named;\n'
+            'final namedPartFromA = makeA();\n';
+
+        final buildPackages = buildPackagesFor(packageConfig, pkg);
+        final resourceManager = ResourceManager();
+        addTearDown(resourceManager.disposeAll);
+
+        // Two completely independent retained real drivers: one running the
+        // optimized skip/batch path, and one forced through the full unfiltered
+        // stock notification path on every update.
+        final initialReadEntries = <AssetId, List<int>>{
+          libA: utf8.encode(srcA),
+          libB: utf8.encode(srcB),
+          libC: utf8.encode(srcC),
+          libD: utf8.encode(srcD),
+          libE: utf8.encode(srcE),
+          libNamed: utf8.encode(srcNamedOwner),
+          partNamed: utf8.encode(srcNamedPart),
+        };
+        final initialReadable = <AssetId>{
+          libA,
+          libB,
+          libC,
+          libD,
+          libE,
+          libNamed,
+          partNamed,
+        };
+
+        final optimizedResolvers = WorkerResolversImpl.custom(
+          packageConfig: packageConfig,
+        );
+        final optimizedSummaries = <DriverUpdateSummary>[];
+        optimizedResolvers.model.onDriverUpdateForTesting =
+            optimizedSummaries.add;
+        final optimizedReadCache = AssetReadCache(Map.of(initialReadEntries));
+        final optimizedReadable = Set<AssetId>.of(initialReadable);
+        final optimizedIo = RemoteAssetReaderWriter(
+          readCache: optimizedReadCache,
+          readableCache: optimizedReadable,
+        );
+        addTearDown(() => optimizedResolvers.reset());
+
+        final stockResolvers = WorkerResolversImpl.custom(
+          packageConfig: packageConfig,
+        );
+        stockResolvers.model.debugForceStockFileChanges = true;
+        final stockSummaries = <DriverUpdateSummary>[];
+        stockResolvers.model.onDriverUpdateForTesting = stockSummaries.add;
+        final stockReadCache = AssetReadCache(Map.of(initialReadEntries));
+        final stockReadable = Set<AssetId>.of(initialReadable);
+        final stockIo = RemoteAssetReaderWriter(
+          readCache: stockReadCache,
+          readableCache: stockReadable,
+        );
+        addTearDown(() => stockResolvers.reset());
+
+        void updateBothSources({
+          Map<AssetId, String> contents = const {},
+          Iterable<AssetId> addReadable = const [],
+          Iterable<AssetId> removeReadable = const [],
+        }) {
+          for (final entry in contents.entries) {
+            final bytes = utf8.encode(entry.value);
+            optimizedReadCache[entry.key] = bytes;
+            stockReadCache[entry.key] = bytes;
+          }
+          optimizedReadable
+            ..addAll(addReadable)
+            ..removeAll(removeReadable);
+          stockReadable
+            ..addAll(addReadable)
+            ..removeAll(removeReadable);
+        }
+
+        Future<
+          ({
+            RemoteBuilderFilesystem optimizedFs,
+            RemoteBuilderFilesystem stockFs,
+          })
+        >
+        startPhasePair({
+          required Map<AssetId, AssetContent> committed,
+          required BuildInputs buildInputs,
+          bool resetFirst = false,
+        }) async {
+          if (resetFirst) {
+            optimizedResolvers.reset(clearGraph: false);
+            stockResolvers.reset(clearGraph: false);
+          }
+          final optimizedFs = RemoteBuilderFilesystem(
+            buildPackages: buildPackages,
+            buildState: RemoteBuildState(
+              buildPackages.packages.keys.toSet(),
+              phaseCount: 7,
+              committedContents: Map.of(committed),
+            ),
+            readerWriter: optimizedIo,
+            inputRestrictions: const {},
+          );
+          final stockFs = RemoteBuilderFilesystem(
+            buildPackages: buildPackages,
+            buildState: RemoteBuildState(
+              buildPackages.packages.keys.toSet(),
+              phaseCount: 7,
+              committedContents: Map.of(committed),
+            ),
+            readerWriter: stockIo,
+            inputRestrictions: const {},
+          );
+          await optimizedResolvers.takeLockAndStartBuild(
+            builderFilesystem: optimizedFs,
+            buildInputs: buildInputs,
+          );
+          await stockResolvers.takeLockAndStartBuild(
+            builderFilesystem: stockFs,
+            buildInputs: buildInputs,
+          );
+          return (optimizedFs: optimizedFs, stockFs: stockFs);
+        }
+
+        Future<
+          ({
+            LibraryElement library,
+            Set<String> classNames,
+            Map<String, Map<String, String>> classFieldTypes,
+            Map<String, String> topLevelVarTypes,
+            Map<String, String> topLevelFunctionReturnTypes,
+            Map<String, String?> resolvedInitializerTypes,
+            List<String> fragmentUris,
+          })
+        >
+        inspectLibrary(
+          WorkerResolversImpl targetResolvers,
+          RemoteAssetReaderWriter targetIo,
+          RemoteBuilderFilesystem fs,
+          AssetId target, {
+          required int phase,
+          Set<AssetId> blocked = const {},
+        }) async {
+          targetIo.beginAction(
+            rpc: _missingRpc(),
+            package: pkg,
+            primaryInput: null,
+            blockedAssets: blocked,
+          );
+          try {
+            final step = BuildStepImpl(
+              inputId: target,
+              expectedOutputs: const [],
+              inputTracker: InputTracker(
+                targetIo.filesystem,
+                primaryInput: target,
+                builderLabel: 'test:builder',
+              ),
+              buildFilesystem: fs,
+              phase: phase,
+              resolvers: targetResolvers,
+              resourceManager: resourceManager,
+            );
+            final r = await targetResolvers.get(step);
+            try {
+              final library = await r.libraryFor(target);
+              final classFieldTypes = <String, Map<String, String>>{};
+              for (final cls in library.classes) {
+                classFieldTypes[cls.name ?? ''] = {
+                  for (final field in cls.fields)
+                    if (field.isOriginDeclaration)
+                      field.name ?? '': field.type.getDisplayString(),
+                };
+              }
+              final varTypes = <String, String>{};
+              final initTypes = <String, String?>{};
+              for (final variable in library.topLevelVariables) {
+                final name = variable.name ?? '';
+                varTypes[name] = variable.type.getDisplayString();
+                final astNode = await r.astNodeFor(
+                  variable.firstFragment,
+                  resolve: true,
+                );
+                if (astNode is VariableDeclaration) {
+                  initTypes[name] = astNode.initializer?.staticType
+                      ?.getDisplayString();
+                }
+              }
+              final fnReturnTypes = <String, String>{
+                for (final fn in library.topLevelFunctions)
+                  fn.name ?? '': fn.returnType.getDisplayString(),
+              };
+              final fragmentUris = [
+                for (final fragment in library.fragments)
+                  fragment.source.uri.toString(),
+              ];
+              return (
+                library: library,
+                classNames: {for (final c in library.classes) c.name ?? ''},
+                classFieldTypes: classFieldTypes,
+                topLevelVarTypes: varTypes,
+                topLevelFunctionReturnTypes: fnReturnTypes,
+                resolvedInitializerTypes: initTypes,
+                fragmentUris: fragmentUris,
+              );
+            } finally {
+              r.release();
+            }
+          } finally {
+            targetIo.endAction();
+          }
+        }
+
+        Future<
+          Map<
+            AssetId,
+            ({
+              LibraryElement library,
+              Set<String> classNames,
+              Map<String, Map<String, String>> classFieldTypes,
+              Map<String, String> topLevelVarTypes,
+              Map<String, String> topLevelFunctionReturnTypes,
+              Map<String, String?> resolvedInitializerTypes,
+              List<String> fragmentUris,
+            })
+          >
+        >
+        inspectAndComparePhase(
+          String label, {
+          required RemoteBuilderFilesystem optimizedFs,
+          required RemoteBuilderFilesystem stockFs,
+          required int phase,
+          Set<AssetId> blocked = const {},
+        }) async {
+          final optimizedResults =
+              <
+                AssetId,
+                ({
+                  LibraryElement library,
+                  Set<String> classNames,
+                  Map<String, Map<String, String>> classFieldTypes,
+                  Map<String, String> topLevelVarTypes,
+                  Map<String, String> topLevelFunctionReturnTypes,
+                  Map<String, String?> resolvedInitializerTypes,
+                  List<String> fragmentUris,
+                })
+              >{};
+          for (final target in allLibraries) {
+            final targetBlocked = target == libD ? const <AssetId>{} : blocked;
+            final opt = await inspectLibrary(
+              optimizedResolvers,
+              optimizedIo,
+              optimizedFs,
+              target,
+              phase: phase,
+              blocked: targetBlocked,
+            );
+            final stk = await inspectLibrary(
+              stockResolvers,
+              stockIo,
+              stockFs,
+              target,
+              phase: phase,
+              blocked: targetBlocked,
+            );
+            expect(
+              opt.classNames,
+              stk.classNames,
+              reason: '$label $target classNames',
+            );
+            expect(
+              opt.classFieldTypes,
+              stk.classFieldTypes,
+              reason: '$label $target classFieldTypes',
+            );
+            expect(
+              opt.topLevelVarTypes,
+              stk.topLevelVarTypes,
+              reason: '$label $target topLevelVarTypes',
+            );
+            expect(
+              opt.topLevelFunctionReturnTypes,
+              stk.topLevelFunctionReturnTypes,
+              reason: '$label $target topLevelFunctionReturnTypes',
+            );
+            expect(
+              opt.resolvedInitializerTypes,
+              stk.resolvedInitializerTypes,
+              reason: '$label $target resolvedInitializerTypes',
+            );
+            expect(
+              opt.fragmentUris,
+              stk.fragmentUris,
+              reason: '$label $target fragmentUris',
+            );
+            optimizedResults[target] = opt;
+          }
+          return optimizedResults;
+        }
+
+        void expectStockUsedFullPath(String label) {
+          expect(stockSummaries, hasLength(1), reason: '$label stock summary');
+          expect(stockSummaries.single.fastPathEligible, isFalse);
+          expect(stockSummaries.single.fellBackToStock, isTrue);
+          expect(stockSummaries.single.batchedCount, 0);
+          expect(stockSummaries.single.unseenSkipped, 0);
+          expect(stockSummaries.single.unchangedSkipped, 0);
+          expect(
+            stockSummaries.single.stockNotifiedCount,
+            stockSummaries.single.totalChanged,
+          );
+        }
+
+        // Phase 0: parts are not yet generated/visible.
+        final phase0 = await startPhasePair(
+          committed: const {},
+          buildInputs: cleanBuildInputs(),
+        );
+        final res0 = await inspectAndComparePhase(
+          'phase0',
+          optimizedFs: phase0.optimizedFs,
+          stockFs: phase0.stockFs,
+          phase: 0,
+          blocked: {partA, partB, partC},
+        );
+        final d0 = res0[libD]!;
+        expect(res0[libA]!.classNames, {'A'});
+        expect(res0[libB]!.classNames, {'B'});
+        expect(res0[libC]!.classNames, {'C'});
+        expect(d0.classNames, {'UntouchedD'});
+        expect(res0[libE]!.topLevelVarTypes['consumerA'], isNot('GenA1'));
+        expect(res0[libNamed]!.topLevelVarTypes['namedFromA'], isNot('GenA1'));
+
+        // Phase 1: all three parts become visible at once -> batch size 3.
+        const partASrcV1 =
+            "part of '_spike_cycle_a.dart';\n"
+            'class GenA1 { GenB1? b; }\n'
+            'GenA1 makeA() => GenA1();\n';
+        const partBSrcV1 =
+            "part of '_spike_cycle_b.dart';\n"
+            'class GenB1 { GenA1? a; }\n'
+            'GenB1 makeB() => GenB1();\n';
+        const partCSrcV1 =
+            "part of '_spike_disjoint_c.dart';\nclass GenC1 {}\n";
+        updateBothSources(addReadable: [partA, partB, partC]);
+        final phase1 = await startPhasePair(
+          resetFirst: true,
+          committed: {
+            partA: AssetContent.string(partASrcV1),
+            partB: AssetContent.string(partBSrcV1),
+            partC: AssetContent.string(partCSrcV1),
+          },
+          buildInputs: BuildInputs((b) {
+            b.cleanBuild = false;
+            b.updatedSources.addAll([partA, partB, partC]);
+          }),
+        );
+
+        optimizedSummaries.clear();
+        stockSummaries.clear();
+        final res1 = await inspectAndComparePhase(
+          'phase1',
+          optimizedFs: phase1.optimizedFs,
+          stockFs: phase1.stockFs,
+          phase: 1,
+        );
+
+        expect(optimizedSummaries, hasLength(1));
+        expect(optimizedSummaries.single.batchedCount, 3);
+        expect(optimizedSummaries.single.fellBackToStock, isFalse);
+        expectStockUsedFullPath('phase1');
+        // Untouched library D retains element identity on the optimized side.
+        expect(identical(res1[libD]!.library, d0.library), isTrue);
+        expect(res1[libA]!.classNames, {'A', 'GenA1'});
+        expect(res1[libA]!.classFieldTypes['GenA1'], {'b': 'GenB1?'});
+        expect(res1[libB]!.classNames, {'B', 'GenB1'});
+        expect(res1[libB]!.classFieldTypes['GenB1'], {'a': 'GenA1?'});
+        expect(res1[libC]!.classNames, {'C', 'GenC1'});
+        expect(res1[libE]!.topLevelVarTypes, {
+          'consumerA': 'GenA1',
+          'consumerB': 'GenB1',
+        });
+        expect(res1[libE]!.resolvedInitializerTypes, {
+          'consumerA': 'GenA1',
+          'consumerB': 'GenB1',
+        });
+        expect(res1[libNamed]!.topLevelVarTypes, {
+          'namedFromA': 'GenA1',
+          'namedPartFromA': 'GenA1',
+        });
+
+        // Phase 2: update partA and partC, delete partB (visibility loss) ->
+        // batch size 3.
+        const partASrcV2 =
+            "part of '_spike_cycle_a.dart';\n"
+            'class GenA2 {}\n'
+            'GenA2 makeA() => GenA2();\n';
+        const partCSrcV2 =
+            "part of '_spike_disjoint_c.dart';\nclass GenC2 {}\n";
+        updateBothSources(removeReadable: [partB]);
+        final phase2 = await startPhasePair(
+          resetFirst: true,
+          committed: {
+            partA: AssetContent.string(partASrcV2),
+            partC: AssetContent.string(partCSrcV2),
+          },
+          buildInputs: BuildInputs((b) {
+            b.cleanBuild = false;
+            b.updatedSources.addAll([partA, partC]);
+            b.deletedSources.add(partB);
+          }),
+        );
+
+        optimizedSummaries.clear();
+        stockSummaries.clear();
+        final res2 = await inspectAndComparePhase(
+          'phase2',
+          optimizedFs: phase2.optimizedFs,
+          stockFs: phase2.stockFs,
+          phase: 2,
+        );
+
+        expect(optimizedSummaries, hasLength(1));
+        expect(optimizedSummaries.single.batchedCount, 3);
+        expect(optimizedSummaries.single.fellBackToStock, isFalse);
+        expectStockUsedFullPath('phase2');
+        expect(identical(res2[libD]!.library, d0.library), isTrue);
+        expect(res2[libA]!.classNames, {'A', 'GenA2'});
+        expect(res2[libB]!.classNames, {'B'});
+        expect(res2[libC]!.classNames, {'C', 'GenC2'});
+        expect(res2[libE]!.topLevelVarTypes['consumerA'], 'GenA2');
+        expect(res2[libE]!.resolvedInitializerTypes['consumerA'], 'GenA2');
+        expect(res2[libE]!.topLevelVarTypes['consumerB'], isNot('GenB1'));
+        expect(res2[libNamed]!.topLevelVarTypes, {
+          'namedFromA': 'GenA2',
+          'namedPartFromA': 'GenA2',
+        });
+
+        // Phase 3: recreate partB and update partC -> batch size 2.
+        const partBSrcV2 =
+            "part of '_spike_cycle_b.dart';\n"
+            'class GenB2 {}\n'
+            'GenB2 makeB() => GenB2();\n';
+        const partCSrcV3 =
+            "part of '_spike_disjoint_c.dart';\nclass GenC3 {}\n";
+        updateBothSources(addReadable: [partB]);
+        final phase3 = await startPhasePair(
+          resetFirst: true,
+          committed: {
+            partA: AssetContent.string(partASrcV2),
+            partB: AssetContent.string(partBSrcV2),
+            partC: AssetContent.string(partCSrcV3),
+          },
+          buildInputs: BuildInputs((b) {
+            b.cleanBuild = false;
+            b.updatedSources.addAll([partB, partC]);
+          }),
+        );
+
+        optimizedSummaries.clear();
+        stockSummaries.clear();
+        final res3 = await inspectAndComparePhase(
+          'phase3',
+          optimizedFs: phase3.optimizedFs,
+          stockFs: phase3.stockFs,
+          phase: 3,
+        );
+
+        expect(optimizedSummaries, hasLength(1));
+        expect(optimizedSummaries.single.batchedCount, 2);
+        expect(optimizedSummaries.single.fellBackToStock, isFalse);
+        expectStockUsedFullPath('phase3');
+        expect(identical(res3[libD]!.library, d0.library), isTrue);
+        expect(res3[libC]!.classNames, {'C', 'GenC3'});
+        expect(res3[libE]!.topLevelVarTypes, {
+          'consumerA': 'GenA2',
+          'consumerB': 'GenB2',
+        });
+        expect(res3[libE]!.resolvedInitializerTypes, {
+          'consumerA': 'GenA2',
+          'consumerB': 'GenB2',
+        });
+
+        // Phase 4: mixed directive batch with changed owner (part rename on
+        // libA), deleted old partA, new partARenamed, and directive removal on
+        // libB.
+        const srcAUpdated =
+            "import '_spike_cycle_b.dart';\n"
+            "part '_spike_cycle_a_v2.g.dart';\n"
+            'class A { B? b; }\n'
+            'class AOwnerUpdated {}\n';
+        const partARenamedSrc =
+            "part of '_spike_cycle_a.dart';\n"
+            'class GenARenamed {}\n'
+            'GenARenamed makeA() => GenARenamed();\n';
+        const srcBUpdated =
+            "import '_spike_cycle_a.dart';\n"
+            'class B { A? a; }\n'
+            'class BOwnerNoPart {}\n'
+            'BOwnerNoPart makeB() => BOwnerNoPart();\n';
+
+        updateBothSources(
+          contents: {
+            libA: srcAUpdated,
+            libB: srcBUpdated,
+            partARenamed: partARenamedSrc,
+          },
+          addReadable: [partARenamed],
+          removeReadable: [partA],
+        );
+
+        final phase4Committed = <AssetId, AssetContent>{
+          libA: AssetContent.string(srcAUpdated),
+          libB: AssetContent.string(srcBUpdated),
+          partARenamed: AssetContent.string(partARenamedSrc),
+          partB: AssetContent.string(partBSrcV2),
+          partC: AssetContent.string(partCSrcV3),
+        };
+        final phase4 = await startPhasePair(
+          resetFirst: true,
+          committed: phase4Committed,
+          buildInputs: BuildInputs((b) {
+            b.cleanBuild = false;
+            b.updatedSources.addAll([libA, libB, partARenamed]);
+            b.deletedSources.add(partA);
+          }),
+        );
+
+        optimizedSummaries.clear();
+        stockSummaries.clear();
+        final res4 = await inspectAndComparePhase(
+          'phase4',
+          optimizedFs: phase4.optimizedFs,
+          stockFs: phase4.stockFs,
+          phase: 4,
+        );
+
+        expect(optimizedSummaries, hasLength(1));
+        expect(optimizedSummaries.single.batchedCount, 3);
+        expect(optimizedSummaries.single.fellBackToStock, isFalse);
+        expectStockUsedFullPath('phase4');
+        expect(identical(res4[libD]!.library, d0.library), isTrue);
+        expect(res4[libE]!.topLevelVarTypes, {
+          'consumerA': 'GenARenamed',
+          'consumerB': 'BOwnerNoPart',
+        });
+        expect(res4[libNamed]!.topLevelVarTypes, {
+          'namedFromA': 'GenARenamed',
+          'namedPartFromA': 'GenARenamed',
+        });
+
+        // Phase 5: clean filesystem restart mixing unchanged loaded libraries
+        // (skipped on optimized side) with two updated generated parts (batched
+        // on optimized side) versus full unfiltered stock replay.
+        const partARenamedSrcV2 =
+            "part of '_spike_cycle_a.dart';\n"
+            'class GenARenamedV2 {}\n'
+            'GenARenamedV2 makeA() => GenARenamedV2();\n';
+        const partCSrcV4 =
+            "part of '_spike_disjoint_c.dart';\nclass GenC4 {}\n";
+        updateBothSources(contents: {partARenamed: partARenamedSrcV2});
+        final phase5 = await startPhasePair(
+          resetFirst: true,
+          committed: {
+            libA: AssetContent.string(srcAUpdated),
+            libB: AssetContent.string(srcBUpdated),
+            libC: AssetContent.string(srcC),
+            libD: AssetContent.string(srcD),
+            libE: AssetContent.string(srcE),
+            libNamed: AssetContent.string(srcNamedOwner),
+            partNamed: AssetContent.string(srcNamedPart),
+            partARenamed: AssetContent.string(partARenamedSrcV2),
+            partB: AssetContent.string(partBSrcV2),
+            partC: AssetContent.string(partCSrcV4),
+          },
+          buildInputs: cleanBuildInputs(),
+        );
+
+        optimizedSummaries.clear();
+        stockSummaries.clear();
+        final res5 = await inspectAndComparePhase(
+          'phase5',
+          optimizedFs: phase5.optimizedFs,
+          stockFs: phase5.stockFs,
+          phase: 5,
+        );
+
+        expect(optimizedSummaries, hasLength(1));
+        expect(optimizedSummaries.single.fellBackToStock, isFalse);
+        expect(
+          optimizedSummaries.single.unchangedSkipped,
+          greaterThanOrEqualTo(6),
+        );
+        expect(optimizedSummaries.single.batchedCount, 2);
+        expectStockUsedFullPath('phase5');
+        expect(identical(res5[libD]!.library, d0.library), isTrue);
+        expect(res5[libC]!.classNames, {'C', 'GenC4'});
+        expect(res5[libE]!.topLevelVarTypes, {
+          'consumerA': 'GenARenamedV2',
+          'consumerB': 'BOwnerNoPart',
+        });
+        expect(res5[libNamed]!.topLevelVarTypes, {
+          'namedFromA': 'GenARenamedV2',
+          'namedPartFromA': 'GenARenamedV2',
+        });
+      },
+    );
+
+    test(
+      'fault during second direct batch refresh poisons resolver, blocks reuse on same step, and recovers via reset and package switch',
+      () async {
+        final packageConfig = await loadPackageConfig(
+          File('.dart_tool/package_config.json').absolute,
+        );
+        const pkg = 'build_runner_accelerator';
+        final libA = AssetId(pkg, 'lib/_spike_fault_a.dart');
+        final partA = AssetId(pkg, 'lib/_spike_fault_a.g.dart');
+        final libB = AssetId(pkg, 'lib/_spike_fault_b.dart');
+        final partB = AssetId(pkg, 'lib/_spike_fault_b.g.dart');
+        final libC = AssetId(pkg, 'lib/_spike_fault_c.dart');
+        final partC = AssetId(pkg, 'lib/_spike_fault_c.g.dart');
+
+        const srcA = "part '_spike_fault_a.g.dart';\nclass FA {}\n";
+        const srcB = "part '_spike_fault_b.g.dart';\nclass FB {}\n";
+        const srcC = "part '_spike_fault_c.g.dart';\nclass FC {}\n";
+        const partASrc = "part of '_spike_fault_a.dart';\nclass GenFA {}\n";
+        const partBSrc = "part of '_spike_fault_b.dart';\nclass GenFB {}\n";
+        const partCSrc = "part of '_spike_fault_c.dart';\nclass GenFC {}\n";
+
+        final profile = ResolverInitializationProfile(enabled: true);
+        final runtime = WorkerRuntime(packageConfig, profile);
+        addTearDown(runtime.close);
+        await runtime.startBuild(
+          pkg,
+          phaseCount: 4,
+          inputRestrictions: const {},
+        );
+
+        void seedSources({bool withParts = false}) {
+          runtime.readCache[libA] = utf8.encode(srcA);
+          runtime.readCache[libB] = utf8.encode(srcB);
+          runtime.readCache[libC] = utf8.encode(srcC);
+          runtime.readableCache.addAll([libA, libB, libC]);
+          if (withParts) {
+            runtime.producedOutputs[partA] = AssetContent.string(partASrc);
+            runtime.producedOutputs[partB] = AssetContent.string(partBSrc);
+            runtime.producedOutputs[partC] = AssetContent.string(partCSrc);
+            runtime.readableCache.addAll([partA, partB, partC]);
+          }
+        }
+
+        Future<Set<String>> resolveClassesInRuntime(
+          AssetId target, {
+          int phase = 0,
+          Set<AssetId> blocked = const {},
+        }) async {
+          runtime.io.beginAction(
+            rpc: _missingRpc(),
+            package: runtime.currentPackage!,
+            primaryInput: null,
+            blockedAssets: blocked,
+          );
+          try {
+            final step = BuildStepImpl(
+              inputId: target,
+              expectedOutputs: const [],
+              inputTracker: InputTracker(
+                runtime.io.filesystem,
+                primaryInput: target,
+                builderLabel: 'test:builder',
+              ),
+              buildFilesystem: runtime.buildFilesystem,
+              phase: phase,
+              resolvers: runtime.resolver,
+              resourceManager: runtime.resourceManager,
+            );
+            final r = await runtime.resolver.get(step);
+            try {
+              final lib = await r.libraryFor(target);
+              return {for (final c in lib.classes) c.name ?? ''};
+            } finally {
+              r.release();
+            }
+          } finally {
+            runtime.io.endAction();
+          }
+        }
+
+        // Phase 0: resolve all 3 libraries with parts missing.
+        seedSources();
+        expect(
+          await resolveClassesInRuntime(libA, blocked: {partA, partB, partC}),
+          {'FA'},
+        );
+        expect(
+          await resolveClassesInRuntime(libB, blocked: {partA, partB, partC}),
+          {'FB'},
+        );
+        expect(
+          await resolveClassesInRuntime(libC, blocked: {partA, partB, partC}),
+          {'FC'},
+        );
+
+        // Expose all 3 parts via an incremental resolver reset.
+        seedSources(withParts: true);
+        await runtime.resetResolver(
+          updatedSources: {partA, partB, partC},
+          incremental: true,
+        );
+
+        // Inject a failure during the SECOND direct FileState.refresh() (after
+        // libraryContext.remove, disposeLibraryCycle, and the 1st refresh).
+        final poisonedResolver = runtime.resolver;
+        final refreshIndices = <int>[];
+        runtime.resolver.model.debugBeforeBatchFileRefresh = (path, index) {
+          refreshIndices.add(index);
+          if (index == 1) {
+            throw StateError('injected second direct refresh failure');
+          }
+        };
+
+        // Acquire a step resolver and simulate a builder catching the exception
+        // and trying to keep resolving on the same step resolver!
+        runtime.io.beginAction(
+          rpc: _missingRpc(),
+          package: pkg,
+          primaryInput: null,
+          blockedAssets: const {},
+        );
+        try {
+          final step = BuildStepImpl(
+            inputId: libA,
+            expectedOutputs: const [],
+            inputTracker: InputTracker(
+              runtime.io.filesystem,
+              primaryInput: libA,
+              builderLabel: 'test:builder',
+            ),
+            buildFilesystem: runtime.buildFilesystem,
+            phase: 1,
+            resolvers: runtime.resolver,
+            resourceManager: runtime.resourceManager,
+          );
+          final stepResolver = await runtime.resolver.get(step);
+          try {
+            await expectLater(
+              stepResolver.libraryFor(libA),
+              throwsA(
+                isA<StateError>().having(
+                  (e) => e.message,
+                  'message',
+                  contains('injected second direct refresh failure'),
+                ),
+              ),
+            );
+            expect(refreshIndices, [0, 1]);
+            expect(runtime.resolver.isPoisoned, isTrue);
+            expect(runtime.resetState.resolverPoisoned, isTrue);
+
+            // Even on the ALREADY-ACQUIRED stepResolver (where BuildStepResolver
+            // already recorded libA in _entryPoints!), every further call must
+            // fail closed!
+            await expectLater(
+              stepResolver.libraryFor(libA),
+              throwsA(isA<StateError>()),
+            );
+            await expectLater(
+              stepResolver.libraryFor(libB),
+              throwsA(isA<StateError>()),
+            );
+            await expectLater(
+              stepResolver.isLibrary(libA),
+              throwsA(isA<StateError>()),
+            );
+            await expectLater(
+              stepResolver.compilationUnitFor(libA),
+              throwsA(isA<StateError>()),
+            );
+            await expectLater(
+              stepResolver.libraries.first,
+              throwsA(isA<StateError>()),
+            );
+          } finally {
+            stepResolver.release();
+          }
+
+          // Getting a new step resolver before recovery must also fail closed.
+          await expectLater(
+            runtime.resolver.get(step),
+            throwsA(isA<StateError>()),
+          );
+        } finally {
+          runtime.io.endAction();
+        }
+
+        // Recovery 1: incremental resetResolver sees resolverPoisoned and
+        // replaces the resolver instead of reusing the partially mutated driver.
+        await runtime.resetResolver(
+          updatedSources: {partA, partB, partC},
+          incremental: true,
+        );
+        expect(identical(runtime.resolver, poisonedResolver), isFalse);
+        expect(profile.resolverReplacements, 1);
+        expect(runtime.resetState.resolverPoisoned, isFalse);
+        expect(runtime.resolver.isPoisoned, isFalse);
+
+        // Results after recovery match a fresh driver.
+        seedSources(withParts: true);
+        expect(await resolveClassesInRuntime(libA, phase: 1), {'FA', 'GenFA'});
+        expect(await resolveClassesInRuntime(libB, phase: 1), {'FB', 'GenFB'});
+        expect(await resolveClassesInRuntime(libC, phase: 1), {'FC', 'GenFC'});
+
+        // Recovery 2: poison again on a second batch fault, then switch package
+        // with preserveState: true -> must refuse state preservation, replace
+        // the poisoned resolver, clear poison, and resolve cleanly!
+        runtime.producedOutputs[partA] = AssetContent.string(
+          "part of '_spike_fault_a.dart';\nclass GenFA2 {}\n",
+        );
+        runtime.producedOutputs[partB] = AssetContent.string(
+          "part of '_spike_fault_b.dart';\nclass GenFB2 {}\n",
+        );
+        runtime.producedOutputs[partC] = AssetContent.string(
+          "part of '_spike_fault_c.dart';\nclass GenFC2 {}\n",
+        );
+        await runtime.resetResolver(
+          updatedSources: {partA, partB, partC},
+          incremental: true,
+        );
+        final poisonedResolver2 = runtime.resolver;
+        runtime.resolver.model.debugBeforeBatchFileRefresh = (path, index) {
+          if (index == 1) {
+            throw StateError('injected second batch failure');
+          }
+        };
+        await expectLater(
+          resolveClassesInRuntime(libA, phase: 2),
+          throwsA(isA<StateError>()),
+        );
+        expect(runtime.resetState.resolverPoisoned, isTrue);
+
+        final preserved = await runtime.setPackage(
+          'build',
+          preserveState: true,
+        );
+        expect(preserved, isFalse);
+        expect(identical(runtime.resolver, poisonedResolver2), isFalse);
+        expect(profile.resolverReplacements, 2);
+        expect(runtime.resetState.resolverPoisoned, isFalse);
+        expect(runtime.resolver.isPoisoned, isFalse);
+
+        final pkgBLib = AssetId('build', 'lib/_spike_post_switch.dart');
+        runtime.readCache[pkgBLib] = utf8.encode('class PostSwitchOk {}\n');
+        runtime.readableCache.add(pkgBLib);
+        expect(await resolveClassesInRuntime(pkgBLib), {'PostSwitchOk'});
+      },
+    );
+
+    test(
+      'builder catching a partial batch refresh failure cannot publish catch-path output',
+      () async {
+        final packageConfig = await loadPackageConfig(
+          File('.dart_tool/package_config.json').absolute,
+        );
+        const pkg = 'build_runner_accelerator';
+        final libA = AssetId(pkg, 'lib/_spike_catch_a.dart');
+        final partA = AssetId(pkg, 'lib/_spike_catch_a.g.dart');
+        final libB = AssetId(pkg, 'lib/_spike_catch_b.dart');
+        final partB = AssetId(pkg, 'lib/_spike_catch_b.g.dart');
+        final libC = AssetId(pkg, 'lib/_spike_catch_c.dart');
+        final partC = AssetId(pkg, 'lib/_spike_catch_c.g.dart');
+        final outA = AssetId(pkg, 'lib/_spike_catch_a.out');
+
+        final runtime = WorkerRuntime(
+          packageConfig,
+          ResolverInitializationProfile(enabled: false),
+        );
+        addTearDown(runtime.close);
+        await runtime.startBuild(
+          pkg,
+          phaseCount: 4,
+          inputRestrictions: const {},
+        );
+        runtime.readCache[libA] = utf8.encode(
+          "part '_spike_catch_a.g.dart';\nclass CA {}\n",
+        );
+        runtime.readCache[libB] = utf8.encode(
+          "part '_spike_catch_b.g.dart';\nclass CB {}\n",
+        );
+        runtime.readCache[libC] = utf8.encode(
+          "part '_spike_catch_c.g.dart';\nclass CC {}\n",
+        );
+        runtime.readableCache.addAll([libA, libB, libC]);
+
+        // Seed Phase 0 so all 3 libraries and their missing parts are in fsState.
+        for (final target in [libA, libB, libC]) {
+          runtime.io.beginAction(
+            rpc: _missingRpc(),
+            package: pkg,
+            primaryInput: null,
+            blockedAssets: {partA, partB, partC},
+          );
+          try {
+            final step = BuildStepImpl(
+              inputId: target,
+              expectedOutputs: const [],
+              inputTracker: InputTracker(
+                runtime.io.filesystem,
+                primaryInput: target,
+                builderLabel: 'test:seed',
+              ),
+              buildFilesystem: runtime.buildFilesystem,
+              phase: 0,
+              resolvers: runtime.resolver,
+              resourceManager: runtime.resourceManager,
+            );
+            final r = await runtime.resolver.get(step);
+            try {
+              await r.libraryFor(target);
+            } finally {
+              r.release();
+            }
+          } finally {
+            runtime.io.endAction();
+          }
+        }
+
+        // Expose all 3 parts and inject a fault on the 2nd direct refresh.
+        runtime.producedOutputs[partA] = AssetContent.string(
+          "part of '_spike_catch_a.dart';\nclass GenCA {}\n",
+        );
+        runtime.producedOutputs[partB] = AssetContent.string(
+          "part of '_spike_catch_b.dart';\nclass GenCB {}\n",
+        );
+        runtime.producedOutputs[partC] = AssetContent.string(
+          "part of '_spike_catch_c.dart';\nclass GenCC {}\n",
+        );
+        runtime.readableCache.addAll([partA, partB, partC]);
+        await runtime.resetResolver(
+          updatedSources: {partA, partB, partC},
+          incremental: true,
+        );
+        runtime.resolver.model.debugBeforeBatchFileRefresh = (path, index) {
+          if (index == 1) {
+            throw StateError('injected refresh failure caught by builder');
+          }
+        };
+
+        // Run through WorkerActionRunner with a builder that catches the
+        // resolver exception, writes a fallback output, and returns normally.
+        final reader = FrameReader(const Stream<List<int>>.empty());
+        final sentFrames = <Map<String, dynamic>>[];
+        final writer = FrameWriter(IOSink(_CapturingFrameConsumer(sentFrames)));
+        final runner = WorkerActionRunner(
+          reader: reader,
+          writer: writer,
+          runtime: runtime,
+          builderCatalog: {'test:catching': (_) => _CatchingResolverBuilder()},
+          postProcessCatalog: const {},
+        );
+
+        final request = WorkerBuildRequest(
+          id: 1,
+          builder: 'test:catching',
+          instanceKey: 'test:catching',
+          input: libA.toString(),
+          kind: 'normal',
+          phase: 1,
+          isRoot: true,
+          options: const <String, dynamic>{},
+          triggers: const <WorkerBuildTrigger>[],
+          allowedOutputs: [outA.toString()],
+          blockedAssets: const <String>[],
+          partPhaseIndex: null,
+          apiCutoff: false,
+          traceparent: null,
+          otelReportId: null,
+        );
+
+        await expectLater(
+          runner.handleBuild(request),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('poisoned'),
+            ),
+          ),
+        );
+        expect(runtime.producedOutputs.containsKey(outA), isFalse);
+        expect(sentFrames, isEmpty);
+        expect(runtime.resetState.resolverPoisoned, isTrue);
+      },
+    );
+
+    test(
+      'concurrent same-entrypoint calls fail closed without entering analyzer resolution after poisoning',
+      () async {
+        final packageConfig = await loadPackageConfig(
+          File('.dart_tool/package_config.json').absolute,
+        );
+        const pkg = 'build_runner_accelerator';
+        final libA = AssetId(pkg, 'lib/_spike_concurrent_a.dart');
+        final partA = AssetId(pkg, 'lib/_spike_concurrent_a.g.dart');
+        final libB = AssetId(pkg, 'lib/_spike_concurrent_b.dart');
+        final partB = AssetId(pkg, 'lib/_spike_concurrent_b.g.dart');
+        final libC = AssetId(pkg, 'lib/_spike_concurrent_c.dart');
+        final partC = AssetId(pkg, 'lib/_spike_concurrent_c.g.dart');
+
+        final runtime = WorkerRuntime(
+          packageConfig,
+          ResolverInitializationProfile(enabled: false),
+        );
+        addTearDown(runtime.close);
+        await runtime.startBuild(
+          pkg,
+          phaseCount: 4,
+          inputRestrictions: const {},
+        );
+        runtime.readCache[libA] = utf8.encode(
+          "part '_spike_concurrent_a.g.dart';\nclass ConA {}\n",
+        );
+        runtime.readCache[libB] = utf8.encode(
+          "part '_spike_concurrent_b.g.dart';\nclass ConB {}\n",
+        );
+        runtime.readCache[libC] = utf8.encode(
+          "part '_spike_concurrent_c.g.dart';\nclass ConC {}\n",
+        );
+        runtime.readableCache.addAll([libA, libB, libC]);
+
+        // Phase 0: seed all three libraries with missing parts and capture the
+        // underlying AnalysisDriver for direct state verification.
+        LibraryElement? seededLibA;
+        for (final target in [libA, libB, libC]) {
+          runtime.io.beginAction(
+            rpc: _missingRpc(),
+            package: pkg,
+            primaryInput: null,
+            blockedAssets: {partA, partB, partC},
+          );
+          try {
+            final step = BuildStepImpl(
+              inputId: target,
+              expectedOutputs: const [],
+              inputTracker: InputTracker(
+                runtime.io.filesystem,
+                primaryInput: target,
+                builderLabel: 'test:seed',
+              ),
+              buildFilesystem: runtime.buildFilesystem,
+              phase: 0,
+              resolvers: runtime.resolver,
+              resourceManager: runtime.resourceManager,
+            );
+            final r = await runtime.resolver.get(step);
+            try {
+              final lib = await r.libraryFor(target);
+              if (target == libA) seededLibA = lib;
+            } finally {
+              r.release();
+            }
+          } finally {
+            runtime.io.endAction();
+          }
+        }
+        final internalDriver =
+            (seededLibA!.session.uriConverter as DriverBasedUriConverter)
+                .driver;
+
+        // Phase 1: expose all 3 parts via an incremental resolver reset and
+        // inject a fault on the second direct FileState.refresh().
+        runtime.producedOutputs[partA] = AssetContent.string(
+          "part of '_spike_concurrent_a.dart';\nclass GenConA {}\n",
+        );
+        runtime.producedOutputs[partB] = AssetContent.string(
+          "part of '_spike_concurrent_b.dart';\nclass GenConB {}\n",
+        );
+        runtime.producedOutputs[partC] = AssetContent.string(
+          "part of '_spike_concurrent_c.dart';\nclass GenConC {}\n",
+        );
+        runtime.readableCache.addAll([partA, partB, partC]);
+        await runtime.resetResolver(
+          updatedSources: {partA, partB, partC},
+          incremental: true,
+        );
+
+        final refreshIndices = <int>[];
+        runtime.resolver.model.debugBeforeBatchFileRefresh = (path, index) {
+          refreshIndices.add(index);
+          if (index == 1) {
+            throw StateError('injected concurrent refresh failure');
+          }
+        };
+
+        runtime.io.beginAction(
+          rpc: _missingRpc(),
+          package: pkg,
+          primaryInput: null,
+          blockedAssets: const {},
+        );
+        try {
+          final step = BuildStepImpl(
+            inputId: libA,
+            expectedOutputs: const [],
+            inputTracker: InputTracker(
+              runtime.io.filesystem,
+              primaryInput: libA,
+              builderLabel: 'test:concurrent',
+            ),
+            buildFilesystem: runtime.buildFilesystem,
+            phase: 1,
+            resolvers: runtime.resolver,
+            resourceManager: runtime.resourceManager,
+          );
+          final stepResolver = await runtime.resolver.get(step);
+          try {
+            // Launch two concurrent libraryFor(libA) calls plus concurrent
+            // isLibrary/compilationUnitFor calls before poisoning occurs.
+            // Call 1 adds libA to BuildStepResolver._entryPoints, enters
+            // updateDriver, fails mid-batch, and poisons the driver. Call 2
+            // finds libA already cached in _entryPoints and skips updateDriver;
+            // the guarded driver pool must reject Call 2 (and the sibling calls)
+            // with the poison error before entering analyzer resolution.
+            Object? firstError;
+            Object? secondError;
+            Object? isLibError;
+            Object? unitError;
+            await Future.wait([
+              stepResolver
+                  .libraryFor(libA)
+                  .then<void>(
+                    (_) => fail(
+                      'first libraryFor should fail with injected error',
+                    ),
+                    onError: (Object e) => firstError = e,
+                  ),
+              stepResolver
+                  .libraryFor(libA)
+                  .then<void>(
+                    (_) =>
+                        fail('queued libraryFor should fail with poison error'),
+                    onError: (Object e) => secondError = e,
+                  ),
+              stepResolver
+                  .isLibrary(libA)
+                  .then<void>(
+                    (_) =>
+                        fail('queued isLibrary should fail with poison error'),
+                    onError: (Object e) => isLibError = e,
+                  ),
+              stepResolver
+                  .compilationUnitFor(libA)
+                  .then<void>(
+                    (_) => fail(
+                      'queued compilationUnitFor should fail with poison error',
+                    ),
+                    onError: (Object e) => unitError = e,
+                  ),
+            ]);
+
+            expect(refreshIndices, [0, 1]);
+            expect(runtime.resolver.isPoisoned, isTrue);
+            expect(runtime.resetState.resolverPoisoned, isTrue);
+            expect(
+              firstError,
+              isA<StateError>().having(
+                (e) => e.message,
+                'message',
+                contains('injected concurrent refresh failure'),
+              ),
+            );
+            for (final queuedError in [secondError, isLibError, unitError]) {
+              expect(
+                queuedError,
+                isA<StateError>().having(
+                  (e) => e.message,
+                  'message',
+                  contains('poisoned'),
+                ),
+              );
+            }
+
+            // Verify analyzer resolution did NOT run after poisoning:
+            // disposeLibraryCycle() cleared libA's library cycle before the
+            // fault, and entering getLibraryByUri(libA) on the poisoned driver
+            // would have recomputed and reloaded it.
+            final libAFile = internalDriver.fsState.getExistingFromPath(
+              libA.asPath,
+            );
+            expect(libAFile, isNotNull);
+            final libAKind = libAFile!.kind as LibraryFileKind;
+            expect(libAKind.internal_libraryCycle, isNull);
+          } finally {
+            stepResolver.release();
+          }
+        } finally {
+          runtime.io.endAction();
+        }
+      },
+    );
   });
+}
+
+class _RecordingDriver implements AnalysisDriverForPackageBuild {
+  final List<String> changedPaths = <String>[];
+  int applyCount = 0;
+  Object? throwOnApply;
+
+  void reset() {
+    changedPaths.clear();
+    applyCount = 0;
+    throwOnApply = null;
+  }
+
+  @override
+  void changeFile(String path) => changedPaths.add(path);
+
+  @override
+  Future<void> applyPendingFileChanges() async {
+    applyCount++;
+    final error = throwOnApply;
+    if (error != null) throw error;
+  }
+
+  @override
+  AnalysisSession get currentSession => _FakeSession();
+
+  @override
+  void discardMemoryExpensiveData() {}
+
+  @override
+  bool isUriOfExistingFile(Uri uri) => false;
+
+  @override
+  List<Uri> get sdkLibraryUris => const [];
+}
+
+class _FakeSession implements AnalysisSession {
+  @override
+  UriConverter get uriConverter => _FakeUriConverter();
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => null;
+}
+
+class _FakeUriConverter implements UriConverter {
+  @override
+  String? uriToPath(Uri uri) => null;
+
+  @override
+  Uri? pathToUri(String path, {String? containingPath}) => null;
+}
+
+class _UnusedResolvers implements Resolvers {
+  @override
+  Future<ReleasableResolver> get(BuildStep buildStep) =>
+      throw UnimplementedError();
+
+  @override
+  void reset() {}
+}
+
+RpcSession _missingRpc() {
+  final responses = StreamController<List<int>>();
+  final reader = FrameReader(responses.stream);
+  final writer = FrameWriter(IOSink(_CanReadFalseConsumer(responses)));
+  return RpcSession(reader, writer, buildId: 1, phase: 0, postProcess: false);
+}
+
+class _CanReadFalseConsumer implements StreamConsumer<List<int>> {
+  _CanReadFalseConsumer(this._responses);
+
+  final StreamController<List<int>> _responses;
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    final buffer = <int>[];
+    await for (final chunk in stream) {
+      buffer.addAll(chunk);
+      while (buffer.length >= 4) {
+        final len =
+            (buffer[0] << 24) |
+            (buffer[1] << 16) |
+            (buffer[2] << 8) |
+            buffer[3];
+        if (buffer.length < 4 + len) break;
+        final payloadBytes = buffer.sublist(4, 4 + len);
+        buffer.removeRange(0, 4 + len);
+        final message = jsonDecode(utf8.decode(payloadBytes)) as Map;
+        final response = utf8.encode(
+          jsonEncode(<String, dynamic>{
+            'v': 1,
+            'type': 'asset_response',
+            'id': message['id'],
+            'ok': true,
+            'value': false,
+          }),
+        );
+        _responses.add([
+          (response.length >> 24) & 0xff,
+          (response.length >> 16) & 0xff,
+          (response.length >> 8) & 0xff,
+          response.length & 0xff,
+          ...response,
+        ]);
+      }
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    await _responses.close();
+  }
+}
+
+class _CatchingResolverBuilder implements Builder {
+  @override
+  final buildExtensions = const {
+    '.dart': ['.out'],
+  };
+
+  @override
+  Future<void> build(BuildStep buildStep) async {
+    try {
+      await buildStep.resolver.libraryFor(buildStep.inputId);
+    } catch (_) {
+      await buildStep.writeAsString(
+        buildStep.inputId.changeExtension('.out'),
+        'stale fallback output',
+      );
+    }
+  }
+}
+
+class _CapturingFrameConsumer implements StreamConsumer<List<int>> {
+  _CapturingFrameConsumer(this.frames);
+
+  final List<Map<String, dynamic>> frames;
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    final buffer = <int>[];
+    await for (final chunk in stream) {
+      buffer.addAll(chunk);
+      while (buffer.length >= 4) {
+        final len =
+            (buffer[0] << 24) |
+            (buffer[1] << 16) |
+            (buffer[2] << 8) |
+            buffer[3];
+        if (buffer.length < 4 + len) break;
+        final payload = buffer.sublist(4, 4 + len);
+        buffer.removeRange(0, 4 + len);
+        frames.add(
+          Map<String, dynamic>.from(jsonDecode(utf8.decode(payload)) as Map),
+        );
+      }
+    }
+  }
+
+  @override
+  Future<void> close() async {}
 }

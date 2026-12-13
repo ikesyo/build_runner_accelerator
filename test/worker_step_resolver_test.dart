@@ -188,6 +188,121 @@ void main() {
     await iterator.cancel();
   });
 
+  group('poison rechecks across async windows', () {
+    test(
+      'poison during startup-gate wait fails before invoking delegate',
+      () async {
+        var poisoned = false;
+        final closureEntered = Completer<void>();
+        final releaseClosure = Completer<void>();
+        final guarded = WorkerStepResolver(
+          delegate,
+          startupGate: gate,
+          closureOf: (_) async {
+            closureEntered.complete();
+            await releaseClosure.future;
+            return [asset];
+          },
+          isDriverPoisoned: () => poisoned,
+          timingEnabled: false,
+          primaryInput: asset,
+        );
+        addTearDown(guarded.release);
+
+        final pending = expectLater(
+          guarded.libraryFor(asset),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('poisoned'),
+            ),
+          ),
+        );
+        await closureEntered.future;
+        poisoned = true;
+        releaseClosure.complete();
+        await pending;
+        expect(delegate.libraryCalls, 0);
+      },
+    );
+
+    test(
+      'poison during in-flight delegate call rejects returned result',
+      () async {
+        var poisoned = false;
+        final recordingDelegate = _RecordingResolver();
+        final guarded = WorkerStepResolver(
+          recordingDelegate,
+          isDriverPoisoned: () => poisoned,
+          timingEnabled: false,
+          primaryInput: asset,
+        );
+        addTearDown(guarded.release);
+
+        final entered = Completer<void>();
+        final release = Completer<void>();
+        recordingDelegate.onCompilationUnit = () async {
+          entered.complete();
+          await release.future;
+        };
+
+        final pending = expectLater(
+          guarded.compilationUnitFor(asset),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('poisoned'),
+            ),
+          ),
+        );
+        await entered.future;
+        poisoned = true;
+        release.complete();
+        await pending;
+      },
+    );
+
+    test(
+      'poison during libraries stream moveNext rejects before yielding',
+      () async {
+        var poisoned = false;
+        final moveEntered = Completer<void>();
+        final releaseMove = Completer<void>();
+        delegate.libraryStream = () async* {
+          moveEntered.complete();
+          await releaseMove.future;
+          yield _Library();
+        }();
+        final guarded = WorkerStepResolver(
+          delegate,
+          isDriverPoisoned: () => poisoned,
+          timingEnabled: false,
+          primaryInput: asset,
+        );
+        addTearDown(guarded.release);
+
+        final iterator = StreamIterator(guarded.libraries);
+        final pending = expectLater(
+          iterator.moveNext(),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              contains('poisoned'),
+            ),
+          ),
+        );
+        await moveEntered.future;
+        poisoned = true;
+        releaseMove.complete();
+        await pending;
+        await iterator.cancel();
+      },
+    );
+  });
+
   group('resolver content read recording (ADR 0056)', () {
     final primary = AssetId('app', 'lib/main.dart');
     final dep = AssetId('app', 'lib/dep.dart');
@@ -363,6 +478,7 @@ class _RecordingSource implements Source {
 class _RecordingResolver implements ReleasableResolver {
   final Set<LibraryElement> unresolvable = <LibraryElement>{};
   int astNodeCalls = 0;
+  Future<void> Function()? onCompilationUnit;
 
   @override
   dynamic noSuchMethod(Invocation invocation) =>
@@ -378,7 +494,10 @@ class _RecordingResolver implements ReleasableResolver {
   Future<CompilationUnit> compilationUnitFor(
     AssetId assetId, {
     bool allowSyntaxErrors = false,
-  }) async => parseString(content: 'class A {}').unit;
+  }) async {
+    await onCompilationUnit?.call();
+    return parseString(content: 'class A {}').unit;
+  }
 
   @override
   Future<AssetId> assetIdForElement(Element element) async {

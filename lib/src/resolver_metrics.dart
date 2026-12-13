@@ -43,6 +43,7 @@ enum ActionMetric {
   changedPathsContentChanged('changed_paths_content_changed'),
   changedPathsVisibilityLost('changed_paths_visibility_lost'),
   changedPathsSkipped('changed_paths_skipped'),
+  changedPathsBatched('changed_paths_batched'),
   ipcReadCalls('ipc_read_calls'),
   ipcReadUs('ipc_read_us'),
   ipcReadBytes('ipc_read_bytes'),

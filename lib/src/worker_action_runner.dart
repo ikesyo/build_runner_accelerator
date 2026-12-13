@@ -536,6 +536,7 @@ class WorkerActionRunner {
     }
     JsonMap? sharedPart;
     await BuildLogLogger.scopeLogAsync(() async {
+      var builderThrew = false;
       try {
         await builder.build(activeStep);
         if (request.partPhaseIndex != null) {
@@ -545,6 +546,9 @@ class WorkerActionRunner {
           }
           sharedPart = await encode(activeStep, request.builder);
         }
+      } catch (_) {
+        builderThrew = true;
+        rethrow;
       } finally {
         try {
           await activeStep.complete();
@@ -555,6 +559,14 @@ class WorkerActionRunner {
                   activeStep.unsupportedDigestUsed) ||
               (resolver.retainedOutputGuard && resolver.wasUsed)) {
             throw UnsupportedError(_retainedApiUnsupported);
+          }
+          // Likewise, if a driver update failed and poisoned the resolver
+          // during this action, refuse to publish outputs even if the builder
+          // caught the exception and returned normally.
+          if (!builderThrew &&
+              (runtime.resetState.resolverPoisoned ||
+                  runtime.resolver.isPoisoned)) {
+            throw StateError('Resolver was poisoned by a failed driver update');
           }
         }
       }
