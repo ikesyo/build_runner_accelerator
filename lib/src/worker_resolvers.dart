@@ -377,17 +377,14 @@ ByteStore sharedAnalysisByteStore(
   };
   if (disabled) return MemoryByteStore();
 
-  final fingerprint = analysisByteStoreFingerprint(
+  final cache = acceleratorCacheDirectory();
+  final fingerprint = cachedAnalysisByteStoreFingerprint(
     sdkSummaryBytes,
+    snapshot: File(p.join(cache, 'byte_store', 'sdk-fingerprint-v1')),
     experiments: enabledExperiments,
     analyzerRoot: packageConfig['analyzer']?.root.toString() ?? '',
   );
-  final dir = p.joinAll([
-    acceleratorCacheDirectory(),
-    'byte_store',
-    'v3',
-    fingerprint,
-  ]);
+  final dir = p.joinAll([cache, 'byte_store', 'v3', fingerprint]);
   // The store does not create the directory itself; without it writes fail.
   return _sharedByteStores.putIfAbsent(fingerprint, () {
     try {
