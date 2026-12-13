@@ -642,18 +642,19 @@ pub(super) fn expand_dirty_dependents_attribution_graph_built(
     dirty: &mut Vec<crate::plan::BuildSpec>,
     specs: &[crate::plan::BuildSpec],
     state: &GraphState,
-    removed_outputs: &[(String, u32, BuilderKind)],
+    bitset_budget: usize,
     cutoff: Option<&CutoffEvidence>,
 ) -> bool {
     expand_with_source_changes_impl(
         dirty,
         specs,
         state,
-        removed_outputs,
+        &[],
         &BTreeSet::new(),
         None,
         cutoff,
         None,
+        bitset_budget,
     )
 }
 
@@ -1258,6 +1259,10 @@ impl<'a> AttributionGraph<'a> {
     }
 }
 
+// Bound allocation and zeroing when both seed and consumer counts grow.
+// Larger expansions can use the legacy walk without dense bitsets.
+pub(super) const ATTRIBUTION_BITSET_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
 /// Seed-bitset attribution for exact obligation impacts.
 ///
 /// Only exact impacts (matching an obligation `(producer, asset)`, `All`
@@ -1282,6 +1287,9 @@ impl<'a> ObligationAttribution<'a> {
     fn new(
         evidence: &'a CutoffEvidence,
         specs_by_key: &BTreeMap<String, &'a BuildSpec>,
+        dependents: &Dependents<'_>,
+        parents_by_asset: &BTreeMap<&str, Vec<&str>>,
+        bitset_budget: usize,
     ) -> Option<Self> {
         let mut deferred_index = HashMap::with_capacity(evidence.deferred.len());
         let mut deferred_specs = Vec::with_capacity(evidence.deferred.len());
@@ -1321,7 +1329,22 @@ impl<'a> ObligationAttribution<'a> {
         }
 
         let words = seed_pairs.len().div_ceil(64);
-        let mut deferred_waived = vec![0u64; deferred_specs.len() * words];
+        // Count both bitsets per deferred action and per potential graph node
+        // before expansion mutates dirty. Overlapping node keys only overestimate.
+        let node_upper_bound = parents_by_asset
+            .len()
+            .checked_add(dependents.entrypoints.len())?;
+        let num_deferred = deferred_specs.len();
+        let bytes = num_deferred
+            .checked_add(node_upper_bound)?
+            .checked_mul(words)?
+            .checked_mul(size_of::<u64>())?
+            .checked_mul(2)?;
+        if bytes > bitset_budget {
+            return None;
+        }
+
+        let mut deferred_waived = vec![0u64; num_deferred * words];
         for (deferred_id, seed_id) in waived_pairs {
             deferred_waived[deferred_id * words + (seed_id >> 6)] |= 1u64 << (seed_id & 63);
         }
@@ -1336,7 +1359,6 @@ impl<'a> ObligationAttribution<'a> {
             seed_assets.push(asset);
         }
 
-        let num_deferred = deferred_specs.len();
         Some(Self {
             words,
             exact_seeds,
@@ -1818,6 +1840,7 @@ fn expand_with_source_changes(
         staged,
         cutoff,
         reverse_deps,
+        ATTRIBUTION_BITSET_BUDGET_BYTES,
     );
 }
 
@@ -1831,6 +1854,7 @@ fn expand_with_source_changes_impl(
     staged: Option<&BTreeMap<String, ActionState>>,
     cutoff: Option<&CutoffEvidence>,
     reverse_deps: Option<&BTreeMap<&str, Vec<&str>>>,
+    bitset_budget: usize,
 ) -> bool {
     if dirty.is_empty() && removed_outputs.is_empty() && changed_sources.is_empty() {
         return false;
@@ -1863,7 +1887,13 @@ fn expand_with_source_changes_impl(
     if changed_sources.is_empty()
         && let Some(evidence) = cutoff
         && !evidence.deferred.is_empty()
-        && let Some(mut attribution) = ObligationAttribution::new(evidence, &specs_by_key)
+        && let Some(mut attribution) = ObligationAttribution::new(
+            evidence,
+            &specs_by_key,
+            &dependents,
+            parents_by_asset,
+            bitset_budget,
+        )
     {
         expand_with_bitset_attribution(
             dirty,

@@ -1,7 +1,8 @@
 use super::super::cutoff::{CutoffEvidence, DeferredAction, Obligation};
 use super::super::dirty::{
-    expand_dirty_dependents_attribution_graph_built, expand_dirty_dependents_legacy,
-    expand_dirty_dependents_with_removed, expand_dirty_dependents_with_source_changes,
+    ATTRIBUTION_BITSET_BUDGET_BYTES, expand_dirty_dependents_attribution_graph_built,
+    expand_dirty_dependents_legacy, expand_dirty_dependents_with_removed,
+    expand_dirty_dependents_with_source_changes,
 };
 use super::*;
 use crate::protocol::GlobRead;
@@ -102,6 +103,22 @@ fn obligation_attribution_waived_exact_seed_stays_clean() {
         actual,
         BTreeSet::from([prod.action_key(), plain_cons.action_key()])
     );
+
+    // One deferred action, two reverse dependency keys and one entrypoint.
+    // Each row needs two one-word bitsets. One byte less forces legacy expansion.
+    let bytes = 4 * 2 * size_of::<u64>();
+    for (budget, expect_graph) in [(bytes - 1, false), (bytes, true)] {
+        let mut dirty = vec![prod.clone()];
+        let built = expand_dirty_dependents_attribution_graph_built(
+            &mut dirty,
+            &specs,
+            &state,
+            budget,
+            Some(&evidence),
+        );
+        assert_eq!(built, expect_graph);
+        assert_eq!(dirty_key_set(&dirty), legacy);
+    }
 }
 
 #[test]
@@ -459,7 +476,7 @@ fn obligation_attribution_builds_graph_lazily_only_on_ancestor_seed() {
         &mut actual,
         &specs,
         &state,
-        &[],
+        ATTRIBUTION_BITSET_BUDGET_BYTES,
         Some(&evidence),
     );
     assert!(!built);
@@ -481,7 +498,7 @@ fn obligation_attribution_builds_graph_lazily_only_on_ancestor_seed() {
         &mut actual,
         &specs,
         &state,
-        &[],
+        ATTRIBUTION_BITSET_BUDGET_BYTES,
         Some(&evidence),
     );
     assert!(!built);
@@ -511,7 +528,7 @@ fn obligation_attribution_builds_graph_lazily_only_on_ancestor_seed() {
         &mut actual,
         &specs,
         &state,
-        &[],
+        ATTRIBUTION_BITSET_BUDGET_BYTES,
         Some(&evidence),
     );
     assert!(built);
