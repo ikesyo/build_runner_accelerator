@@ -8,7 +8,7 @@ checksum of the ordered experiment list, analyzer root and key. The payload
 is the complete summary. A hit requires byte equality, including any tail
 after the last 64-bit word. File paths and timestamps are irrelevant.
 
-A miss computes the original v2 key and replaces the snapshot by rename.
+A miss computes the original namespace key and replaces the snapshot by rename.
 Concurrent misses may duplicate work. Alternating SDKs or settings can evict
 each other. The tradeoff is one extra summary read on a hit and one snapshot
 write on a cold miss. A disabled byte store bypasses both. As with the byte
@@ -16,6 +16,8 @@ store, the cache directory is trusted. The checksum detects accidental damage,
 not deliberate replacement.
 
 ## Comparison
+
+These measurements predate the move to byte_store/v3. The current implementation keeps v3. The timings below apply only to the v2 revisions listed here.
 
 Linux x64, Dart 3.13.3, Rust 1.98.1 release, analyzer 14.5.0,
 build_runner 2.16.2, json_serializable 6.14.1. Compared 5069081 with f7aea2d
