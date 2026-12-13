@@ -51,7 +51,7 @@ void main() {
 
   test('cache write failure returns caller bytes and read remains a miss', () {
     File(
-      p.join(dir.path, 'store.v2.bin.generations'),
+      p.join(dir.path, 'store.v3.bin.generations'),
     ).writeAsStringSync('blocked');
     final store = PackedAnalysisByteStore(dir.path);
     addTearDown(store.close);

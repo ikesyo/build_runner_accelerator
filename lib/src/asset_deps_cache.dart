@@ -24,7 +24,7 @@ import 'resolver_metrics.dart';
 /// can address an entry directly (ADR 0054).
 ///
 /// Entries live in bounded pack generations per SDK under the shared
-/// accelerator cache directory (`v4-<sdk>/store.bin.generations`), read through
+/// accelerator cache directory (`v5-<sdk>/store.bin.generations`), read through
 /// an in-memory offset index — one metadata scan per worker instead of ~900 individual file
 /// opens during the dep walk. The store is namespaced by the running SDK
 /// version because directive parsing is grammar-dependent. Because the key
@@ -36,7 +36,7 @@ import 'resolver_metrics.dart';
 final class AssetDepsCache {
   AssetDepsCache._(this._packed);
 
-  static const _packedVersion = 'v4';
+  static const _packedVersion = 'v5';
 
   /// The shared process-wide cache, or `null` when disabled.
   static AssetDepsCache? shared() {

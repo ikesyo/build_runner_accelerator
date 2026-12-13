@@ -61,7 +61,10 @@ final class IndexedBlobStore {
   }
 
   bool put(String key, Uint8List value) {
-    if (value.length + 10 > maxDataBytes || maxRecords < 1) return false;
+    if (value.length + IndexedBlobPack._recordOverhead > maxDataBytes ||
+        maxRecords < 1) {
+      return false;
+    }
     if (_pack == null) {
       _openAttempted = true;
       _coordinate(_followCurrent);
@@ -73,9 +76,14 @@ final class IndexedBlobStore {
     // Check the encoded key only on rollover, keeping ordinary puts at one
     // key encoding. Oversized entries must not churn generations on retries.
     final keyLength = utf8.encode(key).length;
-    if (keyLength + value.length + 10 > maxDataBytes ||
-        keyLength + 36 > maxJournalBytes)
+    final reserveDataBytes =
+        keyLength + value.length + IndexedBlobPack._recordOverhead;
+    final reserveJournalBytes =
+        keyLength + IndexedBlobPack._minJournalEntryBytes;
+    if (reserveDataBytes > maxDataBytes ||
+        reserveJournalBytes > maxJournalBytes) {
       return false;
+    }
     var stored = false;
     _coordinate(() {
       _followCurrent();
@@ -89,8 +97,8 @@ final class IndexedBlobStore {
       if (!_reclaim()) return;
       final recent = _pack!._recentRecords(
         excluding: key,
-        reserveDataBytes: keyLength + value.length + 10,
-        reserveJournalBytes: keyLength + 36,
+        reserveDataBytes: reserveDataBytes,
+        reserveJournalBytes: reserveJournalBytes,
       );
       final name = _randomName();
       _attach(name);
@@ -146,7 +154,7 @@ final class IndexedBlobStore {
       final bytes = file.readAsBytesSync();
       if (bytes.length != 36 ||
           ByteData.sublistView(bytes).getUint32(32, Endian.little) !=
-              IndexedBlobPack._crc32(Uint8List.sublistView(bytes, 0, 32))) {
+              IndexedBlobPack._crc32(bytes, 0, 32)) {
         return null;
       }
       final name = ascii.decode(bytes.sublist(0, 32));
@@ -158,11 +166,9 @@ final class IndexedBlobStore {
 
   void _publish(String name) {
     final bytes = Uint8List(36)..setRange(0, 32, ascii.encode(name));
-    ByteData.sublistView(bytes).setUint32(
-      32,
-      IndexedBlobPack._crc32(Uint8List.sublistView(bytes, 0, 32)),
-      Endian.little,
-    );
+    ByteData.sublistView(
+      bytes,
+    ).setUint32(32, IndexedBlobPack._crc32(bytes, 0, 32), Endian.little);
     // Readers hold control while reading. A torn pointer is a cache loss,
     // never a reason to infer ownership from directory names or reuse offsets.
     try {
@@ -353,11 +359,19 @@ final class IndexedBlobPack {
   bool _capacityExceeded = false;
 
   static const _headerLength = 8;
-  static const _trailerLength = 2;
+  static const _trailerLength = 8;
+  static const _recordOverhead = _headerLength + _trailerLength;
   static const _maxKeyLength = 4096;
   static const _indexHeaderLength = 16;
+  static const _indexCrcLength = 4;
+  static const _journalEntryOverhead = _indexHeaderLength + _indexCrcLength;
   static const _journalHeaderLength = 16;
-  static const _magic = 0x32494253;
+  static const _minJournalEntryBytes =
+      _journalHeaderLength + _journalEntryOverhead;
+  static const _magic = 0x33494253;
+  static const _fnvOffsetBasis = 0xcbf29ce484222325;
+  static const _fnvPrime = 0x100000001b3;
+  static const _checksumMultiplier = 0x9e3779b97f4a7c15;
   int? _generation;
   int _dataEnd = 0;
   RandomAccessFile? _journal;
@@ -365,8 +379,8 @@ final class IndexedBlobPack {
 
   final String _filePath;
 
-  /// key -> (offset of the value bytes, value length)
-  Map<String, (int, int)>? _index;
+  /// key -> (offset of the value bytes, value length, key hash)
+  Map<String, (int, int, int)>? _index;
 
   /// File offset just past the last complete record the index was built
   /// from; bytes beyond it were appended after that scan.
@@ -395,29 +409,19 @@ final class IndexedBlobPack {
     if (slice == null) return null;
     try {
       final raf = _raf ??= File(_filePath).openSync(mode: FileMode.append);
-      // Bind the offset to the requested key as well as checking the value.
-      // This also makes stale offsets safe after recovery reuses a data tail.
-      final keyBytes = utf8.encode(key);
-      final recordStart = slice.$1 - _headerLength - keyBytes.length;
-      if (recordStart < 0) return null;
-      raf.setPositionSync(recordStart);
-      final recordLength =
-          _headerLength + keyBytes.length + slice.$2 + _trailerLength;
-      final record = raf.readSync(recordLength);
-      if (record.length != recordLength) return null;
-      final header = ByteData.sublistView(record);
-      if (header.getUint32(0, Endian.little) != keyBytes.length ||
-          header.getUint32(4, Endian.little) != slice.$2)
+      final (valueOffset, valLen, keyHash) = slice;
+      raf.setPositionSync(valueOffset);
+      final readLength = valLen + _trailerLength;
+      final buffer = Uint8List(readLength);
+      if (raf.readIntoSync(buffer) != readLength) return null;
+      final view = ByteData.sublistView(buffer);
+      // Mixing keyHash and valLen into the 64-bit word checksum binds this
+      // offset to the requested key and length without re-reading the header.
+      if (view.getUint64(valLen, Endian.little) !=
+          _wordChecksum(buffer, valLen, keyHash, view)) {
         return null;
-      for (var i = 0; i < keyBytes.length; i++) {
-        if (record[_headerLength + i] != keyBytes[i]) return null;
       }
-      final valueStart = _headerLength + keyBytes.length;
-      final valueEnd = valueStart + slice.$2;
-      if (header.getUint16(valueEnd, Endian.little) !=
-          _fletcher16(record, valueStart, valueEnd))
-        return null;
-      return Uint8List.sublistView(record, valueStart, valueEnd);
+      return Uint8List.sublistView(buffer, 0, valLen);
     } on Object {
       return null;
     }
@@ -427,7 +431,7 @@ final class IndexedBlobPack {
   /// record; leave it unindexed and retry it on the next refresh.
   /// Completed prefixes are immutable: writer recovery truncates only the
   /// invalid tail, which a reader has never included in [_indexedEnd].
-  void _refreshIndex(Map<String, (int, int)> index) {
+  void _refreshIndex(Map<String, (int, int, int)> index) {
     try {
       final journal = _journal ??= File(
         _indexPath,
@@ -441,8 +445,7 @@ final class IndexedBlobPack {
       }
       final header = ByteData.sublistView(bytes);
       if (header.getUint32(0, Endian.little) != _magic ||
-          header.getUint32(12, Endian.little) !=
-              _crc32(Uint8List.sublistView(bytes, 0, 12))) {
+          header.getUint32(12, Endian.little) != _crc32(bytes, 0, 12)) {
         _reset(index);
         return;
       }
@@ -469,7 +472,7 @@ final class IndexedBlobPack {
     }
   }
 
-  void _reset(Map<String, (int, int)> index) {
+  void _reset(Map<String, (int, int, int)> index) {
     index.clear();
     _indexedEnd = 0;
     _dataEnd = 0;
@@ -481,16 +484,13 @@ final class IndexedBlobPack {
   void _writeGeneration(RandomAccessFile journal) {
     final random = Random.secure();
     _generation = (random.nextInt(1 << 31) << 32) | random.nextInt(1 << 32);
-    final header = ByteData(_journalHeaderLength)
+    final headerBytes = Uint8List(_journalHeaderLength);
+    final header = ByteData.sublistView(headerBytes)
       ..setUint32(0, _magic, Endian.little)
       ..setUint64(4, _generation!, Endian.little);
-    header.setUint32(
-      12,
-      _crc32(Uint8List.sublistView(header.buffer.asUint8List(), 0, 12)),
-      Endian.little,
-    );
+    header.setUint32(12, _crc32(headerBytes, 0, 12), Endian.little);
     journal.setPositionSync(0);
-    journal.writeFromSync(header.buffer.asUint8List());
+    journal.writeFromSync(headerBytes);
   }
 
   /// Appends `value` under `key` unless the checksum-valid value is identical.
@@ -504,7 +504,14 @@ final class IndexedBlobPack {
     try {
       final index = _index ??= _scan();
       final keyBytes = utf8.encode(key);
-      if (keyBytes.isEmpty || keyBytes.length > _maxKeyLength) return false;
+      // A leading BOM would be stripped by the journal scanner's UTF-8
+      // decoder, aliasing this entry under the BOM-less key while retaining
+      // this key's hash. Reject such keys instead of storing them.
+      if (keyBytes.isEmpty ||
+          keyBytes.length > _maxKeyLength ||
+          _hasBom(keyBytes, 0, keyBytes.length)) {
+        return false;
+      }
       final raf = _raf ??= _openForWrite();
       raf.lockSync(FileLock.exclusive);
       try {
@@ -523,36 +530,30 @@ final class IndexedBlobPack {
           final existing = get(key);
           if (existing != null && _equalBytes(existing, value)) return true;
         }
-        final recordLength =
-            _headerLength + keyBytes.length + value.length + _trailerLength;
-        final entryCrcOffset = _indexHeaderLength + keyBytes.length;
-        final entryLength = entryCrcOffset + 4;
+        final recordLength = _recordOverhead + keyBytes.length + value.length;
+        final entryLength = _journalEntryOverhead + keyBytes.length;
         if (_records >= maxRecords ||
             offset + recordLength > maxDataBytes ||
             _indexedEnd + entryLength > maxJournalBytes) {
           needsRotation = true;
           return false;
         }
+        final keyHash = _fnv1a64Bytes(keyBytes);
         // Re-seek to the live end: reads or a truncation since the last write
         // may have moved the handle's position.
         raf.setPositionSync(offset);
-        final record = Uint8List(recordLength);
-        final recordData = ByteData.sublistView(record)
-          ..setUint32(0, keyBytes.length, Endian.little)
-          ..setUint32(4, value.length, Endian.little);
-        final valueStart = _headerLength + keyBytes.length;
-        final valueEnd = valueStart + value.length;
-        record.setRange(_headerLength, valueStart, keyBytes);
-        record.setRange(valueStart, valueEnd, value);
-        recordData.setUint16(valueEnd, _fletcher16(value), Endian.little);
-        raf.writeFromSync(record);
+        raf.writeFromSync(_encodeDataRecord(keyBytes, keyHash, value));
         // The journal is the publication boundary. No fsync is needed for
         // disposable cache bytes; synchronous writes publish to other workers.
         journal.setPositionSync(_indexedEnd);
         journal.writeFromSync(
           _encodeJournalEntry(keyBytes, value.length, offset),
         );
-        index[key] = (offset + _headerLength + keyBytes.length, value.length);
+        index[key] = (
+          offset + _headerLength + keyBytes.length,
+          value.length,
+          keyHash,
+        );
         _indexedEnd += entryLength;
         _dataEnd = offset + recordLength;
         _records++;
@@ -577,7 +578,7 @@ final class IndexedBlobPack {
   int? _adoptTail(
     RandomAccessFile raf,
     RandomAccessFile journal,
-    Map<String, (int, int)> index,
+    Map<String, (int, int, int)> index,
   ) {
     _refreshIndex(index);
     final journalLength = journal.lengthSync();
@@ -596,8 +597,8 @@ final class IndexedBlobPack {
     return _dataEnd;
   }
 
-  Map<String, (int, int)> _scan() {
-    final index = <String, (int, int)>{};
+  Map<String, (int, int, int)> _scan() {
+    final index = <String, (int, int, int)>{};
     _reset(index);
     _refreshIndex(index);
     return index;
@@ -605,52 +606,57 @@ final class IndexedBlobPack {
 
   /// Journal entry: [u32 keyLen][u32 valueLen][u64 recordOffset][key]
   /// [u32 CRC32(header + key)]. Offsets must be contiguous. Never read values.
-  int _parseInto(Map<String, (int, int)> index, Uint8List bytes, int base) {
+  int _parseInto(
+    Map<String, (int, int, int)> index,
+    Uint8List bytes,
+    int base,
+  ) {
+    final data = ByteData.sublistView(bytes);
     var pos = 0;
-    while (pos + _indexHeaderLength + 4 <= bytes.length) {
+    while (pos + _journalEntryOverhead <= bytes.length) {
       if (_records >= maxRecords) {
         _capacityExceeded = true;
         break;
       }
-      final header = ByteData.sublistView(bytes, pos, pos + _indexHeaderLength);
-      final keyLen = header.getUint32(0, Endian.little);
-      final valLen = header.getUint32(4, Endian.little);
-      final offset = header.getUint64(8, Endian.little);
-      final end = pos + _indexHeaderLength + keyLen;
+      final keyLen = data.getUint32(pos, Endian.little);
+      final valLen = data.getUint32(pos + 4, Endian.little);
+      final offset = data.getUint64(pos + 8, Endian.little);
+      final keyStart = pos + _indexHeaderLength;
+      final end = keyStart + keyLen;
       if (keyLen == 0 ||
           keyLen > _maxKeyLength ||
-          end + 4 > bytes.length ||
-          offset != _dataEnd)
+          end + _indexCrcLength > bytes.length ||
+          offset != _dataEnd ||
+          _hasBom(bytes, keyStart, end)) {
         break;
-      if (ByteData.sublistView(
-            bytes,
-            end,
-            end + 4,
-          ).getUint32(0, Endian.little) !=
-          _crc32(Uint8List.sublistView(bytes, pos, end)))
+      }
+      if (data.getUint32(end, Endian.little) != _crc32(bytes, pos, end)) {
         break;
+      }
       final String key;
       try {
-        key = utf8.decode(
-          Uint8List.sublistView(bytes, pos + _indexHeaderLength, end),
-        );
+        key = utf8.decoder.convert(bytes, keyStart, end);
       } on FormatException {
         break;
       }
-      if (offset + _headerLength + keyLen + valLen + _trailerLength >
-          maxDataBytes) {
+      final recordEnd = offset + _recordOverhead + keyLen + valLen;
+      if (recordEnd > maxDataBytes) {
         _capacityExceeded = true;
         break;
       }
       _records++;
-      index[key] = (offset + _headerLength + keyLen, valLen);
-      _dataEnd = offset + _headerLength + keyLen + valLen + _trailerLength;
-      pos = end + 4;
+      index[key] = (
+        offset + _headerLength + keyLen,
+        valLen,
+        _fnv1a64Bytes(bytes, keyStart, end),
+      );
+      _dataEnd = recordEnd;
+      pos = end + _indexCrcLength;
     }
     return base + pos;
   }
 
-  /// Seed a new unpublished generation under control with validated records.
+  /// Seed a new unpublished generation under control with validated values.
   /// Write one data batch before its ordinary journal entries, under one data
   /// lock. The requested normal put adopts it or repairs a partial batch.
   void _seed(Iterable<(String, Uint8List)> values) {
@@ -666,22 +672,21 @@ final class IndexedBlobPack {
         final data = BytesBuilder(copy: false);
         final entries = BytesBuilder(copy: false);
         var records = 0;
-        for (final (key, record) in values) {
+        for (final (key, value) in values) {
           final keyBytes = utf8.encode(key);
-          final recordLength = record.length;
-          final valueLength = ByteData.sublistView(
-            record,
-          ).getUint32(4, Endian.little);
-          final entryLength = _indexHeaderLength + keyBytes.length + 4;
+          final recordLength = _recordOverhead + keyBytes.length + value.length;
+          final entryLength = _journalEntryOverhead + keyBytes.length;
           if (keyBytes.isEmpty ||
               keyBytes.length > _maxKeyLength ||
               records >= maxRecords ||
               data.length + recordLength > maxDataBytes ||
               _journalHeaderLength + entries.length + entryLength >
-                  maxJournalBytes)
+                  maxJournalBytes) {
             break;
-          entries.add(_encodeJournalEntry(keyBytes, valueLength, data.length));
-          data.add(record);
+          }
+          final keyHash = _fnv1a64Bytes(keyBytes);
+          entries.add(_encodeJournalEntry(keyBytes, value.length, data.length));
+          data.add(_encodeDataRecord(keyBytes, keyHash, value));
           records++;
         }
         // Publish metadata only after every seed payload has been written.
@@ -696,23 +701,41 @@ final class IndexedBlobPack {
     }
   }
 
+  static Uint8List _encodeDataRecord(
+    List<int> keyBytes,
+    int keyHash,
+    Uint8List value,
+  ) {
+    final recordLength = _recordOverhead + keyBytes.length + value.length;
+    final record = Uint8List(recordLength);
+    final recordData = ByteData.sublistView(record)
+      ..setUint32(0, keyBytes.length, Endian.little)
+      ..setUint32(4, value.length, Endian.little);
+    final valueStart = _headerLength + keyBytes.length;
+    final valueEnd = valueStart + value.length;
+    record.setRange(_headerLength, valueStart, keyBytes);
+    record.setRange(valueStart, valueEnd, value);
+    recordData.setUint64(
+      valueEnd,
+      _wordChecksum(value, value.length, keyHash),
+      Endian.little,
+    );
+    return record;
+  }
+
   static Uint8List _encodeJournalEntry(
     List<int> keyBytes,
     int valueLength,
     int offset,
   ) {
     final crcOffset = _indexHeaderLength + keyBytes.length;
-    final entry = Uint8List(crcOffset + 4);
+    final entry = Uint8List(crcOffset + _indexCrcLength);
     final data = ByteData.sublistView(entry)
       ..setUint32(0, keyBytes.length, Endian.little)
       ..setUint32(4, valueLength, Endian.little)
       ..setUint64(8, offset, Endian.little);
     entry.setRange(_indexHeaderLength, crcOffset, keyBytes);
-    data.setUint32(
-      crcOffset,
-      _crc32(Uint8List.sublistView(entry, 0, crcOffset)),
-      Endian.little,
-    );
+    data.setUint32(crcOffset, _crc32(entry, 0, crcOffset), Endian.little);
     return entry;
   }
 
@@ -742,20 +765,14 @@ final class IndexedBlobPack {
     for (final entry in entries.take(count)) {
       if (entry.key == excluding) continue;
       final keyLength = utf8.encode(entry.key).length;
-      final recordLength = 10 + keyLength + entry.value.$2;
-      final metadataLength = 20 + keyLength;
-      if (recordLength > remaining || metadataLength > journalRemaining)
+      final recordLength = _recordOverhead + keyLength + entry.value.$2;
+      final metadataLength = _journalEntryOverhead + keyLength;
+      if (recordLength > remaining || metadataLength > journalRemaining) {
         continue;
+      }
       final value = get(entry.key);
       if (value == null) continue;
-      // get() verified this exact header, key, length and checksum. The
-      // payload record contains no offsets, so relocation preserves its bytes.
-      final record = Uint8List.view(
-        value.buffer,
-        value.offsetInBytes - _headerLength - keyLength,
-        recordLength,
-      );
-      result.add((entry.key, record));
+      result.add((entry.key, value));
       remaining -= recordLength;
       journalRemaining -= metadataLength;
     }
@@ -770,10 +787,11 @@ final class IndexedBlobPack {
     return crc;
   });
 
-  static int _crc32(Uint8List bytes) {
+  static int _crc32(Uint8List bytes, [int start = 0, int? end]) {
+    end ??= bytes.length;
     var crc = 0xffffffff;
-    for (final byte in bytes) {
-      crc = (crc >> 8) ^ _crcTable[(crc ^ byte) & 255];
+    for (var i = start; i < end; i++) {
+      crc = (crc >> 8) ^ _crcTable[(crc ^ bytes[i]) & 255];
     }
     return crc ^ 0xffffffff;
   }
@@ -792,27 +810,53 @@ final class IndexedBlobPack {
     return true;
   }
 
-  /// Fletcher-16 over `[start, end)`. The mod-255 reduction is deferred to
-  /// chunks of 5802 bytes — the largest block in which `c1` cannot overflow —
-  /// the same technique `package:analyzer`'s file-store validator uses, since
-  /// a per-byte modulo costs more than the read it guards.
-  static int _fletcher16(Uint8List bytes, [int start = 0, int? end]) {
+  /// Whether `bytes[start..end)` begins with the UTF-8 BOM (EF BB BF).
+  static bool _hasBom(List<int> bytes, int start, int end) =>
+      end - start >= 3 &&
+      bytes[start] == 0xef &&
+      bytes[start + 1] == 0xbb &&
+      bytes[start + 2] == 0xbf;
+
+  /// Byte-wise 64-bit FNV-1a digest over `[start, end)`.
+  static int _fnv1a64Bytes(List<int> bytes, [int start = 0, int? end]) {
     end ??= bytes.length;
-    var c0 = 0;
-    var c1 = 0;
-    var remaining = end - start;
-    var offset = start;
-    while (remaining > 0) {
-      final chunk = remaining > 5802 ? 5802 : remaining;
-      for (var i = 0; i < chunk; i++) {
-        c0 += bytes[offset + i];
-        c1 += c0;
-      }
-      c0 %= 255;
-      c1 %= 255;
-      offset += chunk;
-      remaining -= chunk;
+    var h = _fnvOffsetBasis;
+    for (var i = start; i < end; i++) {
+      h = (h ^ bytes[i]) * _fnvPrime;
     }
-    return (c1 << 8) | c0;
+    return h;
+  }
+
+  /// 64-bit checksum over 8-byte little-endian words of `bytes[0..length)`,
+  /// seeded with `keyHash` and `length`. Each word is folded with a multiply
+  /// and an xorshift; the xorshift is load-bearing, because an odd multiply
+  /// alone preserves a difference consisting solely of the top bit, so two
+  /// top-bit flips in different words would deterministically cancel. Uses
+  /// `ByteData.getUint64(Endian.little)` so unaligned `sublistView` buffers
+  /// and any host endianness produce the exact same checksum. Remaining tail
+  /// bytes (or 0 when empty/aligned) are assembled little-endian and folded
+  /// unconditionally.
+  static int _wordChecksum(
+    Uint8List bytes,
+    int length,
+    int keyHash, [
+    ByteData? data,
+  ]) {
+    var h = _fnvOffsetBasis ^ keyHash ^ length;
+    final fullEnd = length & ~7;
+    if (fullEnd > 0) {
+      final view = data ?? ByteData.sublistView(bytes, 0, length);
+      for (var i = 0; i < fullEnd; i += 8) {
+        h = (h ^ view.getUint64(i, Endian.little)) * _checksumMultiplier;
+        h ^= h >>> 29;
+      }
+    }
+    var tail = 0;
+    for (var i = fullEnd, shift = 0; i < length; i++, shift += 8) {
+      tail |= bytes[i] << shift;
+    }
+    h = (h ^ tail) * _checksumMultiplier;
+    h ^= h >>> 29;
+    return h;
   }
 }

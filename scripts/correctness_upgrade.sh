@@ -80,7 +80,7 @@ assert (state/'graph-v3.bin').read_bytes().startswith(b'BRAG')
 assert (state/'user-sentinel').read_text() == 'keep'
 for name in ['byte_store/old-fingerprint/ab/ab.linked', 'byte_store/per-key-v1/old-fingerprint/ab/ab.linked', 'dep_parse/v1-old/key.json', 'dep_parse/per-key-v1-old/key.json', 'dep_parse/v2-old/store.bin']:
     assert (cache/name).read_bytes() == b'old-cache-sentinel'
-assert list((cache/'byte_store'/'v2').rglob('*.index'))
+assert list((cache/'byte_store'/'v3').rglob('*.index'))
 PY
 # A corrupt byte sequence must regenerate just like obsolete JSON metadata.
 python3 - "$state/builder-manifest.json" <<'PY_CORRUPT'
@@ -133,12 +133,12 @@ python3 - "$temporary_dir/cache" <<'PY_PACKED'
 from pathlib import Path
 import sys
 cache = Path(sys.argv[1])
-assert list((cache/'byte_store'/'v2').rglob('*.index'))
+assert list((cache/'byte_store'/'v3').rglob('*.index'))
 old = cache/'byte_store'/'per-key-v1'/'old-fingerprint'/'ab'/'ab.linked'
 assert list((cache/'byte_store'/'per-key-v1').rglob('*.linked')) == [old]
 assert old.read_bytes() == b'old-cache-sentinel'
 root = cache/'dep_parse'
-assert list(root.glob('v4-*/store.bin.generations/*/data'))
+assert list(root.glob('v5-*/store.bin.generations/*/data'))
 assert not list(root.glob('per-key-v1-*/store.bin'))
 assert sorted(str(p.relative_to(root)) for p in root.rglob('*.json')) == [
     'per-key-v1-old/key.json', 'v1-old/key.json',

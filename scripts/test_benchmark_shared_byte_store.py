@@ -173,7 +173,7 @@ class BenchmarkLifecycleTest(unittest.TestCase):
                        '.dart_tool/build_runner_accelerator/cache/nested/model.g.part']
             kept = ['lib/model.dart',
                     '.dart_tool/build_runner_accelerator/cache/nested/other.bin',
-                    '.dart_tool/build_runner_accelerator/byte_store/store.v2.bin']
+                    '.dart_tool/build_runner_accelerator/byte_store/store.v3.bin']
             for name in removed + kept:
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)

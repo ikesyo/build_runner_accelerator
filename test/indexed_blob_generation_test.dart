@@ -187,7 +187,7 @@ void main() {
   );
 
   test('byte budgets rotate and oversized values do not churn generations', () {
-    final store = IndexedBlobStore(path, maxDataBytes: 24, maxJournalBytes: 58);
+    final store = IndexedBlobStore(path, maxDataBytes: 36, maxJournalBytes: 58);
     addTearDown(store.close);
     addTearDown(store.close);
     for (var i = 0; i < 20; i++) {
@@ -200,7 +200,7 @@ void main() {
     for (final generation in generations()) {
       expect(
         File('${generation.path}/data').lengthSync(),
-        lessThanOrEqualTo(24),
+        lessThanOrEqualTo(36),
       );
       expect(
         File('${generation.path}/data.index').lengthSync(),
@@ -253,7 +253,7 @@ void main() {
     for (var i = 0; i < 64; i++) {
       expect(store.put('key-$i', Uint8List.fromList([i])), isTrue);
     }
-    final large = Uint8List(4096 - 10 - 'large'.length)..[0] = 42;
+    final large = Uint8List(4096 - 16 - 'large'.length)..[0] = 42;
     expect(store.put('large', large), isTrue);
     expect(store.get('large'), large);
     expect(store.get('key-63'), isNull);
@@ -269,7 +269,7 @@ void main() {
     }
     final data = File('${generations().single.path}/data');
     final handle = data.openSync(mode: FileMode.append);
-    handle.setPositionSync(handle.lengthSync() - 3);
+    handle.setPositionSync(handle.lengthSync() - 9);
     handle.writeByteSync(0);
     handle.closeSync();
     expect(store.put('new', Uint8List.fromList([99])), isTrue);
