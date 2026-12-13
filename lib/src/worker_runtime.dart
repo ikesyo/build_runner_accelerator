@@ -224,8 +224,8 @@ class WorkerRuntime {
     if (!initialized) {
       throw StateError('set_package requires a completed initialize');
     }
+    final nextBuildPackages = _buildPackagesFor(package);
     if (preserveState && _buildStarted && !poisoned) {
-      final nextBuildPackages = _buildPackagesFor(package);
       transport.applyAssetDigestUpdates(assetDigestUpdates);
       await resourceManager.disposeAll();
       builders.clear();
@@ -245,14 +245,21 @@ class WorkerRuntime {
       return true;
     }
     transport.applyAssetDigestUpdates(assetDigestUpdates);
-    await _switchToPackage(package, reuseResolverIfHealthy: true);
+    await _switchToPackage(
+      package,
+      reuseResolverIfHealthy: true,
+      nextBuildPackages: nextBuildPackages,
+    );
     return false;
   }
 
   Future<void> _switchToPackage(
     String package, {
     required bool reuseResolverIfHealthy,
+    BuildPackages? nextBuildPackages,
   }) async {
+    final resolvedBuildPackages =
+        nextBuildPackages ?? _buildPackagesFor(package);
     final poisoned = resetState.resolverPoisoned || resolver.isPoisoned;
     if (_buildStarted || poisoned) {
       await resourceManager.disposeAll();
@@ -269,7 +276,7 @@ class WorkerRuntime {
     currentPackage = package;
     _clearPerBuildState();
     resetState.receivedBaseline.advanceEpoch();
-    await _startBuild();
+    await _startBuild(nextBuildPackages: resolvedBuildPackages);
   }
 
   /// Answers an ADR 0056 preflight query: for each unit, reads the
@@ -645,13 +652,13 @@ class WorkerRuntime {
     _lastDepDrainPhase = -1;
   }
 
-  Future<void> _startBuild() async {
+  Future<void> _startBuild({BuildPackages? nextBuildPackages}) async {
     visibleAssetsCache.clear();
     final package = currentPackage;
     if (package == null) {
       throw StateError('Worker build started without an initialized package');
     }
-    buildPackages = _buildPackagesFor(package);
+    buildPackages = nextBuildPackages ?? _buildPackagesFor(package);
     io = RemoteAssetReaderWriter(
       readCache: readCache,
       readableCache: readableCache,
