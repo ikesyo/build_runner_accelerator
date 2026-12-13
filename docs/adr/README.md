@@ -80,6 +80,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0066](0066-closure-aware-analysis-single-flight.md) | Closure-aware single-flight cold analysis by default |
 | [0067](0067-initial-snapshot-stamps.md) | File stamps for initial snapshot digest reuse |
 | [0068](0068-packed-store-word-checksum.md) | Packed store 64-bit word checksum, direct value reads, and format namespace bump |
+| [0069](0069-analyzer-driver-change-filtering-and-batching.md) | Analyzer driver change filtering, batched invalidation, and fail-closed poison recovery |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in
