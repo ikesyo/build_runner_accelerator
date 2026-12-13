@@ -638,6 +638,26 @@ pub(super) fn expand_dirty_dependents_with_removed(
 }
 
 #[cfg(test)]
+pub(super) fn expand_dirty_dependents_attribution_graph_built(
+    dirty: &mut Vec<crate::plan::BuildSpec>,
+    specs: &[crate::plan::BuildSpec],
+    state: &GraphState,
+    removed_outputs: &[(String, u32, BuilderKind)],
+    cutoff: Option<&CutoffEvidence>,
+) -> bool {
+    expand_with_source_changes_impl(
+        dirty,
+        specs,
+        state,
+        removed_outputs,
+        &BTreeSet::new(),
+        None,
+        cutoff,
+        None,
+    )
+}
+
+#[cfg(test)]
 pub(super) fn expand_dirty_dependents_with_source_changes(
     dirty: &mut Vec<crate::plan::BuildSpec>,
     specs: &[crate::plan::BuildSpec],
@@ -1050,23 +1070,12 @@ fn dirty_action_impacts(
     impacts
 }
 
-/// Seed-bitset attribution for exact obligation impacts.
-///
-/// Only exact impacts (matching an obligation `(producer, asset)`, `All`
-/// visibility, and not `resolver_only`) can waive a deferred consumer.
-/// Propagating one bit per distinct obligation pair across an indexed reverse
-/// resolver graph avoids per-impact ancestor re-walks and key materialization;
-/// deferred consumers become dirty at round end if any reached bit falls
-/// outside their waived bitset.
-struct ObligationAttribution<'a> {
+/// Indexed reverse resolver graph and propagation state for exact obligation
+/// seeds, built lazily on the first exact impact that needs ancestor
+/// propagation.
+struct AttributionGraph<'a> {
     words: usize,
-    exact_seeds: HashMap<&'a str, Vec<(&'a str, usize)>>,
     seed_node: Vec<Option<usize>>,
-    deferred_index: HashMap<&'a str, usize>,
-    deferred_specs: Vec<(&'a str, &'a BuildSpec)>,
-    deferred_waived: Vec<u64>,
-    deferred_accum: Vec<u64>,
-    remaining_deferred: Vec<usize>,
     node_parent_ranges: Vec<Range<usize>>,
     parent_edges: Vec<usize>,
     node_deferred_ranges: Vec<Range<usize>>,
@@ -1081,12 +1090,198 @@ struct ObligationAttribution<'a> {
     delta_scratch: Vec<u64>,
 }
 
+impl<'a> AttributionGraph<'a> {
+    fn new(
+        words: usize,
+        seed_assets: &[&'a str],
+        deferred_index: &HashMap<&'a str, usize>,
+        specs_by_key: &BTreeMap<String, &'a BuildSpec>,
+        dependents: &Dependents<'a>,
+        parents_by_asset: &BTreeMap<&str, Vec<&str>>,
+    ) -> Self {
+        // Only assets with outgoing parent edges or entrypoint consumers can
+        // contribute to an ancestor walk; dead-end assets need no node slot.
+        let mut node_index: HashMap<&str, usize> =
+            HashMap::with_capacity(parents_by_asset.len() + dependents.entrypoints.len());
+        for (&asset, parents) in parents_by_asset {
+            if !parents.is_empty() {
+                let next = node_index.len();
+                node_index.entry(asset).or_insert(next);
+            }
+        }
+        for (&asset, consumers) in &dependents.entrypoints {
+            if !consumers.is_empty() {
+                let next = node_index.len();
+                node_index.entry(asset).or_insert(next);
+            }
+        }
+        let num_nodes = node_index.len();
+
+        let seed_node = seed_assets
+            .iter()
+            .map(|&asset| node_index.get(asset).copied())
+            .collect();
+
+        let mut node_parent_ranges = vec![0..0; num_nodes];
+        let mut parent_edges = Vec::new();
+        for (&asset, parents) in parents_by_asset {
+            if parents.is_empty() {
+                continue;
+            }
+            let node = node_index[asset];
+            let start = parent_edges.len();
+            for &parent in parents {
+                if let Some(&parent_node) = node_index.get(parent) {
+                    parent_edges.push(parent_node);
+                }
+            }
+            node_parent_ranges[node] = start..parent_edges.len();
+        }
+
+        let mut node_deferred_ranges = vec![0..0; num_nodes];
+        let mut deferred_entrypoint_ids = Vec::new();
+        let mut node_non_deferred_ranges = vec![0..0; num_nodes];
+        let mut non_deferred_entrypoint_specs = Vec::new();
+        for (&asset, consumers) in &dependents.entrypoints {
+            if consumers.is_empty() {
+                continue;
+            }
+            let node = node_index[asset];
+            let deferred_start = deferred_entrypoint_ids.len();
+            let non_deferred_start = non_deferred_entrypoint_specs.len();
+            for &consumer_key in consumers {
+                if let Some(&d) = deferred_index.get(consumer_key) {
+                    deferred_entrypoint_ids.push(d);
+                } else if let Some(&spec) = specs_by_key.get(consumer_key) {
+                    non_deferred_entrypoint_specs.push((consumer_key, spec));
+                }
+            }
+            node_deferred_ranges[node] = deferred_start..deferred_entrypoint_ids.len();
+            node_non_deferred_ranges[node] =
+                non_deferred_start..non_deferred_entrypoint_specs.len();
+        }
+
+        Self {
+            words,
+            seed_node,
+            node_parent_ranges,
+            parent_edges,
+            node_deferred_ranges,
+            deferred_entrypoint_ids,
+            node_non_deferred_ranges,
+            non_deferred_entrypoint_specs,
+            node_bits: vec![0u64; num_nodes * words],
+            pending_bits: vec![0u64; num_nodes * words],
+            non_deferred_emitted: vec![false; num_nodes],
+            in_queue: vec![false; num_nodes],
+            queue: VecDeque::new(),
+            delta_scratch: vec![0u64; words],
+        }
+    }
+
+    fn activate_seed(&mut self, seed_id: usize) {
+        let Some(node) = self.seed_node[seed_id] else {
+            return;
+        };
+        let word = seed_id >> 6;
+        let mask = 1u64 << (seed_id & 63);
+        let offset = node * self.words + word;
+        if self.node_bits[offset] & mask == 0 {
+            self.node_bits[offset] |= mask;
+            self.pending_bits[offset] |= mask;
+            if !self.in_queue[node] {
+                self.in_queue[node] = true;
+                self.queue.push_back(node);
+            }
+        }
+    }
+
+    fn propagate(
+        &mut self,
+        deferred_accum: &mut [u64],
+        accum_dirty: &mut bool,
+        dirty_keys: &mut HashSet<String>,
+        dirty: &mut Vec<BuildSpec>,
+    ) {
+        let words = self.words;
+        while let Some(node) = self.queue.pop_front() {
+            self.in_queue[node] = false;
+            let node_offset = node * words;
+            let pending_slice = &mut self.pending_bits[node_offset..node_offset + words];
+            self.delta_scratch.copy_from_slice(pending_slice);
+            pending_slice.fill(0);
+
+            // All exact impacts have ChangeVisibility::All, so non-deferred
+            // entrypoint consumers at a node only need to be emitted once.
+            if !self.non_deferred_emitted[node] {
+                self.non_deferred_emitted[node] = true;
+                let range = self.node_non_deferred_ranges[node].clone();
+                for &(key, spec) in &self.non_deferred_entrypoint_specs[range] {
+                    if !dirty_keys.contains(key) {
+                        dirty_keys.insert(key.to_owned());
+                        dirty.push(spec.clone());
+                    }
+                }
+            }
+
+            let deferred_range = self.node_deferred_ranges[node].clone();
+            for &d in &self.deferred_entrypoint_ids[deferred_range] {
+                let accum_offset = d * words;
+                let accum_slice = &mut deferred_accum[accum_offset..accum_offset + words];
+                for (accum_word, &delta_word) in accum_slice.iter_mut().zip(&self.delta_scratch) {
+                    let before = *accum_word;
+                    *accum_word |= delta_word;
+                    if *accum_word != before {
+                        *accum_dirty = true;
+                    }
+                }
+            }
+
+            let parent_range = self.node_parent_ranges[node].clone();
+            for &parent in &self.parent_edges[parent_range] {
+                let parent_offset = parent * words;
+                let mut gained = false;
+                for w in 0..words {
+                    let new_bits = self.delta_scratch[w] & !self.node_bits[parent_offset + w];
+                    if new_bits != 0 {
+                        self.node_bits[parent_offset + w] |= new_bits;
+                        self.pending_bits[parent_offset + w] |= new_bits;
+                        gained = true;
+                    }
+                }
+                if gained && !self.in_queue[parent] {
+                    self.in_queue[parent] = true;
+                    self.queue.push_back(parent);
+                }
+            }
+        }
+    }
+}
+
+/// Seed-bitset attribution for exact obligation impacts.
+///
+/// Only exact impacts (matching an obligation `(producer, asset)`, `All`
+/// visibility, and not `resolver_only`) can waive a deferred consumer.
+/// Up-front construction only indexes the deferred obligations; the reverse
+/// resolver graph and node propagation storage are built lazily on the first
+/// exact seed that needs ancestor propagation.
+struct ObligationAttribution<'a> {
+    words: usize,
+    exact_seeds: HashMap<&'a str, Vec<(&'a str, usize)>>,
+    seed_assets: Vec<&'a str>,
+    deferred_index: HashMap<&'a str, usize>,
+    deferred_specs: Vec<(&'a str, &'a BuildSpec)>,
+    deferred_waived: Vec<u64>,
+    deferred_accum: Vec<u64>,
+    remaining_deferred: Vec<usize>,
+    accum_dirty: bool,
+    graph: Option<AttributionGraph<'a>>,
+}
+
 impl<'a> ObligationAttribution<'a> {
     fn new(
         evidence: &'a CutoffEvidence,
         specs_by_key: &BTreeMap<String, &'a BuildSpec>,
-        dependents: &Dependents<'a>,
-        parents_by_asset: &BTreeMap<&str, Vec<&str>>,
     ) -> Option<Self> {
         let mut deferred_index = HashMap::with_capacity(evidence.deferred.len());
         let mut deferred_specs = Vec::with_capacity(evidence.deferred.len());
@@ -1132,97 +1327,27 @@ impl<'a> ObligationAttribution<'a> {
         }
 
         let mut exact_seeds: HashMap<&'a str, Vec<(&'a str, usize)>> = HashMap::new();
+        let mut seed_assets = Vec::with_capacity(seed_pairs.len());
         for (seed_id, &(producer, asset)) in seed_pairs.iter().enumerate() {
             exact_seeds
                 .entry(producer)
                 .or_default()
                 .push((asset, seed_id));
-        }
-
-        // Only assets with outgoing parent edges or entrypoint consumers can
-        // contribute to an ancestor walk; dead-end assets need no node slot.
-        let mut node_index: HashMap<&str, usize> =
-            HashMap::with_capacity(parents_by_asset.len() + dependents.entrypoints.len());
-        for (&asset, parents) in parents_by_asset {
-            if !parents.is_empty() {
-                let next = node_index.len();
-                node_index.entry(asset).or_insert(next);
-            }
-        }
-        for (&asset, consumers) in &dependents.entrypoints {
-            if !consumers.is_empty() {
-                let next = node_index.len();
-                node_index.entry(asset).or_insert(next);
-            }
-        }
-        let num_nodes = node_index.len();
-
-        let seed_node = seed_pairs
-            .iter()
-            .map(|&(_, asset)| node_index.get(asset).copied())
-            .collect();
-
-        let mut node_parent_ranges = vec![0..0; num_nodes];
-        let mut parent_edges = Vec::new();
-        for (&asset, parents) in parents_by_asset {
-            if parents.is_empty() {
-                continue;
-            }
-            let node = node_index[asset];
-            let start = parent_edges.len();
-            for &parent in parents {
-                if let Some(&parent_node) = node_index.get(parent) {
-                    parent_edges.push(parent_node);
-                }
-            }
-            node_parent_ranges[node] = start..parent_edges.len();
-        }
-
-        let mut node_deferred_ranges = vec![0..0; num_nodes];
-        let mut deferred_entrypoint_ids = Vec::new();
-        let mut node_non_deferred_ranges = vec![0..0; num_nodes];
-        let mut non_deferred_entrypoint_specs = Vec::new();
-        for (&asset, consumers) in &dependents.entrypoints {
-            if consumers.is_empty() {
-                continue;
-            }
-            let node = node_index[asset];
-            let deferred_start = deferred_entrypoint_ids.len();
-            let non_deferred_start = non_deferred_entrypoint_specs.len();
-            for &consumer_key in consumers {
-                if let Some(&d) = deferred_index.get(consumer_key) {
-                    deferred_entrypoint_ids.push(d);
-                } else if let Some(&spec) = specs_by_key.get(consumer_key) {
-                    non_deferred_entrypoint_specs.push((consumer_key, spec));
-                }
-            }
-            node_deferred_ranges[node] = deferred_start..deferred_entrypoint_ids.len();
-            node_non_deferred_ranges[node] =
-                non_deferred_start..non_deferred_entrypoint_specs.len();
+            seed_assets.push(asset);
         }
 
         let num_deferred = deferred_specs.len();
         Some(Self {
             words,
             exact_seeds,
-            seed_node,
+            seed_assets,
             deferred_index,
             deferred_specs,
             deferred_waived,
             deferred_accum: vec![0u64; num_deferred * words],
             remaining_deferred: (0..num_deferred).collect(),
-            node_parent_ranges,
-            parent_edges,
-            node_deferred_ranges,
-            deferred_entrypoint_ids,
-            node_non_deferred_ranges,
-            non_deferred_entrypoint_specs,
-            node_bits: vec![0u64; num_nodes * words],
-            pending_bits: vec![0u64; num_nodes * words],
-            non_deferred_emitted: vec![false; num_nodes],
-            in_queue: vec![false; num_nodes],
-            queue: VecDeque::new(),
-            delta_scratch: vec![0u64; words],
+            accum_dirty: false,
+            graph: None,
         })
     }
 
@@ -1235,74 +1360,78 @@ impl<'a> ObligationAttribution<'a> {
     }
 
     fn record_deferred_seed(&mut self, deferred_id: usize, seed_id: usize) {
-        self.deferred_accum[deferred_id * self.words + (seed_id >> 6)] |= 1u64 << (seed_id & 63);
-    }
-
-    fn activate_seed(&mut self, seed_id: usize) {
-        let Some(node) = self.seed_node[seed_id] else {
-            return;
-        };
-        let word = seed_id >> 6;
+        let slot = &mut self.deferred_accum[deferred_id * self.words + (seed_id >> 6)];
         let mask = 1u64 << (seed_id & 63);
-        let offset = node * self.words + word;
-        if self.node_bits[offset] & mask == 0 {
-            self.node_bits[offset] |= mask;
-            self.pending_bits[offset] |= mask;
-            if !self.in_queue[node] {
-                self.in_queue[node] = true;
-                self.queue.push_back(node);
-            }
+        if *slot & mask == 0 {
+            *slot |= mask;
+            self.accum_dirty = true;
         }
     }
 
-    fn propagate(&mut self, dirty_keys: &mut HashSet<String>, dirty: &mut Vec<BuildSpec>) {
-        let words = self.words;
-        while let Some(node) = self.queue.pop_front() {
-            self.in_queue[node] = false;
-            let node_offset = node * words;
-            let pending_slice = &mut self.pending_bits[node_offset..node_offset + words];
-            self.delta_scratch.copy_from_slice(pending_slice);
-            pending_slice.fill(0);
+    fn has_ancestor_reach(
+        asset: &str,
+        dependents: &Dependents<'_>,
+        parents_by_asset: &BTreeMap<&str, Vec<&str>>,
+    ) -> bool {
+        parents_by_asset
+            .get(asset)
+            .is_some_and(|parents| !parents.is_empty())
+            || dependents
+                .entrypoints
+                .get(asset)
+                .is_some_and(|consumers| !consumers.is_empty())
+    }
 
-            // All exact impacts have ChangeVisibility::All, so non-deferred
-            // entrypoint consumers at a node only need to be emitted once.
-            if !self.non_deferred_emitted[node] {
-                self.non_deferred_emitted[node] = true;
-                let range = self.node_non_deferred_ranges[node].clone();
-                for &(key, spec) in &self.non_deferred_entrypoint_specs[range] {
-                    if !dirty_keys.contains(key) {
-                        dirty_keys.insert(key.to_owned());
-                        dirty.push(spec.clone());
-                    }
+    /// Activate an exact seed for ancestor propagation.
+    ///
+    /// Direct `resolver_reads` only record a bit in `deferred_accum` and do
+    /// not require the graph. Graph indexing and node bitsets are constructed
+    /// lazily here on the first exact seed whose asset has parent edges or
+    /// entrypoint consumers.
+    fn activate_seed(
+        &mut self,
+        seed_id: usize,
+        specs_by_key: &BTreeMap<String, &'a BuildSpec>,
+        dependents: &Dependents<'a>,
+        parents_by_asset: &BTreeMap<&str, Vec<&str>>,
+    ) {
+        let graph = match &mut self.graph {
+            Some(graph) => graph,
+            None => {
+                if !Self::has_ancestor_reach(
+                    self.seed_assets[seed_id],
+                    dependents,
+                    parents_by_asset,
+                ) {
+                    return;
                 }
+                self.graph.insert(AttributionGraph::new(
+                    self.words,
+                    &self.seed_assets,
+                    &self.deferred_index,
+                    specs_by_key,
+                    dependents,
+                    parents_by_asset,
+                ))
             }
+        };
+        graph.activate_seed(seed_id);
+    }
 
-            let deferred_range = self.node_deferred_ranges[node].clone();
-            for &d in &self.deferred_entrypoint_ids[deferred_range] {
-                let accum_offset = d * words;
-                let accum_slice = &mut self.deferred_accum[accum_offset..accum_offset + words];
-                for (accum_word, &delta_word) in accum_slice.iter_mut().zip(&self.delta_scratch) {
-                    *accum_word |= delta_word;
-                }
-            }
-
-            let parent_range = self.node_parent_ranges[node].clone();
-            for &parent in &self.parent_edges[parent_range] {
-                let parent_offset = parent * words;
-                let mut gained = false;
-                for w in 0..words {
-                    let new_bits = self.delta_scratch[w] & !self.node_bits[parent_offset + w];
-                    if new_bits != 0 {
-                        self.node_bits[parent_offset + w] |= new_bits;
-                        self.pending_bits[parent_offset + w] |= new_bits;
-                        gained = true;
-                    }
-                }
-                if gained && !self.in_queue[parent] {
-                    self.in_queue[parent] = true;
-                    self.queue.push_back(parent);
-                }
-            }
+    fn flush_round(&mut self, dirty_keys: &mut HashSet<String>, dirty: &mut Vec<BuildSpec>) {
+        if let Some(graph) = &mut self.graph
+            && !graph.queue.is_empty()
+        {
+            graph.propagate(
+                &mut self.deferred_accum,
+                &mut self.accum_dirty,
+                dirty_keys,
+                dirty,
+            );
+        }
+        if self.accum_dirty {
+            self.accum_dirty = false;
+            self.drain_newly_dirty_deferred(dirty_keys, dirty);
         }
     }
 
@@ -1358,7 +1487,7 @@ fn expand_with_bitset_attribution<'a>(
     parents_by_asset: &BTreeMap<&str, Vec<&str>>,
     required: &BTreeSet<String>,
     removed_outputs: &[(String, u32, BuilderKind)],
-    mut attribution: ObligationAttribution<'a>,
+    attribution: &mut ObligationAttribution<'a>,
 ) {
     let mut dirty_keys = dirty
         .iter()
@@ -1371,6 +1500,7 @@ fn expand_with_bitset_attribution<'a>(
     let mut removed_cursor = 0;
 
     loop {
+        let mut round_had_exact_impact = false;
         while cursor < dirty.len() || removed_cursor < removed_outputs.len() {
             let (impacts, producer) = if cursor < dirty.len() {
                 let source_key = dirty[cursor].action_key();
@@ -1444,6 +1574,7 @@ fn expand_with_bitset_attribution<'a>(
                 }
 
                 if let Some(seed_id) = exact_seed {
+                    round_had_exact_impact = true;
                     if let Some(readers) = dependents.resolver_reads.get(output) {
                         for &reader_key in readers {
                             if let Some(&deferred_id) = attribution.deferred_index.get(reader_key) {
@@ -1459,7 +1590,7 @@ fn expand_with_bitset_attribution<'a>(
                             }
                         }
                     }
-                    attribution.activate_seed(seed_id);
+                    attribution.activate_seed(seed_id, specs_by_key, dependents, parents_by_asset);
                 } else {
                     if !impact.resolver_only
                         && let Some(readers) = dependents.resolver_reads.get(output)
@@ -1497,9 +1628,11 @@ fn expand_with_bitset_attribution<'a>(
             }
         }
 
+        if !round_had_exact_impact {
+            break;
+        }
         let before_len = dirty.len();
-        attribution.propagate(&mut dirty_keys, dirty);
-        attribution.drain_newly_dirty_deferred(&mut dirty_keys, dirty);
+        attribution.flush_round(&mut dirty_keys, dirty);
         if dirty.len() == before_len {
             break;
         }
@@ -1676,8 +1809,31 @@ fn expand_with_source_changes(
     cutoff: Option<&CutoffEvidence>,
     reverse_deps: Option<&BTreeMap<&str, Vec<&str>>>,
 ) {
+    let _ = expand_with_source_changes_impl(
+        dirty,
+        specs,
+        state,
+        removed_outputs,
+        changed_sources,
+        staged,
+        cutoff,
+        reverse_deps,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_with_source_changes_impl(
+    dirty: &mut Vec<BuildSpec>,
+    specs: &[BuildSpec],
+    state: &GraphState,
+    removed_outputs: &[(String, u32, BuilderKind)],
+    changed_sources: &BTreeSet<String>,
+    staged: Option<&BTreeMap<String, ActionState>>,
+    cutoff: Option<&CutoffEvidence>,
+    reverse_deps: Option<&BTreeMap<&str, Vec<&str>>>,
+) -> bool {
     if dirty.is_empty() && removed_outputs.is_empty() && changed_sources.is_empty() {
-        return;
+        return false;
     }
     let specs_by_key = specs
         .iter()
@@ -1707,8 +1863,7 @@ fn expand_with_source_changes(
     if changed_sources.is_empty()
         && let Some(evidence) = cutoff
         && !evidence.deferred.is_empty()
-        && let Some(attribution) =
-            ObligationAttribution::new(evidence, &specs_by_key, &dependents, parents_by_asset)
+        && let Some(mut attribution) = ObligationAttribution::new(evidence, &specs_by_key)
     {
         expand_with_bitset_attribution(
             dirty,
@@ -1718,9 +1873,9 @@ fn expand_with_source_changes(
             parents_by_asset,
             &required,
             removed_outputs,
-            attribution,
+            &mut attribution,
         );
-        return;
+        return attribution.graph.is_some();
     }
 
     expand_legacy(
@@ -1734,4 +1889,5 @@ fn expand_with_source_changes(
         changed_sources,
         cutoff,
     );
+    false
 }

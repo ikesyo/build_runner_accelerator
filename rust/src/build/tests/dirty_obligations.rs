@@ -1,7 +1,7 @@
 use super::super::cutoff::{CutoffEvidence, DeferredAction, Obligation};
 use super::super::dirty::{
-    expand_dirty_dependents_legacy, expand_dirty_dependents_with_removed,
-    expand_dirty_dependents_with_source_changes,
+    expand_dirty_dependents_attribution_graph_built, expand_dirty_dependents_legacy,
+    expand_dirty_dependents_with_removed, expand_dirty_dependents_with_source_changes,
 };
 use super::*;
 use crate::protocol::GlobRead;
@@ -300,6 +300,234 @@ fn obligation_attribution_deferred_chain_waived_vs_dirtied() {
             a.action_key(),
             b.action_key(),
         ])
+    );
+}
+
+#[test]
+fn obligation_attribution_late_round_seed_reaches_visited_hub_with_cycle() {
+    let b0 = configured_builder("gen0", "app:root", 0, 0);
+    let b1 = configured_builder("gen1", "app:root", 0, 1);
+    let b2 = configured_builder("gen2", "app:root", 0, 2);
+
+    let p = build_spec(&b0, "app|lib/p.dart", &["app|lib/p.g.dart"]);
+    // Non-deferred intermediate dirtied only by round-end propagation of P's exact seed.
+    let q = build_spec(&b1, "app|lib/q.dart", &["app|lib/q.g.dart"]);
+    let c_hub_waives_p = build_spec(&b2, "app|lib/c_hub_p.dart", &["app|lib/c_hub_p.txt"]);
+    let c_cycle_waives_p = build_spec(&b2, "app|lib/c_cycle_p.dart", &["app|lib/c_cycle_p.txt"]);
+    let c_hub_waives_both = build_spec(&b2, "app|lib/c_both.dart", &["app|lib/c_both.txt"]);
+    let specs = vec![
+        p.clone(),
+        q.clone(),
+        c_hub_waives_p.clone(),
+        c_cycle_waives_p.clone(),
+        c_hub_waives_both.clone(),
+    ];
+
+    let mut state = GraphState::default();
+    for spec in &specs {
+        state.actions.insert(spec.action_key(), action_state(spec));
+    }
+    state
+        .actions
+        .get_mut(&q.action_key())
+        .unwrap()
+        .resolver_entrypoints = vec!["app|lib/q_entry.dart".into()];
+    state
+        .actions
+        .get_mut(&c_hub_waives_p.action_key())
+        .unwrap()
+        .resolver_entrypoints = vec!["app|lib/hub.dart".into()];
+    state
+        .actions
+        .get_mut(&c_hub_waives_both.action_key())
+        .unwrap()
+        .resolver_entrypoints = vec!["app|lib/hub.dart".into()];
+    state
+        .actions
+        .get_mut(&c_cycle_waives_p.action_key())
+        .unwrap()
+        .resolver_entrypoints = vec!["app|lib/cycle.dart".into()];
+
+    // Ancestor graph:
+    //   p.g.dart -> q_entry.dart (dirties non-deferred Q in round 1 propagation)
+    //   p.g.dart -> hub.dart <-> cycle.dart (both visited by P in round 1)
+    //   q.g.dart -> hub.dart <-> cycle.dart (Q fires in round 2 onto already-visited nodes)
+    state.resolver_dep_graph = BTreeMap::from([
+        (
+            "app|lib/q_entry.dart".into(),
+            vec!["app|lib/p.g.dart".into()],
+        ),
+        (
+            "app|lib/hub.dart".into(),
+            vec![
+                "app|lib/p.g.dart".into(),
+                "app|lib/q.g.dart".into(),
+                "app|lib/cycle.dart".into(),
+            ],
+        ),
+        ("app|lib/cycle.dart".into(), vec!["app|lib/hub.dart".into()]),
+    ]);
+
+    let mut evidence = empty_evidence();
+    defer(
+        &mut evidence,
+        &c_hub_waives_p,
+        vec![obligation(&p, "app|lib/p.g.dart")],
+    );
+    defer(
+        &mut evidence,
+        &c_cycle_waives_p,
+        vec![obligation(&p, "app|lib/p.g.dart")],
+    );
+    defer(
+        &mut evidence,
+        &c_hub_waives_both,
+        vec![
+            obligation(&p, "app|lib/p.g.dart"),
+            obligation(&q, "app|lib/q.g.dart"),
+        ],
+    );
+
+    let (actual, legacy) = expand_sets(
+        std::slice::from_ref(&p),
+        &specs,
+        &state,
+        &[],
+        Some(&evidence),
+    );
+    assert_eq!(actual, legacy);
+    assert_eq!(
+        actual,
+        BTreeSet::from([
+            p.action_key(),
+            q.action_key(),
+            c_hub_waives_p.action_key(),
+            c_cycle_waives_p.action_key(),
+        ])
+    );
+}
+
+#[test]
+fn obligation_attribution_builds_graph_lazily_only_on_ancestor_seed() {
+    let prod_b = configured_builder("prod", "app:root", 0, 0);
+    let cons_b = configured_builder("cons", "app:root", 0, 2);
+    let obligated_p = build_spec(&prod_b, "app|lib/ob.dart", &["app|lib/ob.g.dart"]);
+    let unrelated_p = build_spec(&prod_b, "app|lib/other.dart", &["app|lib/other.g.dart"]);
+    let c_direct = build_spec(&cons_b, "app|lib/c_direct.dart", &["app|lib/c_direct.txt"]);
+    let c_entry = build_spec(&cons_b, "app|lib/c_entry.dart", &["app|lib/c_entry.txt"]);
+    let specs = vec![
+        obligated_p.clone(),
+        unrelated_p.clone(),
+        c_direct.clone(),
+        c_entry.clone(),
+    ];
+
+    let mut state = GraphState::default();
+    for spec in &specs {
+        state.actions.insert(spec.action_key(), action_state(spec));
+    }
+    state
+        .actions
+        .get_mut(&c_direct.action_key())
+        .unwrap()
+        .resolver_reads = vec!["app|lib/ob.g.dart".into()];
+    state
+        .actions
+        .get_mut(&c_entry.action_key())
+        .unwrap()
+        .resolver_entrypoints = vec!["app|lib/top.dart".into()];
+    state.resolver_dep_graph = BTreeMap::from([(
+        "app|lib/top.dart".into(),
+        vec!["app|lib/other.g.dart".into()],
+    )]);
+
+    let mut evidence = empty_evidence();
+    defer(
+        &mut evidence,
+        &c_direct,
+        vec![obligation(&obligated_p, "app|lib/ob.g.dart")],
+    );
+    defer(
+        &mut evidence,
+        &c_entry,
+        vec![obligation(&obligated_p, "app|lib/ob.g.dart")],
+    );
+
+    // 1. Only unrelated producer is dirty: no exact impact fires, graph is never built.
+    let mut actual = vec![unrelated_p.clone()];
+    let built = expand_dirty_dependents_attribution_graph_built(
+        &mut actual,
+        &specs,
+        &state,
+        &[],
+        Some(&evidence),
+    );
+    assert!(!built);
+    let mut legacy = vec![unrelated_p.clone()];
+    expand_dirty_dependents_legacy(
+        &mut legacy,
+        &specs,
+        &state,
+        &[],
+        &BTreeSet::new(),
+        Some(&evidence),
+    );
+    assert_eq!(dirty_key_set(&actual), dirty_key_set(&legacy));
+
+    // 2. Obligated producer fires, but its output only has direct resolver_reads
+    // (no parent edges or entrypoint consumers): graph is still not built.
+    let mut actual = vec![obligated_p.clone()];
+    let built = expand_dirty_dependents_attribution_graph_built(
+        &mut actual,
+        &specs,
+        &state,
+        &[],
+        Some(&evidence),
+    );
+    assert!(!built);
+    let mut legacy = vec![obligated_p.clone()];
+    expand_dirty_dependents_legacy(
+        &mut legacy,
+        &specs,
+        &state,
+        &[],
+        &BTreeSet::new(),
+        Some(&evidence),
+    );
+    assert_eq!(dirty_key_set(&actual), dirty_key_set(&legacy));
+    assert_eq!(
+        dirty_key_set(&actual),
+        BTreeSet::from([obligated_p.action_key()])
+    );
+
+    // 3. Adding a reverse resolver edge from the obligated output triggers lazy graph construction.
+    state
+        .resolver_dep_graph
+        .get_mut("app|lib/top.dart")
+        .unwrap()
+        .push("app|lib/ob.g.dart".into());
+    let mut actual = vec![obligated_p.clone()];
+    let built = expand_dirty_dependents_attribution_graph_built(
+        &mut actual,
+        &specs,
+        &state,
+        &[],
+        Some(&evidence),
+    );
+    assert!(built);
+    let mut legacy = vec![obligated_p.clone()];
+    expand_dirty_dependents_legacy(
+        &mut legacy,
+        &specs,
+        &state,
+        &[],
+        &BTreeSet::new(),
+        Some(&evidence),
+    );
+    assert_eq!(dirty_key_set(&actual), dirty_key_set(&legacy));
+    assert_eq!(
+        dirty_key_set(&actual),
+        BTreeSet::from([obligated_p.action_key()])
     );
 }
 
