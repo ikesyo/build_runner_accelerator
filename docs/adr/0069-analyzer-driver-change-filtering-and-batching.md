@@ -141,15 +141,36 @@ even when symbol names stay source-compatible.
 
 ## Known limitations
 
-Skipping an unchanged `FileState` preserves more internal analyzer state than
-stock `FileState.refresh()`, which even when returning
-`FileStateRefreshResult.nothing` reconstructs `FileKind`, subtype mappings, and
-Dartdoc templates while stock invalidation also replaces `AnalysisSession` and
-clears caches. Under a healthy driver, fixed analysis options, and complete
-notification of changed dependents, this preserves equivalent resolution; any
-future analyzer release that relies on side effects of unchanged refreshes must
-be caught by the differential compatibility gate and handled by falling back to
-stock notification.
+- Skipping an unchanged `FileState` preserves more internal analyzer state than
+  stock `FileState.refresh()`, which even when returning
+  `FileStateRefreshResult.nothing` reconstructs `FileKind`, subtype mappings, and
+  Dartdoc templates while stock invalidation also replaces `AnalysisSession` and
+  clears caches. Under a healthy driver, fixed analysis options, and complete
+  notification of changed dependents, this preserves equivalent resolution; any
+  future analyzer release that relies on side effects of unchanged refreshes must
+  be caught by the differential compatibility gate and handled by falling back to
+  stock notification.
+- If `AnalysisDriver._applyPendingFileChanges` throws synchronously before
+  completing `_pendingFileChangesCompleters`, the awaited
+  `driver.applyPendingFileChanges()` future never completes with an error, so
+  in-process poison recovery in `WorkerAnalysisDriverModel.updateDriver` does
+  not run. This behavior is inherited from the stock notification path
+  (`_applyStockDriverFileChanges`); the batched path does not widen the window
+  because its first `K - 1` refreshes are direct synchronous calls whose
+  exceptions reach the poison catch and its final apply carries only a single
+  path. The worker intentionally does not apply a timeout or bounded wait around
+  `applyPendingFileChanges()`: because `_applyPendingFileChanges` blocks the
+  event loop and a stock fallback over a large cycle can legitimately take
+  seconds, a timeout cannot distinguish a dead scheduler from a slow apply and
+  would risk poisoning healthy drivers on valid builds. Because
+  `AnalysisDriverScheduler._run` has no `try`/`catch` around
+  `driver._applyPendingFileChanges()` and the worker entrypoint installs no
+  uncaught-asynchronous-error handler, such a throw surfaces as an unhandled
+  asynchronous error that terminates the worker isolate/process (fail-stop at
+  the worker boundary) rather than silently reusing inconsistent state; the
+  frontend observes worker EOF and fails the build without publishing outputs.
+  Required recovery is to discard and restart the worker rather than attempting
+  in-place replay on the partially updated driver.
 
 ## Consequences
 
