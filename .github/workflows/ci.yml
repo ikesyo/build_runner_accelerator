@@ -118,8 +118,13 @@ jobs:
                 dart test --compiler='${{ matrix.compiler }}' -j "$cores" test/agg/group_*.dart
               if [[ '${{ matrix.resolution }}' == upgrade ]]; then
                 dart pub publish --dry-run
-                run_timed correctness_dependency_window@2.15.3-13.3.0 python3 scripts/correctness_dependency_window.py --runner 2.15.3 --analyzer 13.3.0
               fi
+          - name: Runner 2.15.3 / Analyzer 13.3
+            if: matrix.resolution == 'upgrade'
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_dependency_window@2.15.3-13.3.0 python3 scripts/correctness_dependency_window.py --runner 2.15.3 --analyzer 13.3.0
           - name: Rust/Python checks, SDK lifecycle, and builder transitions
             shell: bash
             run: |
@@ -191,7 +196,7 @@ jobs:
       - name: Resolve fixture dependencies once before parallel checks
         shell: bash
         run: |
-          for fixture in build_filter_app arbitrary_builder_app; do
+          for fixture in build_filter_app arbitrary_builder_app api_cutoff_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -219,6 +224,11 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@glob env BUILD_FILTER_CASE_GROUP=glob bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
               run_timed correctness_nested_packages@recovery-state env NESTED_PACKAGE_CASE_GROUP=recovery-state bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
+          - name: API cutoff workspace and combining-part
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_api_cutoff@workspace,combining-part env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=workspace,combining-part bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
 
   integration-filter-graph:
     needs: changes
@@ -241,7 +251,7 @@ jobs:
       - name: Resolve fixture dependencies once before parallel checks
         shell: bash
         run: |
-          for fixture in build_filter_app optional_builder_app post_process_builder_app; do
+          for fixture in build_filter_app optional_builder_app post_process_builder_app json_serializable_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -267,6 +277,12 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_build_filter@unsupported-zero-trigger env BUILD_FILTER_CASE_GROUP=unsupported-zero-trigger bash scripts/run_python_correctness.sh scripts/correctness_build_filter.py
               run_timed correctness_nested_packages@source,glob env NESTED_PACKAGE_CASE_GROUP=source,glob bash scripts/run_python_correctness.sh scripts/correctness_nested_packages.py
+          - name: Obsolete state recovery and package smoke
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_upgrade bash scripts/correctness_upgrade.sh
+              run_timed package_smoke env PUB_GET_OFFLINE=1 bash scripts/package_smoke.sh
 
   integration-boundaries:
     needs: changes
@@ -356,17 +372,15 @@ jobs:
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
-          - name: Config paths and early catalog
+          - name: Early catalog
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_settings@paths env SETTINGS_CASE_GROUP=paths bash scripts/correctness_settings.sh
               run_timed correctness_early_catalog env PUB_GET_OFFLINE=1 bash scripts/correctness_early_catalog.sh
-          - name: Compact flags and manifest snapshot
+          - name: Manifest snapshot
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_settings@compact env SETTINGS_CASE_GROUP=compact bash scripts/correctness_settings.sh
               run_timed correctness_manifest_snapshot bash scripts/correctness_manifest_snapshot.sh
           - name: Values, default watch, and arbitrary builders
             shell: bash
@@ -374,23 +388,24 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_settings@values,watch-default env SETTINGS_CASE_GROUP=values,watch-default bash scripts/correctness_settings.sh
               run_timed correctness_arbitrary@builder env PUB_GET_OFFLINE=1 ARBITRARY_CASE_GROUP=builder bash scripts/correctness_arbitrary.sh
-          - name: Config files, nested watch, and obsolete state
+          - name: Config files, nested watch, and compact flags
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@files,watch-nested env SETTINGS_CASE_GROUP=files,watch-nested bash scripts/correctness_settings.sh
-              run_timed correctness_upgrade bash scripts/correctness_upgrade.sh
+              run_timed correctness_settings@compact env SETTINGS_CASE_GROUP=compact bash scripts/correctness_settings.sh
           - name: Normalized dot/package watch and arbitrary package targets
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@watch-dot,watch-package env SETTINGS_CASE_GROUP=watch-dot,watch-package bash scripts/correctness_settings.sh
               run_timed correctness_arbitrary@package-target env PUB_GET_OFFLINE=1 ARBITRARY_CASE_GROUP=package-target bash scripts/correctness_arbitrary.sh
-          - name: Reserved/topology watch
+          - name: Reserved/topology watch and config paths
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@watch-reserved,watch-topology env SETTINGS_CASE_GROUP=watch-reserved,watch-topology bash scripts/correctness_settings.sh
+              run_timed correctness_settings@paths env SETTINGS_CASE_GROUP=paths bash scripts/correctness_settings.sh
 
   integration-settings-watch:
     needs: changes
@@ -474,7 +489,7 @@ jobs:
       - name: Resolve fixture dependencies once before parallel checks
         shell: bash
         run: |
-          for fixture in build_filter_app; do
+          for fixture in build_filter_app api_cutoff_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -500,6 +515,11 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_dependency_window@2.16.1-14.5.0 python3 scripts/correctness_dependency_window.py --runner 2.16.1 --analyzer 14.5.0
               run_timed correctness_settings@watch-backslash,watch-named env SETTINGS_CASE_GROUP=watch-backslash,watch-named bash scripts/correctness_settings.sh
+          - name: API cutoff conditional-closure and same-phase
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_api_cutoff@conditional-closure,same-phase env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=conditional-closure,same-phase bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
 
   integration-core:
     needs: changes
@@ -522,7 +542,7 @@ jobs:
       - name: Resolve fixture dependencies once before parallel checks
         shell: bash
         run: |
-          for fixture in json_serializable_app current_json_app arbitrary_builder_app api_cutoff_app build_filter_app; do
+          for fixture in json_serializable_app current_json_app arbitrary_builder_app build_filter_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -536,11 +556,11 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_cli bash scripts/run_python_correctness.sh scripts/correctness_cli.py
-          - name: API cutoff generated part
+          - name: Background prewarm
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_api_cutoff@generated-part,workspace,combining-part,conditional-closure,same-phase env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=generated-part,workspace,combining-part,conditional-closure,same-phase bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
+              run_timed correctness_prewarm_background bash scripts/correctness_prewarm_background.sh
           - name: Filtered cache output policies and baseline smoke
             shell: bash
             env:
@@ -559,7 +579,6 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_prewarm bash scripts/correctness_prewarm.sh
-              run_timed correctness_prewarm_background bash scripts/correctness_prewarm_background.sh
 
   integration-codegen:
     needs: changes
@@ -595,22 +614,20 @@ jobs:
               run_timed watch_smoke_empty_input_mapping bash scripts/watch_smoke_empty_input_mapping.sh
             env:
               PUB_GET_OFFLINE: '1'
-          - name: Riverpod lifecycle, watch, multiple mappings, and package smoke
+          - name: Riverpod lifecycle, watch, and multiple mappings
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_riverpod bash scripts/correctness_riverpod.sh
               run_timed watch_smoke_riverpod bash scripts/watch_smoke_riverpod.sh
               run_timed correctness_multi_mapping_builder bash scripts/correctness_multi_mapping_builder.sh
-              run_timed package_smoke bash scripts/package_smoke.sh
             env:
               PUB_GET_OFFLINE: '1'
-          - name: JSON Serializable shared baseline and compile isolation
+          - name: JSON Serializable shared baseline
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_json_serializable env CASE_FILTER=shared-baseline bash scripts/correctness_json_serializable.sh
-              run_timed correctness_compile_isolation python3 scripts/correctness_compile_isolation.py
             env:
               PUB_GET_OFFLINE: '1'
           - name: Freezed watch and generic mappings
@@ -619,6 +636,11 @@ jobs:
               source scripts/ci_timing.sh
               run_timed watch_smoke_freezed bash scripts/watch_smoke_freezed.sh
               run_timed correctness_empty_input_mapping env PUB_GET_OFFLINE=1 bash scripts/correctness_empty_input_mapping.sh
+          - name: Compile isolation
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_compile_isolation env PUB_GET_OFFLINE=1 python3 scripts/correctness_compile_isolation.py
 
   integration-lifecycle:
     needs: changes
@@ -641,7 +663,7 @@ jobs:
       - name: Resolve fixture dependencies once before parallel checks
         shell: bash
         run: |
-          for fixture in optional_builder_app post_process_builder_app optional_cleanup_app; do
+          for fixture in optional_builder_app post_process_builder_app optional_cleanup_app api_cutoff_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -672,6 +694,11 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_workspace@option env WORKSPACE_CASE_GROUP=option bash scripts/correctness_workspace.sh
+          - name: API cutoff generated-part
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_api_cutoff@generated-part env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=generated-part bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
 
   integration-compilers:
     needs: changes
@@ -913,7 +940,7 @@ jobs:
                   --frontend "$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
                   --runner 2.15.3 --analyzer 14.5.0
               fi
-          - name: Shared-part AOT and conditional dependency lifecycle
+          - name: Shared-part AOT lifecycle
             if: matrix.target_id == 'linux-x64'
             shell: bash
             run: |
@@ -921,6 +948,10 @@ jobs:
                 DART_BIN="$(command -v dart)" \
                 python3 scripts/correctness_shared_parts.py --resolution upgrade --worker-mode aot --jobs 2 \
                 --results "$RUNNER_TEMP/shared-parts-aot"
+          - name: Conditional dependency lifecycle
+            if: matrix.target_id == 'linux-x64'
+            shell: bash
+            run: |
               BUILD_RUNNER_ACCELERATOR_BIN="$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
                 CASE_FILTER=conditional-dependency bash scripts/correctness_json_serializable.sh
       - uses: actions/upload-artifact@v7.0.2
