@@ -79,16 +79,17 @@ aot_artifact() {
 wait_for_background() {
   local root=$1
   local generated_dir="$root/.dart_tool/build_runner_accelerator"
-  local waited=0
+  local timeout_seconds
+  timeout_seconds=$(verification_timeout_seconds VERIFY_BUILD_TIMEOUT_SECONDS 300) || exit 2
+  local deadline=$((SECONDS + timeout_seconds))
   # The ready line precedes the lock guard's drop. Wait for both so that
   # clearing caches or removing the temporary workspace cannot race the child.
-  # The bound is generous because this script starts its first background
-  # compile alongside every other lane in its CI job.
+  # Give the detached build the same time budget as a foreground build.
+  # Parallel CI lanes can consume most of it during manifest generation.
   until [[ -f "$generated_dir/prewarm.log" ]] &&
       grep -Fq 'AOT prewarm ready:' "$generated_dir/prewarm.log" &&
       [[ ! -f "$generated_dir/.aot-background.lock" ]]; do
-    waited=$((waited + 1))
-    (( waited < 480 )) || fail 'background prewarm did not finish in time'
+    (( SECONDS < deadline )) || fail "background prewarm did not finish within ${timeout_seconds}s"
     sleep 0.5
   done
 }
