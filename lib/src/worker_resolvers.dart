@@ -273,7 +273,10 @@ AnalysisDriverForPackageBuild _analysisDriver(
     ),
     resourceProvider: analysisDriverModel.filesystem,
     fileContentCache: resolverActionMetrics.enabled
-        ? _MetricsFileContentCache(analysisDriverModel.filesystem)
+        ? _MetricsFileContentCache(
+            analysisDriverModel.filesystem,
+            onGet: analysisDriverModel.recordDriverFileContent,
+          )
         : analysisDriverModel.filesystem,
     sdkSummaryBytes: sdkSummaryBytes,
     uriResolvers: [analysisDriverModel.filesystem],
@@ -461,9 +464,10 @@ class _MetricsByteStore implements ByteStore {
 /// Times `FileContentCache.get` — the `AnalysisDriverFilesystem._data` reads
 /// that `FileState.refresh` performs inside `libraryFor`/`updateDriver`.
 class _MetricsFileContentCache implements FileContentCache {
-  _MetricsFileContentCache(this._delegate);
+  _MetricsFileContentCache(this._delegate, {this.onGet});
 
   final FileContentCache _delegate;
+  final void Function(String path, FileContent content)? onGet;
 
   @override
   FileContent get(String path) {
@@ -472,7 +476,9 @@ class _MetricsFileContentCache implements FileContentCache {
     }
     final timer = Stopwatch()..start();
     try {
-      return _delegate.get(path);
+      final result = _delegate.get(path);
+      onGet?.call(path, result);
+      return result;
     } finally {
       resolverActionMetrics
         ..add(ActionMetric.fileContentGets)

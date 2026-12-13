@@ -248,6 +248,21 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
   final LibraryCycleGraphLoader _workerGraphLoader = LibraryCycleGraphLoader();
   final ApiFingerprintLedger _fingerprintLedger = ApiFingerprintLedger();
 
+  /// Last `(exists, contentHash)` returned to the analysis driver through
+  /// `FileContentCache.get`, keyed by normalized in-memory path. Populated
+  /// when full metrics (or driver-change filtering) tracks driver reads.
+  final Map<String, ({bool exists, String contentHash})> _driverObserved =
+      <String, ({bool exists, String contentHash})>{};
+
+  /// Records the [content] snapshot observed by the analysis driver for
+  /// [path].
+  void recordDriverFileContent(String path, FileContent content) {
+    _driverObserved[path] = (
+      exists: content.exists,
+      contentHash: content.contentHash,
+    );
+  }
+
   @override
   Future<void> takeLockAndStartBuild({
     required BuilderFilesystem builderFilesystem,
@@ -450,6 +465,10 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
     }
 
     await withDriver((driver) async {
+      final metricsEnabled = resolverActionMetrics.enabled;
+      final prePhaseChangedCount = metricsEnabled
+          ? filesystem.changedPaths.length
+          : 0;
       await TimedActivity.resolve.runAsync(() async {
         final phaseTimer = resolverActionMetrics.startTimer();
         filesystem.phase = buildStep.phase;
@@ -460,9 +479,49 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
       });
 
       if (filesystem.changedPaths.isNotEmpty) {
+        if (metricsEnabled) {
+          final total = filesystem.changedPaths.length;
+          resolverActionMetrics.add(ActionMetric.changedPathsTotal, total);
+          final fromPhase = total - prePhaseChangedCount;
+          if (fromPhase > 0) {
+            resolverActionMetrics.add(
+              ActionMetric.changedPathsFromPhaseSync,
+              fromPhase,
+            );
+          }
+          for (final path in filesystem.changedPaths) {
+            final observed = _driverObserved[path];
+            if (observed == null) {
+              resolverActionMetrics.add(ActionMetric.changedPathsUnseen);
+            } else {
+              final current = filesystem.get(path);
+              if (observed.exists == current.exists &&
+                  observed.contentHash == current.contentHash) {
+                resolverActionMetrics.add(ActionMetric.changedPathsUnchanged);
+              } else if (!observed.exists && current.exists) {
+                resolverActionMetrics.add(
+                  ActionMetric.changedPathsNewlyVisible,
+                );
+              } else if (observed.exists && !current.exists) {
+                resolverActionMetrics.add(
+                  ActionMetric.changedPathsVisibilityLost,
+                );
+              } else {
+                resolverActionMetrics.add(
+                  ActionMetric.changedPathsContentChanged,
+                );
+              }
+            }
+          }
+        }
+        final changeFileTimer = resolverActionMetrics.startTimer();
         for (final path in filesystem.changedPaths) {
           driver.changeFile(path);
         }
+        resolverActionMetrics.stopTimer(
+          ActionMetric.applyPendingChangeFileUs,
+          changeFileTimer,
+        );
         filesystem.clearChangedPaths();
         final pendingTimer = resolverActionMetrics.startTimer();
         await TimedActivity.analyze.runAsync(driver.applyPendingFileChanges);
