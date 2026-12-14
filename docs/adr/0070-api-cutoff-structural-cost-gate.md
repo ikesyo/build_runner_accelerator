@@ -118,16 +118,19 @@ When the gate is enabled, it evaluates the rules in order:
 | Conditional-closure fixture (`package:build`) | Measured | 3 | 752 | 1 | 3× | Proceed | 8× below `SMALL_GENERATED_IN_CLOSURE_MAX` |
 | Single-package app (SP, riverpod + mockito) | Modeled (field report) | ~939 | ~2,600–4,000 | ~670–870 | ~1.1–1.4× | Withdraw | ~7–9× below 10×; >40× above `SMALL_CLOSURE_MAX_UNITS` |
 | Single-package app (mockito only) | Modeled (field report) | ~391–505 | ~2,600–4,000 | ~670–870 | ~0.6× | Withdraw | ~17× below 10× |
-| ~80-package workspace (WS, mockito) | Modeled (unverified) | 1,451 | ~3,000–5,000 | unknown (field report omits intersection) | — | Unverified | Withdraws iff `generated_in_closure >= 146` |
+| ~80-package workspace (WS, mockito) | Measured | 1,451 | 10,004 | 955 | 1.52× | Withdraw | 6.6× below 10×; 6.5× above the 146 withdrawal boundary |
 | Generated-part fan-out (200 consumers, 1 part) | Modeled | 200 | ~202 | 1 | 200× | Proceed | Passes both `<= 8` and `20×` above ratio |
 | Multi-part fan-out (500 consumers, 20 parts) | Modeled | 500 | ~600 | 20 | 25× | Proceed | 2.5× above 10× |
 | Near-threshold generated fan-out (200 consumers, 21 parts) | Modeled | 200 | ~250 | 21 | 9.52× | Withdraw | Conservative false withdrawal; use escape hatch if profitable |
 | Correctness fixtures (3 candidates, 1–3 parts) | Modeled / fixture | 3 | 5–30 | 1–3 | 1–3× | Proceed | `<= 64` closure and `<= 8` generated |
 
-The real ~80-package workspace classification is **unverified**: the field
-report records `1,451` candidates but not `generated_in_closure`, so withdrawal
-holds whenever `generated_in_closure >= 146` (and would proceed if fewer than
-146 generated assets fall inside the recorded closure).
+The real ~80-package workspace classification was subsequently measured
+directly: a comment edit on a hub-package model records `1,451` candidates,
+`closure_units = 10,004`, and `generated_in_closure = 955` (ratio `1.52×`),
+so the gate withdraws with the generated count `6.5×` above the `146`
+withdrawal boundary. An API-changing edit (method added to an abstract class)
+records `1,580` candidates, `closure_units = 10,234`, and
+`generated_in_closure = 994`, and also withdraws.
 
 ### Semantics, misjudgment bound, and schedule rescue
 
@@ -214,6 +217,17 @@ so typos never silently disable cost protection.
     (gate-on: `7.45 ms` candidates, `8.45 ms` closure, `4.91 ms` gate/preflight;
     `0 ms` for `early_exit`, `stability`, `deferred`, pool setup, and
     `fingerprint_query`).
+- Field validation on the real ~80-package Pub workspace (Dart 3.13.7,
+  build_runner 2.16.1, `--api-cutoff mockito:mockBuilder`, 3 interleaved
+  rounds against main and stock, outputs byte-identical to stock in every
+  lane): the gate withdraws (`generated_density_too_high`), and the cutoff
+  incremental-edit overhead drops from `+3.4 s` on main (9.14 s without the
+  flag, 12.54 s with it) to `+0.5–0.7 s` (8.98 s without, 9.67 s with).
+  Disabling the gate via the escape hatch restores `12.32 s`, confirming the
+  improvement comes from the gate. The residual overhead is candidate
+  enumeration, the recorded-closure walk, and fingerprint learning for
+  opted-in actions, which withdrawal deliberately keeps enabled; its
+  breakdown was not measured. Default (no-flag) builds match main.
 - Offline validation on the 200-consumer source-only fan-out fixture
   (`scripts/generate_api_cutoff_fanout_fixture.sh 200`, `--jobs 2`, 3
   interleaved rounds, outputs byte-identical): no-flag median `2.43 s`,
