@@ -1293,10 +1293,17 @@ pub(super) fn evaluate(
     };
     // Metrics-only per-view reachability over the blocker universe; uses SCC
     // bitsets under the word limit, falling back to bounded cached per-root
-    // walks (potentially quadratic if cache eviction occurs).
+    // walks (potentially quadratic if cache eviction occurs). When the
+    // refreshed edges add nothing over the learned edges and both views
+    // share the blocker universe, one index serves both views; old and new
+    // reasons are still recorded separately. Asset-group aggregation is
+    // proportional to the observed candidate-blocker pairs, which is the
+    // quantity being reported; it runs only under the metrics flag.
+    let share_blocker_reach =
+        learned_edges == edge_overrides && old_blocker_universe == new_blocker_universe;
     let mut old_blocker_reach = (!old_blocker_universe.is_empty())
         .then(|| Reachability::build(&old_graph, &old_blocker_universe));
-    let mut new_blocker_reach = (!new_blocker_universe.is_empty())
+    let mut new_blocker_reach = (!share_blocker_reach && !new_blocker_universe.is_empty())
         .then(|| Reachability::build(&new_graph, &new_blocker_universe));
     let mut blocker_accum = diagnostics.enabled.then(BlockerGroupAccumulator::default);
     for candidate in &assessment.candidates {
@@ -1400,7 +1407,12 @@ pub(super) fn evaluate(
                         }
                     });
                 }
-                if let Some(reach) = &mut new_blocker_reach {
+                let new_reach = if share_blocker_reach {
+                    &mut old_blocker_reach
+                } else {
+                    &mut new_blocker_reach
+                };
+                if let Some(reach) = new_reach {
                     let new_roots = candidate
                         .roots
                         .iter()

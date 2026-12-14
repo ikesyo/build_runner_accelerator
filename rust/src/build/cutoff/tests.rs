@@ -1885,42 +1885,13 @@ fn make_test_spec(
     output: &str,
     api_cutoff: bool,
 ) -> BuildSpec {
-    use crate::builder::{BuildTo, BuilderDefinition};
-    use crate::plan::{BuildAction, BuilderInstance};
-    use std::sync::Arc;
-
-    let id = format!("app:{builder_name}");
-    let builder = Arc::new(BuilderDefinition {
-        adds_to_library: false,
-        id: id.clone(),
-        kind: BuilderKind::Normal,
-        extensions: vec![],
-        post_process_input_extensions: vec![],
-        build_to: BuildTo::Source,
+    make_test_spec_with_id(
+        &format!("app:{builder_name}"),
         phase,
-        is_optional: false,
-        output_is_optional: false,
-        required_input_suffixes: vec![],
-        excluded_input_suffixes: vec![],
-        applies_builder: None,
-        triggers: vec![],
-    });
-    let instance = Arc::new(BuilderInstance {
-        builder,
-        target: "app:app".to_string(),
-        package: "app".to_string(),
-        is_root: true,
-        phase,
-        instance_key: id,
-        options: serde_json::Map::new(),
-        part_directive_suffix: None,
+        input,
+        output,
         api_cutoff,
-    });
-    Arc::new(BuildAction {
-        instance,
-        input: input.to_string(),
-        outputs: vec![output.to_string()],
-    })
+    )
 }
 
 fn insert_snapshot(
