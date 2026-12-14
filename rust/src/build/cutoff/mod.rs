@@ -6,7 +6,11 @@ mod diagnostics;
 mod fold;
 mod stability;
 
-use diagnostics::{AssessCounts, EvaluateCounts, MissingEvidenceCounts};
+use diagnostics::{
+    AssessCounts, BlockerAssetInfo, BlockerAssetKind, BlockerGroupAccumulator,
+    ConditionalNotDeferredSubreason, EvaluateCounts, EvaluateOutcome, GeneratedBlockerReason,
+    MissingEvidenceCounts, ObservedReasons, SharedAssetRole, insert_blocker,
+};
 pub(super) use diagnostics::{BoundaryCounts, BoundaryOutcome, CutoffDiagnostics};
 use fold::{
     FingerprintView, GraphView, Reachability, bound_fingerprints, fold_map, forward_closure,
@@ -139,12 +143,26 @@ pub(super) struct Assessment {
     external_units: BTreeSet<String>,
     /// The same package allowlist applies when baseline answers reveal more units.
     external_packages: BTreeSet<String>,
+    /// Metrics-only blocker metadata (producer builder/phase, shared-part role).
+    /// Populated only when diagnostics are enabled; empty when disabled.
+    blocker_metadata: BTreeMap<String, BlockerAssetInfo>,
 }
 
 fn is_external(asset: &str, packages: &BTreeSet<String>) -> bool {
     asset
         .split_once('|')
         .is_some_and(|(package, _)| packages.contains(package))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CandidateAssessStatus {
+    #[default]
+    Clear,
+    BlockedUnstable {
+        also_conditional: bool,
+    },
+    ConditionalNotDeferred(ConditionalNotDeferredSubreason),
+    Deferred,
 }
 
 #[cfg_attr(test, derive(Default))]
@@ -156,6 +174,7 @@ struct Candidate {
     /// reads. The action's effective signature is the fold of these.
     roots: Vec<String>,
     blocked_generated: bool,
+    assess_status: CandidateAssessStatus,
     deferred: Option<DeferredAction>,
 }
 
@@ -325,6 +344,7 @@ pub(super) fn assess_scheduled(
             builder: spec.instance.builder.id.clone(),
             roots,
             blocked_generated: false,
+            assess_status: CandidateAssessStatus::Clear,
             deferred: None,
         });
     }
@@ -512,22 +532,86 @@ pub(super) fn assess_scheduled(
                         *cycle_relevant = true;
                     }
                 }
+                let early_blocker_metadata = diagnostics.enabled.then(|| {
+                    build_blocker_metadata(state, specs, &generated, scope.shared_libraries)
+                });
+                // Metrics-only reachability over `certainly_blocked`; uses SCC
+                // bitsets under the word limit, falling back to bounded cached
+                // per-root walks (potentially quadratic if cache eviction occurs).
+                let mut early_blocker_reach = (diagnostics.enabled
+                    && !certainly_blocked.is_empty())
+                .then(|| Reachability::build(&recorded, &certainly_blocked));
+                let mut early_blocker_accum =
+                    diagnostics.enabled.then(BlockerGroupAccumulator::default);
                 for candidate in &candidates {
                     let reaches_blocked = candidate.reaches(&early_blocked_roots);
                     if reaches_blocked {
                         diagnostics.total_generated_blocked += 1;
                     }
                     if diagnostics.enabled {
-                        let counts = diagnostics
-                            .evaluate
-                            .entry(candidate.builder.clone())
-                            .or_default();
+                        {
+                            let counts = diagnostics
+                                .evaluate
+                                .entry(candidate.builder.clone())
+                                .or_default();
+                            if reaches_blocked {
+                                counts.generated_asset += 1;
+                            } else {
+                                counts.deleted_or_appeared += 1;
+                            }
+                        }
                         if reaches_blocked {
-                            counts.generated_asset += 1;
+                            diagnostics.record_cross(
+                                &candidate.builder,
+                                false,
+                                EvaluateOutcome::GeneratedAsset,
+                            );
+                            let mut observed = ObservedReasons::default();
+                            observed.insert(GeneratedBlockerReason::AssessmentBlockedUnstable);
+                            diagnostics.record_generated_blocker_reasons(
+                                &candidate.builder,
+                                false,
+                                observed,
+                                None,
+                            );
+                            if let (Some(reach), Some(metadata), Some(accum)) = (
+                                &mut early_blocker_reach,
+                                &early_blocker_metadata,
+                                &mut early_blocker_accum,
+                            ) {
+                                let mut blockers: BTreeMap<&str, BlockerAssetKind> =
+                                    BTreeMap::new();
+                                reach.for_each_reachable(
+                                    candidate
+                                        .roots
+                                        .iter()
+                                        .filter(|root| early_blocked_roots.contains(root.as_str()))
+                                        .map(String::as_str),
+                                    |asset| {
+                                        if let Some(asset_ref) =
+                                            certainly_blocked.get(asset).map(String::as_str)
+                                        {
+                                            insert_blocker(
+                                                &mut blockers,
+                                                asset_ref,
+                                                kind_for_unstable(metadata, asset_ref),
+                                            );
+                                        }
+                                    },
+                                );
+                                accum.record_candidate(&candidate.builder, &blockers, metadata);
+                            }
                         } else {
-                            counts.deleted_or_appeared += 1;
+                            diagnostics.record_cross(
+                                &candidate.builder,
+                                false,
+                                EvaluateOutcome::DeletedOrAppeared,
+                            );
                         }
                     }
+                }
+                if let Some(accum) = early_blocker_accum {
+                    diagnostics.generated_blocker_assets = accum.finish();
                 }
                 return None;
             }
@@ -610,12 +694,22 @@ pub(super) fn assess_scheduled(
                 .expect("changed snapshot has a reverse graph"),
         );
         for candidate in &mut candidates {
+            let unstable = candidate.reaches(&generated_roots);
             let conditional = candidate.reaches(&conditional_roots);
-            candidate.blocked_generated = candidate.reaches(&generated_roots) || conditional;
-            if !conditional
-                || candidate.reaches(&generated_roots)
-                || candidate.reaches(&lifecycle_roots)
-            {
+            candidate.blocked_generated = unstable || conditional;
+            if unstable {
+                candidate.assess_status = CandidateAssessStatus::BlockedUnstable {
+                    also_conditional: conditional,
+                };
+                continue;
+            }
+            if !conditional {
+                continue;
+            }
+            if candidate.reaches(&lifecycle_roots) {
+                candidate.assess_status = CandidateAssessStatus::ConditionalNotDeferred(
+                    ConditionalNotDeferredSubreason::LifecycleReach,
+                );
                 continue;
             }
             let spec = specs_by_key[&candidate.key];
@@ -631,9 +725,15 @@ pub(super) fn assess_scheduled(
                 })
                 || candidate.reaches(&shared_roots)
             {
+                candidate.assess_status = CandidateAssessStatus::ConditionalNotDeferred(
+                    ConditionalNotDeferredSubreason::ScopeOrShape,
+                );
                 continue;
             }
             if non_leaves.contains(&candidate.key) {
+                candidate.assess_status = CandidateAssessStatus::ConditionalNotDeferred(
+                    ConditionalNotDeferredSubreason::NonLeaf,
+                );
                 if diagnostics.enabled {
                     diagnostics
                         .assess
@@ -685,6 +785,9 @@ pub(super) fn assess_scheduled(
                 },
             );
             if disqualified || assets.is_empty() {
+                candidate.assess_status = CandidateAssessStatus::ConditionalNotDeferred(
+                    ConditionalNotDeferredSubreason::ConditionalDisqualified,
+                );
                 continue;
             }
             let obligations: Vec<Obligation> = assets
@@ -694,6 +797,7 @@ pub(super) fn assess_scheduled(
             // Unbound conditional assets in `stability.may_run` are
             // already registered in `baseline` and `query` above.
             candidate.blocked_generated = false;
+            candidate.assess_status = CandidateAssessStatus::Deferred;
             candidate.deferred = Some(DeferredAction {
                 spec: spec.clone(),
                 obligations,
@@ -713,21 +817,116 @@ pub(super) fn assess_scheduled(
             if diagnostics.enabled {
                 diagnostics.preflight_skipped = true;
             }
+            let skipped_blocker_metadata = diagnostics
+                .enabled
+                .then(|| build_blocker_metadata(state, specs, &generated, scope.shared_libraries));
+            let skipped_blocker_universe: BTreeSet<String> = if diagnostics.enabled {
+                stability
+                    .blocked
+                    .iter()
+                    .chain(stability.may_run.keys())
+                    .cloned()
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            // Metrics-only reachability over blocked+conditional assets; uses SCC
+            // bitsets under the word limit, falling back to bounded cached
+            // per-root walks (potentially quadratic if cache eviction occurs).
+            let mut skipped_blocker_reach = (diagnostics.enabled
+                && !skipped_blocker_universe.is_empty())
+            .then(|| Reachability::build(&recorded, &skipped_blocker_universe));
+            let mut skipped_blocker_accum =
+                diagnostics.enabled.then(BlockerGroupAccumulator::default);
             for candidate in &candidates {
                 if candidate.blocked_generated {
                     diagnostics.total_generated_blocked += 1;
                 }
                 if diagnostics.enabled {
-                    let counts = diagnostics
-                        .evaluate
-                        .entry(candidate.builder.clone())
-                        .or_default();
+                    {
+                        let counts = diagnostics
+                            .evaluate
+                            .entry(candidate.builder.clone())
+                            .or_default();
+                        if candidate.blocked_generated {
+                            counts.generated_asset += 1;
+                        } else {
+                            counts.deleted_or_appeared += 1;
+                        }
+                    }
                     if candidate.blocked_generated {
-                        counts.generated_asset += 1;
+                        diagnostics.record_cross(
+                            &candidate.builder,
+                            false,
+                            EvaluateOutcome::GeneratedAsset,
+                        );
+                        let (observed, subreason) = assess_observed_reasons(candidate);
+                        diagnostics.record_generated_blocker_reasons(
+                            &candidate.builder,
+                            false,
+                            observed,
+                            subreason,
+                        );
+                        if let (Some(reach), Some(metadata), Some(accum)) = (
+                            &mut skipped_blocker_reach,
+                            &skipped_blocker_metadata,
+                            &mut skipped_blocker_accum,
+                        ) {
+                            let (want_unstable, want_conditional) = match candidate.assess_status {
+                                CandidateAssessStatus::BlockedUnstable { also_conditional } => {
+                                    (true, also_conditional)
+                                }
+                                CandidateAssessStatus::ConditionalNotDeferred(_) => (false, true),
+                                CandidateAssessStatus::Clear | CandidateAssessStatus::Deferred => {
+                                    (true, false)
+                                }
+                            };
+                            let mut blockers: BTreeMap<&str, BlockerAssetKind> = BTreeMap::new();
+                            reach.for_each_reachable(
+                                candidate
+                                    .roots
+                                    .iter()
+                                    .filter(|root| {
+                                        (want_unstable && generated_roots.contains(root.as_str()))
+                                            || (want_conditional
+                                                && conditional_roots.contains(root.as_str()))
+                                    })
+                                    .map(String::as_str),
+                                |asset| {
+                                    if want_unstable
+                                        && let Some(asset_ref) =
+                                            stability.blocked.get(asset).map(String::as_str)
+                                    {
+                                        insert_blocker(
+                                            &mut blockers,
+                                            asset_ref,
+                                            kind_for_unstable(metadata, asset_ref),
+                                        );
+                                    } else if want_conditional
+                                        && let Some((asset_ref, _)) =
+                                            stability.may_run.get_key_value(asset)
+                                    {
+                                        insert_blocker(
+                                            &mut blockers,
+                                            asset_ref.as_str(),
+                                            BlockerAssetKind::ConditionalGenerated,
+                                        );
+                                    }
+                                },
+                            );
+                            accum.record_candidate(&candidate.builder, &blockers, metadata);
+                        }
                     } else {
-                        counts.deleted_or_appeared += 1;
+                        diagnostics.record_cross(
+                            &candidate.builder,
+                            false,
+                            EvaluateOutcome::DeletedOrAppeared,
+                        );
                     }
                 }
+            }
+            if let Some(accum) = skipped_blocker_accum {
+                diagnostics.generated_blocker_assets = accum.finish();
             }
             return None;
         }
@@ -756,6 +955,11 @@ pub(super) fn assess_scheduled(
     }
     diagnostics.baseline_units = baseline.len();
     diagnostics.query_units = query.len();
+    let blocker_metadata = if diagnostics.enabled {
+        build_blocker_metadata(state, specs, &generated, scope.shared_libraries)
+    } else {
+        BTreeMap::new()
+    };
     Some(Assessment {
         query: query.into_iter().collect(),
         first_package: first_package.expect("a candidate supplied a package"),
@@ -771,6 +975,7 @@ pub(super) fn assess_scheduled(
         recorded_closure: closure,
         external_units,
         external_packages: scope.external_packages.clone(),
+        blocker_metadata,
     })
 }
 
@@ -1035,8 +1240,68 @@ pub(super) fn evaluate(
     let mut scratch_counts: EvaluateCounts;
     let _candidates_span = crate::wall::Span::new("cutoff_evaluate_candidates");
     diagnostics.total_candidates = assessment.candidates.len();
+    let has_main_check_generated_blocker = diagnostics.enabled
+        && assessment.candidates.iter().any(|candidate| {
+            let reaches = |roots: &BTreeSet<String>| candidate.reaches(roots);
+            if !candidate.blocked_generated && reaches(&missing_old) {
+                return false;
+            }
+            candidate.blocked_generated
+                || reaches(&generated_old)
+                || reaches(&generated_new)
+                || match &candidate.deferred {
+                    None => reaches(&conditional_old) || reaches(&conditional_new),
+                    Some(_) => reaches(&shared_old) || reaches(&shared_new),
+                }
+        });
+    let unclassified_generated: BTreeSet<String> = if has_main_check_generated_blocker {
+        unclassified()
+            .filter(|asset| {
+                assessment.generated.contains(*asset)
+                    && !assessment.unstable_generated.contains(*asset)
+            })
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let old_blocker_universe: BTreeSet<String> = if has_main_check_generated_blocker {
+        assessment
+            .unstable_generated
+            .iter()
+            .chain(&unclassified_generated)
+            .chain(&assessment.conditional_assets)
+            .chain(&assessment.shared_assets)
+            .filter(|asset| old_closure.contains(*asset))
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let new_blocker_universe: BTreeSet<String> = if has_main_check_generated_blocker {
+        assessment
+            .unstable_generated
+            .iter()
+            .chain(&unclassified_generated)
+            .chain(&assessment.conditional_assets)
+            .chain(&assessment.shared_assets)
+            .filter(|asset| new_closure.contains(*asset))
+            .cloned()
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+    // Metrics-only per-view reachability over the blocker universe; uses SCC
+    // bitsets under the word limit, falling back to bounded cached per-root
+    // walks (potentially quadratic if cache eviction occurs).
+    let mut old_blocker_reach = (!old_blocker_universe.is_empty())
+        .then(|| Reachability::build(&old_graph, &old_blocker_universe));
+    let mut new_blocker_reach = (!new_blocker_universe.is_empty())
+        .then(|| Reachability::build(&new_graph, &new_blocker_universe));
+    let mut blocker_accum = diagnostics.enabled.then(BlockerGroupAccumulator::default);
     for candidate in &assessment.candidates {
         let reaches = |roots: &BTreeSet<String>| candidate.reaches(roots);
+        let potentially_deferrable = candidate.deferred.is_some();
         let counts = if diagnostics.enabled {
             diagnostics
                 .evaluate
@@ -1048,6 +1313,13 @@ pub(super) fn evaluate(
         };
         if !candidate.blocked_generated && reaches(&missing_old) {
             counts.missing_evidence += 1;
+            if diagnostics.enabled {
+                diagnostics.record_cross(
+                    &candidate.builder,
+                    potentially_deferrable,
+                    EvaluateOutcome::MissingEvidence,
+                );
+            }
             continue;
         }
         if candidate.blocked_generated
@@ -1060,14 +1332,164 @@ pub(super) fn evaluate(
         {
             diagnostics.total_generated_blocked += 1;
             counts.generated_asset += 1;
+            if diagnostics.enabled {
+                diagnostics.record_cross(
+                    &candidate.builder,
+                    potentially_deferrable,
+                    EvaluateOutcome::GeneratedAsset,
+                );
+                // Only main-check and inherited assessment reasons are observed
+                // here; obligation coverage is never evaluated for
+                // main-check-blocked candidates and must not be fabricated.
+                let (mut observed, subreason) = if candidate.blocked_generated {
+                    assess_observed_reasons(candidate)
+                } else {
+                    (ObservedReasons::default(), None)
+                };
+                let mut blockers: BTreeMap<&str, BlockerAssetKind> = BTreeMap::new();
+                if let Some(reach) = &mut old_blocker_reach {
+                    let old_roots = candidate
+                        .roots
+                        .iter()
+                        .filter(|root| {
+                            generated_old.contains(root.as_str())
+                                || if potentially_deferrable {
+                                    shared_old.contains(root.as_str())
+                                } else {
+                                    conditional_old.contains(root.as_str())
+                                }
+                        })
+                        .map(String::as_str);
+                    reach.for_each_reachable(old_roots, |asset| {
+                        let Some(asset_ref) = old_blocker_universe.get(asset).map(String::as_str)
+                        else {
+                            return;
+                        };
+                        if assessment.unstable_generated.contains(asset_ref) {
+                            observed.insert(GeneratedBlockerReason::EvaluateGeneratedUnstableOld);
+                            insert_blocker(
+                                &mut blockers,
+                                asset_ref,
+                                kind_for_unstable(&assessment.blocker_metadata, asset_ref),
+                            );
+                        } else if unclassified_generated.contains(asset_ref) {
+                            observed
+                                .insert(GeneratedBlockerReason::EvaluateGeneratedUnclassifiedOld);
+                            insert_blocker(
+                                &mut blockers,
+                                asset_ref,
+                                kind_for_unclassified(&assessment.blocker_metadata, asset_ref),
+                            );
+                        } else if !potentially_deferrable
+                            && assessment.conditional_assets.contains(asset_ref)
+                        {
+                            observed.insert(GeneratedBlockerReason::EvaluateConditionalOld);
+                            insert_blocker(
+                                &mut blockers,
+                                asset_ref,
+                                BlockerAssetKind::ConditionalGenerated,
+                            );
+                        }
+                        if potentially_deferrable && assessment.shared_assets.contains(asset_ref) {
+                            observed.insert(GeneratedBlockerReason::EvaluateSharedOld);
+                            insert_blocker(
+                                &mut blockers,
+                                asset_ref,
+                                kind_for_shared(&assessment.blocker_metadata, asset_ref),
+                            );
+                        }
+                    });
+                }
+                if let Some(reach) = &mut new_blocker_reach {
+                    let new_roots = candidate
+                        .roots
+                        .iter()
+                        .filter(|root| {
+                            generated_new.contains(root.as_str())
+                                || if potentially_deferrable {
+                                    shared_new.contains(root.as_str())
+                                } else {
+                                    conditional_new.contains(root.as_str())
+                                }
+                        })
+                        .map(String::as_str);
+                    reach.for_each_reachable(new_roots, |asset| {
+                        let Some(asset_ref) = new_blocker_universe.get(asset).map(String::as_str)
+                        else {
+                            return;
+                        };
+                        if assessment.unstable_generated.contains(asset_ref) {
+                            observed.insert(GeneratedBlockerReason::EvaluateGeneratedUnstableNew);
+                            insert_blocker(
+                                &mut blockers,
+                                asset_ref,
+                                kind_for_unstable(&assessment.blocker_metadata, asset_ref),
+                            );
+                        } else if unclassified_generated.contains(asset_ref) {
+                            observed
+                                .insert(GeneratedBlockerReason::EvaluateGeneratedUnclassifiedNew);
+                            insert_blocker(
+                                &mut blockers,
+                                asset_ref,
+                                kind_for_unclassified(&assessment.blocker_metadata, asset_ref),
+                            );
+                        } else if !potentially_deferrable
+                            && assessment.conditional_assets.contains(asset_ref)
+                        {
+                            observed.insert(GeneratedBlockerReason::EvaluateConditionalNew);
+                            insert_blocker(
+                                &mut blockers,
+                                asset_ref,
+                                BlockerAssetKind::ConditionalGenerated,
+                            );
+                        }
+                        if potentially_deferrable && assessment.shared_assets.contains(asset_ref) {
+                            observed.insert(GeneratedBlockerReason::EvaluateSharedNew);
+                            insert_blocker(
+                                &mut blockers,
+                                asset_ref,
+                                kind_for_shared(&assessment.blocker_metadata, asset_ref),
+                            );
+                        }
+                    });
+                }
+                debug_assert!(observed.primary().is_some());
+                diagnostics.record_generated_blocker_reasons(
+                    &candidate.builder,
+                    potentially_deferrable,
+                    observed,
+                    subreason,
+                );
+                if let Some(accum) = &mut blocker_accum {
+                    accum.record_candidate(
+                        &candidate.builder,
+                        &blockers,
+                        &assessment.blocker_metadata,
+                    );
+                }
+            }
             continue;
         }
         if reaches(&lifecycle_old) || reaches(&lifecycle_new) {
             counts.deleted_or_appeared += 1;
+            if diagnostics.enabled {
+                diagnostics.record_cross(
+                    &candidate.builder,
+                    potentially_deferrable,
+                    EvaluateOutcome::DeletedOrAppeared,
+                );
+            }
             continue;
         }
         if reaches(&unanswered_old) || reaches(&unanswered_new) {
             counts.unanswered_unit += 1;
+            if diagnostics.enabled {
+                diagnostics.record_cross(
+                    &candidate.builder,
+                    potentially_deferrable,
+                    EvaluateOutcome::UnansweredUnit,
+                );
+            }
             continue;
         }
         let folds = candidate
@@ -1076,15 +1498,30 @@ pub(super) fn evaluate(
             .map(|root| old_folds.get(root).zip(new_folds.get(root)));
         if folds.clone().any(|fold| fold.is_none()) {
             counts.missing_evidence += 1;
+            if diagnostics.enabled {
+                diagnostics.record_cross(
+                    &candidate.builder,
+                    potentially_deferrable,
+                    EvaluateOutcome::MissingEvidence,
+                );
+            }
             continue;
         }
         if folds.flatten().any(|(old, new)| old != new) {
             counts.signature_changed += 1;
+            if diagnostics.enabled {
+                diagnostics.record_cross(
+                    &candidate.builder,
+                    potentially_deferrable,
+                    EvaluateOutcome::SignatureChanged,
+                );
+            }
             continue;
         }
         if let Some(proof) = &candidate.deferred {
             if let Some(index) = &mut adopted_reach {
                 let mut uncovered = false;
+                let mut uncovered_blockers: BTreeMap<&str, BlockerAssetKind> = BTreeMap::new();
                 let roots = candidate
                     .roots
                     .iter()
@@ -1092,14 +1529,49 @@ pub(super) fn evaluate(
                     .map(String::as_str);
                 index.for_each_reachable(roots, |asset| {
                     // Assessment emits obligations in asset order.
-                    uncovered |= proof
+                    if proof
                         .obligations
                         .binary_search_by(|o| o.asset.as_str().cmp(asset))
-                        .is_err();
+                        .is_err()
+                    {
+                        uncovered = true;
+                        if diagnostics.enabled
+                            && let Some(asset_ref) =
+                                assessment.conditional_assets.get(asset).map(String::as_str)
+                        {
+                            insert_blocker(
+                                &mut uncovered_blockers,
+                                asset_ref,
+                                BlockerAssetKind::ObligationUncoveredConditional,
+                            );
+                        }
+                    }
                 });
                 if uncovered {
                     diagnostics.total_generated_blocked += 1;
                     counts.generated_asset += 1;
+                    if diagnostics.enabled {
+                        diagnostics.record_cross(
+                            &candidate.builder,
+                            true,
+                            EvaluateOutcome::GeneratedAsset,
+                        );
+                        let mut observed = ObservedReasons::default();
+                        observed.insert(GeneratedBlockerReason::EvaluateObligationUncovered);
+                        diagnostics.record_generated_blocker_reasons(
+                            &candidate.builder,
+                            true,
+                            observed,
+                            None,
+                        );
+                        if let Some(accum) = &mut blocker_accum {
+                            accum.record_candidate(
+                                &candidate.builder,
+                                &uncovered_blockers,
+                                &assessment.blocker_metadata,
+                            );
+                        }
+                    }
                     continue;
                 }
             }
@@ -1113,17 +1585,37 @@ pub(super) fn evaluate(
                         || !bound_fingerprints.contains_key(asset)
                 }) {
                     counts.missing_evidence += 1;
+                    if diagnostics.enabled {
+                        diagnostics.record_cross(
+                            &candidate.builder,
+                            true,
+                            EvaluateOutcome::MissingEvidence,
+                        );
+                    }
                     continue;
                 }
             }
             diagnostics.total_waived += 1;
             counts.deferred += 1;
+            if diagnostics.enabled {
+                diagnostics.record_cross(&candidate.builder, true, EvaluateOutcome::Deferred);
+            }
             deferred.insert(candidate.key.clone(), proof.clone());
         } else {
             diagnostics.total_waived += 1;
             counts.signature_unchanged += 1;
+            if diagnostics.enabled {
+                diagnostics.record_cross(
+                    &candidate.builder,
+                    false,
+                    EvaluateOutcome::SignatureUnchanged,
+                );
+            }
             clean_actions.insert(candidate.key.clone());
         }
+    }
+    if let Some(accum) = blocker_accum {
+        diagnostics.generated_blocker_assets = accum.finish();
     }
     // A deferred action is a leaf. Even same-phase resolver consumption
     // must exclude every obligated producer from the activation wave.
@@ -1164,6 +1656,150 @@ pub(super) fn merge_baseline_edges(
         }
         state.resolver_dep_graph.insert(asset, deps);
     }
+}
+
+fn assess_observed_reasons(
+    candidate: &Candidate,
+) -> (ObservedReasons, Option<ConditionalNotDeferredSubreason>) {
+    let mut observed = ObservedReasons::default();
+    match candidate.assess_status {
+        CandidateAssessStatus::BlockedUnstable { also_conditional } => {
+            observed.insert(GeneratedBlockerReason::AssessmentBlockedUnstable);
+            if also_conditional {
+                observed.insert(GeneratedBlockerReason::AssessmentConditionalNotDeferred);
+            }
+            (observed, None)
+        }
+        CandidateAssessStatus::ConditionalNotDeferred(subreason) => {
+            observed.insert(GeneratedBlockerReason::AssessmentConditionalNotDeferred);
+            (observed, Some(subreason))
+        }
+        CandidateAssessStatus::Clear | CandidateAssessStatus::Deferred => {
+            observed.insert(GeneratedBlockerReason::AssessmentBlockedUnstable);
+            (observed, None)
+        }
+    }
+}
+
+fn kind_for_unstable(
+    metadata: &BTreeMap<String, BlockerAssetInfo>,
+    asset: &str,
+) -> BlockerAssetKind {
+    if metadata
+        .get(asset)
+        .is_some_and(|info| info.is_shared_part_contribution)
+    {
+        BlockerAssetKind::SharedPartContribution
+    } else {
+        BlockerAssetKind::UnstableGenerated
+    }
+}
+
+fn kind_for_unclassified(
+    metadata: &BTreeMap<String, BlockerAssetInfo>,
+    asset: &str,
+) -> BlockerAssetKind {
+    if metadata
+        .get(asset)
+        .is_some_and(|info| info.is_shared_part_contribution)
+    {
+        BlockerAssetKind::SharedPartContribution
+    } else {
+        BlockerAssetKind::UnclassifiedGenerated
+    }
+}
+
+fn kind_for_shared(metadata: &BTreeMap<String, BlockerAssetInfo>, asset: &str) -> BlockerAssetKind {
+    match metadata.get(asset).and_then(|info| info.shared_role) {
+        Some(SharedAssetRole::Part) => BlockerAssetKind::SharedLibraryPart,
+        Some(SharedAssetRole::OwnerInput) => BlockerAssetKind::SharedLibraryOwnerInput,
+        None => BlockerAssetKind::SharedLibraryAsset,
+    }
+}
+
+/// Builds metrics-only metadata for assets that can be blockers (the generated
+/// universe plus shared-library scope assets; the generated universe covers
+/// every planned and recorded output, so this is linear in output count and
+/// only runs with metrics on): planned producer builder/phase
+/// (falling back to unique recorded owner builder with `producer_phase = None`
+/// when no planned producer exists; `None` when absent or ambiguous),
+/// shared-part ownership, and shared-library scope roles.
+fn build_blocker_metadata(
+    state: &GraphState,
+    specs: &[BuildSpec],
+    generated: &BTreeSet<String>,
+    shared_libraries: Option<&super::shared_parts::SharedLibraryPlan>,
+) -> BTreeMap<String, BlockerAssetInfo> {
+    let (shared_parts, shared_owner_inputs) = shared_libraries
+        .map(super::shared_parts::SharedLibraryPlan::cutoff_scope_roles)
+        .unwrap_or_default();
+    let mut relevant: BTreeSet<&str> = generated.iter().map(String::as_str).collect();
+    relevant.extend(shared_parts.iter().copied());
+    relevant.extend(shared_owner_inputs.iter().copied());
+    if relevant.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut planned: BTreeMap<&str, Option<&BuildSpec>> = BTreeMap::new();
+    let mut owns_part_assets: BTreeSet<&str> = BTreeSet::new();
+    for spec in specs {
+        for output in &spec.outputs {
+            let asset = output.as_str();
+            if !relevant.contains(asset) {
+                continue;
+            }
+            if super::shared_parts::owns_part(spec, asset) {
+                owns_part_assets.insert(asset);
+            }
+            planned
+                .entry(asset)
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(spec));
+        }
+    }
+    let mut recorded: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for action in state.actions.values() {
+        for output in &action.outputs {
+            let asset = output.as_str();
+            if !relevant.contains(asset) {
+                continue;
+            }
+            recorded
+                .entry(asset)
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(action.builder.as_str()));
+        }
+    }
+    let mut metadata = BTreeMap::new();
+    for asset in relevant {
+        let (producer_builder, producer_phase) = match planned.get(asset) {
+            Some(Some(spec)) => (
+                Some(spec.instance.builder.id.clone()),
+                Some(spec.instance.phase),
+            ),
+            Some(None) => (None, None),
+            None => match recorded.get(asset) {
+                Some(Some(builder)) => (Some((*builder).to_owned()), None),
+                _ => (None, None),
+            },
+        };
+        let shared_role = if shared_parts.contains(asset) {
+            Some(SharedAssetRole::Part)
+        } else if shared_owner_inputs.contains(asset) {
+            Some(SharedAssetRole::OwnerInput)
+        } else {
+            None
+        };
+        metadata.insert(
+            asset.to_owned(),
+            BlockerAssetInfo {
+                producer_builder,
+                producer_phase,
+                is_shared_part_contribution: owns_part_assets.contains(asset),
+                shared_role,
+            },
+        );
+    }
+    metadata
 }
 
 fn external_unit_fingerprint(seed: &str, asset: &str) -> String {
