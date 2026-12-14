@@ -5300,3 +5300,547 @@ fn generated_blocker_cross_tab_missing_evidence_and_unanswered_unit() {
         );
     }
 }
+
+#[test]
+fn cost_gate_decision_table() {
+    use super::gate::{
+        GateInputs, GateOutcome, GateReason, MIN_CANDIDATES_PER_GENERATED, SMALL_CLOSURE_MAX_UNITS,
+        SMALL_GENERATED_IN_CLOSURE_MAX, decide,
+    };
+
+    struct Case {
+        name: &'static str,
+        inputs: GateInputs,
+        enabled: bool,
+        outcome: GateOutcome,
+        reason: GateReason,
+        skipped: &'static str,
+    }
+
+    let cases = [
+        Case {
+            name: "sp_like_riverpod_and_mockito",
+            inputs: GateInputs {
+                candidates: 939,
+                builders: 2,
+                closure_units: 2600,
+                generated_in_closure: 700,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Withdraw,
+            reason: GateReason::GeneratedDensityTooHigh,
+            skipped: "early_exit,stability,fingerprint_query",
+        },
+        Case {
+            name: "sp_like_mockito_only",
+            inputs: GateInputs {
+                candidates: 391,
+                builders: 1,
+                closure_units: 2600,
+                generated_in_closure: 700,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Withdraw,
+            reason: GateReason::GeneratedDensityTooHigh,
+            skipped: "early_exit,stability,fingerprint_query",
+        },
+        Case {
+            name: "ws_like_mockito_80_packages",
+            inputs: GateInputs {
+                candidates: 1451,
+                builders: 1,
+                closure_units: 5000,
+                generated_in_closure: 400,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Withdraw,
+            reason: GateReason::GeneratedDensityTooHigh,
+            skipped: "early_exit,stability,fingerprint_query",
+        },
+        Case {
+            name: "ws_like_lower_generated_edge",
+            inputs: GateInputs {
+                candidates: 1451,
+                builders: 1,
+                closure_units: 3000,
+                generated_in_closure: 150,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Withdraw,
+            reason: GateReason::GeneratedDensityTooHigh,
+            skipped: "early_exit,stability,fingerprint_query",
+        },
+        Case {
+            name: "fanout_source_only_200",
+            inputs: GateInputs {
+                candidates: 200,
+                builders: 1,
+                closure_units: 201,
+                generated_in_closure: 0,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Proceed,
+            reason: GateReason::NoGeneratedInClosure,
+            skipped: "none",
+        },
+        Case {
+            name: "fanout_source_only_large",
+            inputs: GateInputs {
+                candidates: 2000,
+                builders: 1,
+                closure_units: 3000,
+                generated_in_closure: 0,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Proceed,
+            reason: GateReason::NoGeneratedInClosure,
+            skipped: "none",
+        },
+        Case {
+            name: "fixture_small_closure_with_generated_parts",
+            inputs: GateInputs {
+                candidates: 3,
+                builders: 1,
+                closure_units: 12,
+                generated_in_closure: 3,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Proceed,
+            reason: GateReason::SmallClosure,
+            skipped: "none",
+        },
+        Case {
+            name: "small_closure_exact_boundary",
+            inputs: GateInputs {
+                candidates: 3,
+                builders: 1,
+                closure_units: SMALL_CLOSURE_MAX_UNITS,
+                generated_in_closure: 20,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Proceed,
+            reason: GateReason::SmallClosure,
+            skipped: "none",
+        },
+        Case {
+            name: "conditional_closure_fixture_with_large_external_deps",
+            inputs: GateInputs {
+                candidates: 3,
+                builders: 1,
+                closure_units: 550,
+                generated_in_closure: 1,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Proceed,
+            reason: GateReason::FewGeneratedInClosure,
+            skipped: "none",
+        },
+        Case {
+            name: "few_generated_exact_boundary",
+            inputs: GateInputs {
+                candidates: 5,
+                builders: 1,
+                closure_units: SMALL_CLOSURE_MAX_UNITS + 1,
+                generated_in_closure: SMALL_GENERATED_IN_CLOSURE_MAX,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Proceed,
+            reason: GateReason::FewGeneratedInClosure,
+            skipped: "none",
+        },
+        Case {
+            name: "candidates_greatly_outnumber_generated",
+            inputs: GateInputs {
+                candidates: 500,
+                builders: 1,
+                closure_units: 600,
+                generated_in_closure: 20,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Proceed,
+            reason: GateReason::SufficientCandidateRatio,
+            skipped: "none",
+        },
+        Case {
+            name: "ratio_exact_boundary_proceeds",
+            inputs: GateInputs {
+                candidates: (SMALL_GENERATED_IN_CLOSURE_MAX + 1) * MIN_CANDIDATES_PER_GENERATED,
+                builders: 1,
+                closure_units: SMALL_CLOSURE_MAX_UNITS + 1,
+                generated_in_closure: SMALL_GENERATED_IN_CLOSURE_MAX + 1,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Proceed,
+            reason: GateReason::SufficientCandidateRatio,
+            skipped: "none",
+        },
+        Case {
+            name: "ratio_one_below_boundary_withdraws",
+            inputs: GateInputs {
+                candidates: (SMALL_GENERATED_IN_CLOSURE_MAX + 1) * MIN_CANDIDATES_PER_GENERATED - 1,
+                builders: 1,
+                closure_units: SMALL_CLOSURE_MAX_UNITS + 1,
+                generated_in_closure: SMALL_GENERATED_IN_CLOSURE_MAX + 1,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: true,
+            outcome: GateOutcome::Withdraw,
+            reason: GateReason::GeneratedDensityTooHigh,
+            skipped: "early_exit,stability,fingerprint_query",
+        },
+        Case {
+            name: "gate_disabled_forces_proceed_on_sp_like",
+            inputs: GateInputs {
+                candidates: 939,
+                builders: 2,
+                closure_units: 2600,
+                generated_in_closure: 700,
+                changed_units: 1,
+                queryable_changed_units: 1,
+            },
+            enabled: false,
+            outcome: GateOutcome::Proceed,
+            reason: GateReason::Disabled,
+            skipped: "none",
+        },
+    ];
+
+    for case in cases {
+        let decision = decide(case.inputs.clone(), case.enabled);
+        assert_eq!(decision.outcome, case.outcome, "case {}", case.name);
+        assert_eq!(decision.reason, case.reason, "case {}", case.name);
+        assert_eq!(
+            decision.skipped_stages_str(),
+            case.skipped,
+            "case {}",
+            case.name
+        );
+        assert_eq!(decision.inputs, case.inputs, "case {}", case.name);
+    }
+}
+
+#[test]
+fn cost_gate_env_parsing_keeps_default_on_invalid_values() {
+    use super::gate::parse_gate_enabled;
+
+    for enabled_value in [
+        None,
+        Some(""),
+        Some("1"),
+        Some("true"),
+        Some("on"),
+        Some("ON"),
+        Some("yes"),
+        Some("invalid"),
+        Some("off_typo"),
+    ] {
+        assert!(
+            parse_gate_enabled(enabled_value),
+            "expected gate enabled for {enabled_value:?}"
+        );
+    }
+
+    for disabled_value in [
+        Some("0"),
+        Some("false"),
+        Some("FALSE"),
+        Some("False"),
+        Some("off"),
+        Some("OFF"),
+        Some("Off"),
+    ] {
+        assert!(
+            !parse_gate_enabled(disabled_value),
+            "expected gate disabled for {disabled_value:?}"
+        );
+    }
+}
+
+fn dense_generated_assess_fixture() -> (GraphState, Vec<BuildSpec>, Snapshot, BTreeSet<String>) {
+    let mut state = GraphState::default();
+    let mut specs = Vec::new();
+    let mut current = Snapshot::new();
+    let mut generated = BTreeSet::new();
+
+    let shared = "app|lib/shared.dart";
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        shared,
+        "v1",
+        "v2",
+        Some("fp-shared"),
+    );
+
+    // 50 plain libraries and 25 generated parts in the shared closure ->
+    // closure_units = 1 (shared) + 50 (plain) + 25 (gen) + 20 (candidates) = 96 (> 64)
+    // generated_in_closure = 25 (> 8)
+    // candidates = 20 (< 25 * 10 = 250) -> withdraws when gate is enabled.
+    let mut shared_deps = Vec::new();
+    for i in 0..50 {
+        let plain = format!("app|lib/plain_{i:02}.dart");
+        let fp = format!("fp-plain-{i}");
+        insert_snapshot(&mut state, &mut current, &plain, "p1", "p1", Some(&fp));
+        shared_deps.push(plain);
+    }
+    for i in 0..25 {
+        let src = format!("app|lib/gen_src_{i:02}.dart");
+        let part = format!("app|lib/gen_src_{i:02}.g.dart");
+        let fp = format!("fp-gen-{i}");
+        insert_snapshot(&mut state, &mut current, &src, "s1", "s1", None);
+        insert_snapshot(&mut state, &mut current, &part, "g1", "g1", Some(&fp));
+        let producer = make_test_spec_with_id("app:partgen", 0, &src, &part, false);
+        record_success_action(&mut state, &producer, &[&src]);
+        specs.push(producer);
+        generated.insert(part.clone());
+        shared_deps.push(part);
+    }
+    state.resolver_dep_graph.insert(shared.into(), shared_deps);
+
+    for i in 0..20 {
+        let builder = if i < 10 { "app:alpha" } else { "app:beta" };
+        let input = format!("app|lib/cand_{i:02}.dart");
+        let out = format!("app|lib/cand_{i:02}.out");
+        let fp = format!("fp-cand-{i}");
+        insert_snapshot(&mut state, &mut current, &input, "c1", "c1", Some(&fp));
+        insert_snapshot(&mut state, &mut current, &out, "o1", "o1", None);
+        state
+            .resolver_dep_graph
+            .insert(input.clone(), vec![shared.into()]);
+        let spec = make_test_spec_with_id(builder, 1, &input, &out, true);
+        record_success_action(&mut state, &spec, &[&input]);
+        specs.push(spec);
+    }
+
+    (state, specs, current, generated)
+}
+
+#[test]
+fn cost_gate_assess_withdraws_before_stability_and_keeps_totals_coherent() {
+    let (state, specs, current, generated) = dense_generated_assess_fixture();
+    let context = state.dirty_context(&current);
+    let scope = DeferralScope::default();
+
+    for metrics_enabled in [true, false] {
+        reset_stability_call_count();
+        let mut cycle_relevant = false;
+        let mut diag = CutoffDiagnostics {
+            enabled: metrics_enabled,
+            ..Default::default()
+        };
+        let assessment = assess_scheduled_with_gate(
+            &state,
+            &specs,
+            &context,
+            &current,
+            &generated,
+            &scope,
+            None,
+            &mut cycle_relevant,
+            &mut diag,
+            true,
+        );
+        assert!(
+            assessment.is_none(),
+            "gate must withdraw (metrics_enabled={metrics_enabled})"
+        );
+        assert_eq!(
+            stability_call_count(),
+            0,
+            "withdrawal must skip stability proof (metrics_enabled={metrics_enabled})"
+        );
+        assert!(!cycle_relevant);
+        assert!(!diag.preflight_skipped);
+        assert!(diag.gate_withdrawn());
+        assert_eq!(diag.total_candidates, 20);
+        assert_eq!(diag.total_generated_blocked, 0);
+        assert_eq!(diag.total_waived, 0);
+        assert_eq!(diag.blocked_notice(), None);
+        assert_eq!(diag.query_units, 0);
+        assert_eq!(
+            diag.cost_gate_line().as_deref(),
+            Some(
+                "Rust cutoff metrics: stage=cost_gate decision=withdraw reason=generated_density_too_high candidates=20 builders=2 closure_units=96 generated_in_closure=25 changed_units=1 queryable_changed_units=1 skipped=early_exit,stability,fingerprint_query"
+            )
+        );
+        if metrics_enabled {
+            assert_eq!(diag.assess["app:alpha"].candidates, 10);
+            assert_eq!(diag.assess["app:beta"].candidates, 10);
+        } else {
+            assert!(diag.assess.is_empty());
+        }
+        assert!(diag.evaluate.is_empty());
+    }
+
+    // Schedule-rescue call with Some(&schedule) makes the identical decision.
+    reset_stability_call_count();
+    let empty_schedule = BTreeSet::new();
+    let mut cycle_relevant = false;
+    let mut rescue_diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let rescued = assess_scheduled_with_gate(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &scope,
+        Some(&empty_schedule),
+        &mut cycle_relevant,
+        &mut rescue_diag,
+        true,
+    );
+    assert!(rescued.is_none());
+    assert!(rescue_diag.gate_withdrawn());
+    assert_eq!(stability_call_count(), 0);
+
+    // With gate disabled, assessment proceeds into stability and returns Some(Assessment).
+    reset_stability_call_count();
+    let mut cycle_relevant = false;
+    let mut disabled_diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = assess_scheduled_with_gate(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &scope,
+        None,
+        &mut cycle_relevant,
+        &mut disabled_diag,
+        false,
+    );
+    assert!(assessment.is_some());
+    assert!(!disabled_diag.gate_withdrawn());
+    assert_eq!(
+        disabled_diag
+            .cost_gate
+            .as_ref()
+            .map(|d| (d.outcome, d.reason)),
+        Some((GateOutcome::Proceed, GateReason::Disabled))
+    );
+    assert_eq!(stability_call_count(), 1);
+    assert_eq!(
+        disabled_diag.cost_gate_line().as_deref(),
+        Some(
+            "Rust cutoff metrics: stage=cost_gate decision=proceed reason=disabled candidates=20 builders=2 closure_units=96 generated_in_closure=25 changed_units=1 queryable_changed_units=1 skipped=none"
+        )
+    );
+}
+
+#[test]
+fn is_known_generated_tracks_unrecorded_declared_outputs_across_scan_and_hashset_paths() {
+    for changed_count in [8usize, 9usize] {
+        let mut state = GraphState::default();
+        let mut current = Snapshot::new();
+        let mut specs = Vec::new();
+        // Recorded generated set intentionally omits the newly declared output.
+        let generated = BTreeSet::new();
+
+        let producer_src = "app|lib/producer.dart";
+        let declared_out = "app|lib/newly_declared.g.dart";
+        insert_snapshot(&mut state, &mut current, producer_src, "ps1", "ps1", None);
+        insert_snapshot(
+            &mut state,
+            &mut current,
+            declared_out,
+            "v1",
+            "v2",
+            Some("fp-declared-out"),
+        );
+        let producer_spec =
+            make_test_spec_with_id("app:partgen", 0, producer_src, declared_out, false);
+        specs.push(producer_spec);
+
+        // Add unrelated changed files outside the closure so changed_set.len()
+        // hits both the <= 8 scan path (8) and the > 8 HashSet path (9).
+        for i in 0..(changed_count - 1) {
+            let unrelated = format!("app|lib/unrelated_{i:02}.dart");
+            insert_snapshot(&mut state, &mut current, &unrelated, "u1", "u2", None);
+        }
+
+        let cand_input = "app|lib/cand.dart";
+        let cand_out = "app|lib/cand.out";
+        insert_snapshot(
+            &mut state,
+            &mut current,
+            cand_input,
+            "c1",
+            "c1",
+            Some("fp-cand"),
+        );
+        insert_snapshot(&mut state, &mut current, cand_out, "o1", "o1", None);
+        state
+            .resolver_dep_graph
+            .insert(cand_input.into(), vec![declared_out.into()]);
+        let cand_spec = make_test_spec_with_id("app:consumer", 1, cand_input, cand_out, true);
+        record_success_action(&mut state, &cand_spec, &[cand_input]);
+        specs.push(cand_spec);
+
+        let context = state.dirty_context(&current);
+        assert_eq!(context.changed().len(), changed_count);
+
+        let scope = DeferralScope::default();
+        let mut cycle_relevant = false;
+        let mut diag = CutoffDiagnostics {
+            enabled: true,
+            ..Default::default()
+        };
+        let assessment = assess_scheduled_with_gate(
+            &state,
+            &specs,
+            &context,
+            &current,
+            &generated,
+            &scope,
+            None,
+            &mut cycle_relevant,
+            &mut diag,
+            true,
+        );
+
+        assert!(
+            assessment.is_none(),
+            "declared output must be excluded from query (changed_count={changed_count})"
+        );
+        assert!(
+            diag.cost_gate.is_none(),
+            "empty-query exit must occur before the cost gate (changed_count={changed_count})"
+        );
+        assert_eq!(diag.total_candidates, 1);
+        assert_eq!(diag.total_generated_blocked, 1);
+        let counts = &diag.assess["app:consumer"];
+        assert_eq!(counts.no_query_generated_asset, 1);
+        assert_eq!(counts.no_query_deleted_or_appeared, 0);
+    }
+}

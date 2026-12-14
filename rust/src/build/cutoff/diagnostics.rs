@@ -1,3 +1,4 @@
+use super::gate::GateDecision;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -38,6 +39,10 @@ pub(in crate::build) struct CutoffDiagnostics {
     /// recorded graph alone, so `prepare_cutoff` prints the
     /// evaluate counters even though no preflight ran.
     pub(in crate::build) preflight_skipped: bool,
+    /// Outcome of the structural pre-gate in [`super::assess_scheduled`],
+    /// recorded whenever assessment reaches the gate (independent of
+    /// `enabled`).
+    pub(in crate::build) cost_gate: Option<GateDecision>,
     /// Aggregate totals maintained regardless of `enabled` so the
     /// user-facing blocked notice does not pay for per-builder maps.
     pub(in crate::build) total_candidates: usize,
@@ -584,6 +589,32 @@ impl CutoffDiagnostics {
         }
     }
 
+    pub(in crate::build) fn gate_withdrawn(&self) -> bool {
+        self.cost_gate
+            .as_ref()
+            .is_some_and(GateDecision::is_withdraw)
+    }
+
+    /// Formats the `stage=cost_gate` metrics line when assessment reached
+    /// the structural pre-gate.
+    pub(in crate::build) fn cost_gate_line(&self) -> Option<String> {
+        self.cost_gate.as_ref().map(|decision| {
+            let inputs = &decision.inputs;
+            format!(
+                "Rust cutoff metrics: stage=cost_gate decision={} reason={} candidates={} builders={} closure_units={} generated_in_closure={} changed_units={} queryable_changed_units={} skipped={}",
+                decision.outcome.as_str(),
+                decision.reason.as_str(),
+                inputs.candidates,
+                inputs.builders,
+                inputs.closure_units,
+                inputs.generated_in_closure,
+                inputs.changed_units,
+                inputs.queryable_changed_units,
+                decision.skipped_stages_str(),
+            )
+        })
+    }
+
     /// The assessment counters print before the fallible worker
     /// preflight starts, so a failed query still leaves them in
     /// the output; the evaluation counters print after evaluation.
@@ -598,11 +629,19 @@ impl CutoffDiagnostics {
                 "Rust cutoff metrics: changed_units={} generated_assets={} query_units={} baseline_units={} preflight_skipped=1",
                 self.changed_units, self.generated_assets, self.query_units, self.baseline_units,
             );
+        } else if self.gate_withdrawn() {
+            eprintln!(
+                "Rust cutoff metrics: changed_units={} generated_assets={} query_units={} baseline_units={} gate_withdrawn=1",
+                self.changed_units, self.generated_assets, self.query_units, self.baseline_units,
+            );
         } else {
             eprintln!(
                 "Rust cutoff metrics: changed_units={} generated_assets={} query_units={} baseline_units={}",
                 self.changed_units, self.generated_assets, self.query_units, self.baseline_units,
             );
+        }
+        if let Some(line) = self.cost_gate_line() {
+            eprintln!("{line}");
         }
         for (builder, counts) in &self.assess {
             eprintln!(
