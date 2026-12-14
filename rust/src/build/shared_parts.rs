@@ -150,6 +150,16 @@ impl SharedLibraryPlan {
             .collect();
         (assets, producers)
     }
+
+    pub(super) fn cutoff_scope_roles(&self) -> (BTreeSet<&str>, BTreeSet<&str>) {
+        let parts = self.libraries.keys().map(String::as_str).collect();
+        let owner_inputs = self
+            .libraries
+            .values()
+            .map(|library| library.owner.input.as_str())
+            .collect();
+        (parts, owner_inputs)
+    }
 }
 
 pub(super) struct SharedLibraryCoordinator<'a> {

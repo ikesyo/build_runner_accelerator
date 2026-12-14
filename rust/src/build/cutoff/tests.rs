@@ -1885,42 +1885,13 @@ fn make_test_spec(
     output: &str,
     api_cutoff: bool,
 ) -> BuildSpec {
-    use crate::builder::{BuildTo, BuilderDefinition};
-    use crate::plan::{BuildAction, BuilderInstance};
-    use std::sync::Arc;
-
-    let id = format!("app:{builder_name}");
-    let builder = Arc::new(BuilderDefinition {
-        adds_to_library: false,
-        id: id.clone(),
-        kind: BuilderKind::Normal,
-        extensions: vec![],
-        post_process_input_extensions: vec![],
-        build_to: BuildTo::Source,
+    make_test_spec_with_id(
+        &format!("app:{builder_name}"),
         phase,
-        is_optional: false,
-        output_is_optional: false,
-        required_input_suffixes: vec![],
-        excluded_input_suffixes: vec![],
-        applies_builder: None,
-        triggers: vec![],
-    });
-    let instance = Arc::new(BuilderInstance {
-        builder,
-        target: "app:app".to_string(),
-        package: "app".to_string(),
-        is_root: true,
-        phase,
-        instance_key: id,
-        options: serde_json::Map::new(),
-        part_directive_suffix: None,
+        input,
+        output,
         api_cutoff,
-    });
-    Arc::new(BuildAction {
-        instance,
-        input: input.to_string(),
-        outputs: vec![output.to_string()],
-    })
+    )
 }
 
 fn insert_snapshot(
@@ -2771,4 +2742,2561 @@ fn evaluate_constant_folds_external_units_and_queries_unbound_snapshot_units() {
     let changed = reassess(&current);
     assert!(!changed.baseline.contains(unit));
     assert!(changed.query.contains(&(unit.into(), "b3-u2".into())));
+}
+
+fn record_success_action(state: &mut GraphState, spec: &BuildSpec, entrypoints: &[&str]) {
+    let output_digests = spec
+        .outputs
+        .iter()
+        .filter_map(|output| {
+            state
+                .assets
+                .get(output)
+                .map(|snap| (output.clone(), snap.digest.clone()))
+        })
+        .collect();
+    state.actions.insert(
+        spec.action_key(),
+        ActionState {
+            builder: spec.instance.builder.id.clone(),
+            input: spec.input.clone(),
+            outputs: spec.outputs.clone(),
+            output_digests,
+            resolver_entrypoints: entrypoints.iter().map(|e| (*e).to_owned()).collect(),
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+}
+
+#[test]
+fn generated_blocker_mixed_fixture_and_unclassified_paths() {
+    use diagnostics::{
+        AssetKind, BlockerAssetKind, BlockerGroupCounts, BlockerGroupKey, CrossKey,
+        EvaluateOutcome, GeneratedBlockerReason, ReasonCounts, ReasonKey,
+    };
+
+    let prod_cond = make_test_spec(
+        "gen",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond.g.dart",
+        false,
+    );
+    let prod_freezed = make_test_spec(
+        "freezed",
+        1,
+        "app|lib/model.dart",
+        "app|lib/new_gen.freezed.dart",
+        false,
+    );
+    let prod_combining = make_test_spec(
+        "combining",
+        1,
+        "app|lib/other.dart",
+        "app|lib/adopted_gen.g.dart",
+        false,
+    );
+    let c_clean = make_test_spec("summary", 2, "app|lib/c_clean.dart", "app|lib/c1.txt", true);
+    let c_changed = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_changed.dart",
+        "app|lib/c2.txt",
+        true,
+    );
+    let c_defer_ok = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_defer_ok.dart",
+        "app|lib/c3.txt",
+        true,
+    );
+    let c_unclassified_new = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_unclassified_new.dart",
+        "app|lib/c4.txt",
+        true,
+    );
+    let c_unclassified_old = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_unclassified_old.dart",
+        "app|lib/c5.txt",
+        true,
+    );
+    let specs = vec![
+        prod_cond.clone(),
+        prod_freezed.clone(),
+        prod_combining.clone(),
+        c_clean.clone(),
+        c_changed.clone(),
+        c_defer_ok.clone(),
+        c_unclassified_new.clone(),
+        c_unclassified_old.clone(),
+    ];
+
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            ("app|lib/c_clean.dart", &["app|lib/shared.dart"]),
+            ("app|lib/c_changed.dart", &["app|lib/changed_api.dart"]),
+            (
+                "app|lib/c_defer_ok.dart",
+                &["app|lib/shared.dart", "app|lib/cond.g.dart"],
+            ),
+            (
+                "app|lib/c_unclassified_new.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond.g.dart",
+                    "app|lib/refreshed.dart",
+                ],
+            ),
+            (
+                "app|lib/c_unclassified_old.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond.g.dart",
+                    "app|lib/baseline_unit.dart",
+                ],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/changed_api.dart", &[]),
+            ("app|lib/refreshed.dart", &[]),
+            ("app|lib/baseline_unit.dart", &[]),
+            ("app|lib/cond.g.dart", &[]),
+            ("app|lib/new_gen.freezed.dart", &[]),
+            ("app|lib/adopted_gen.g.dart", &[]),
+        ]),
+        output_locations: BTreeMap::from([
+            ("app|lib/cond.g.dart".into(), false),
+            ("app|lib/new_gen.freezed.dart".into(), false),
+            ("app|lib/adopted_gen.g.dart".into(), false),
+        ]),
+        ..GraphState::default()
+    };
+
+    let mut current = Snapshot::new();
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/shared.dart",
+        "s1",
+        "s2",
+        Some("f-shared"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/changed_api.dart",
+        "a1",
+        "a2",
+        Some("f-api-old"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/refreshed.dart",
+        "r1",
+        "r2",
+        Some("f-refreshed"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/baseline_unit.dart",
+        "b1",
+        "b1",
+        None,
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/cond.g.dart",
+        "cg1",
+        "cg1",
+        Some("f-cond"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/new_gen.freezed.dart",
+        "ng1",
+        "ng1",
+        Some("f-new-gen"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/adopted_gen.g.dart",
+        "ag1",
+        "ag1",
+        Some("f-adopted-gen"),
+    );
+    for (asset, digest, fp) in [
+        ("app|lib/model.dart", "m1", "f-model"),
+        ("app|lib/other.dart", "o1", "f-other"),
+        ("app|lib/c_clean.dart", "c1", "f-c1"),
+        ("app|lib/c_changed.dart", "c2", "f-c2"),
+        ("app|lib/c_defer_ok.dart", "c3", "f-c3"),
+        ("app|lib/c_unclassified_new.dart", "c4", "f-c4"),
+        ("app|lib/c_unclassified_old.dart", "c5", "f-c5"),
+    ] {
+        insert_snapshot(&mut state, &mut current, asset, digest, digest, Some(fp));
+    }
+
+    record_success_action(&mut state, &prod_cond, &[]);
+    record_success_action(&mut state, &prod_freezed, &[]);
+    record_success_action(&mut state, &prod_combining, &[]);
+    for spec in [
+        &c_clean,
+        &c_changed,
+        &c_defer_ok,
+        &c_unclassified_new,
+        &c_unclassified_old,
+    ] {
+        record_success_action(&mut state, spec, &[spec.input.as_str()]);
+    }
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let mut diagnostics = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &DeferralScope::default(),
+        &mut diagnostics,
+    )
+    .expect("mixed fixture needs preflight");
+
+    let answers = BTreeMap::from([
+        (
+            "app|lib/shared.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-shared".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/changed_api.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-api-new".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/refreshed.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-refreshed".into()),
+                deps: Some(vec!["app|lib/new_gen.freezed.dart".into()]),
+            },
+        ),
+        (
+            "app|lib/baseline_unit.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-baseline".into()),
+                deps: Some(vec!["app|lib/adopted_gen.g.dart".into()]),
+            },
+        ),
+    ]);
+    let evidence = evaluate(&state, &assessment, &answers, "seed", &mut diagnostics);
+
+    assert_eq!(diagnostics.assess["app:summary"].candidates, 5);
+    assert_eq!(diagnostics.assess["app:summary"].potentially_deferrable, 3);
+    assert_eq!(diagnostics.evaluate["app:summary"].signature_unchanged, 1);
+    assert_eq!(diagnostics.evaluate["app:summary"].signature_changed, 1);
+    assert_eq!(diagnostics.evaluate["app:summary"].deferred, 1);
+    assert_eq!(diagnostics.evaluate["app:summary"].generated_asset, 2);
+
+    // Primary counts sum to generated_asset.
+    let primary_sum: usize = diagnostics
+        .generated_blocker_reasons
+        .values()
+        .map(|counts| counts.candidates)
+        .sum();
+    assert_eq!(
+        primary_sum,
+        diagnostics.evaluate["app:summary"].generated_asset
+    );
+
+    // Cross-tab sums to total candidates assessed into evaluate attribution.
+    let cross_sum: usize = diagnostics.generated_blocker_cross.values().sum();
+    assert_eq!(cross_sum, 5);
+    assert_eq!(
+        diagnostics.generated_blocker_cross[&CrossKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            outcome: EvaluateOutcome::SignatureUnchanged,
+        }],
+        1
+    );
+    assert_eq!(
+        diagnostics.generated_blocker_cross[&CrossKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            outcome: EvaluateOutcome::SignatureChanged,
+        }],
+        1
+    );
+    assert_eq!(
+        diagnostics.generated_blocker_cross[&CrossKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: true,
+            outcome: EvaluateOutcome::Deferred,
+        }],
+        1
+    );
+    assert_eq!(
+        diagnostics.generated_blocker_cross[&CrossKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: true,
+            outcome: EvaluateOutcome::GeneratedAsset,
+        }],
+        2
+    );
+
+    // Unclassified via learned_edges (old + new) vs refreshed deps (new only).
+    assert_eq!(
+        diagnostics.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: true,
+            reason: GeneratedBlockerReason::EvaluateGeneratedUnclassifiedOld,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 0,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diagnostics.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: true,
+            reason: GeneratedBlockerReason::EvaluateGeneratedUnclassifiedNew,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 2,
+            sole_observed_reason_candidates: 1,
+            ..Default::default()
+        }
+    );
+
+    // Blocker asset groups exclude the waived deferred candidate's conditional asset.
+    assert_eq!(diagnostics.generated_blocker_assets.len(), 2);
+    assert_eq!(
+        diagnostics.generated_blocker_assets[&BlockerGroupKey {
+            builder: "app:summary".into(),
+            kind: BlockerAssetKind::UnclassifiedGenerated,
+            producer_builder: Some("freezed".into()),
+            producer_phase: Some(1),
+            asset_kind: AssetKind::FreezedDart,
+        }],
+        BlockerGroupCounts {
+            blockers: 1,
+            candidates: 1,
+            sole_observed_blocker_candidates: 1,
+            candidate_blocker_pairs: 1,
+            max_candidates_per_blocker: 1,
+        }
+    );
+    assert_eq!(
+        diagnostics.generated_blocker_assets[&BlockerGroupKey {
+            builder: "app:summary".into(),
+            kind: BlockerAssetKind::UnclassifiedGenerated,
+            producer_builder: Some("combining".into()),
+            producer_phase: Some(1),
+            asset_kind: AssetKind::GDart,
+        }],
+        BlockerGroupCounts {
+            blockers: 1,
+            candidates: 1,
+            sole_observed_blocker_candidates: 1,
+            candidate_blocker_pairs: 1,
+            max_candidates_per_blocker: 1,
+        }
+    );
+
+    // Formatted lines must never leak asset paths or package-qualified asset ids.
+    for line in diagnostics
+        .generated_blocker_lines()
+        .into_iter()
+        .chain(diagnostics.generated_blocker_asset_lines())
+        .chain(diagnostics.generated_blocker_cross_lines())
+    {
+        assert!(line.starts_with("Rust cutoff metrics: stage=generated_blocker"));
+        assert!(!line.contains("lib/"), "leaked asset path: {line}");
+        assert!(!line.contains("app|"), "leaked asset id: {line}");
+    }
+
+    // Metrics disabled: no attribution structures populated and decisions match.
+    let mut disabled = CutoffDiagnostics::default();
+    let disabled_assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &DeferralScope::default(),
+        &mut disabled,
+    )
+    .expect("preflight matches when metrics disabled");
+    assert!(disabled_assessment.blocker_metadata.is_empty());
+    let disabled_evidence = evaluate(
+        &state,
+        &disabled_assessment,
+        &answers,
+        "seed",
+        &mut disabled,
+    );
+    assert!(disabled.generated_blocker_reasons.is_empty());
+    assert!(disabled.generated_blocker_assets.is_empty());
+    assert!(disabled.generated_blocker_cross.is_empty());
+    assert_eq!(disabled_evidence.clean_actions, evidence.clean_actions);
+    assert_eq!(
+        disabled_evidence.deferred.keys().collect::<Vec<_>>(),
+        evidence.deferred.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        disabled.total_generated_blocked,
+        diagnostics.total_generated_blocked
+    );
+    assert_eq!(disabled.total_waived, diagnostics.total_waived);
+}
+
+#[test]
+fn generated_blocker_assessment_inheritance_and_conditional_subreasons() {
+    use diagnostics::{GeneratedBlockerReason, ReasonCounts, ReasonKey};
+
+    let prod_cond = make_test_spec(
+        "gen",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond.g.dart",
+        false,
+    );
+    let prod_late = make_test_spec(
+        "late_gen",
+        3,
+        "app|lib/shared.dart",
+        "app|lib/late.g.dart",
+        false,
+    );
+    let prod_extra = make_test_spec(
+        "mock_gen",
+        1,
+        "app|lib/other.dart",
+        "app|lib/extra.mocks.dart",
+        false,
+    );
+    // Clean candidate keeps preflight active so evaluate runs.
+    let c_clean = make_test_spec("summary", 2, "app|lib/c_clean.dart", "app|lib/c0.txt", true);
+    // Reaches both unstable (orphan) and conditional in assess, plus unclassified in evaluate.
+    let c_unstable = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_unstable.dart",
+        "app|lib/c1.txt",
+        true,
+    );
+    // Conditional not deferred: non-leaf (its output is read by downstream).
+    let c_non_leaf = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_non_leaf.dart",
+        "app|lib/c2.txt",
+        true,
+    );
+    let downstream = make_test_spec("down", 3, "app|lib/c2.txt", "app|lib/down.txt", false);
+    // Conditional not deferred: scope/shape (output conflict).
+    let c_scope = make_test_spec("summary", 2, "app|lib/c_scope.dart", "app|lib/c3.txt", true);
+    // Conditional not deferred: conditional disqualified (later-phase producer).
+    let c_disqualified =
+        make_test_spec("summary", 2, "app|lib/c_disq.dart", "app|lib/c4.txt", true);
+    // Conditional not deferred: lifecycle reach (deleted unit in closure).
+    let c_lifecycle = make_test_spec("summary", 2, "app|lib/c_life.dart", "app|lib/c5.txt", true);
+
+    let specs = vec![
+        prod_cond.clone(),
+        prod_late.clone(),
+        prod_extra.clone(),
+        c_clean.clone(),
+        c_unstable.clone(),
+        c_non_leaf.clone(),
+        downstream.clone(),
+        c_scope.clone(),
+        c_disqualified.clone(),
+        c_lifecycle.clone(),
+    ];
+
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            ("app|lib/c_clean.dart", &["app|lib/shared.dart"]),
+            (
+                "app|lib/c_unstable.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/orphan_unstable.g.dart",
+                    "app|lib/cond.g.dart",
+                    "app|lib/refreshed.dart",
+                ],
+            ),
+            (
+                "app|lib/c_non_leaf.dart",
+                &["app|lib/shared.dart", "app|lib/cond.g.dart"],
+            ),
+            (
+                "app|lib/c_scope.dart",
+                &["app|lib/shared.dart", "app|lib/cond.g.dart"],
+            ),
+            (
+                "app|lib/c_disq.dart",
+                &["app|lib/shared.dart", "app|lib/late.g.dart"],
+            ),
+            (
+                "app|lib/c_life.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond.g.dart",
+                    "app|lib/deleted.dart",
+                ],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/refreshed.dart", &[]),
+            ("app|lib/deleted.dart", &[]),
+            ("app|lib/cond.g.dart", &[]),
+            ("app|lib/late.g.dart", &[]),
+            ("app|lib/orphan_unstable.g.dart", &[]),
+            ("app|lib/extra.mocks.dart", &[]),
+        ]),
+        output_locations: BTreeMap::from([
+            ("app|lib/cond.g.dart".into(), false),
+            ("app|lib/late.g.dart".into(), false),
+            ("app|lib/extra.mocks.dart".into(), false),
+        ]),
+        ..GraphState::default()
+    };
+
+    let mut current = Snapshot::new();
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/shared.dart",
+        "s1",
+        "s2",
+        Some("f-shared"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/refreshed.dart",
+        "r1",
+        "r2",
+        Some("f-refreshed"),
+    );
+    // Deleted asset: exists in previous state, absent from current snapshot.
+    state.assets.insert(
+        "app|lib/deleted.dart".into(),
+        crate::snapshot::AssetSnapshot {
+            stamp: None,
+            exists: true,
+            digest: "b3-del1".into(),
+            size: 1,
+        },
+    );
+    for (asset, digest, fp) in [
+        ("app|lib/other.dart", "o1", "f-other"),
+        ("app|lib/cond.g.dart", "cg1", "f-cond"),
+        ("app|lib/late.g.dart", "lg1", "f-late"),
+        ("app|lib/orphan_unstable.g.dart", "ou1", "f-ou"),
+        ("app|lib/extra.mocks.dart", "em1", "f-em"),
+        ("app|lib/c_clean.dart", "c0", "f-c0"),
+        ("app|lib/c_unstable.dart", "c1", "f-c1"),
+        ("app|lib/c_non_leaf.dart", "c2", "f-c2"),
+        ("app|lib/c_scope.dart", "c3", "f-c3"),
+        ("app|lib/c_disq.dart", "c4", "f-c4"),
+        ("app|lib/c_life.dart", "c5", "f-c5"),
+        ("app|lib/c2.txt", "t2", "f-t2"),
+    ] {
+        insert_snapshot(&mut state, &mut current, asset, digest, digest, Some(fp));
+    }
+
+    record_success_action(&mut state, &prod_cond, &[]);
+    record_success_action(&mut state, &prod_late, &[]);
+    record_success_action(&mut state, &prod_extra, &[]);
+    record_success_action(&mut state, &downstream, &[]);
+    // Orphan recorded owner (no planned producer) makes orphan_unstable.g.dart unstable.
+    state.actions.insert(
+        "app:orphan|app|lib/gone.dart".into(),
+        ActionState {
+            builder: "app:old_gen".into(),
+            input: "app|lib/gone.dart".into(),
+            outputs: vec!["app|lib/orphan_unstable.g.dart".into()],
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    for spec in [
+        &c_clean,
+        &c_unstable,
+        &c_non_leaf,
+        &c_scope,
+        &c_disqualified,
+        &c_lifecycle,
+    ] {
+        record_success_action(&mut state, spec, &[spec.input.as_str()]);
+    }
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let scope = DeferralScope {
+        conflicts: BTreeSet::from(["app|lib/c3.txt".to_string()]),
+        ..DeferralScope::default()
+    };
+    let mut diagnostics = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &scope,
+        &mut diagnostics,
+    )
+    .expect("clean candidate keeps preflight active");
+
+    let answers = BTreeMap::from([
+        (
+            "app|lib/shared.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-shared".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/refreshed.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-refreshed".into()),
+                deps: Some(vec!["app|lib/extra.mocks.dart".into()]),
+            },
+        ),
+    ]);
+    let _evidence = evaluate(&state, &assessment, &answers, "seed", &mut diagnostics);
+
+    assert_eq!(diagnostics.evaluate["app:summary"].signature_unchanged, 1);
+    assert_eq!(diagnostics.evaluate["app:summary"].generated_asset, 5);
+
+    // Candidate reaching unstable + conditional + refreshed unclassified keeps
+    // assessment_blocked_unstable as primary, while evaluate reasons count in any.
+    assert_eq!(
+        diagnostics.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::AssessmentBlockedUnstable,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 0,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diagnostics.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::EvaluateGeneratedUnclassifiedNew,
+        }],
+        ReasonCounts {
+            candidates: 0,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 0,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diagnostics.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::EvaluateGeneratedUnstableOld,
+        }],
+        ReasonCounts {
+            candidates: 0,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 0,
+            ..Default::default()
+        }
+    );
+    // The 4 conditional-not-deferred candidates each land in their own subreason;
+    // the unstable+conditional candidate counts in candidates_any only.
+    assert_eq!(
+        diagnostics.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::AssessmentConditionalNotDeferred,
+        }],
+        ReasonCounts {
+            candidates: 4,
+            candidates_any: 5,
+            sole_observed_reason_candidates: 0,
+            subreason_non_leaf: 1,
+            subreason_scope_or_shape: 1,
+            subreason_conditional_disqualified: 1,
+            subreason_lifecycle_reach: 1,
+        }
+    );
+    // Obligation coverage is never fabricated for main-check-blocked candidates.
+    assert!(
+        !diagnostics
+            .generated_blocker_reasons
+            .contains_key(&ReasonKey {
+                builder: "app:summary".into(),
+                potentially_deferrable: false,
+                reason: GeneratedBlockerReason::EvaluateObligationUncovered,
+            })
+    );
+
+    let primary_sum: usize = diagnostics
+        .generated_blocker_reasons
+        .values()
+        .map(|counts| counts.candidates)
+        .sum();
+    assert_eq!(primary_sum, 5);
+}
+
+#[test]
+fn generated_blocker_shared_and_obligation_uncovered_paths() {
+    use crate::builder::{BuildTo, BuilderDefinition};
+    use crate::plan::{BuildAction, BuilderInstance};
+    use diagnostics::{
+        AssetKind, BlockerAssetKind, BlockerGroupCounts, BlockerGroupKey, GeneratedBlockerReason,
+        ReasonCounts, ReasonKey,
+    };
+    use std::sync::Arc;
+
+    // Part A: evaluate_obligation_uncovered via adopted learned_edges.
+    let prod_a = make_test_spec(
+        "gen_a",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond_a.g.dart",
+        false,
+    );
+    let prod_b = make_test_spec(
+        "gen_b",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond_b.g.dart",
+        false,
+    );
+    let c_uncovered = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_uncovered.dart",
+        "app|lib/c1.txt",
+        true,
+    );
+    let c_other = make_test_spec("summary", 2, "app|lib/c_other.dart", "app|lib/c2.txt", true);
+    let specs_a = vec![
+        prod_a.clone(),
+        prod_b.clone(),
+        c_uncovered.clone(),
+        c_other.clone(),
+    ];
+    let mut state_a = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/c_uncovered.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond_a.g.dart",
+                    "app|lib/helper.dart",
+                ],
+            ),
+            (
+                "app|lib/c_other.dart",
+                &["app|lib/shared.dart", "app|lib/cond_b.g.dart"],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/helper.dart", &[]),
+            ("app|lib/cond_a.g.dart", &[]),
+            ("app|lib/cond_b.g.dart", &[]),
+        ]),
+        output_locations: BTreeMap::from([
+            ("app|lib/cond_a.g.dart".into(), false),
+            ("app|lib/cond_b.g.dart".into(), false),
+        ]),
+        ..GraphState::default()
+    };
+    let mut current_a = Snapshot::new();
+    insert_snapshot(
+        &mut state_a,
+        &mut current_a,
+        "app|lib/shared.dart",
+        "s1",
+        "s2",
+        Some("f-shared"),
+    );
+    insert_snapshot(
+        &mut state_a,
+        &mut current_a,
+        "app|lib/helper.dart",
+        "h1",
+        "h1",
+        None,
+    );
+    for (asset, digest, fp) in [
+        ("app|lib/cond_a.g.dart", "ca1", "f-ca"),
+        ("app|lib/cond_b.g.dart", "cb1", "f-cb"),
+        ("app|lib/c_uncovered.dart", "u1", "f-u"),
+        ("app|lib/c_other.dart", "o1", "f-o"),
+    ] {
+        insert_snapshot(
+            &mut state_a,
+            &mut current_a,
+            asset,
+            digest,
+            digest,
+            Some(fp),
+        );
+    }
+    record_success_action(&mut state_a, &prod_a, &[]);
+    record_success_action(&mut state_a, &prod_b, &[]);
+    record_success_action(&mut state_a, &c_uncovered, &["app|lib/c_uncovered.dart"]);
+    record_success_action(&mut state_a, &c_other, &["app|lib/c_other.dart"]);
+
+    let generated_a = state_a.recorded_generated_assets();
+    let context_a = state_a.dirty_context(&current_a);
+    let mut diag_a = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment_a = assess(
+        &state_a,
+        &specs_a,
+        &context_a,
+        &current_a,
+        &generated_a,
+        &DeferralScope::default(),
+        &mut diag_a,
+    )
+    .expect("both deferred candidates need preflight");
+    let answers_a = BTreeMap::from([
+        (
+            "app|lib/shared.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-shared".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/helper.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-helper".into()),
+                deps: Some(vec!["app|lib/cond_b.g.dart".into()]),
+            },
+        ),
+    ]);
+    let evidence_a = evaluate(&state_a, &assessment_a, &answers_a, "seed", &mut diag_a);
+    assert!(evidence_a.deferred.contains_key(&c_other.action_key()));
+    assert!(!evidence_a.deferred.contains_key(&c_uncovered.action_key()));
+    assert_eq!(
+        diag_a.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: true,
+            reason: GeneratedBlockerReason::EvaluateObligationUncovered,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diag_a.generated_blocker_assets[&BlockerGroupKey {
+            builder: "app:summary".into(),
+            kind: BlockerAssetKind::ObligationUncoveredConditional,
+            producer_builder: Some("gen_b".into()),
+            producer_phase: Some(1),
+            asset_kind: AssetKind::GDart,
+        }],
+        BlockerGroupCounts {
+            blockers: 1,
+            candidates: 1,
+            sole_observed_blocker_candidates: 1,
+            candidate_blocker_pairs: 1,
+            max_candidates_per_blocker: 1,
+        }
+    );
+
+    // Part B: evaluate_shared_old/new (owner input) and shared_part_contribution (owns_part).
+    let shared_owner = "app|lib/owner.dart";
+    let shared_part = super::super::shared_parts::part_id(shared_owner).expect("part id");
+    let shared_def = Arc::new(BuilderDefinition {
+        adds_to_library: true,
+        id: "app:shared_gen".into(),
+        kind: BuilderKind::Normal,
+        extensions: vec![],
+        post_process_input_extensions: vec![],
+        build_to: BuildTo::Source,
+        phase: 1,
+        is_optional: false,
+        output_is_optional: false,
+        required_input_suffixes: vec![],
+        excluded_input_suffixes: vec![],
+        applies_builder: None,
+        triggers: vec![],
+    });
+    let shared_builder = ConfiguredBuilder {
+        definition: shared_def.clone(),
+        target: "app:app".into(),
+        package: "app".into(),
+        is_root: true,
+        target_order: 0,
+        target_dependencies: None,
+        package_dependencies: Some(BTreeSet::new()),
+        phase: 1,
+        excluded_input_suffixes: vec![],
+        generate_for: vec!["**".into()],
+        generate_for_exclude: vec![],
+        target_sources: vec!["**".into()],
+        target_sources_exclude: vec![],
+        options: serde_json::Map::new(),
+        runtime_extensions: None,
+        runtime_post_process_input_extensions: None,
+        part_directive_suffix: None,
+    };
+    let shared_spec: BuildSpec = Arc::new(BuildAction {
+        instance: Arc::new(BuilderInstance {
+            builder: shared_def,
+            target: "app:app".into(),
+            package: "app".into(),
+            is_root: true,
+            phase: 1,
+            instance_key: "app:shared_gen".into(),
+            options: serde_json::Map::new(),
+            part_directive_suffix: None,
+            api_cutoff: false,
+        }),
+        input: shared_owner.into(),
+        outputs: vec![shared_part.clone()],
+    });
+    let prod_cond = make_test_spec(
+        "gen",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond.g.dart",
+        false,
+    );
+    let c_shared_new = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_shared_new.dart",
+        "app|lib/c1.txt",
+        true,
+    );
+    let c_shared_old = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_shared_old.dart",
+        "app|lib/c2.txt",
+        true,
+    );
+    let c_shared_part = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_shared_part.dart",
+        "app|lib/c3.txt",
+        true,
+    );
+    let specs_b = vec![
+        shared_spec.clone(),
+        prod_cond.clone(),
+        c_shared_new.clone(),
+        c_shared_old.clone(),
+        c_shared_part.clone(),
+    ];
+    let builders_b = vec![shared_builder];
+    let shared_plan = super::super::shared_parts::SharedLibraryPlan::new(&specs_b, &builders_b);
+
+    let mut state_b = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/c_shared_new.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond.g.dart",
+                    "app|lib/refreshed.dart",
+                ],
+            ),
+            (
+                "app|lib/c_shared_old.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond.g.dart",
+                    "app|lib/baseline_unit.dart",
+                ],
+            ),
+            (
+                "app|lib/c_shared_part.dart",
+                &["app|lib/shared.dart", shared_part.as_str()],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/refreshed.dart", &[]),
+            ("app|lib/baseline_unit.dart", &[]),
+            ("app|lib/cond.g.dart", &[]),
+            (shared_owner, &[]),
+            (shared_part.as_str(), &[]),
+        ]),
+        output_locations: BTreeMap::from([
+            ("app|lib/cond.g.dart".into(), false),
+            (shared_part.clone(), false),
+        ]),
+        ..GraphState::default()
+    };
+    let mut current_b = Snapshot::new();
+    insert_snapshot(
+        &mut state_b,
+        &mut current_b,
+        "app|lib/shared.dart",
+        "s1",
+        "s2",
+        Some("f-shared"),
+    );
+    insert_snapshot(
+        &mut state_b,
+        &mut current_b,
+        "app|lib/refreshed.dart",
+        "r1",
+        "r2",
+        Some("f-refreshed"),
+    );
+    insert_snapshot(
+        &mut state_b,
+        &mut current_b,
+        "app|lib/baseline_unit.dart",
+        "b1",
+        "b1",
+        None,
+    );
+    for (asset, digest, fp) in [
+        ("app|lib/cond.g.dart", "cg1", "f-cond"),
+        (shared_owner, "ow1", "f-owner"),
+        (shared_part.as_str(), "sp1", "f-sp"),
+        ("app|lib/c_shared_new.dart", "c1", "f-c1"),
+        ("app|lib/c_shared_old.dart", "c2", "f-c2"),
+        ("app|lib/c_shared_part.dart", "c3", "f-c3"),
+    ] {
+        insert_snapshot(
+            &mut state_b,
+            &mut current_b,
+            asset,
+            digest,
+            digest,
+            Some(fp),
+        );
+    }
+    record_success_action(&mut state_b, &shared_spec, &[]);
+    record_success_action(&mut state_b, &prod_cond, &[]);
+    for spec in [&c_shared_new, &c_shared_old, &c_shared_part] {
+        record_success_action(&mut state_b, spec, &[spec.input.as_str()]);
+    }
+
+    let generated_b = state_b.recorded_generated_assets();
+    let context_b = state_b.dirty_context(&current_b);
+    let scope_b = DeferralScope {
+        builders: &builders_b,
+        shared_libraries: Some(&shared_plan),
+        ..DeferralScope::default()
+    };
+    let mut diag_b = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment_b = assess(
+        &state_b,
+        &specs_b,
+        &context_b,
+        &current_b,
+        &generated_b,
+        &scope_b,
+        &mut diag_b,
+    )
+    .expect("deferred candidates need preflight");
+    let answers_b = BTreeMap::from([
+        (
+            "app|lib/shared.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-shared".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/refreshed.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-refreshed".into()),
+                deps: Some(vec![shared_owner.into()]),
+            },
+        ),
+        (
+            "app|lib/baseline_unit.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-baseline".into()),
+                deps: Some(vec![shared_owner.into()]),
+            },
+        ),
+    ]);
+    let _evidence_b = evaluate(&state_b, &assessment_b, &answers_b, "seed", &mut diag_b);
+
+    assert_eq!(
+        diag_b.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: true,
+            reason: GeneratedBlockerReason::EvaluateSharedOld,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 0,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diag_b.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: true,
+            reason: GeneratedBlockerReason::EvaluateSharedNew,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 2,
+            sole_observed_reason_candidates: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diag_b.generated_blocker_assets[&BlockerGroupKey {
+            builder: "app:summary".into(),
+            kind: BlockerAssetKind::SharedLibraryOwnerInput,
+            producer_builder: None,
+            producer_phase: None,
+            asset_kind: AssetKind::Dart,
+        }],
+        BlockerGroupCounts {
+            blockers: 1,
+            candidates: 2,
+            sole_observed_blocker_candidates: 2,
+            candidate_blocker_pairs: 2,
+            max_candidates_per_blocker: 2,
+        }
+    );
+    assert_eq!(
+        diag_b.generated_blocker_assets[&BlockerGroupKey {
+            builder: "app:summary".into(),
+            kind: BlockerAssetKind::SharedPartContribution,
+            producer_builder: Some("shared_gen".into()),
+            producer_phase: Some(1),
+            asset_kind: AssetKind::PartDart,
+        }],
+        BlockerGroupCounts {
+            blockers: 1,
+            candidates: 1,
+            sole_observed_blocker_candidates: 1,
+            candidate_blocker_pairs: 1,
+            max_candidates_per_blocker: 1,
+        }
+    );
+}
+
+#[test]
+fn generated_blocker_asset_group_aggregation_and_preflight_skipped() {
+    use diagnostics::{
+        AssetKind, BlockerAssetKind, BlockerGroupCounts, BlockerGroupKey, CrossKey,
+        EvaluateOutcome, GeneratedBlockerReason, ReasonCounts, ReasonKey,
+    };
+
+    // Suffix classification checks.
+    assert_eq!(AssetKind::from_asset("app|lib/a.g.dart"), AssetKind::GDart);
+    assert_eq!(
+        AssetKind::from_asset("app|lib/a.freezed.dart"),
+        AssetKind::FreezedDart
+    );
+    assert_eq!(
+        AssetKind::from_asset("app|lib/_br_/a.part.dart"),
+        AssetKind::PartDart
+    );
+    assert_eq!(
+        AssetKind::from_asset("app|test/a.mocks.dart"),
+        AssetKind::MocksDart
+    );
+    assert_eq!(AssetKind::from_asset("app|lib/a.dart"), AssetKind::Dart);
+    assert_eq!(AssetKind::from_asset("app|lib/a.json"), AssetKind::Other);
+
+    // Early-exit preflight_skipped path: 3 generated-blocked candidates
+    // (testing distinct blockers, sole blocker, pairs, max_candidates_per_blocker,
+    // planned producer vs recorded-owner fallback) + 1 lifecycle-blocked candidate.
+    let prod_a = make_test_spec("gen", 1, "app|lib/m1.dart", "app|lib/a.g.dart", false);
+    let prod_b = make_test_spec("gen", 1, "app|lib/m2.dart", "app|lib/b.g.dart", false);
+    let c1 = make_test_spec("summary", 2, "app|lib/c1.dart", "app|lib/c1.txt", true);
+    let c2 = make_test_spec("summary", 2, "app|lib/c2.dart", "app|lib/c2.txt", true);
+    let c3 = make_test_spec("summary", 2, "app|lib/c3.dart", "app|lib/c3.txt", true);
+    let c_life = make_test_spec("summary", 2, "app|lib/c_life.dart", "app|lib/c4.txt", true);
+    let specs = vec![
+        prod_a.clone(),
+        prod_b.clone(),
+        c1.clone(),
+        c2.clone(),
+        c3.clone(),
+        c_life.clone(),
+    ];
+
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/c1.dart",
+                &["app|lib/shared.dart", "app|lib/a.g.dart"],
+            ),
+            (
+                "app|lib/c2.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/a.g.dart",
+                    "app|lib/b.g.dart",
+                ],
+            ),
+            (
+                "app|lib/c3.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/a.g.dart",
+                    "app|lib/orphan.json",
+                ],
+            ),
+            (
+                "app|lib/c_life.dart",
+                &["app|lib/shared.dart", "app|lib/deleted.dart"],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/deleted.dart", &[]),
+            ("app|lib/a.g.dart", &[]),
+            ("app|lib/b.g.dart", &[]),
+            ("app|lib/orphan.json", &[]),
+        ]),
+        ..GraphState::default()
+    };
+    let mut current = Snapshot::new();
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/shared.dart",
+        "s1",
+        "s2",
+        Some("f-shared"),
+    );
+    // Changing a.g.dart and b.g.dart makes them certainly blocked while keeping their planned producer.
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/a.g.dart",
+        "a1",
+        "a2",
+        Some("f-a"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/b.g.dart",
+        "b1",
+        "b2",
+        Some("f-b"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/orphan.json",
+        "o1",
+        "o1",
+        None,
+    );
+    state.assets.insert(
+        "app|lib/deleted.dart".into(),
+        crate::snapshot::AssetSnapshot {
+            stamp: None,
+            exists: true,
+            digest: "b3-del1".into(),
+            size: 1,
+        },
+    );
+    for (asset, digest, fp) in [
+        ("app|lib/m1.dart", "m1", "f-m1"),
+        ("app|lib/m2.dart", "m2", "f-m2"),
+        ("app|lib/c1.dart", "c1", "f-c1"),
+        ("app|lib/c2.dart", "c2", "f-c2"),
+        ("app|lib/c3.dart", "c3", "f-c3"),
+        ("app|lib/c_life.dart", "c4", "f-c4"),
+    ] {
+        insert_snapshot(&mut state, &mut current, asset, digest, digest, Some(fp));
+    }
+    record_success_action(&mut state, &prod_a, &[]);
+    record_success_action(&mut state, &prod_b, &[]);
+    state.actions.insert(
+        "app:old_gen|app|lib/gone.dart".into(),
+        ActionState {
+            builder: "app:old_gen".into(),
+            input: "app|lib/gone.dart".into(),
+            outputs: vec!["app|lib/orphan.json".into()],
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    for spec in [&c1, &c2, &c3, &c_life] {
+        record_success_action(&mut state, spec, &[spec.input.as_str()]);
+    }
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let mut diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &DeferralScope::default(),
+        &mut diag,
+    );
+    assert!(assessment.is_none());
+    assert!(diag.preflight_skipped);
+    assert_eq!(diag.evaluate["app:summary"].generated_asset, 3);
+    assert_eq!(diag.evaluate["app:summary"].deleted_or_appeared, 1);
+
+    assert_eq!(
+        diag.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::AssessmentBlockedUnstable,
+        }],
+        ReasonCounts {
+            candidates: 3,
+            candidates_any: 3,
+            sole_observed_reason_candidates: 3,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diag.generated_blocker_assets[&BlockerGroupKey {
+            builder: "app:summary".into(),
+            kind: BlockerAssetKind::UnstableGenerated,
+            producer_builder: Some("gen".into()),
+            producer_phase: Some(1),
+            asset_kind: AssetKind::GDart,
+        }],
+        BlockerGroupCounts {
+            blockers: 2,
+            candidates: 3,
+            sole_observed_blocker_candidates: 1,
+            candidate_blocker_pairs: 4,
+            max_candidates_per_blocker: 3,
+        }
+    );
+    assert_eq!(
+        diag.generated_blocker_assets[&BlockerGroupKey {
+            builder: "app:summary".into(),
+            kind: BlockerAssetKind::UnstableGenerated,
+            producer_builder: Some("old_gen".into()),
+            producer_phase: None,
+            asset_kind: AssetKind::Other,
+        }],
+        BlockerGroupCounts {
+            blockers: 1,
+            candidates: 1,
+            sole_observed_blocker_candidates: 0,
+            candidate_blocker_pairs: 1,
+            max_candidates_per_blocker: 1,
+        }
+    );
+    assert_eq!(
+        diag.generated_blocker_cross[&CrossKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            outcome: EvaluateOutcome::GeneratedAsset,
+        }],
+        3
+    );
+    assert_eq!(
+        diag.generated_blocker_cross[&CrossKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            outcome: EvaluateOutcome::DeletedOrAppeared,
+        }],
+        1
+    );
+
+    // Metrics disabled on early-exit leaves attribution empty.
+    let mut disabled = CutoffDiagnostics::default();
+    assert!(
+        assess(
+            &state,
+            &specs,
+            &context,
+            &current,
+            &generated,
+            &DeferralScope::default(),
+            &mut disabled,
+        )
+        .is_none()
+    );
+    assert!(disabled.generated_blocker_reasons.is_empty());
+    assert!(disabled.generated_blocker_assets.is_empty());
+    assert!(disabled.generated_blocker_cross.is_empty());
+    assert_eq!(disabled.total_generated_blocked, 3);
+
+    // All-blocked full-proof preflight_skipped path (conditional not deferred + lifecycle).
+    let prod_cond = make_test_spec(
+        "gen",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond.g.dart",
+        false,
+    );
+    let c_cond = make_test_spec("summary", 2, "app|lib/c_cond.dart", "app|lib/cc.txt", true);
+    let specs_all = vec![prod_cond.clone(), c_cond.clone(), c_life.clone()];
+    let mut state_all = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/c_cond.dart",
+                &["app|lib/shared.dart", "app|lib/cond.g.dart"],
+            ),
+            (
+                "app|lib/c_life.dart",
+                &["app|lib/shared.dart", "app|lib/deleted.dart"],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/deleted.dart", &[]),
+            ("app|lib/cond.g.dart", &[]),
+        ]),
+        output_locations: BTreeMap::from([("app|lib/cond.g.dart".into(), false)]),
+        ..GraphState::default()
+    };
+    let mut current_all = Snapshot::new();
+    insert_snapshot(
+        &mut state_all,
+        &mut current_all,
+        "app|lib/shared.dart",
+        "s1",
+        "s2",
+        Some("f-shared"),
+    );
+    insert_snapshot(
+        &mut state_all,
+        &mut current_all,
+        "app|lib/cond.g.dart",
+        "cg1",
+        "cg1",
+        Some("f-cond"),
+    );
+    insert_snapshot(
+        &mut state_all,
+        &mut current_all,
+        "app|lib/c_cond.dart",
+        "cc1",
+        "cc1",
+        Some("f-cc"),
+    );
+    insert_snapshot(
+        &mut state_all,
+        &mut current_all,
+        "app|lib/c_life.dart",
+        "cl1",
+        "cl1",
+        Some("f-cl"),
+    );
+    state_all.assets.insert(
+        "app|lib/deleted.dart".into(),
+        crate::snapshot::AssetSnapshot {
+            stamp: None,
+            exists: true,
+            digest: "b3-del1".into(),
+            size: 1,
+        },
+    );
+    record_success_action(&mut state_all, &prod_cond, &[]);
+    record_success_action(&mut state_all, &c_cond, &["app|lib/c_cond.dart"]);
+    record_success_action(&mut state_all, &c_life, &["app|lib/c_life.dart"]);
+
+    let generated_all = state_all.recorded_generated_assets();
+    let context_all = state_all.dirty_context(&current_all);
+    let scope_disabled = DeferralScope {
+        disabled: true,
+        ..DeferralScope::default()
+    };
+    let mut diag_all = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(
+        assess(
+            &state_all,
+            &specs_all,
+            &context_all,
+            &current_all,
+            &generated_all,
+            &scope_disabled,
+            &mut diag_all,
+        )
+        .is_none()
+    );
+    assert!(diag_all.preflight_skipped);
+    assert_eq!(
+        diag_all.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::AssessmentConditionalNotDeferred,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 1,
+            subreason_scope_or_shape: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diag_all.generated_blocker_assets[&BlockerGroupKey {
+            builder: "app:summary".into(),
+            kind: BlockerAssetKind::ConditionalGenerated,
+            producer_builder: Some("gen".into()),
+            producer_phase: Some(1),
+            asset_kind: AssetKind::GDart,
+        }],
+        BlockerGroupCounts {
+            blockers: 1,
+            candidates: 1,
+            sole_observed_blocker_candidates: 1,
+            candidate_blocker_pairs: 1,
+            max_candidates_per_blocker: 1,
+        }
+    );
+    assert_eq!(
+        diag_all.generated_blocker_cross[&CrossKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            outcome: EvaluateOutcome::GeneratedAsset,
+        }],
+        1
+    );
+    assert_eq!(
+        diag_all.generated_blocker_cross[&CrossKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            outcome: EvaluateOutcome::DeletedOrAppeared,
+        }],
+        1
+    );
+}
+
+#[test]
+fn generated_blocker_evaluate_unstable_and_conditional_primary_paths() {
+    use diagnostics::{GeneratedBlockerReason, ReasonCounts, ReasonKey};
+
+    let prod_cond = make_test_spec(
+        "gen",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond.g.dart",
+        false,
+    );
+    // Anchor candidates put orphan_unstable.g.dart in unstable_generated and cond.g.dart in conditional_assets.
+    let c_anchor_unstable =
+        make_test_spec("anchor", 2, "app|lib/anchor_u.dart", "app|lib/au.txt", true);
+    let c_anchor_cond =
+        make_test_spec("anchor", 2, "app|lib/anchor_c.dart", "app|lib/ac.txt", true);
+    // Four non-blocked candidates that only hit unstable or conditional in evaluate.
+    let c_unstable_old = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_u_old.dart",
+        "app|lib/cuo.txt",
+        true,
+    );
+    let c_unstable_new = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_u_new.dart",
+        "app|lib/cun.txt",
+        true,
+    );
+    let c_cond_old = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_c_old.dart",
+        "app|lib/cco.txt",
+        true,
+    );
+    let c_cond_new = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_c_new.dart",
+        "app|lib/ccn.txt",
+        true,
+    );
+    let specs = vec![
+        prod_cond.clone(),
+        c_anchor_unstable.clone(),
+        c_anchor_cond.clone(),
+        c_unstable_old.clone(),
+        c_unstable_new.clone(),
+        c_cond_old.clone(),
+        c_cond_new.clone(),
+    ];
+
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/anchor_u.dart",
+                &["app|lib/shared.dart", "app|lib/orphan_unstable.g.dart"],
+            ),
+            (
+                "app|lib/anchor_c.dart",
+                &["app|lib/shared.dart", "app|lib/cond.g.dart"],
+            ),
+            (
+                "app|lib/c_u_old.dart",
+                &["app|lib/shared.dart", "app|lib/base_u.dart"],
+            ),
+            (
+                "app|lib/c_u_new.dart",
+                &["app|lib/shared.dart", "app|lib/ref_u.dart"],
+            ),
+            (
+                "app|lib/c_c_old.dart",
+                &["app|lib/shared.dart", "app|lib/base_c.dart"],
+            ),
+            (
+                "app|lib/c_c_new.dart",
+                &["app|lib/shared.dart", "app|lib/ref_c.dart"],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/base_u.dart", &[]),
+            ("app|lib/ref_u.dart", &[]),
+            ("app|lib/base_c.dart", &[]),
+            ("app|lib/ref_c.dart", &[]),
+            ("app|lib/orphan_unstable.g.dart", &[]),
+            ("app|lib/cond.g.dart", &[]),
+        ]),
+        output_locations: BTreeMap::from([("app|lib/cond.g.dart".into(), false)]),
+        ..GraphState::default()
+    };
+
+    let mut current = Snapshot::new();
+    for (asset, old_d, new_d, fp) in [
+        ("app|lib/shared.dart", "s1", "s2", Some("f-shared")),
+        ("app|lib/ref_u.dart", "ru1", "ru2", Some("f-ru")),
+        ("app|lib/ref_c.dart", "rc1", "rc2", Some("f-rc")),
+        ("app|lib/base_u.dart", "bu1", "bu1", None),
+        ("app|lib/base_c.dart", "bc1", "bc1", None),
+        ("app|lib/orphan_unstable.g.dart", "ou1", "ou1", Some("f-ou")),
+        ("app|lib/cond.g.dart", "cg1", "cg1", Some("f-cond")),
+        ("app|lib/anchor_u.dart", "au1", "au1", Some("f-au")),
+        ("app|lib/anchor_c.dart", "ac1", "ac1", Some("f-ac")),
+        ("app|lib/c_u_old.dart", "cuo1", "cuo1", Some("f-cuo")),
+        ("app|lib/c_u_new.dart", "cun1", "cun1", Some("f-cun")),
+        ("app|lib/c_c_old.dart", "cco1", "cco1", Some("f-cco")),
+        ("app|lib/c_c_new.dart", "ccn1", "ccn1", Some("f-ccn")),
+    ] {
+        insert_snapshot(&mut state, &mut current, asset, old_d, new_d, fp);
+    }
+
+    record_success_action(&mut state, &prod_cond, &[]);
+    state.actions.insert(
+        "app:orphan|app|lib/gone.dart".into(),
+        ActionState {
+            builder: "app:old_gen".into(),
+            input: "app|lib/gone.dart".into(),
+            outputs: vec!["app|lib/orphan_unstable.g.dart".into()],
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    for spec in [
+        &c_anchor_unstable,
+        &c_anchor_cond,
+        &c_unstable_old,
+        &c_unstable_new,
+        &c_cond_old,
+        &c_cond_new,
+    ] {
+        record_success_action(&mut state, spec, &[spec.input.as_str()]);
+    }
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let mut diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &DeferralScope::default(),
+        &mut diag,
+    )
+    .expect("non-blocked candidates keep preflight active");
+
+    let answers = BTreeMap::from([
+        (
+            "app|lib/shared.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-shared".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/base_u.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-bu".into()),
+                deps: Some(vec!["app|lib/orphan_unstable.g.dart".into()]),
+            },
+        ),
+        (
+            "app|lib/ref_u.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-ru".into()),
+                deps: Some(vec!["app|lib/orphan_unstable.g.dart".into()]),
+            },
+        ),
+        (
+            "app|lib/base_c.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-bc".into()),
+                deps: Some(vec!["app|lib/cond.g.dart".into()]),
+            },
+        ),
+        (
+            "app|lib/ref_c.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-rc".into()),
+                deps: Some(vec!["app|lib/cond.g.dart".into()]),
+            },
+        ),
+    ]);
+    let _evidence = evaluate(&state, &assessment, &answers, "seed", &mut diag);
+
+    assert_eq!(diag.evaluate["app:summary"].generated_asset, 4);
+    assert_eq!(
+        diag.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::EvaluateGeneratedUnstableOld,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 0,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diag.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::EvaluateGeneratedUnstableNew,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 2,
+            sole_observed_reason_candidates: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diag.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::EvaluateConditionalOld,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 0,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        diag.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: false,
+            reason: GeneratedBlockerReason::EvaluateConditionalNew,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 2,
+            sole_observed_reason_candidates: 1,
+            ..Default::default()
+        }
+    );
+}
+
+fn make_test_spec_with_id(
+    builder_id: &str,
+    phase: u32,
+    input: &str,
+    output: &str,
+    api_cutoff: bool,
+) -> BuildSpec {
+    use crate::builder::{BuildTo, BuilderDefinition};
+    use crate::plan::{BuildAction, BuilderInstance};
+    use std::sync::Arc;
+
+    let builder = Arc::new(BuilderDefinition {
+        adds_to_library: false,
+        id: builder_id.to_owned(),
+        kind: BuilderKind::Normal,
+        extensions: vec![],
+        post_process_input_extensions: vec![],
+        build_to: BuildTo::Source,
+        phase,
+        is_optional: false,
+        output_is_optional: false,
+        required_input_suffixes: vec![],
+        excluded_input_suffixes: vec![],
+        applies_builder: None,
+        triggers: vec![],
+    });
+    let instance = Arc::new(BuilderInstance {
+        builder,
+        target: "app:app".to_string(),
+        package: "app".to_string(),
+        is_root: true,
+        phase,
+        instance_key: builder_id.to_owned(),
+        options: serde_json::Map::new(),
+        part_directive_suffix: None,
+        api_cutoff,
+    });
+    Arc::new(BuildAction {
+        instance,
+        input: input.to_string(),
+        outputs: vec![output.to_string()],
+    })
+}
+
+#[test]
+fn generated_blocker_producer_anonymization_and_sole_field_names() {
+    use diagnostics::{
+        AssetKind, BlockerAssetKind, BlockerGroupCounts, BlockerGroupKey,
+        anonymize_producer_builder,
+    };
+
+    assert_eq!(
+        anonymize_producer_builder("source_gen:combining_builder"),
+        "combining_builder"
+    );
+    assert_eq!(
+        anonymize_producer_builder("acme_private_pkg:sub:builder"),
+        "sub:builder"
+    );
+    assert_eq!(anonymize_producer_builder("bare_builder"), "bare_builder");
+
+    let prod_priv_a = make_test_spec_with_id(
+        "acme_private_pkg:secret_gen",
+        1,
+        "app|lib/src_a.dart",
+        "app|lib/a.g.dart",
+        false,
+    );
+    let prod_priv_b = make_test_spec_with_id(
+        "other_private_pkg:secret_gen",
+        1,
+        "app|lib/src_b.dart",
+        "app|lib/b.g.dart",
+        false,
+    );
+    let prod_bare = make_test_spec_with_id(
+        "bare_gen",
+        1,
+        "app|lib/src_c.dart",
+        "app|lib/c.g.dart",
+        false,
+    );
+    let c1 = make_test_spec("summary", 2, "app|lib/c1.dart", "app|lib/c1.txt", true);
+    let specs = vec![
+        prod_priv_a.clone(),
+        prod_priv_b.clone(),
+        prod_bare.clone(),
+        c1.clone(),
+    ];
+
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/c1.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/a.g.dart",
+                    "app|lib/b.g.dart",
+                    "app|lib/c.g.dart",
+                    "app|lib/unowned.g.dart",
+                ],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/a.g.dart", &[]),
+            ("app|lib/b.g.dart", &[]),
+            ("app|lib/c.g.dart", &[]),
+            ("app|lib/unowned.g.dart", &[]),
+        ]),
+        output_locations: BTreeMap::from([
+            ("app|lib/a.g.dart".into(), false),
+            ("app|lib/b.g.dart".into(), false),
+            ("app|lib/c.g.dart".into(), false),
+            ("app|lib/unowned.g.dart".into(), false),
+        ]),
+        ..GraphState::default()
+    };
+    let mut current = Snapshot::new();
+    for (asset, old, new) in [
+        ("app|lib/shared.dart", "s1", "s2"),
+        ("app|lib/src_a.dart", "sa1", "sa2"),
+        ("app|lib/src_b.dart", "sb1", "sb2"),
+        ("app|lib/src_c.dart", "sc1", "sc2"),
+    ] {
+        insert_snapshot(&mut state, &mut current, asset, old, new, Some("f"));
+    }
+    for (asset, digest) in [
+        ("app|lib/a.g.dart", "a1"),
+        ("app|lib/b.g.dart", "b1"),
+        ("app|lib/c.g.dart", "c1"),
+        ("app|lib/unowned.g.dart", "u1"),
+        ("app|lib/c1.dart", "x1"),
+    ] {
+        insert_snapshot(&mut state, &mut current, asset, digest, digest, Some("f"));
+    }
+    // Leave the three producers without a recorded prior success so their
+    // outputs are unconditionally unstable (`certainly_blocked`).
+    record_success_action(&mut state, &c1, &["app|lib/c1.dart"]);
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let mut diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    assert!(
+        assess(
+            &state,
+            &specs,
+            &context,
+            &current,
+            &generated,
+            &DeferralScope::default(),
+            &mut diag,
+        )
+        .is_none()
+    );
+
+    // Two producers differing only by package group together under `secret_gen`.
+    assert_eq!(
+        diag.generated_blocker_assets[&BlockerGroupKey {
+            builder: "app:summary".into(),
+            kind: BlockerAssetKind::UnstableGenerated,
+            producer_builder: Some("secret_gen".into()),
+            producer_phase: Some(1),
+            asset_kind: AssetKind::GDart,
+        }],
+        BlockerGroupCounts {
+            blockers: 2,
+            candidates: 1,
+            sole_observed_blocker_candidates: 0,
+            candidate_blocker_pairs: 2,
+            max_candidates_per_blocker: 1,
+        }
+    );
+
+    let asset_lines = diag.generated_blocker_asset_lines();
+    assert_eq!(asset_lines.len(), 3);
+    for line in &asset_lines {
+        assert!(
+            line.contains("builder=app:summary "),
+            "candidate builder must stay package-qualified: {line}"
+        );
+        assert!(
+            !line.contains("acme_private_pkg"),
+            "private package leaked into generated_blocker_asset: {line}"
+        );
+        assert!(
+            !line.contains("other_private_pkg"),
+            "private package leaked into generated_blocker_asset: {line}"
+        );
+        assert!(
+            line.contains("sole_observed_blocker_candidates="),
+            "missing renamed sole field: {line}"
+        );
+        assert!(
+            !line.contains("sole_blocker_candidates="),
+            "old sole field name must not appear: {line}"
+        );
+    }
+    assert!(
+        asset_lines
+            .iter()
+            .any(|line| line.contains("producer_builder=secret_gen "))
+    );
+    assert!(
+        asset_lines
+            .iter()
+            .any(|line| line.contains("producer_builder=bare_gen "))
+    );
+    assert!(
+        asset_lines
+            .iter()
+            .any(|line| line.contains("producer_builder=<unknown> "))
+    );
+
+    let reason_lines = diag.generated_blocker_lines();
+    assert!(!reason_lines.is_empty());
+    for line in &reason_lines {
+        assert!(line.contains("sole_observed_reason_candidates="));
+        assert!(!line.contains("sole_reason_candidates="));
+    }
+}
+
+#[test]
+fn generated_blocker_deferred_shared_and_uncovered_obligation_not_fabricated() {
+    use crate::builder::{BuildTo, BuilderDefinition};
+    use crate::plan::{BuildAction, BuilderInstance};
+    use diagnostics::{
+        BlockerAssetKind, CrossKey, EvaluateOutcome, GeneratedBlockerReason, ReasonCounts,
+        ReasonKey,
+    };
+    use std::sync::Arc;
+
+    let shared_owner = "app|lib/owner.dart";
+    let shared_part = super::super::shared_parts::part_id(shared_owner).expect("part id");
+    let shared_def = Arc::new(BuilderDefinition {
+        adds_to_library: true,
+        id: "app:shared_gen".into(),
+        kind: BuilderKind::Normal,
+        extensions: vec![],
+        post_process_input_extensions: vec![],
+        build_to: BuildTo::Source,
+        phase: 1,
+        is_optional: false,
+        output_is_optional: false,
+        required_input_suffixes: vec![],
+        excluded_input_suffixes: vec![],
+        applies_builder: None,
+        triggers: vec![],
+    });
+    let shared_builder = ConfiguredBuilder {
+        definition: shared_def.clone(),
+        target: "app:app".into(),
+        package: "app".into(),
+        is_root: true,
+        target_order: 0,
+        target_dependencies: None,
+        package_dependencies: Some(BTreeSet::new()),
+        phase: 1,
+        excluded_input_suffixes: vec![],
+        generate_for: vec!["**".into()],
+        generate_for_exclude: vec![],
+        target_sources: vec!["**".into()],
+        target_sources_exclude: vec![],
+        options: serde_json::Map::new(),
+        runtime_extensions: None,
+        runtime_post_process_input_extensions: None,
+        part_directive_suffix: None,
+    };
+    let shared_spec: BuildSpec = Arc::new(BuildAction {
+        instance: Arc::new(BuilderInstance {
+            builder: shared_def,
+            target: "app:app".into(),
+            package: "app".into(),
+            is_root: true,
+            phase: 1,
+            instance_key: "app:shared_gen".into(),
+            options: serde_json::Map::new(),
+            part_directive_suffix: None,
+            api_cutoff: false,
+        }),
+        input: shared_owner.into(),
+        outputs: vec![shared_part.clone()],
+    });
+    let prod_a = make_test_spec(
+        "gen_a",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond_a.g.dart",
+        false,
+    );
+    let prod_b = make_test_spec(
+        "gen_b",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond_b.g.dart",
+        false,
+    );
+    let c_both = make_test_spec("summary", 2, "app|lib/c_both.dart", "app|lib/c1.txt", true);
+    let c_clean = make_test_spec("summary", 2, "app|lib/c_clean.dart", "app|lib/c2.txt", true);
+    let specs = vec![
+        shared_spec.clone(),
+        prod_a.clone(),
+        prod_b.clone(),
+        c_both.clone(),
+        c_clean.clone(),
+    ];
+    let builders = vec![shared_builder];
+    let shared_plan = super::super::shared_parts::SharedLibraryPlan::new(&specs, &builders);
+
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/c_both.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond_a.g.dart",
+                    "app|lib/helper.dart",
+                ],
+            ),
+            (
+                "app|lib/c_clean.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond_a.g.dart",
+                    "app|lib/cond_b.g.dart",
+                ],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/helper.dart", &[]),
+            ("app|lib/cond_a.g.dart", &[]),
+            ("app|lib/cond_b.g.dart", &[]),
+            (shared_owner, &[]),
+            (shared_part.as_str(), &[]),
+        ]),
+        output_locations: BTreeMap::from([
+            ("app|lib/cond_a.g.dart".into(), false),
+            ("app|lib/cond_b.g.dart".into(), false),
+            (shared_part.clone(), false),
+        ]),
+        ..GraphState::default()
+    };
+    let mut current = Snapshot::new();
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/shared.dart",
+        "s1",
+        "s2",
+        Some("f-shared"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/helper.dart",
+        "h1",
+        "h1",
+        None,
+    );
+    for (asset, digest, fp) in [
+        ("app|lib/cond_a.g.dart", "ca1", "f-ca"),
+        ("app|lib/cond_b.g.dart", "cb1", "f-cb"),
+        (shared_owner, "ow1", "f-owner"),
+        (shared_part.as_str(), "sp1", "f-sp"),
+        ("app|lib/c_both.dart", "b1", "f-both"),
+        ("app|lib/c_clean.dart", "c1", "f-clean"),
+    ] {
+        insert_snapshot(&mut state, &mut current, asset, digest, digest, Some(fp));
+    }
+    record_success_action(&mut state, &shared_spec, &[]);
+    record_success_action(&mut state, &prod_a, &[]);
+    record_success_action(&mut state, &prod_b, &[]);
+    record_success_action(&mut state, &c_both, &["app|lib/c_both.dart"]);
+    record_success_action(&mut state, &c_clean, &["app|lib/c_clean.dart"]);
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let scope = DeferralScope {
+        builders: &builders,
+        shared_libraries: Some(&shared_plan),
+        ..DeferralScope::default()
+    };
+    let mut diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = assess(
+        &state, &specs, &context, &current, &generated, &scope, &mut diag,
+    )
+    .expect("deferred candidates need preflight");
+    // `helper.dart` adopts both a shared-scope asset (main-check blocker) and
+    // an uncovered conditional asset (`cond_b.g.dart`, not in `c_both`'s obligations).
+    let answers = BTreeMap::from([
+        (
+            "app|lib/shared.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-shared".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/helper.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-helper".into()),
+                deps: Some(vec![shared_owner.into(), "app|lib/cond_b.g.dart".into()]),
+            },
+        ),
+    ]);
+    let evidence = evaluate(&state, &assessment, &answers, "seed", &mut diag);
+    assert!(evidence.deferred.contains_key(&c_clean.action_key()));
+    assert!(!evidence.deferred.contains_key(&c_both.action_key()));
+    assert_eq!(
+        diag.generated_blocker_cross[&CrossKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: true,
+            outcome: EvaluateOutcome::GeneratedAsset,
+        }],
+        1
+    );
+    assert_eq!(
+        diag.generated_blocker_reasons[&ReasonKey {
+            builder: "app:summary".into(),
+            potentially_deferrable: true,
+            reason: GeneratedBlockerReason::EvaluateSharedOld,
+        }],
+        ReasonCounts {
+            candidates: 1,
+            candidates_any: 1,
+            sole_observed_reason_candidates: 0,
+            ..Default::default()
+        }
+    );
+    assert!(!diag.generated_blocker_reasons.contains_key(&ReasonKey {
+        builder: "app:summary".into(),
+        potentially_deferrable: true,
+        reason: GeneratedBlockerReason::EvaluateObligationUncovered,
+    }));
+    assert!(
+        diag.generated_blocker_assets
+            .keys()
+            .all(|key| key.kind != BlockerAssetKind::ObligationUncoveredConditional)
+    );
+}
+
+#[test]
+fn generated_blocker_metadata_ambiguity_and_insert_blocker_precedence() {
+    use diagnostics::{BlockerAssetKind, insert_blocker};
+
+    let planned_a = make_test_spec_with_id(
+        "pkg_a:gen1",
+        1,
+        "app|lib/in1.dart",
+        "app|lib/ambig_planned.g.dart",
+        false,
+    );
+    let planned_b = make_test_spec_with_id(
+        "pkg_b:gen2",
+        2,
+        "app|lib/in2.dart",
+        "app|lib/ambig_planned.g.dart",
+        false,
+    );
+    let non_blocker_spec = make_test_spec_with_id(
+        "pkg_c:non_blocker",
+        1,
+        "app|lib/in3.dart",
+        "app|lib/non_blocker.txt",
+        false,
+    );
+    let rec_ambig_1 = make_test_spec_with_id(
+        "pkg_r1:old1",
+        1,
+        "app|lib/r1.dart",
+        "app|lib/ambig_recorded.g.dart",
+        false,
+    );
+    let rec_ambig_2 = make_test_spec_with_id(
+        "pkg_r2:old2",
+        1,
+        "app|lib/r2.dart",
+        "app|lib/ambig_recorded.g.dart",
+        false,
+    );
+    let rec_unique = make_test_spec_with_id(
+        "pkg_ru:unique_rec",
+        1,
+        "app|lib/ru.dart",
+        "app|lib/unique_recorded.g.dart",
+        false,
+    );
+
+    let mut state = GraphState::default();
+    record_success_action(&mut state, &rec_ambig_1, &[]);
+    record_success_action(&mut state, &rec_ambig_2, &[]);
+    record_success_action(&mut state, &rec_unique, &[]);
+    record_success_action(&mut state, &non_blocker_spec, &[]);
+
+    let specs = vec![planned_a, planned_b, non_blocker_spec];
+    let generated: BTreeSet<String> = [
+        "app|lib/ambig_planned.g.dart",
+        "app|lib/ambig_recorded.g.dart",
+        "app|lib/unique_recorded.g.dart",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    let metadata = build_blocker_metadata(&state, &specs, &generated, None);
+
+    // Ambiguous planned producers -> unknown / unknown.
+    let ambig_planned = &metadata["app|lib/ambig_planned.g.dart"];
+    assert_eq!(ambig_planned.producer_builder, None);
+    assert_eq!(ambig_planned.producer_phase, None);
+
+    // Ambiguous recorded owners -> unknown / unknown.
+    let ambig_recorded = &metadata["app|lib/ambig_recorded.g.dart"];
+    assert_eq!(ambig_recorded.producer_builder, None);
+    assert_eq!(ambig_recorded.producer_phase, None);
+
+    // Unique recorded fallback -> builder preserved, phase None.
+    let unique_recorded = &metadata["app|lib/unique_recorded.g.dart"];
+    assert_eq!(
+        unique_recorded.producer_builder.as_deref(),
+        Some("pkg_ru:unique_rec")
+    );
+    assert_eq!(unique_recorded.producer_phase, None);
+
+    // Non-blocker outputs outside generated + shared scope are omitted.
+    assert!(!metadata.contains_key("app|lib/non_blocker.txt"));
+
+    // insert_blocker keeps the highest-precedence kind regardless of insertion order.
+    for (higher, lower) in [
+        (
+            BlockerAssetKind::SharedPartContribution,
+            BlockerAssetKind::SharedLibraryAsset,
+        ),
+        (
+            BlockerAssetKind::SharedPartContribution,
+            BlockerAssetKind::UnstableGenerated,
+        ),
+        (
+            BlockerAssetKind::UnclassifiedGenerated,
+            BlockerAssetKind::ConditionalGenerated,
+        ),
+        (
+            BlockerAssetKind::SharedLibraryOwnerInput,
+            BlockerAssetKind::ObligationUncoveredConditional,
+        ),
+    ] {
+        let mut forward = BTreeMap::new();
+        insert_blocker(&mut forward, "app|lib/x.g.dart", higher);
+        insert_blocker(&mut forward, "app|lib/x.g.dart", lower);
+        assert_eq!(forward["app|lib/x.g.dart"], higher);
+
+        let mut reverse = BTreeMap::new();
+        insert_blocker(&mut reverse, "app|lib/x.g.dart", lower);
+        insert_blocker(&mut reverse, "app|lib/x.g.dart", higher);
+        assert_eq!(reverse["app|lib/x.g.dart"], higher);
+    }
+}
+
+#[test]
+fn generated_blocker_cross_tab_missing_evidence_and_unanswered_unit() {
+    use diagnostics::{CrossKey, EvaluateOutcome};
+
+    let prod_cond = make_test_spec(
+        "gen",
+        1,
+        "app|lib/shared.dart",
+        "app|lib/cond.g.dart",
+        false,
+    );
+    let c_unanswered_nondef = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_unanswered_nondef.dart",
+        "app|lib/c1.txt",
+        true,
+    );
+    let c_unanswered_def = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_unanswered_def.dart",
+        "app|lib/c2.txt",
+        true,
+    );
+    let c_missing_nondef = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_missing_nondef.dart",
+        "app|lib/c3.txt",
+        true,
+    );
+    let c_missing_def = make_test_spec(
+        "summary",
+        2,
+        "app|lib/c_missing_def.dart",
+        "app|lib/c4.txt",
+        true,
+    );
+    let specs = vec![
+        prod_cond.clone(),
+        c_unanswered_nondef.clone(),
+        c_unanswered_def.clone(),
+        c_missing_nondef.clone(),
+        c_missing_def.clone(),
+    ];
+
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/c_unanswered_nondef.dart",
+                &["app|lib/u_unans.dart"],
+            ),
+            (
+                "app|lib/c_unanswered_def.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond.g.dart",
+                    "app|lib/u_unans.dart",
+                ],
+            ),
+            (
+                "app|lib/c_missing_nondef.dart",
+                &["app|lib/shared.dart", "app|lib/base_missing.dart"],
+            ),
+            (
+                "app|lib/c_missing_def.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/cond.g.dart",
+                    "app|lib/base_missing.dart",
+                ],
+            ),
+            ("app|lib/shared.dart", &[]),
+            ("app|lib/u_unans.dart", &[]),
+            ("app|lib/base_missing.dart", &[]),
+            ("app|lib/cond.g.dart", &[]),
+        ]),
+        output_locations: BTreeMap::from([("app|lib/cond.g.dart".into(), false)]),
+        ..GraphState::default()
+    };
+    let mut current = Snapshot::new();
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/shared.dart",
+        "s1",
+        "s2",
+        Some("f-shared"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/u_unans.dart",
+        "u1",
+        "u2",
+        Some("f-unans"),
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/base_missing.dart",
+        "b1",
+        "b1",
+        None,
+    );
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/adopted_unbound.dart",
+        "a1",
+        "a1",
+        None,
+    );
+    for (asset, digest, fp) in [
+        ("app|lib/cond.g.dart", "cg1", "f-cond"),
+        ("app|lib/c_unanswered_nondef.dart", "c1", "f-c1"),
+        ("app|lib/c_unanswered_def.dart", "c2", "f-c2"),
+        ("app|lib/c_missing_nondef.dart", "c3", "f-c3"),
+        ("app|lib/c_missing_def.dart", "c4", "f-c4"),
+    ] {
+        insert_snapshot(&mut state, &mut current, asset, digest, digest, Some(fp));
+    }
+    record_success_action(&mut state, &prod_cond, &[]);
+    for spec in [
+        &c_unanswered_nondef,
+        &c_unanswered_def,
+        &c_missing_nondef,
+        &c_missing_def,
+    ] {
+        record_success_action(&mut state, spec, &[spec.input.as_str()]);
+    }
+
+    let generated = state.recorded_generated_assets();
+    let context = state.dirty_context(&current);
+    let mut diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let assessment = assess(
+        &state,
+        &specs,
+        &context,
+        &current,
+        &generated,
+        &DeferralScope::default(),
+        &mut diag,
+    )
+    .expect("candidates need preflight");
+    let answers = BTreeMap::from([
+        (
+            "app|lib/shared.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-shared".into()),
+                deps: Some(vec![]),
+            },
+        ),
+        (
+            "app|lib/base_missing.dart".to_string(),
+            ApiUnitEvidence {
+                fingerprint: Some("f-base".into()),
+                deps: Some(vec!["app|lib/adopted_unbound.dart".into()]),
+            },
+        ),
+    ]);
+    let _evidence = evaluate(&state, &assessment, &answers, "seed", &mut diag);
+
+    for (pd, outcome) in [
+        (false, EvaluateOutcome::UnansweredUnit),
+        (true, EvaluateOutcome::UnansweredUnit),
+        (false, EvaluateOutcome::MissingEvidence),
+        (true, EvaluateOutcome::MissingEvidence),
+    ] {
+        assert_eq!(
+            diag.generated_blocker_cross.get(&CrossKey {
+                builder: "app:summary".into(),
+                potentially_deferrable: pd,
+                outcome,
+            }),
+            Some(&1),
+            "expected cross-tab entry for potentially_deferrable={pd}, outcome={outcome:?}"
+        );
+    }
 }
