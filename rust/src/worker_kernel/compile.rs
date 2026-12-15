@@ -1,15 +1,17 @@
 use super::lock::{
-    AOT_COMPILE_WAIT_MAX, BackgroundAotLock, acquire_background_aot_lock, aot_compile_lock_path,
-    background_aot_lock_owned, wait_for_aot_winner,
+    AOT_COMPILE_WAIT_MAX, AotCompileLockOwner, acquire_background_aot_lock, aot_compile_lock_path,
+    wait_for_aot_winner,
 };
 use super::policy::{
     BACKGROUND_AOT_AFTER_EXIT_ENV, BACKGROUND_AOT_HELPER_ENV, BACKGROUND_AOT_LOCK_ENV,
-    BACKGROUND_AOT_SPAWNER_ENV, compile_prewarm_enabled, sdk_summary_prewarm_enabled,
+    BACKGROUND_AOT_LOCK_TOKEN_ENV, BACKGROUND_AOT_SPAWNER_ENV, compile_prewarm_enabled,
+    sdk_summary_prewarm_enabled,
 };
 use super::shared_cache::{
-    aot_cache_key_with_worker_digest, aot_metadata_is_current, build_aot_metadata,
-    build_kernel_stamp, digest_file, kernel_package_config_key, kernel_stamp_is_current,
-    publish_shared_aot, restore_shared_aot,
+    AotMetadataOutcome, aot_cache_key_with_worker_digest, aot_metadata_is_current,
+    build_aot_metadata_checked, build_kernel_stamp, current_shared_aot, digest_file,
+    kernel_package_config_key, kernel_stamp_is_current, publish_shared_aot, restore_shared_aot,
+    shared_aot_target_paths,
 };
 use super::{spawn_analysis_prewarm, spawn_analysis_prewarm_options};
 use crate::workspace::{Workspace, canonicalize};
@@ -36,6 +38,20 @@ pub(super) struct AotContext {
     pub(super) aot_path: PathBuf,
     pub(super) depfile_path: PathBuf,
     pub(super) sdk_metadata_path: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AotCompileMode<'a> {
+    pub(super) lock_owner: AotCompileLockOwner,
+    /// Background helpers verify that no non-snapshot dependency changed
+    /// during compilation, discarding publication instead of failing if one did.
+    pub(super) is_helper: bool,
+    /// Workspace-participant helpers publish only to the content-keyed shared
+    /// cache and never mutate the workspace-local `aot-sdk` facade or slot.
+    pub(super) shared_only: bool,
+    /// Verified compile lock already owned by this process (for a detached
+    /// prewarm child or background helper), never inferred blindly from env.
+    pub(super) owned_lock: Option<&'a Path>,
 }
 
 /// A compile-only snapshot in the selected config's directory: relative URIs
@@ -172,23 +188,6 @@ pub(super) fn prepare_aot_context(
             "Unsupported worker executable name conflicts with an SDK bin entry",
         ));
     }
-    fs::create_dir_all(&aot_bin)?;
-    link_sdk_entry(&sdk_root, &aot_sdk_root, "lib")?;
-    link_sdk_entry(&sdk_root, &aot_sdk_root, "version")?;
-    // Builders locate compiler executables and snapshots relative to the
-    // running worker. Keep the real SDK bin entries alongside our AOT binary
-    // so subprocesses see the same SDK as library/summary readers.
-    link_sdk_bin(&sdk_root, &aot_sdk_root)?;
-    // Flutter keeps dart:ui outside the Dart SDK root at
-    // `<cache>/pkg/sky_engine`. Mirror it next to `aot-sdk` so lookups
-    // relative to `Platform.resolvedExecutable` (e.g. build_runner's
-    // `isFlutter` detection when generating the SDK summary) still work
-    // inside the self-contained worker executable.
-    if let (Some(sdk_parent), Some(aot_parent)) = (sdk_root.parent(), aot_sdk_root.parent())
-        && sdk_parent.join("pkg").is_dir()
-    {
-        link_sdk_entry(sdk_parent, aot_parent, "pkg")?;
-    }
     let depfile_path = PathBuf::from(format!("{}.d", aot_path.display()));
     let sdk_metadata_path = PathBuf::from(format!("{}.sdk", aot_path.display()));
     Ok(AotContext {
@@ -202,6 +201,32 @@ pub(super) fn prepare_aot_context(
         depfile_path,
         sdk_metadata_path,
     })
+}
+
+/// Ensure the workspace-local `aot-sdk` symlink facade exists for running a
+/// materialized AOT worker executable. Shared-only helpers skip this so they
+/// never mutate `aot-sdk` concurrently with foreground builds.
+pub(super) fn ensure_aot_sdk_facade(context: &AotContext) -> io::Result<()> {
+    let aot_bin = context.aot_sdk_root.join("bin");
+    fs::create_dir_all(&aot_bin)?;
+    link_sdk_entry(&context.sdk_root, &context.aot_sdk_root, "lib")?;
+    link_sdk_entry(&context.sdk_root, &context.aot_sdk_root, "version")?;
+    // Builders locate compiler executables and snapshots relative to the
+    // running worker. Keep the real SDK bin entries alongside our AOT binary
+    // so subprocesses see the same SDK as library/summary readers.
+    link_sdk_bin(&context.sdk_root, &context.aot_sdk_root)?;
+    // Flutter keeps dart:ui outside the Dart SDK root at
+    // `<cache>/pkg/sky_engine`. Mirror it next to `aot-sdk` so lookups
+    // relative to `Platform.resolvedExecutable` (e.g. build_runner's
+    // `isFlutter` detection when generating the SDK summary) still work
+    // inside the self-contained worker executable.
+    if let (Some(sdk_parent), Some(aot_parent)) =
+        (context.sdk_root.parent(), context.aot_sdk_root.parent())
+        && sdk_parent.join("pkg").is_dir()
+    {
+        link_sdk_entry(sdk_parent, aot_parent, "pkg")?;
+    }
+    Ok(())
 }
 
 pub(super) fn current_aot_from_context(context: &AotContext) -> io::Result<Option<PathBuf>> {
@@ -223,44 +248,106 @@ pub(super) fn prepare_worker_aot(
     dart_binary: &str,
     worker_executable: &str,
 ) -> io::Result<PathBuf> {
-    let context = prepare_aot_context(workspace, dart_binary, worker_executable)?;
-    if let Some(aot) = current_aot_from_context(&context)? {
-        return Ok(aot);
-    }
-    // A fresh checkout has no workspace-local artifact, but a previous build
-    // (here or in another checkout) may have published this exact key to the
-    // machine-wide cache.
-    if let Ok(Some(aot)) = restore_shared_aot(&context) {
-        return Ok(aot);
+    prepare_worker_aot_with_owned_lock(workspace, dart_binary, worker_executable, None)
+}
+
+pub(super) fn prepare_worker_aot_with_owned_lock(
+    workspace: &Workspace,
+    dart_binary: &str,
+    worker_executable: &str,
+    owned_lock: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let mode = AotCompileMode {
+        lock_owner: if owned_lock.is_some() {
+            AotCompileLockOwner::Prewarm
+        } else {
+            AotCompileLockOwner::Compile
+        },
+        is_helper: false,
+        shared_only: false,
+        owned_lock,
+    };
+    prepare_worker_aot_with_mode(workspace, dart_binary, worker_executable, mode)?
+        .ok_or_else(|| io::Error::other("worker AOT compilation produced no artifact"))
+}
+
+pub(super) fn prepare_worker_aot_with_mode(
+    workspace: &Workspace,
+    dart_binary: &str,
+    worker_executable: &str,
+    mode: AotCompileMode<'_>,
+) -> io::Result<Option<PathBuf>> {
+    let context = match prepare_aot_context(workspace, dart_binary, worker_executable) {
+        Ok(context) => context,
+        Err(error) if mode.is_helper && error.kind() == io::ErrorKind::NotFound => {
+            let candidate = {
+                let path = Path::new(worker_executable);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    workspace.root.join(path)
+                }
+            };
+            if !candidate.is_file() {
+                eprintln!(
+                    "Rust worker background AOT skipped: worker entrypoint is absent ({})",
+                    candidate.display()
+                );
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    let shared_targets = if mode.shared_only {
+        Some(shared_aot_target_paths(&context)?)
+    } else {
+        ensure_aot_sdk_facade(&context)?;
+        if let Some(aot) = current_aot_from_context(&context)? {
+            return Ok(Some(aot));
+        }
+        // A fresh checkout has no workspace-local artifact, but a previous build
+        // (here or in another checkout) may have published this exact key to the
+        // machine-wide cache.
+        if let Ok(Some(aot)) = restore_shared_aot(&context) {
+            return Ok(Some(aot));
+        }
+        None
+    };
+    if mode.shared_only
+        && let Some(aot) = current_shared_aot(&context)?
+    {
+        return Ok(Some(aot));
     }
 
     // Single-flight: one process compiles per workspace at a time. A loser
     // waits for the winner's published artifact — compiles produce identical
     // content under the same cache key, so waiting is strictly better than
-    // duplicating them. The env-var path marks a lock this process already
-    // owns (a spawned background helper); everything else is external.
+    // duplicating them. `mode.owned_lock` marks a verified lock this process
+    // already owns; everything else is external.
     let lock_path = aot_compile_lock_path(&context);
     let wait_deadline = Instant::now() + AOT_COMPILE_WAIT_MAX;
-    if let Some(lock_path) = &lock_path
-        && let Some(aot) = wait_for_aot_winner(&context, lock_path, wait_deadline)?
+    if !mode.shared_only
+        && let Some(lock_path) = &lock_path
+        && let Some(aot) = wait_for_aot_winner(&context, lock_path, mode.owned_lock, wait_deadline)?
     {
-        return Ok(aot);
+        return Ok(Some(aot));
     }
     // The guard keeps the lock file until the fresh artifact is published.
     // A lost race means another compile started between the wait above and
     // here: wait for it once, then compile anyway — atomic temp-file publish
     // keeps a duplicate compile safe, just wasteful.
     let _compile_lock = match &lock_path {
-        Some(lock_path) if !background_aot_lock_owned(lock_path) => {
-            if acquire_background_aot_lock(lock_path)? {
-                Some(BackgroundAotLock {
-                    path: lock_path.clone(),
-                })
-            } else {
-                match wait_for_aot_winner(&context, lock_path, wait_deadline)? {
-                    Some(aot) => return Ok(aot),
+        Some(lock_path) if mode.owned_lock != Some(lock_path.as_path()) => {
+            if let Some(lock) = acquire_background_aot_lock(lock_path, mode.lock_owner)? {
+                Some(lock)
+            } else if !mode.shared_only {
+                match wait_for_aot_winner(&context, lock_path, mode.owned_lock, wait_deadline)? {
+                    Some(aot) => return Ok(Some(aot)),
                     None => None,
                 }
+            } else {
+                None
             }
         }
         _ => None,
@@ -268,11 +355,17 @@ pub(super) fn prepare_worker_aot(
 
     // The previous owner may have published and released the lock between
     // our cache check and acquisition. Recheck before starting a compiler.
-    if let Some(aot) = current_aot_from_context(&context)? {
-        return Ok(aot);
-    }
-    if let Ok(Some(aot)) = restore_shared_aot(&context) {
-        return Ok(aot);
+    if mode.shared_only {
+        if let Some(aot) = current_shared_aot(&context)? {
+            return Ok(Some(aot));
+        }
+    } else {
+        if let Some(aot) = current_aot_from_context(&context)? {
+            return Ok(Some(aot));
+        }
+        if let Ok(Some(aot)) = restore_shared_aot(&context) {
+            return Ok(Some(aot));
+        }
     }
 
     // Opt-in overlap: the compile is mostly single-threaded, so JIT
@@ -299,12 +392,21 @@ pub(super) fn prepare_worker_aot(
         None
     };
     let process_id = std::process::id();
-    let temp_aot = temporary_sibling(&context.aot_path, process_id, "aot");
-    let temp_depfile = temporary_sibling(&context.depfile_path, process_id, "d");
-    let temp_sdk_metadata = temporary_sibling(&context.sdk_metadata_path, process_id, "sdk");
+    let (temp_aot, temp_depfile, temp_sdk_metadata) = match &shared_targets {
+        Some((dest_aot, dest_depfile, dest_sdk_metadata)) => (
+            temporary_sibling(dest_aot, process_id, "aot"),
+            temporary_sibling(dest_depfile, process_id, "d"),
+            temporary_sibling(dest_sdk_metadata, process_id, "sdk"),
+        ),
+        None => (
+            temporary_sibling(&context.aot_path, process_id, "aot"),
+            temporary_sibling(&context.depfile_path, process_id, "d"),
+            temporary_sibling(&context.sdk_metadata_path, process_id, "sdk"),
+        ),
+    };
     // The compiler only writes its output at the end of a long single-threaded
     // compile, so re-assert the output directory here: anything that removed
-    // `aot-sdk` after `prepare_aot_context` would otherwise surface as a
+    // the destination directory after preparation would otherwise surface as a
     // PathNotFound when the compile finally emits the binary.
     if let Some(parent) = temp_aot.parent() {
         fs::create_dir_all(parent)?;
@@ -324,7 +426,17 @@ pub(super) fn prepare_worker_aot(
             .root
             .join(crate::frontend::WORKER_ENTRYPOINT_PATH)
     {
-        let snapshot = WorkerSourceSnapshot::create(&context.worker_path)?;
+        let snapshot = match WorkerSourceSnapshot::create(&context.worker_path) {
+            Ok(snapshot) => snapshot,
+            Err(error) if mode.is_helper && error.kind() == io::ErrorKind::NotFound => {
+                eprintln!(
+                    "Rust worker background AOT skipped: worker entrypoint is absent ({})",
+                    context.worker_path.display()
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         if digest_file(&snapshot.path)? != context.worker_digest {
             return Err(io::Error::other(
                 "worker source changed while preparing the AOT compile",
@@ -337,6 +449,7 @@ pub(super) fn prepare_worker_aot(
     let compiled_worker_path = source_snapshot
         .as_ref()
         .map_or(&context.worker_path, |snapshot| &snapshot.path);
+    let compile_started = std::time::SystemTime::now();
     let compile_start = Instant::now();
     let output = Command::new(dart_binary)
         .args(["--suppress-analytics", "compile", "exe"])
@@ -356,17 +469,24 @@ pub(super) fn prepare_worker_aot(
             compile_start.elapsed().as_micros()
         );
     }
-    if !output.status.success() {
+    let cleanup_temps = || {
         remove_if_present(&temp_aot);
         remove_if_present(&temp_depfile);
         remove_if_present(&temp_sdk_metadata);
+    };
+    if !output.status.success() {
+        cleanup_temps();
         return Err(aot_compile_status_error(
             &context.worker_path,
             output.status,
         ));
     }
 
-    let metadata = build_aot_metadata(
+    let stability = mode.is_helper.then_some((
+        compile_started,
+        source_snapshot.as_ref().map(|s| s.path.as_path()),
+    ));
+    let metadata = match build_aot_metadata_checked(
         &context.workspace,
         &context.sdk_root,
         &context.worker_path,
@@ -375,19 +495,70 @@ pub(super) fn prepare_worker_aot(
         &temp_depfile,
         &temp_aot,
         &context.cache_key,
-    )?;
-    fs::write(
-        &temp_sdk_metadata,
-        serde_json::to_vec_pretty(&metadata).map_err(io::Error::other)?,
-    )?;
+        stability,
+    ) {
+        Ok(AotMetadataOutcome::Ready(metadata)) => metadata,
+        Ok(AotMetadataOutcome::UnstableDependency(path)) => {
+            cleanup_temps();
+            eprintln!(
+                "Rust worker background AOT publish skipped: dependency changed during compilation ({})",
+                path.display()
+            );
+            return Ok(None);
+        }
+        Err(error) => {
+            cleanup_temps();
+            return Err(error);
+        }
+    };
+    let metadata_bytes = match serde_json::to_vec_pretty(&metadata).map_err(io::Error::other) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            cleanup_temps();
+            return Err(error);
+        }
+    };
+    if let Err(error) = fs::write(&temp_sdk_metadata, metadata_bytes) {
+        cleanup_temps();
+        return Err(error);
+    }
+
+    if let Some((dest_aot, dest_depfile, dest_sdk_metadata)) = shared_targets {
+        // Publish to the content-keyed shared cache only, writing metadata last
+        // so restore validation rejects any interrupted publish.
+        let publish = (|| -> io::Result<PathBuf> {
+            replace_file(&temp_aot, &dest_aot)?;
+            replace_file(&temp_depfile, &dest_depfile)?;
+            replace_file(&temp_sdk_metadata, &dest_sdk_metadata)?;
+            canonicalize(dest_aot)
+        })();
+        if publish.is_err() {
+            cleanup_temps();
+        }
+        return publish.map(Some);
+    }
 
     // Publish the dependency list before the executable. If the second rename
     // is interrupted, the old executable is conservatively treated as stale.
-    replace_file(&temp_depfile, &context.depfile_path)?;
-    replace_file(&temp_sdk_metadata, &context.sdk_metadata_path)?;
-    replace_file(&temp_aot, &context.aot_path)?;
-    publish_shared_aot(&context);
-    canonicalize(context.aot_path)
+    let publish = (|| -> io::Result<PathBuf> {
+        replace_file(&temp_depfile, &context.depfile_path)?;
+        replace_file(&temp_sdk_metadata, &context.sdk_metadata_path)?;
+        replace_file(&temp_aot, &context.aot_path)?;
+        publish_shared_aot(&context);
+        canonicalize(&context.aot_path)
+    })();
+    if publish.is_err() {
+        cleanup_temps();
+    }
+    publish.map(Some)
+}
+
+#[cfg(test)]
+static BACKGROUND_HELPER_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn background_helper_spawn_count() -> u64 {
+    BACKGROUND_HELPER_SPAWN_COUNT.load(Ordering::SeqCst)
 }
 
 pub(super) fn spawn_background_worker_aot(
@@ -397,25 +568,26 @@ pub(super) fn spawn_background_worker_aot(
     context: &AotContext,
     after_exit: bool,
 ) -> io::Result<bool> {
+    #[cfg(test)]
+    BACKGROUND_HELPER_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+
     let lock_path = aot_compile_lock_path(context)
         .ok_or_else(|| io::Error::other("AOT SDK directory has no parent"))?;
     // An after-exit helper acquires the lock itself once the spawner has
     // exited: holding it during the wait would leave a fresh-looking
     // stale lock behind if the helper is killed with its build, and
     // would block a retry on an artifact nobody is compiling.
-    if !after_exit && !acquire_background_aot_lock(&lock_path)? {
-        return Ok(false);
-    }
-
-    let current_exe = match env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            if !after_exit {
-                remove_if_present(&lock_path);
-            }
-            return Err(error);
-        }
+    let acquired_lock = if after_exit {
+        None
+    } else {
+        let Some(lock) = acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Helper)?
+        else {
+            return Ok(false);
+        };
+        Some(lock)
     };
+
+    let current_exe = env::current_exe()?;
     let mut command = Command::new(current_exe);
     command
         .args(["prewarm", "--root"])
@@ -427,17 +599,29 @@ pub(super) fn spawn_background_worker_aot(
         .current_dir(root)
         .env(BACKGROUND_AOT_LOCK_ENV, &lock_path)
         .env(BACKGROUND_AOT_HELPER_ENV, "1")
+        .env("BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if after_exit {
         command
             .env(BACKGROUND_AOT_AFTER_EXIT_ENV, "1")
-            .env(BACKGROUND_AOT_SPAWNER_ENV, std::process::id().to_string());
+            .env(BACKGROUND_AOT_SPAWNER_ENV, std::process::id().to_string())
+            .env_remove(BACKGROUND_AOT_LOCK_TOKEN_ENV);
+    } else {
+        if let Some(lock) = &acquired_lock {
+            command.env(BACKGROUND_AOT_LOCK_TOKEN_ENV, lock.token());
+        }
+        command
+            .env_remove(BACKGROUND_AOT_AFTER_EXIT_ENV)
+            .env_remove(BACKGROUND_AOT_SPAWNER_ENV);
     }
     let result = command.spawn();
     match result {
         Ok(mut child) => {
+            if let Some(lock) = acquired_lock {
+                lock.hand_off();
+            }
             // Reap the helper while the foreground process remains alive
             // (notably during watch). If the foreground process exits first,
             // the child can finish after a successful exit. Cancellation/failure
@@ -448,11 +632,8 @@ pub(super) fn spawn_background_worker_aot(
             Ok(true)
         }
         Err(error) => {
-            // An after-exit spawn never acquired the lock; it may belong
-            // to another compile in progress.
-            if !after_exit {
-                remove_if_present(&lock_path);
-            }
+            // `acquired_lock` (if any) drops here and removes the lock only if
+            // its on-disk token still matches this acquisition.
             Err(error)
         }
     }

@@ -12,30 +12,39 @@ pub(crate) use compile::dart_sdk_root_for_binary;
 #[allow(unused_imports)] // Preserve the existing crate::worker_kernel::BackgroundAotLock path.
 pub(crate) use lock::BackgroundAotLock;
 pub(crate) use lock::{
-    AOT_COMPILE_LOCK_NAME, acquire_background_aot_lock, acquire_deferred_background_aot_lock,
-    aot_compile_lock_is_active, take_background_aot_lock, wait_for_background_spawner_exit,
+    AOT_COMPILE_LOCK_NAME, AotCompileLockOwner, acquire_background_aot_lock,
+    acquire_deferred_background_aot_lock, aot_compile_lock_is_active,
+    is_valid_aot_compile_lock_token, parse_aot_compile_lock_owner,
+    read_regular_aot_compile_lock_metadata, wait_for_background_spawner_exit,
 };
+#[cfg(test)]
+pub(crate) use lock::{acquire_background_aot_lock_with, read_aot_compile_lock_owner};
 #[allow(unused_imports)]
 // Preserve the existing crate::worker_kernel::BACKGROUND_AOT_SPAWNER_ENV path.
 pub(crate) use policy::BACKGROUND_AOT_SPAWNER_ENV;
 pub(crate) use policy::{
     BACKGROUND_AOT_AFTER_EXIT_ENV, BACKGROUND_AOT_HELPER_ENV, BACKGROUND_AOT_LOCK_ENV,
-    analysis_prewarm_enabled, apply_default_worker_aot_policy, background_aot_requested,
-    env_flag_disabled, manifest_prewarm_enabled,
+    BACKGROUND_AOT_LOCK_TOKEN_ENV, analysis_prewarm_enabled, apply_default_worker_aot_policy,
+    background_aot_requested, env_flag_disabled, manifest_prewarm_enabled,
 };
 #[cfg(test)]
 pub(crate) use shared_cache::aot_cache_key;
 pub(crate) use shared_cache::{aot_sdk_identity, parse_depfile_dependencies, shared_cache_root};
 
 use compile::{
-    absolute_worker_path, current_aot_from_context, prepare_aot_context, prepare_worker_aot,
-    prepare_worker_kernel, replace_file, spawn_background_worker_aot,
+    AotCompileMode, AotContext, absolute_worker_path, current_aot_from_context,
+    ensure_aot_sdk_facade, prepare_aot_context, prepare_worker_aot, prepare_worker_aot_with_mode,
+    prepare_worker_aot_with_owned_lock, prepare_worker_kernel, replace_file,
+    spawn_background_worker_aot,
 };
 use policy::{
     AotRequest, aot_request, configured_prewarm_jobs, configured_worker_aot,
     configured_worker_kernel, default_prewarm_jobs,
 };
-use shared_cache::{kernel_stamp_is_current, restore_shared_aot};
+use shared_cache::{
+    kernel_stamp_is_current, restore_shared_aot, shared_aot_cache_writable,
+    shared_aot_slot_writable,
+};
 
 use crate::workspace::{Workspace, canonicalize};
 use std::env;
@@ -79,9 +88,14 @@ pub(crate) fn resolve_worker_artifact(
                 if let Some(kernel) = configured_worker_kernel()? {
                     return Ok(WorkerArtifact::Kernel(kernel));
                 }
-                match current_or_restored_aot(workspace, dart_binary, worker_executable) {
-                    Ok(Some(aot)) => return Ok(WorkerArtifact::Aot(aot)),
-                    Ok(None) => {
+                match prepare_aot_context(workspace, dart_binary, worker_executable).and_then(
+                    |context| {
+                        let aot = current_or_restored_aot_from_context(&context)?;
+                        Ok((aot, context))
+                    },
+                ) {
+                    Ok((Some(aot), _)) => return Ok(WorkerArtifact::Aot(aot)),
+                    Ok((None, context)) => {
                         // Cold cache: a synchronous AOT compile blocks the
                         // first action for tens of seconds, while a kernel
                         // compile is several times faster and its workers
@@ -93,24 +107,34 @@ pub(crate) fn resolve_worker_artifact(
                         // fallback below would wait on the compile lock the
                         // helper holds while the helper waits for this
                         // process to exit.
-                        // Under workspace-mode state the helper cannot run
-                        // (it is rejected as an individual invocation), so
-                        // those builds keep the synchronous compile below
-                        // until the helper has a workspace-aware path.
-                        // Platforms without a liveness probe spawn no
-                        // helper at all and also keep the synchronous
-                        // compile, so their AOT cache still gets populated.
-                        if cfg!(unix)
-                            && crate::workspace_mode::reject_individual_after_workspace(root)
-                                .is_ok()
-                            && !pub_workspace_participant(root)
-                        {
+                        // Workspace-participant helpers publish only to the
+                        // machine-wide shared cache (never mutating
+                        // workspace-local `aot-sdk`), so kernel-first requires
+                        // a writable publish slot (`worker-aot/<key>/`).
+                        // Platforms without a liveness probe spawn no helper
+                        // at all and also keep the synchronous compile, so
+                        // their AOT cache still gets populated.
+                        let can_kernel_first = if !cfg!(unix) {
+                            false
+                        } else if pub_workspace_participant(root) {
+                            let writable = shared_aot_slot_writable(&context);
+                            if !writable && shared_cache_root(root).is_some() {
+                                eprintln!(
+                                    "Rust shared AOT cache is not writable; compiling AOT synchronously"
+                                );
+                            }
+                            writable
+                        } else {
+                            true
+                        };
+                        if can_kernel_first {
                             match prepare_worker_kernel(root, dart_binary, worker_executable) {
                                 Ok(kernel) => {
-                                    start_background_aot_compile(
-                                        workspace,
+                                    start_background_aot_compile_with_context(
+                                        root,
                                         dart_binary,
                                         worker_executable,
+                                        &context,
                                         "kernel",
                                     );
                                     return Ok(WorkerArtifact::Kernel(kernel));
@@ -157,7 +181,7 @@ pub(crate) fn resolve_worker_artifact(
                 }
                 match prepare_aot_context(workspace, dart_binary, worker_executable)
                     .and_then(|context| {
-                        if let Some(aot) = current_aot_from_context(&context)? {
+                        if let Some(aot) = current_or_restored_aot_from_context(&context)? {
                             return Ok(Some(aot));
                         }
                         let started = spawn_background_worker_aot(
@@ -211,41 +235,55 @@ pub(crate) fn prewarm_worker_aot(
     workspace: &Workspace,
     dart_binary: &str,
     worker_executable: &str,
-) -> io::Result<PathBuf> {
+    is_helper: bool,
+    owned_lock: Option<&Path>,
+) -> io::Result<Option<PathBuf>> {
     if !is_dart_source(worker_executable) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "AOT prewarm requires a Dart worker source",
         ));
     }
-    prepare_worker_aot(workspace, dart_binary, worker_executable)
+    let mode = AotCompileMode {
+        lock_owner: if is_helper {
+            AotCompileLockOwner::Helper
+        } else {
+            AotCompileLockOwner::Prewarm
+        },
+        is_helper,
+        shared_only: is_helper && pub_workspace_participant(&workspace.root),
+        owned_lock,
+    };
+    prepare_worker_aot_with_mode(workspace, dart_binary, worker_executable, mode)
 }
 
-/// Whether [root] takes part in a Pub workspace, as a member or as
-/// the workspace root. The after-exit helper holds the shared
-/// coordination lock at the workspace root for the length of its
-/// compile, and a workspace build takes that lock exclusively, so a
-/// leftover helper would make the next workspace build fail. A build
-/// in a workspace keeps the synchronous compile instead; the helper
-/// is reserved for standalone packages, where the shared lock
-/// conflicts only with an explicit prewarm.
+/// Whether `root` takes part in a Pub workspace, as a member or as the
+/// workspace root. Workspace-participant helpers publish only to the
+/// content-keyed shared cache and never mutate workspace-local `aot-sdk`
+/// state; workspace-participant regular builds also use the kernel-first
+/// early probe path.
 fn pub_workspace_participant(root: &Path) -> bool {
-    match crate::workspace_mode::coordination_root(root) {
+    let canonical = canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    match crate::workspace_mode::coordination_root(&canonical) {
         Ok(coordination) => {
-            if coordination != root {
+            if coordination != canonical {
                 return true;
             }
         }
         Err(_) => return true,
     }
-    let pubspec = root.join("pubspec.yaml");
+    let pubspec = canonical.join("pubspec.yaml");
     crate::workspace_discovery::pubspec_opts_into_workspace(&pubspec).unwrap_or(true)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EarlyWorkerKind {
     Aot,
     Kernel,
+    /// Probe for a cached/restorable AOT artifact without compiling; on a cold
+    /// miss compile the worker kernel for manifest probes and leave background
+    /// AOT helper spawning to `resolve_worker_artifact`.
+    KernelFirst,
 }
 
 impl EarlyWorkerKind {
@@ -253,8 +291,41 @@ impl EarlyWorkerKind {
         match self {
             Self::Aot => "AOT",
             Self::Kernel => "kernel",
+            Self::KernelFirst => "kernel-first",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EarlyArtifactKind {
+    Aot,
+    Kernel,
+}
+
+impl EarlyArtifactKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Aot => "AOT",
+            Self::Kernel => "kernel",
+        }
+    }
+}
+
+pub(crate) struct EarlyWorkerArtifact {
+    pub(crate) kind: EarlyArtifactKind,
+    pub(crate) path: PathBuf,
+}
+
+fn prepare_early_worker_kernel(
+    workspace: &Workspace,
+    dart_binary: &str,
+    worker_executable: &str,
+) -> io::Result<PathBuf> {
+    let (config_path, config_source) = workspace.compiler_package_config();
+    if fs::read_to_string(config_path)? != config_source {
+        return Err(io::Error::other("worker package configuration changed"));
+    }
+    prepare_worker_kernel(&workspace.root, dart_binary, worker_executable)
 }
 
 /// Compiles the worker for manifest probes and normal build execution once
@@ -269,11 +340,70 @@ pub(crate) fn early_worker_compile(
     dart_binary: &str,
     worker_executable: &str,
     readiness: Option<&Path>,
-) -> thread::JoinHandle<io::Result<PathBuf>> {
+    owned_lock: Option<&Path>,
+) -> thread::JoinHandle<io::Result<EarlyWorkerArtifact>> {
+    let dart_binary = dart_binary.to_string();
+    let worker_executable_for_compile = worker_executable.to_string();
+    let owned_lock = owned_lock.map(Path::to_path_buf);
+    early_worker_compile_with(
+        workspace,
+        worker_executable,
+        readiness,
+        move |workspace| match kind {
+            EarlyWorkerKind::Aot => prepare_worker_aot_with_owned_lock(
+                workspace,
+                &dart_binary,
+                &worker_executable_for_compile,
+                owned_lock.as_deref(),
+            )
+            .map(|path| EarlyWorkerArtifact {
+                kind: EarlyArtifactKind::Aot,
+                path,
+            }),
+            EarlyWorkerKind::Kernel => {
+                prepare_early_worker_kernel(workspace, &dart_binary, &worker_executable_for_compile)
+                    .map(|path| EarlyWorkerArtifact {
+                        kind: EarlyArtifactKind::Kernel,
+                        path,
+                    })
+            }
+            EarlyWorkerKind::KernelFirst => {
+                match current_or_restored_aot(
+                    workspace,
+                    &dart_binary,
+                    &worker_executable_for_compile,
+                )? {
+                    Some(aot) => Ok(EarlyWorkerArtifact {
+                        kind: EarlyArtifactKind::Aot,
+                        path: aot,
+                    }),
+                    None => prepare_early_worker_kernel(
+                        workspace,
+                        &dart_binary,
+                        &worker_executable_for_compile,
+                    )
+                    .map(|path| EarlyWorkerArtifact {
+                        kind: EarlyArtifactKind::Kernel,
+                        path,
+                    }),
+                }
+            }
+        },
+    )
+}
+
+fn early_worker_compile_with<F>(
+    workspace: &Workspace,
+    worker_executable: &str,
+    readiness: Option<&Path>,
+    compile: F,
+) -> thread::JoinHandle<io::Result<EarlyWorkerArtifact>>
+where
+    F: FnOnce(&Workspace) -> io::Result<EarlyWorkerArtifact> + Send + 'static,
+{
     // The thread is joined by frontend preparation before this unit ends.
     // Clone the validated workspace, never carry it into the detached helper.
     let workspace = workspace.clone();
-    let dart_binary = dart_binary.to_string();
     let worker_executable = worker_executable.to_string();
     let readiness = readiness.map(Path::to_path_buf);
     let source = fs::read_to_string(&worker_executable).ok();
@@ -281,31 +411,20 @@ pub(crate) fn early_worker_compile(
         // A panic must also settle the invocation-local readiness marker.
         // Otherwise the Dart generator can wait the full readiness timeout
         // before it falls back to the source probe.
-        let result = catch_worker_compile_panic(|| match kind {
-            EarlyWorkerKind::Aot => {
-                prepare_worker_aot(&workspace, &dart_binary, &worker_executable)
-            }
-            EarlyWorkerKind::Kernel => {
-                let (config_path, config_source) = workspace.compiler_package_config();
-                if fs::read_to_string(config_path)? != config_source {
-                    return Err(io::Error::other("worker package configuration changed"));
-                }
-                prepare_worker_kernel(&workspace.root, &dart_binary, &worker_executable)
-            }
-        });
+        let result = catch_worker_compile_panic(|| compile(&workspace));
         if let Some(readiness) = readiness {
             let message = match (&result, &source) {
-                (Ok(path), Some(source))
+                (Ok(artifact), Some(source))
                     if fs::read_to_string(&worker_executable).ok().as_ref() == Some(source) =>
                 {
-                    match kind {
-                        EarlyWorkerKind::Aot => serde_json::json!({
-                            "state": "ready", "path": path, "source": source, "kind": "aot"
+                    match artifact.kind {
+                        EarlyArtifactKind::Aot => serde_json::json!({
+                            "state": "ready", "path": artifact.path, "source": source, "kind": "aot"
                         }),
-                        EarlyWorkerKind::Kernel => {
+                        EarlyArtifactKind::Kernel => {
                             let (config_path, config_source) = workspace.compiler_package_config();
                             serde_json::json!({
-                                "state": "ready", "path": path, "source": source, "kind": "kernel",
+                                "state": "ready", "path": artifact.path, "source": source, "kind": "kernel",
                                 "package_config": config_path, "package_config_source": config_source
                             })
                         }
@@ -323,24 +442,67 @@ pub(crate) fn early_worker_compile(
     })
 }
 
-fn catch_worker_compile_panic<F>(compile: F) -> io::Result<PathBuf>
+fn catch_worker_compile_panic<T, F>(compile: F) -> io::Result<T>
 where
-    F: FnOnce() -> io::Result<PathBuf>,
+    F: FnOnce() -> io::Result<T>,
 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(compile))
         .unwrap_or_else(|_| Err(io::Error::other("worker compilation panicked")))
 }
 
 /// Keep explicit artifacts and background AOT on their normal launch paths.
-pub(crate) fn early_worker_kind(force_jit: bool) -> Option<EarlyWorkerKind> {
-    if !matches!(configured_worker_aot(), Ok(None))
-        || !matches!(configured_worker_kernel(), Ok(None))
-    {
+pub(crate) fn early_worker_kind(
+    root: &Path,
+    is_regular_build: bool,
+    force_jit: bool,
+) -> Option<EarlyWorkerKind> {
+    let has_explicit_artifact = !matches!(configured_worker_aot(), Ok(None))
+        || !matches!(configured_worker_kernel(), Ok(None));
+    let request = aot_request();
+    let workspace_participant = pub_workspace_participant(root);
+    // Before the worker entrypoint exists, the content-derived cache key is
+    // not yet known; probe the shared `worker-aot/` parent here and let
+    // `resolve_worker_artifact` check the exact `worker-aot/<key>/` publish
+    // slot once `AotContext` is prepared.
+    let shared_cache_available = request == AotRequest::Synchronous
+        && cfg!(unix)
+        && is_regular_build
+        && !has_explicit_artifact
+        && workspace_participant
+        && shared_aot_cache_writable(root);
+    select_early_worker_kind(
+        request,
+        has_explicit_artifact,
+        is_regular_build,
+        force_jit,
+        workspace_participant,
+        shared_cache_available,
+        cfg!(unix),
+    )
+}
+
+fn select_early_worker_kind(
+    request: AotRequest,
+    has_explicit_artifact: bool,
+    is_regular_build: bool,
+    force_jit: bool,
+    workspace_participant: bool,
+    shared_cache_available: bool,
+    unix: bool,
+) -> Option<EarlyWorkerKind> {
+    if has_explicit_artifact {
         return None;
     }
-    match aot_request() {
-        AotRequest::Synchronous | AotRequest::Force => Some(EarlyWorkerKind::Aot),
-        AotRequest::Disabled if force_jit => Some(EarlyWorkerKind::Kernel),
+    match request {
+        AotRequest::Force => Some(EarlyWorkerKind::Aot),
+        AotRequest::Synchronous => {
+            if unix && is_regular_build && workspace_participant && shared_cache_available {
+                Some(EarlyWorkerKind::KernelFirst)
+            } else {
+                Some(EarlyWorkerKind::Aot)
+            }
+        }
+        AotRequest::Disabled if is_regular_build && force_jit => Some(EarlyWorkerKind::Kernel),
         _ => None,
     }
 }
@@ -433,8 +595,7 @@ pub(crate) fn background_worker_aot_if_ready(
     if configured_worker_aot()?.is_some() || configured_worker_kernel()?.is_some() {
         return Ok(None);
     }
-    let context = prepare_aot_context(workspace, dart_binary, worker_executable)?;
-    current_aot_from_context(&context)
+    current_or_restored_aot(workspace, dart_binary, worker_executable)
 }
 
 /// Probe for an already-compiled AOT artifact for this worker: the
@@ -446,19 +607,29 @@ fn current_or_restored_aot(
     worker_executable: &str,
 ) -> io::Result<Option<PathBuf>> {
     let context = prepare_aot_context(workspace, dart_binary, worker_executable)?;
-    if let Some(aot) = current_aot_from_context(&context)? {
+    current_or_restored_aot_from_context(&context)
+}
+
+fn current_or_restored_aot_from_context(context: &AotContext) -> io::Result<Option<PathBuf>> {
+    if let Some(aot) = current_aot_from_context(context)? {
+        ensure_aot_sdk_facade(context)?;
         return Ok(Some(aot));
     }
-    restore_shared_aot(&context)
+    if let Some(aot) = restore_shared_aot(context)? {
+        ensure_aot_sdk_facade(context)?;
+        return Ok(Some(aot));
+    }
+    Ok(None)
 }
 
 /// Kick off the background AOT compile for a cold cache, mirroring the
 /// messages the background policy prints. Failures are reported and
 /// swallowed: the caller proceeds on a fallback artifact either way.
-fn start_background_aot_compile(
-    workspace: &Workspace,
+fn start_background_aot_compile_with_context(
+    root: &Path,
     dart_binary: &str,
     worker_executable: &str,
+    context: &AotContext,
     fallback: &str,
 ) {
     // The helper defers its compile until the spawning process exits;
@@ -467,14 +638,11 @@ fn start_background_aot_compile(
     // is meant to stay out of the way of, so no helper is started.
     #[cfg(not(unix))]
     {
-        let _ = (workspace, dart_binary, worker_executable, fallback);
+        let _ = (root, dart_binary, worker_executable, context, fallback);
     }
     #[cfg(unix)]
     {
-        let root = &workspace.root;
-        match prepare_aot_context(workspace, dart_binary, worker_executable).and_then(|context| {
-            spawn_background_worker_aot(root, dart_binary, worker_executable, &context, true)
-        }) {
+        match spawn_background_worker_aot(root, dart_binary, worker_executable, context, true) {
             Ok(true) => eprintln!(
                 "Rust worker AOT cache miss; using {fallback} while AOT compiles in background"
             ),

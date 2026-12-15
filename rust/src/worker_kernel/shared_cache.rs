@@ -5,13 +5,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const AOT_METADATA_VERSION: u32 = 3;
 const AOT_CACHE_KEY_VERSION: &str = "v2";
 pub(super) const KERNEL_STAMP_VERSION: u32 = 1;
+
+/// Require non-snapshot dependencies to predate compilation by more than the
+/// filesystem timestamp settle margin so coarse-timestamp filesystems cannot
+/// pair an edited file's digest with an executable compiled from older bytes.
+#[cfg(unix)]
+const DEPENDENCY_STABILITY_SETTLE: std::time::Duration = crate::file_stamp::STAMP_SETTLE;
+#[cfg(not(unix))]
+const DEPENDENCY_STABILITY_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct AotMetadata {
@@ -94,10 +103,60 @@ pub(crate) fn shared_cache_root(workspace_root: &Path) -> Option<PathBuf> {
     )
 }
 
+fn dir_is_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..8 {
+        let probe = dir.join(format!(
+            "._write-probe-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                remove_if_present(&probe);
+                return true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Lightweight writability check for the machine-wide shared AOT cache root
+/// (`worker-aot/`), used by `early_worker_kind` before the worker entrypoint
+/// exists and before the content-derived cache key is known. Returns `false`
+/// when the shared cache root is unset, points to a non-directory, or cannot
+/// create files under `worker-aot/`. `resolve_worker_artifact` performs a
+/// key-specific probe via [`shared_aot_slot_writable`] once the AOT context is
+/// available.
+pub(super) fn shared_aot_cache_writable(workspace_root: &Path) -> bool {
+    let Some(root) = shared_cache_root(workspace_root) else {
+        return false;
+    };
+    dir_is_writable(&root.join("worker-aot"))
+}
+
+/// Writability check for the actual shared AOT publish directory
+/// (`worker-aot/<key>/`) derived from `context`, invoked on cold-cache
+/// kernel-first resolution so a read-only or file-occupied target slot falls
+/// back to synchronous AOT compilation instead of spawning a helper that
+/// cannot publish.
+pub(super) fn shared_aot_slot_writable(context: &AotContext) -> bool {
+    let Some(dir) = shared_aot_dir(&context.workspace.root, &context.cache_key) else {
+        return false;
+    };
+    dir_is_writable(&dir)
+}
+
 /// Directory holding the shared copy of one compiled worker artifact, keyed
 /// by the content-derived cache key so different workspaces and checkouts
 /// publish and restore the same slot.
-fn shared_aot_dir(workspace_root: &Path, cache_key: &str) -> Option<PathBuf> {
+pub(super) fn shared_aot_dir(workspace_root: &Path, cache_key: &str) -> Option<PathBuf> {
     Some(
         shared_cache_root(workspace_root)?
             .join("worker-aot")
@@ -114,6 +173,50 @@ fn aot_artifact_file_names(context: &AotContext) -> Option<[OsString; 3]> {
     ])
 }
 
+/// Destination paths `(executable, depfile, metadata)` inside the shared AOT
+/// cache slot for `context`.
+pub(super) fn shared_aot_target_paths(
+    context: &AotContext,
+) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+    let dir = shared_aot_dir(&context.workspace.root, &context.cache_key)
+        .ok_or_else(|| io::Error::other("shared AOT cache directory is unavailable"))?;
+    let [aot_name, depfile_name, metadata_name] = aot_artifact_file_names(context)
+        .ok_or_else(|| io::Error::other("worker AOT path has no file name"))?;
+    Ok((
+        dir.join(aot_name),
+        dir.join(depfile_name),
+        dir.join(metadata_name),
+    ))
+}
+
+/// Check whether the shared AOT cache already contains a current artifact for
+/// `context`, without mutating workspace-local `aot-sdk` state.
+pub(super) fn current_shared_aot(context: &AotContext) -> io::Result<Option<PathBuf>> {
+    let Some(dir) = shared_aot_dir(&context.workspace.root, &context.cache_key) else {
+        return Ok(None);
+    };
+    let Some([aot_name, depfile_name, metadata_name]) = aot_artifact_file_names(context) else {
+        return Ok(None);
+    };
+    let aot_path = dir.join(aot_name);
+    let depfile_path = dir.join(depfile_name);
+    let metadata_path = dir.join(metadata_name);
+    if !depfile_path.is_file() {
+        return Ok(None);
+    }
+    if aot_metadata_is_current(
+        &aot_path,
+        &metadata_path,
+        &context.workspace,
+        &context.sdk_root,
+        &context.worker_path,
+        &context.cache_key,
+    ) {
+        return Ok(Some(canonicalize(aot_path)?));
+    }
+    Ok(None)
+}
+
 /// Restore a previously published artifact into the workspace's `aot-sdk`.
 /// Returns the local artifact path when the staged generation passed the same
 /// staleness check a local artifact would.
@@ -124,6 +227,9 @@ pub(super) fn restore_shared_aot(context: &AotContext) -> io::Result<Option<Path
     let Some([aot_name, depfile_name, metadata_name]) = aot_artifact_file_names(context) else {
         return Ok(None);
     };
+    if !dir.join(&metadata_name).is_file() {
+        return Ok(None);
+    }
     let aot_dir = context
         .aot_path
         .parent()
@@ -238,6 +344,12 @@ pub(crate) fn aot_sdk_identity(sdk_root: &Path) -> io::Result<(String, String)> 
     Ok((digest_bytes(&version), digest_bytes(&allowed_experiments)))
 }
 
+pub(super) enum AotMetadataOutcome {
+    Ready(AotMetadata),
+    UnstableDependency(PathBuf),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_aot_metadata(
     workspace: &Workspace,
@@ -249,18 +361,63 @@ pub(super) fn build_aot_metadata(
     executable_path: &Path,
     cache_key: &str,
 ) -> io::Result<AotMetadata> {
+    match build_aot_metadata_checked(
+        workspace,
+        sdk_root,
+        worker_path,
+        compiled_worker_path,
+        compiler_config,
+        depfile,
+        executable_path,
+        cache_key,
+        None,
+    )? {
+        AotMetadataOutcome::Ready(metadata) => Ok(metadata),
+        AotMetadataOutcome::UnstableDependency(_) => unreachable!(),
+    }
+}
+
+/// Build AOT metadata from the compiler depfile and, when `stability` is set
+/// (`(compile_started, source_snapshot)`), verify that no non-snapshot
+/// dependency outside the SDK and compiler package config has a modification
+/// time at or after `compile_started`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_aot_metadata_checked(
+    workspace: &Workspace,
+    sdk_root: &Path,
+    worker_path: &Path,
+    compiled_worker_path: &Path,
+    compiler_config: &Path,
+    depfile: &Path,
+    executable_path: &Path,
+    cache_key: &str,
+    stability: Option<(std::time::SystemTime, Option<&Path>)>,
+) -> io::Result<AotMetadataOutcome> {
     let dependencies = parse_depfile_dependencies(&fs::read_to_string(depfile)?)
         .ok_or_else(|| io::Error::other("AOT compiler depfile has no dependencies"))?;
     let package_config_path = canonicalize(compiler_config)?;
     let canonical_sdk_root = canonicalize(sdk_root)?;
     let compiled_worker = canonicalize(compiled_worker_path)?;
+    let canonical_snapshot = match stability.and_then(|(_, snapshot)| snapshot) {
+        Some(path) => Some(canonicalize(path)?),
+        None => None,
+    };
     let mut dependency_digests = BTreeMap::new();
     for dependency in dependencies {
-        let dependency = canonicalize(dependency)?;
+        let dependency = match canonicalize(&dependency) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && stability.is_some() => {
+                return Ok(AotMetadataOutcome::UnstableDependency(dependency));
+            }
+            Err(error) => return Err(error),
+        };
         if dependency == package_config_path || dependency.strip_prefix(&canonical_sdk_root).is_ok()
         {
             continue;
         }
+        let is_source_snapshot = canonical_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| dependency == *snapshot);
         // The compiler read a snapshot of the worker source; record
         // that entry under the real entrypoint's key, with the
         // digest of the bytes actually compiled.
@@ -275,7 +432,32 @@ pub(super) fn build_aot_metadata(
                 dependency.display()
             ))
         })?;
-        dependency_digests.insert(key, digest_file(digest_path)?);
+        let digest = match digest_file(digest_path) {
+            Ok(digest) => digest,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && stability.is_some() => {
+                return Ok(AotMetadataOutcome::UnstableDependency(dependency));
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some((compile_started, _)) = stability
+            && !is_source_snapshot
+        {
+            let modified = match fs::metadata(&dependency).and_then(|metadata| metadata.modified())
+            {
+                Ok(modified) => modified,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(AotMetadataOutcome::UnstableDependency(dependency));
+                }
+                Err(error) => return Err(error),
+            };
+            let settled_before_compile = compile_started
+                .duration_since(modified)
+                .is_ok_and(|age| age > DEPENDENCY_STABILITY_SETTLE);
+            if !settled_before_compile {
+                return Ok(AotMetadataOutcome::UnstableDependency(dependency));
+            }
+        }
+        dependency_digests.insert(key, digest);
     }
     let (sdk_version, allowed_experiments) = aot_sdk_identity(sdk_root)?;
     let metadata = AotMetadata {
@@ -291,7 +473,7 @@ pub(super) fn build_aot_metadata(
     // Early/background compilation can precede the build's graph-key read.
     // Reject changed resolution before publishing an executable under this key.
     workspace.read_package_config()?;
-    Ok(metadata)
+    Ok(AotMetadataOutcome::Ready(metadata))
 }
 
 /// Validate portable AOT metadata against current identities and file digests.

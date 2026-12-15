@@ -19,10 +19,12 @@ Future<void> emitWorkerEntrypoint(
 }) async {
   final workerFile = File(workerEntrypoint);
   await workerFile.parent.create(recursive: true);
-  await _writeAtomically(
-    workerFile,
-    workerSource(catalogEntries, experiments: experiments),
-  );
+  final source = workerSource(catalogEntries, experiments: experiments);
+  // Keep an identical early catalog untouched so an overlapping early kernel
+  // compile does not see its entrypoint's mtime advance mid-compile.
+  if (!await _hasWorkerSource(workerFile, source)) {
+    await _writeAtomically(workerFile, source);
+  }
 }
 
 /// Publishes each artifact atomically, binding the manifest to its worker source.

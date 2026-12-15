@@ -7,6 +7,11 @@ use std::thread;
 
 pub(crate) const BACKGROUND_AOT_LOCK_ENV: &str =
     "BUILD_RUNNER_ACCELERATOR_WORKER_AOT_BACKGROUND_LOCK";
+/// Per-acquisition random token written into `.aot-background.lock` and
+/// forwarded from parent to child so role verification and lock release only
+/// claim or delete the exact lock generation handed off to this process.
+pub(crate) const BACKGROUND_AOT_LOCK_TOKEN_ENV: &str =
+    "BUILD_RUNNER_ACCELERATOR_WORKER_AOT_BACKGROUND_LOCK_TOKEN";
 /// Marks a prewarm process spawned as a background AOT helper by a
 /// build or watch run, as opposed to a user-invoked `prewarm`: the
 /// helper compiles the worker source the spawner selected, exactly
