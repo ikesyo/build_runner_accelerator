@@ -154,6 +154,7 @@ manifest_identity() {
 }
 
 BUILD_RUNNER_ACCELERATOR_CACHE="$ws_cache" \
+  BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_DIRS= \
   run_runner "$ws_workspace" "$temporary_dir/ws-prewarm-1.log" prewarm --workspace ||
   fail 'workspace prewarm failed'
 grep -Fq 'AOT prewarm ready:' "$temporary_dir/ws-prewarm-1.log" ||

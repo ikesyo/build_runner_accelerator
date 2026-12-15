@@ -1042,16 +1042,14 @@ fn analysis_prewarm_plan_skips_member_sweep_in_workspace_mode_by_default() {
 
 #[test]
 fn aot_compile_lock_active_reflects_presence_and_staleness() {
-    let root = std::env::temp_dir().join(format!(
-        "build-runner-accelerator-lock-active-{}",
-        std::process::id()
-    ));
+    let dir = crate::test_support::TempDir::new("lock-active");
+    let root = dir.path();
     let state = root.join(".dart_tool/build_runner_accelerator");
     fs::create_dir_all(&state).unwrap();
-    assert!(!super::aot_compile_lock_is_active(&root));
+    assert!(!super::aot_compile_lock_is_active(root));
     let lock = state.join(super::AOT_COMPILE_LOCK_NAME);
     fs::write(&lock, "pid=1\n").unwrap();
-    assert!(super::aot_compile_lock_is_active(&root));
+    assert!(super::aot_compile_lock_is_active(root));
     let expired = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
     OpenOptions::new()
         .write(true)
@@ -1059,6 +1057,5 @@ fn aot_compile_lock_active_reflects_presence_and_staleness() {
         .unwrap()
         .set_times(fs::FileTimes::new().set_modified(expired))
         .unwrap();
-    assert!(!super::aot_compile_lock_is_active(&root));
-    fs::remove_dir_all(root).unwrap();
+    assert!(!super::aot_compile_lock_is_active(root));
 }
