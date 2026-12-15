@@ -13,6 +13,9 @@ use super::part_directive::{
 use super::planning::PlannedActions;
 use super::results::{record_build_result, record_missing_primary_input};
 use super::transaction::PendingTransaction;
+use super::trigger_preskip::{
+    not_triggered_build_result, trigger_preskip_disabled, trigger_preskip_skips,
+};
 use super::workspace_ready::{ReadyApplications, ReadyPriority};
 use crate::builder::{BuilderKind, ConfiguredBuilder};
 use crate::frontend::worker_executable;
@@ -799,6 +802,7 @@ struct Schedule<'a> {
     builders: &'a [ConfiguredBuilder],
     transaction: &'a mut PendingTransaction,
     part_filtered_actions: &'a mut usize,
+    trigger_filtered_actions: &'a mut usize,
     metrics_enabled: bool,
     boundary_metrics: &'a mut BTreeMap<String, BoundaryCounts>,
     dispatch_metrics: &'a mut BTreeMap<String, (usize, usize)>,
@@ -828,6 +832,8 @@ impl Schedule<'_> {
                 }
             }
         }
+        let part_disabled = part_directive_filter_disabled();
+        let trigger_disabled = trigger_preskip_disabled();
         let mut specs = Vec::new();
         for spec in dirty.iter().copied().chain(activated) {
             if let Some((build_to, _)) = self.plan.generated_output_locations.get(&spec.input)
@@ -838,7 +844,7 @@ impl Schedule<'_> {
                 record_missing_primary_input(self.workspace, self.state, spec, self.transaction)?;
                 continue;
             }
-            if !part_directive_filter_disabled()
+            if !part_disabled
                 && part_directive_skips(self.workspace, &self.transaction.overlay, spec)
             {
                 *self.part_filtered_actions += 1;
@@ -847,6 +853,17 @@ impl Schedule<'_> {
                     self.state,
                     spec,
                     empty_build_result(spec),
+                    self.transaction,
+                )?;
+            } else if !trigger_disabled
+                && trigger_preskip_skips(self.workspace, &self.transaction.overlay, spec)
+            {
+                *self.trigger_filtered_actions += 1;
+                record_build_result(
+                    self.workspace,
+                    self.state,
+                    spec,
+                    not_triggered_build_result(spec),
                     self.transaction,
                 )?;
             } else {
@@ -1211,6 +1228,7 @@ pub(super) fn run(
     // caches; enable candidate recording before any scheduler mutation.
     transaction.enable_visibility_journal();
     let mut part_filtered_actions = 0;
+    let mut trigger_filtered_actions = 0;
     let mut pool_metrics = None;
     let mut scheduler_metrics = None;
     let metrics_enabled = crate::metrics::full_enabled();
@@ -1271,6 +1289,7 @@ pub(super) fn run(
                     builders: &builders,
                     transaction: &mut transaction,
                     part_filtered_actions: &mut part_filtered_actions,
+                    trigger_filtered_actions: &mut trigger_filtered_actions,
                     metrics_enabled,
                     boundary_metrics: &mut boundary_metrics,
                     dispatch_metrics: &mut dispatch_metrics,
@@ -1290,6 +1309,7 @@ pub(super) fn run(
         pool_metrics,
         scheduler_metrics,
         part_filtered_actions,
+        trigger_filtered_actions,
     })
 }
 

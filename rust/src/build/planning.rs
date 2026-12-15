@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use super::part_directive::{part_directive_filter_disabled, part_directive_skips};
+use super::trigger_preskip::{trigger_preskip_disabled, trigger_preskip_skips};
 
 pub(super) struct PlannedActions {
     pub(super) specs: Vec<BuildSpec>,
@@ -235,26 +236,35 @@ pub(super) fn report_plan_only(workspace: &Workspace, plan: &PlannedActions) -> 
         return false;
     }
     let specs = &plan.specs;
-    if part_directive_filter_disabled() {
+    let part_disabled = part_directive_filter_disabled();
+    let trigger_disabled = trigger_preskip_disabled();
+    if part_disabled && trigger_disabled {
         eprintln!(
-            "Rust plan only: {} actions expected (part-directive filter disabled)",
+            "Rust plan only: {} actions expected (part-directive and trigger filters disabled)",
             specs.len()
         );
     } else {
         // Plan-only runs before the dirty check and overlay resolution
-        // (the empty overlay makes the filter read each input from disk,
+        // (the empty overlay makes the filters read each input from disk,
         // matching a clean build's first pass), so this is a plan-level
         // clean-build estimate — phase-produced inputs and up-to-date
         // outputs are not accounted for.
         let overlay = BTreeMap::new();
-        let filtered = specs
-            .iter()
-            .filter(|spec| part_directive_skips(workspace, &overlay, spec))
-            .count();
+        let mut part_filtered = 0usize;
+        let mut trigger_filtered = 0usize;
+        for spec in specs {
+            if !part_disabled && part_directive_skips(workspace, &overlay, spec) {
+                part_filtered += 1;
+            } else if !trigger_disabled && trigger_preskip_skips(workspace, &overlay, spec) {
+                trigger_filtered += 1;
+            }
+        }
+        let filtered = part_filtered + trigger_filtered;
         eprintln!(
-            "Rust plan only: {} actions expected, {} filtered by part directives, ~{} would dispatch (clean-build estimate before dirty check)",
+            "Rust plan only: {} actions expected, {} filtered by part directives, {} filtered by triggers, ~{} would dispatch (clean-build estimate before dirty check)",
             specs.len(),
-            filtered,
+            part_filtered,
+            trigger_filtered,
             specs.len() - filtered
         );
     }

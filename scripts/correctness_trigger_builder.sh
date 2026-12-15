@@ -137,7 +137,8 @@ assert_default_pair_outputs() {
   assert_no_file "$stock_dir/lib/plain_input.triggered.dart"
   assert_no_file "$rust_dir/lib/plain_input.triggered.dart"
   assert_native_not_triggered plain_input.dart "$rust_log"
-  assert_contains "$rust_log" '"status":"not_triggered"'
+  grep -Eq '"status":"not_triggered"|^trigger_filtered=[1-9]' "$rust_log" || \
+    fail 'native trigger skip was not recorded'
 }
 
 ensure_default_baseline() {
@@ -150,15 +151,28 @@ ensure_default_baseline() {
   fi
 }
 
+# $3 selects the expected skip path: worker (Dart evaluated the triggers,
+# required when annotation triggers consult part files) or preskip (Rust
+# proved no trigger fires and never dispatched the action).
 assert_native_not_triggered() {
   local input=$1
   local log=$2
+  local mode=${3:-preskip}
   local line
-  line=$(grep -F '"input":"trigger_builder_app|lib/'"$input"'"' "$log" | \
-    grep -F '"status":"not_triggered"' | head -n 1 || true)
-  [[ -n "$line" ]] || fail "native trigger skip was not recorded for $input"
-  [[ "$line" == *'"resolver_get_calls":0'* ]] || \
-    fail "native trigger skip acquired a resolver for $input"
+  line=$(grep -F '"input":"trigger_builder_app|lib/'"$input"'"' "$log" | head -n 1 || true)
+  if [[ "$mode" == worker ]]; then
+    [[ -n "$line" ]] || \
+      fail "native trigger skip was not evaluated by worker for $input"
+    [[ "$line" == *'"status":"not_triggered"'* ]] || \
+      fail "native trigger skip was not recorded for $input"
+    [[ "$line" == *'"resolver_get_calls":0'* ]] || \
+      fail "native trigger skip acquired a resolver for $input"
+  else
+    [[ -z "$line" ]] || \
+      fail "native trigger skip was dispatched to worker for $input"
+    grep -Eq '^trigger_filtered=[1-9][0-9]*$' "$log" || \
+      fail "native trigger skip was not pre-skipped for $input"
+  fi
 }
 
 worker_ensure_frontend || fail 'Rust frontend build failed'
@@ -180,7 +194,7 @@ done
 run_pair part-annotation-missing
 assert_no_file "$stock_dir/lib/part_host.triggered.dart"
 assert_no_file "$rust_dir/lib/part_host.triggered.dart"
-assert_native_not_triggered part_host.dart "$temporary_dir/part-annotation-missing.rust.log"
+assert_native_not_triggered part_host.dart "$temporary_dir/part-annotation-missing.rust.log" worker
 printf 'trigger-builder: missing-part: skipped-while-missing=yes\n'
 
 for directory in "$stock_dir" "$rust_dir"; do
@@ -218,7 +232,7 @@ done
 run_pair part-annotation-disabled
 assert_no_file "$stock_dir/lib/part_host.triggered.dart"
 assert_no_file "$rust_dir/lib/part_host.triggered.dart"
-assert_native_not_triggered part_host.dart "$temporary_dir/part-annotation-disabled.rust.log"
+assert_native_not_triggered part_host.dart "$temporary_dir/part-annotation-disabled.rust.log" worker
 printf 'trigger-builder: part-annotation-disable: dependency-tracked=yes stale-output-removed=yes\n'
 
 for directory in "$stock_dir" "$rust_dir"; do

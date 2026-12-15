@@ -30,6 +30,17 @@ pub struct BuilderInstance {
     pub api_cutoff: bool,
 }
 
+impl BuilderInstance {
+    /// Whether this configured builder instance opted in to stock build
+    /// triggers.
+    pub fn runs_only_if_triggered(&self) -> bool {
+        self.options
+            .get("run_only_if_triggered")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+}
+
 impl BuildAction {
     /// Preserve the graph identity of the configured target/phase/package.
     pub fn action_key(&self) -> String {
