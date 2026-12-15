@@ -641,9 +641,8 @@ impl WorkerPool {
             .and_then(|value| value.parse().ok())
             .unwrap_or(1);
         let mut demand = expansion_demand(requests.len(), worker_limit, lazy, grain);
-        // Probe only an ordinary, homogeneous batch with a single resident.
-        // This is real work: retain the first result in order, without
-        // publishing it or changing phase visibility for the remaining leases.
+        // A probe is a real lease. Keep each result private and in order
+        // until the whole batch succeeds. Only probe a single warm resident.
         let mut results = Vec::new();
         if (2..=16).contains(&requests.len())
             && self.max_jobs > 1
@@ -652,35 +651,60 @@ impl WorkerPool {
             && let Ok(mode) = env::var("BUILD_RUNNER_ACCELERATOR_POOL_PROBE")
             && probe_batch(requests, &mode)
         {
-            let started = std::time::Instant::now();
-            results = self.build_parallel_on_current_workers(
-                workspace,
-                &requests[..1],
-                overlay,
-                deleted_overlay,
-                visibility,
-                1,
-            )?;
-            let [first] = results.as_slice() else {
-                self.take_dep_graph();
-                return Err(io::Error::other("expected one probe result"));
-            };
-            if first.status != "success" && first.status != "not_triggered" {
-                self.take_dep_graph();
-                return Err(io::Error::other(
-                    first.error.clone().unwrap_or_else(|| "probe failed".into()),
-                ));
-            }
-            if first.status == "success" {
-                demand = probe_demand(
-                    requests.len() - 1,
-                    worker_limit,
-                    first.resolver_used,
-                    first
-                        .execution_us
-                        .map(u128::from)
-                        .unwrap_or_else(|| started.elapsed().as_micros()),
-                );
+            let adaptive = mode == "adaptive";
+            let metrics = self.workers[0].metrics();
+            let startup_us =
+                u128::from(metrics.worker_start_us) + u128::from(metrics.worker_initialize_us);
+            for (index, request) in requests[..requests.len() - 1].iter().enumerate() {
+                let started = std::time::Instant::now();
+                let mut lease = self.build_parallel_on_current_workers(
+                    workspace,
+                    std::slice::from_ref(request),
+                    overlay,
+                    deleted_overlay,
+                    visibility,
+                    1,
+                )?;
+                if lease.len() != 1 {
+                    self.take_dep_graph();
+                    return Err(io::Error::other("expected one probe result"));
+                }
+                let result = lease.remove(0);
+                let remaining = requests.len() - index - 1;
+                match result.status.as_str() {
+                    "success" => {
+                        let elapsed = result
+                            .execution_us
+                            .map(u128::from)
+                            .unwrap_or_else(|| started.elapsed().as_micros());
+                        demand = if adaptive {
+                            adaptive_demand(
+                                remaining,
+                                self.max_jobs.min(worker_limit),
+                                result.resolver_used,
+                                elapsed,
+                                startup_us,
+                            )
+                        } else {
+                            probe_demand(remaining, worker_limit, result.resolver_used, elapsed)
+                        };
+                    }
+                    "not_triggered" => {
+                        if adaptive {
+                            demand = 1;
+                        }
+                    }
+                    _ => {
+                        self.take_dep_graph();
+                        return Err(io::Error::other(
+                            result.error.unwrap_or_else(|| "probe failed".into()),
+                        ));
+                    }
+                }
+                results.push(result);
+                if !adaptive || demand > 1 || remaining == 1 {
+                    break;
+                }
             }
         }
         let remaining = &requests[results.len()..];
@@ -1388,12 +1412,12 @@ fn probe_batch(requests: &[BuildRequest], mode: &str) -> bool {
         return false;
     };
     if first.post_process {
-        return mode == "all"
+        return matches!(mode, "all" | "adaptive")
             && requests.iter().all(|r| {
                 r.post_process && r.builder == first.builder && r.instance_key == first.instance_key
             });
     }
-    matches!(mode, "1" | "all") && homogeneous_resolver_usage_key(requests).is_some()
+    matches!(mode, "1" | "all" | "adaptive") && homogeneous_resolver_usage_key(requests).is_some()
 }
 
 // Experimental break-even estimate for one additional process. The first
@@ -1404,6 +1428,29 @@ fn probe_demand(remaining: usize, limit: usize, resolver: bool, elapsed_us: u128
     } else {
         remaining.min(limit)
     }
+}
+
+// Compare whole waves of remaining actions with the measured cost of
+// starting and initializing each extra process. Prefer fewer slots on
+// ties. Resolver setup is process-local, so do not extrapolate its cost.
+// Reconsider on the next lease if a later input uses a different path.
+fn adaptive_demand(
+    remaining: usize,
+    limit: usize,
+    resolver: bool,
+    elapsed_us: u128,
+    startup_us: u128,
+) -> usize {
+    if resolver {
+        return 1;
+    }
+    (1..=remaining.min(limit))
+        .min_by_key(|&slots| {
+            elapsed_us
+                .saturating_mul(remaining.div_ceil(slots) as u128)
+                .saturating_add(startup_us.saturating_mul((slots - 1) as u128))
+        })
+        .unwrap_or(1)
 }
 
 fn expansion_demand(queued: usize, limit: usize, lazy: bool, grain: usize) -> usize {
@@ -1456,14 +1503,29 @@ mod tests {
         let mut requests = [build_request(2, true), build_request(2, true)];
         assert!(!probe_batch(&requests, "1"));
         assert!(probe_batch(&requests, "all"));
+        assert!(probe_batch(&requests, "adaptive"));
         assert_eq!(homogeneous_resolver_usage_key(&requests), None);
         requests[1].post_process = false;
         assert!(!probe_batch(&requests, "all"));
+        assert!(!probe_batch(&requests, "adaptive"));
         requests[0].post_process = false;
         assert!(probe_batch(&requests, "1"));
+        assert!(probe_batch(&requests, "adaptive"));
         assert!(!probe_batch(&requests, "0"));
         requests[1].instance_key.push('2');
         assert!(!probe_batch(&requests, "all"));
+        assert!(!probe_batch(&requests, "adaptive"));
+    }
+
+    #[test]
+    fn adaptive_growth_reconsiders_late_work_and_charges_startup_per_process() {
+        assert_eq!(adaptive_demand(15, 4, true, 90_000, 10_000), 1);
+        assert_eq!(adaptive_demand(14, 4, false, 100, 10_000), 1);
+        assert_eq!(adaptive_demand(13, 4, false, 15_000, 10_000), 4);
+        assert_eq!(adaptive_demand(12, 2, false, 15_000, 10_000), 2);
+        assert_eq!(adaptive_demand(12, 4, false, 15_000, 30_000), 2);
+        assert_eq!(adaptive_demand(2, 4, false, 10_000, 10_000), 1);
+        assert_eq!(adaptive_demand(1, 4, false, 100_000, 1), 1);
     }
 
     fn sample_signature(package: &str) -> PoolSignature {

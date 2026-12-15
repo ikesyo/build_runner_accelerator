@@ -34,3 +34,24 @@ show that grain alone can meet the small JSON targets and still hurt CPU-heavy
 builders. A first lease helps distinguish these workloads but is sensitive
 to initialization and input skew. Keep it opt-in until representative
 multicore workloads, watch histories and incremental tails support promotion.
+
+## Follow-up on skewed batches
+
+The [follow-up experiment](../benchmarks/process-pool/validation/README.md)
+showed that the first input can be cheap or use the Resolver even when
+all subsequent work is CPU-intensive. With the internal
+`BUILD_RUNNER_ACCELERATOR_POOL_PROBE=adaptive` setting, reconsider growth
+after each single-action lease while only one process is resident and the
+homogeneous batch has 2–16 ready requests. A skipped or Resolver-backed
+action keeps the current worker for the next observation. For other actions
+estimate completion time for each feasible count k as
+
+    ceil(remaining / k) × last action time + (k − 1) × observed startup time
+
+Startup includes process launch and initialization of the first worker.
+Use the worker-reported execution time when available. Favor fewer workers
+on ties. When expansion pays, dispatch the remaining tail through the
+ordinary scheduler with the original participation cap. This limits the
+new decisions to startup. It can spend extra IPC on small cheap batches
+and does not attempt to predict arbitrary future changes in cost.
+Keep this mode opt-in pending the incremental and scale gates.

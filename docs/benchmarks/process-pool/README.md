@@ -1,5 +1,7 @@
 # Process pool expansion
 
+See the [adaptive follow-up](validation/README.md) for A/A controls, skewed inputs and the default decision.
+
 Keep the current defaults. The opt-in probe including post-process actions
 meets the small JSON median targets here. The one-file tail, heterogeneous
 costs within a builder, and scaling beyond two CPUs need more evidence.
