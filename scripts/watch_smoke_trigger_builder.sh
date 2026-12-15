@@ -53,7 +53,7 @@ assert_same_file \
   "$stock_dir/lib/generated_input.consumer.dart" \
   "$rust_dir/lib/generated_input.consumer.dart"
 
-grep -Fq '"status":"not_triggered"' "$rust_log" || \
+grep -Eq '"status":"not_triggered"|^trigger_filtered=[1-9]' "$rust_log" || \
   fail 'Rust watch did not record a trigger skip'
 watch_smoke_assert_worker_retained '' "$rust_log"
 

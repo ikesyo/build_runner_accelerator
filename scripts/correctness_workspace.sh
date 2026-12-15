@@ -269,7 +269,7 @@ opt_run_stock trigger-not-fired
 BUILD_RUNNER_ACCELERATOR_METRICS=1 opt_run_native trigger-not-fired 2
 opt_compare trigger-not-fired
 [[ ! -e "$opt_native/a/lib/input.gen" && ! -e "$opt_native/a/lib/renamed.gen" && ! -e "$opt_native/a/lib/second.gen" && ! -e "$opt_native/b/lib/new.gen" ]] || fail 'untriggered workspace build left stale outputs'
-grep -Fq '"status":"not_triggered"' "$opt_dir/native-trigger-not-fired.log" || fail 'untriggered workspace build did not record not_triggered'
+grep -Eq '^trigger_filtered=4$' "$opt_dir/native-trigger-not-fired.log" || fail 'untriggered workspace build did not pre-skip untriggered actions'
 python3 - "$opt_native/.dart_tool/build_runner_accelerator/builder-manifest.json" <<'PY'
 import json
 from pathlib import Path

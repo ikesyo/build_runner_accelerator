@@ -129,6 +129,14 @@ impl BuildResult {
             error: None,
         }
     }
+
+    pub fn not_triggered(spec: &crate::plan::BuildSpec) -> Self {
+        Self {
+            stock_inputs: Some(vec![spec.input.clone()]),
+            status: "not_triggered".to_owned(),
+            ..Self::empty(spec)
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

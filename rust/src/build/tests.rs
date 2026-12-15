@@ -6401,6 +6401,372 @@ fn shared_contributions_are_not_skipped_by_part_directive_filter() -> io::Result
 }
 
 #[test]
+fn trigger_preskip_predicate_handles_annotation_import_and_ambiguous_forms() {
+    use super::trigger_preskip::trigger_preskip_proves_untriggered;
+    use crate::builder::BuilderTrigger;
+
+    let ann = |value: &str| BuilderTrigger {
+        kind: "annotation".into(),
+        value: value.into(),
+    };
+    let imp = |value: &str| BuilderTrigger {
+        kind: "import".into(),
+        value: value.into(),
+    };
+
+    // Empty triggers and unknown kinds are conservatively kept.
+    assert!(!trigger_preskip_proves_untriggered("class Plain {}", &[]));
+    assert!(!trigger_preskip_proves_untriggered(
+        "class Plain {}",
+        &[BuilderTrigger {
+            kind: "unknown".into(),
+            value: "Foo".into(),
+        }]
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "class Plain {}",
+        &[
+            ann("Deprecated"),
+            BuilderTrigger {
+                kind: "future_kind".into(),
+                value: "Bar".into(),
+            }
+        ]
+    ));
+
+    // Annotation triggers: absent name and no `part` substring -> skip.
+    let ann_triggers = [ann("Deprecated")];
+    assert!(trigger_preskip_proves_untriggered(
+        "import 'package:other/other.dart';\nclass Plain {}\n",
+        &ann_triggers
+    ));
+    // Annotation name present (even in comment or identifier) -> keep.
+    assert!(!trigger_preskip_proves_untriggered(
+        "// Deprecated note\nclass Plain {}\n",
+        &ann_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "@Deprecated('x')\nclass Plain {}\n",
+        &ann_triggers
+    ));
+    // `part` substring present with an annotation trigger -> keep.
+    assert!(!trigger_preskip_proves_untriggered(
+        "part 'other.dart';\nclass Plain {}\n",
+        &ann_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "final departure = 1;\nclass Plain {}\n",
+        &ann_triggers
+    ));
+
+    // Import-only triggers can still skip even when `part` is present.
+    let imp_triggers = [imp("foo/bar.dart")];
+    assert!(trigger_preskip_proves_untriggered(
+        "part 'model.g.dart';\nimport 'package:other/baz.dart';\nclass Plain {}\n",
+        &imp_triggers
+    ));
+    // Matching package URI -> keep.
+    assert!(!trigger_preskip_proves_untriggered(
+        "import 'package:foo/bar.dart';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import \"package:foo/bar.dart\";\n",
+        &imp_triggers
+    ));
+    // Other imports only -> skip.
+    assert!(trigger_preskip_proves_untriggered(
+        "import 'dart:async';\nimport 'package:foo/other.dart';\nimport 'relative.dart';\n",
+        &imp_triggers
+    ));
+    // Adjacent string literals -> ambiguous -> keep.
+    assert!(!trigger_preskip_proves_untriggered(
+        "import 'package:' 'foo/bar.dart';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import 'package:other/' /* note */ r'x.dart';\n",
+        &imp_triggers
+    ));
+    // Escaped URI -> ambiguous -> keep.
+    assert!(!trigger_preskip_proves_untriggered(
+        "import 'package:foo\\u002fbar.dart';\n",
+        &imp_triggers
+    ));
+    // Interpolation in non-raw string -> ambiguous -> keep.
+    assert!(!trigger_preskip_proves_untriggered(
+        "import 'package:foo/$name.dart';\n",
+        &imp_triggers
+    ));
+    // Raw string URI matching -> keep; non-matching raw string with `$` -> skip.
+    assert!(!trigger_preskip_proves_untriggered(
+        "import r'package:foo/bar.dart';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import r\"package:foo/bar.dart\";\n",
+        &imp_triggers
+    ));
+    assert!(trigger_preskip_proves_untriggered(
+        "import r'package:other/$name.dart';\n",
+        &imp_triggers
+    ));
+    // Triple-quoted URIs matching -> keep (including raw and leading newline).
+    assert!(!trigger_preskip_proves_untriggered(
+        "import '''package:foo/bar.dart''';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import \"\"\"package:foo/bar.dart\"\"\";\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import r'''package:foo/bar.dart''';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import '''\npackage:foo/bar.dart''';\n",
+        &imp_triggers
+    ));
+    // Triple-quoted URIs are always ambiguous (Dart strips a
+    // whitespace-only first line), even when they do not match.
+    assert!(!trigger_preskip_proves_untriggered(
+        "import '''package:other/x.dart''';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import '''  \npackage:foo/bar.dart''';\n",
+        &imp_triggers
+    ));
+    // Unrecognized separators after `import` fail closed: the analyzer's
+    // error recovery can still produce a matching ImportDirective.
+    for separator in [
+        "\u{00a0}", "\u{feff}", "\u{200b}", "\u{2028}", "\u{000b}", "\u{0000}",
+    ] {
+        assert!(
+            !trigger_preskip_proves_untriggered(
+                &format!("import{separator}'package:foo/bar.dart';\n"),
+                &imp_triggers
+            ),
+            "separator {separator:?} must keep the action"
+        );
+    }
+    // `import` in comment followed by non-quote -> skip.
+    assert!(trigger_preskip_proves_untriggered(
+        "// import foo from bar\nclass Plain {}\n",
+        &imp_triggers
+    ));
+    // Deferred import with matching URI -> keep; non-matching deferred -> skip.
+    assert!(!trigger_preskip_proves_untriggered(
+        "import 'package:foo/bar.dart' deferred as foo;\n",
+        &imp_triggers
+    ));
+    assert!(trigger_preskip_proves_untriggered(
+        "import 'package:other/baz.dart' deferred as other;\n",
+        &imp_triggers
+    ));
+    // Import with comments between keyword and URI matching -> keep.
+    assert!(!trigger_preskip_proves_untriggered(
+        "import /* note */ 'package:foo/bar.dart';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import /* outer /* inner */ still */ 'package:foo/bar.dart';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import // note\n'package:foo/bar.dart';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import // note\r'package:foo/bar.dart';\n",
+        &imp_triggers
+    ));
+    // Unterminated comment or string literal -> ambiguous -> keep.
+    assert!(!trigger_preskip_proves_untriggered(
+        "import /* unterminated 'package:other/a.dart';",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import 'package:other/unterminated",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import '''package:other/unterminated",
+        &imp_triggers
+    ));
+    // Stray quote inside a preceding comment cannot swallow a real import.
+    assert!(!trigger_preskip_proves_untriggered(
+        "/* import 'foo */ import 'package:foo/bar.dart'; /* ' */\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "/* import '''foo */ import 'package:foo/bar.dart'; /* ''' */\n",
+        &imp_triggers
+    ));
+    // Word-boundary checks: identifiers containing `import` are ignored, while
+    // non-identifier punctuation immediately before/after `import` is scanned.
+    assert!(trigger_preskip_proves_untriggered(
+        "final myimport = 'package:foo/bar.dart';\nfinal imported = 'package:foo/bar.dart';\n",
+        &imp_triggers
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "@a()import'package:foo/bar.dart';\n",
+        &imp_triggers
+    ));
+
+    // Combined import + annotation triggers: both must be proven untriggered.
+    let combined = [imp("foo/bar.dart"), ann("Deprecated")];
+    assert!(trigger_preskip_proves_untriggered(
+        "import 'package:other/a.dart';\nclass Plain {}\n",
+        &combined
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import 'package:foo/bar.dart';\nclass Plain {}\n",
+        &combined
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "import 'package:other/a.dart';\n@Deprecated('x')\nclass Plain {}\n",
+        &combined
+    ));
+    assert!(!trigger_preskip_proves_untriggered(
+        "part 'a.part';\nclass Plain {}\n",
+        &combined
+    ));
+}
+
+#[test]
+fn trigger_preskip_spec_gating_and_result_recording() -> io::Result<()> {
+    use super::trigger_preskip::{not_triggered_build_result, trigger_preskip_skips};
+    use crate::builder::{BuilderKind, BuilderTrigger};
+
+    let temporary = TemporaryWorkspace::new()?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+    let input = "app|lib/model.dart";
+    let mut builder = configured_builder("trig", "app:default", 0, 0);
+    builder.options.insert(
+        "run_only_if_triggered".into(),
+        serde_json::Value::Bool(true),
+    );
+    Arc::make_mut(&mut builder.definition).triggers = vec![
+        BuilderTrigger {
+            kind: "import".into(),
+            value: "foo/bar.dart".into(),
+        },
+        BuilderTrigger {
+            kind: "annotation".into(),
+            value: "Deprecated".into(),
+        },
+    ];
+    let mut spec = build_spec(&builder, input, &["app|lib/model.out.dart"]);
+    let overlay = BTreeMap::from([(input.to_owned(), Arc::from(&b"class Model {}\n"[..]))]);
+
+    // Eligible normal action with untriggered overlay input -> skip.
+    assert!(trigger_preskip_skips(&workspace, &overlay, &spec));
+
+    // Missing unreadable asset -> keep.
+    let empty_overlay = BTreeMap::new();
+    assert!(!trigger_preskip_skips(&workspace, &empty_overlay, &spec));
+
+    // Eligible disk input (not in overlay) -> skip when untriggered, keep when triggered.
+    let disk_path = workspace.root.join("lib/model.dart");
+    std::fs::create_dir_all(disk_path.parent().unwrap())?;
+    std::fs::write(&disk_path, "class OnDisk {}\n")?;
+    assert!(trigger_preskip_skips(&workspace, &empty_overlay, &spec));
+    let triggered_overlay = BTreeMap::from([(
+        input.to_owned(),
+        Arc::from(&b"import 'package:foo/bar.dart';\nclass OnDisk {}\n"[..]),
+    )]);
+    assert!(!trigger_preskip_skips(
+        &workspace,
+        &triggered_overlay,
+        &spec
+    ));
+
+    // Verify synthetic not_triggered result shape matches Dart worker output
+    // and records cleanly into a transaction.
+    let result = not_triggered_build_result(&spec);
+    assert_eq!(result.status, "not_triggered");
+    assert!(result.outputs.is_empty());
+    assert!(result.deleted.is_empty());
+    assert_eq!(result.reads, vec![input.to_owned()]);
+    assert_eq!(result.stock_inputs, Some(vec![input.to_owned()]));
+    assert_eq!(result.stock_globs, Some(BTreeMap::new()));
+    assert!(!result.resolver_used);
+
+    let state = GraphState::default();
+    let mut transaction = super::transaction::PendingTransaction::new(
+        std::slice::from_ref(&spec),
+        &state,
+        Vec::new(),
+    );
+    super::results::record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+    let recorded = &transaction.pending_actions[&spec.action_key()];
+    assert_eq!(recorded.status, "not_triggered");
+    assert_eq!(recorded.reads, vec![input.to_owned()]);
+    assert!(recorded.outputs.is_empty());
+    assert_eq!(
+        transaction.pending_stock_inputs.get(&spec.action_key()),
+        Some(&Some(vec![input.to_owned()]))
+    );
+
+    // Invalid UTF-8 bytes -> keep.
+    let invalid_utf8 = BTreeMap::from([(input.to_owned(), Arc::from(&[0xffu8, 0xfe][..]))]);
+    assert!(!trigger_preskip_skips(&workspace, &invalid_utf8, &spec));
+
+    // Virtual primary input -> keep even if present in overlay.
+    let virtual_spec = build_spec(&builder, "app|lib/$lib$", &["app|lib/out.dart"]);
+    let virtual_overlay = BTreeMap::from([(
+        "app|lib/$lib$".to_owned(),
+        Arc::from(&b"class Plain {}\n"[..]),
+    )]);
+    assert!(!trigger_preskip_skips(
+        &workspace,
+        &virtual_overlay,
+        &virtual_spec
+    ));
+
+    // Shared-part builder (`adds_to_library: true`) -> keep.
+    {
+        let mut shared_builder = builder.clone();
+        Arc::make_mut(&mut shared_builder.definition).adds_to_library = true;
+        let shared = build_spec(&shared_builder, input, &["app|lib/model.out.dart"]);
+        assert!(!trigger_preskip_skips(&workspace, &overlay, &shared));
+    }
+
+    // Post-process builder -> keep.
+    {
+        let mut post_builder = builder.clone();
+        Arc::make_mut(&mut post_builder.definition).kind = BuilderKind::PostProcess;
+        let post = build_spec(&post_builder, input, &["app|lib/model.out.dart"]);
+        assert!(!trigger_preskip_skips(&workspace, &overlay, &post));
+    }
+
+    // `run_only_if_triggered` false or absent -> keep.
+    {
+        let mut disabled_builder = builder.clone();
+        disabled_builder.options.insert(
+            "run_only_if_triggered".into(),
+            serde_json::Value::Bool(false),
+        );
+        let disabled = build_spec(&disabled_builder, input, &["app|lib/model.out.dart"]);
+        assert!(!trigger_preskip_skips(&workspace, &overlay, &disabled));
+        disabled_builder.options.remove("run_only_if_triggered");
+        let unset = build_spec(&disabled_builder, input, &["app|lib/model.out.dart"]);
+        assert!(!trigger_preskip_skips(&workspace, &overlay, &unset));
+    }
+
+    // Empty triggers -> keep.
+    {
+        let action = Arc::get_mut(&mut spec).unwrap();
+        let instance = Arc::get_mut(&mut action.instance).unwrap();
+        Arc::make_mut(&mut instance.builder).triggers.clear();
+        assert!(!trigger_preskip_skips(&workspace, &overlay, &spec));
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_contributions_invalidate_later_resolvers_but_not_unrelated_or_plain_reads() {
     let mut contributor = configured_builder("shared", "app:default", 0, 1);
     Arc::make_mut(&mut contributor.definition).adds_to_library = true;

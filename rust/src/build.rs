@@ -10,6 +10,7 @@ mod results;
 pub(crate) mod shared_parts;
 mod snapshot;
 mod transaction;
+mod trigger_preskip;
 mod workspace_execution;
 mod workspace_ready;
 
@@ -442,6 +443,7 @@ pub(crate) fn run_with_config_session(
         pool_metrics,
         scheduler_metrics,
         part_filtered_actions,
+        trigger_filtered_actions,
     } = execution;
     cutoff::merge_baseline_edges(&mut state, learned_edges, &transaction);
     if state.was_filtered {
@@ -505,6 +507,9 @@ pub(crate) fn run_with_config_session(
         print_workspace_read_metrics(workspace.read_metrics());
         if part_filtered_actions > 0 {
             eprintln!("part_filtered={part_filtered_actions}");
+        }
+        if trigger_filtered_actions > 0 {
+            eprintln!("trigger_filtered={trigger_filtered_actions}");
         }
     }
     print_result_line(no_work, graph_metrics.written_outputs, started);

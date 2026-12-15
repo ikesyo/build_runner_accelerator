@@ -152,6 +152,13 @@ Triggers are syntactic heuristics evaluated without resolving imports or types:
 - Verify generated outputs with a clean build after enabling triggers to confirm
   no expected file is skipped.
 
+When the frontend can conservatively prove from the primary input that no
+configured `import` or `annotation` trigger can fire (and no `part` directive
+needs consultation), it skips worker dispatch and records the same
+`not_triggered` result directly, preserving identical outputs, stale-output
+deletion, and incremental invalidation. Set
+`BUILD_RUNNER_ACCELERATOR_TRIGGER_FILTER=0` to disable this pre-skip.
+
 ## Checks
 
 `scripts/correctness_settings.sh` compares outputs, deletion, errors, and watch

@@ -17,6 +17,9 @@ use super::part_directive::{
 use super::planning::PlannedActions;
 use super::results::{record_build_result, record_missing_primary_input};
 use super::transaction::PendingTransaction;
+use super::trigger_preskip::{
+    not_triggered_build_result, trigger_preskip_disabled, trigger_preskip_skips,
+};
 
 /// Either a caller-supplied resident pool or a pool started for the current
 /// operation. Dereferences to [`WorkerPool`] so callers use both uniformly.
@@ -139,6 +142,7 @@ pub(super) struct ExecutionResult {
     pub(super) scheduler_metrics: Option<crate::metrics::SchedulerMetrics>,
     pub(super) pool_metrics: Option<PoolMetrics>,
     pub(super) part_filtered_actions: usize,
+    pub(super) trigger_filtered_actions: usize,
 }
 
 pub(super) type BuilderSlot<'a> = (&'a str, &'a str, u32);
@@ -235,6 +239,7 @@ pub(super) fn run(
     eprintln!("Rust frontend: {} build action(s)", dirty.len());
     let mut pool_metrics = None;
     let mut part_filtered_actions: usize = 0;
+    let mut trigger_filtered_actions: usize = 0;
     let setup = crate::wall::Span::new("transaction_setup");
     let expected_outputs = plan.expected_outputs();
     let mut transaction = PendingTransaction::new(&dirty, state, deleted_actions);
@@ -440,28 +445,44 @@ pub(super) fn run(
                     resolver_needs_reset = true;
                 }
                 // A part-family builder provably emits nothing when its input
-                // does not declare the generated file in a `part` directive, so
-                // dispatching it to a worker only pays IPC, resolver setup, and
-                // generator warmup to arrive at the same empty result. Skip those
-                // actions here and record the empty result directly.
-                let (skipped_specs, runnable_phase_specs): (Vec<BuildSpec>, Vec<BuildSpec>) =
-                    if part_directive_filter_disabled() {
-                        (Vec::new(), runnable_phase_specs)
+                // does not declare the generated file in a `part` directive,
+                // and a trigger-gated normal builder provably emits nothing
+                // when no configured trigger can fire, so dispatching those
+                // actions to a worker only pays IPC, resolver setup, and
+                // warmup to arrive at the same empty/not_triggered result.
+                // Evaluate the part-directive filter first so actions skipped
+                // by both preserve their existing success-empty recording.
+                let part_disabled = part_directive_filter_disabled();
+                let trigger_disabled = trigger_preskip_disabled();
+                let mut dispatch_specs = Vec::with_capacity(runnable_phase_specs.len());
+                for spec in runnable_phase_specs {
+                    if !part_disabled
+                        && part_directive_skips(workspace, &transaction.overlay, &spec)
+                    {
+                        part_filtered_actions += 1;
+                        record_build_result(
+                            workspace,
+                            state,
+                            &spec,
+                            empty_build_result(&spec),
+                            &mut transaction,
+                        )?;
+                    } else if !trigger_disabled
+                        && trigger_preskip_skips(workspace, &transaction.overlay, &spec)
+                    {
+                        trigger_filtered_actions += 1;
+                        record_build_result(
+                            workspace,
+                            state,
+                            &spec,
+                            not_triggered_build_result(&spec),
+                            &mut transaction,
+                        )?;
                     } else {
-                        runnable_phase_specs.into_iter().partition(|spec| {
-                            part_directive_skips(workspace, &transaction.overlay, spec)
-                        })
-                    };
-                part_filtered_actions += skipped_specs.len();
-                for spec in skipped_specs {
-                    record_build_result(
-                        workspace,
-                        state,
-                        &spec,
-                        empty_build_result(&spec),
-                        &mut transaction,
-                    )?;
+                        dispatch_specs.push(spec);
+                    }
                 }
+                let runnable_phase_specs = dispatch_specs;
                 drop(select);
                 let assemble = crate::wall::Span::new("phase_requests")
                     .phase(configured_builder.phase, &builder.id);
@@ -636,6 +657,7 @@ pub(super) fn run(
         pool_metrics,
         scheduler_metrics: None,
         part_filtered_actions,
+        trigger_filtered_actions,
     })
 }
 
