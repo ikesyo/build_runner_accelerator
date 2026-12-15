@@ -1169,6 +1169,15 @@ impl Schedule<'_> {
     }
 }
 
+/// Builders the workspace scheduler cannot execute yet. Declared triggers
+/// alone do not reject a builder: without `run_only_if_triggered` the
+/// builder runs unconditionally, as in stock and the single-package path.
+fn workspace_scheduler_rejects(builder: &ConfiguredBuilder) -> bool {
+    builder.definition.is_optional
+        || builder.definition.adds_to_library
+        || builder.runs_only_if_triggered()
+}
+
 pub(super) fn run(
     pool: Option<&mut WorkerPool>,
     inputs: ExecutionInputs<'_>,
@@ -1184,13 +1193,13 @@ pub(super) fn run(
         retained_output_guard,
         asset_digests,
     } = inputs;
-    if build_config.builders.iter().any(|builder| {
-        builder.definition.is_optional
-            || builder.definition.adds_to_library
-            || !builder.definition.triggers.is_empty()
-    }) {
+    if build_config
+        .builders
+        .iter()
+        .any(workspace_scheduler_rejects)
+    {
         return Err(io::Error::other(
-            "workspace scheduler requires non-optional builders without shared parts or triggers",
+            "workspace scheduler requires non-optional builders without shared parts or trigger-only builders",
         ));
     }
     let DirtyPlan {
@@ -1327,6 +1336,29 @@ mod tests {
             input: input.to_owned(),
             outputs: outputs.iter().map(|output| (*output).to_owned()).collect(),
         })
+    }
+
+    #[test]
+    fn scheduler_rejects_only_trigger_only_builders() {
+        let mut candidate = builder("a", 0, 0);
+        let mut definition = (*candidate.definition).clone();
+        definition.triggers = vec![crate::builder::BuilderTrigger {
+            kind: "annotation".into(),
+            value: "Deprecated".into(),
+        }];
+        candidate.definition = Arc::new(definition);
+        // Declared triggers without the opt-in run unconditionally.
+        assert!(!workspace_scheduler_rejects(&candidate));
+        candidate.options.insert(
+            "run_only_if_triggered".into(),
+            serde_json::Value::Bool(false),
+        );
+        assert!(!workspace_scheduler_rejects(&candidate));
+        candidate.options.insert(
+            "run_only_if_triggered".into(),
+            serde_json::Value::Bool(true),
+        );
+        assert!(workspace_scheduler_rejects(&candidate));
     }
 
     #[test]

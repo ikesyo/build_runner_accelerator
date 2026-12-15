@@ -222,9 +222,46 @@ cp "$opt_dir/manifest.json" "$manifest"
 cp "$opt_native/gen/build.yaml" "$opt_dir/generator.yaml"
 printf '    is_optional: true\n' >> "$opt_native/gen/build.yaml"
 if opt_run_native unsupported; then fail 'optional workspace builder was accepted'; fi
-grep -Fq -- '--workspace currently supports non-optional builders without shared parts or triggers' "$opt_dir/native-unsupported.log" || fail 'wrong optional-builder rejection'
+grep -Fq -- '--workspace currently supports non-optional builders without shared parts or trigger-only builders' "$opt_dir/native-unsupported.log" || fail 'wrong optional-builder rejection'
 cmp "$opt_dir/recovered.graph" "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" || fail 'unsupported builder changed graph'
 cp "$opt_dir/generator.yaml" "$opt_native/gen/build.yaml"
+# Declared triggers without run_only_if_triggered run unconditionally, as in
+# stock; only the opt-in is unsupported in workspace builds.
+for fixture in "$opt_stock" "$opt_native"; do
+  cat >> "$fixture/gen/build.yaml" <<'YAML'
+
+triggers:
+  ws_gen:copy:
+    - annotation Deprecated
+YAML
+  printf 'disabled triggers\n' >> "$fixture/a/lib/input.txt"
+done
+opt_run_stock disabled-triggers
+opt_run_native disabled-triggers
+opt_compare disabled-triggers
+python3 - "$opt_native/.dart_tool/build_runner_accelerator/builder-manifest.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+data = json.loads(Path(sys.argv[1]).read_text())
+triggers = [
+    trigger
+    for builder in data['builders']
+    for trigger in builder.get('triggers', [])
+]
+assert {'kind': 'annotation', 'value': 'Deprecated'} in triggers, triggers
+PY
+cp "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" "$opt_dir/recovered.graph"
+cat > "$opt_native/build.yaml" <<'YAML'
+global_options:
+  ws_gen:copy:
+    options:
+      run_only_if_triggered: true
+YAML
+if opt_run_native trigger-only; then fail 'trigger-only workspace builder was accepted'; fi
+grep -Fq -- '--workspace currently supports non-optional builders without shared parts or trigger-only builders' "$opt_dir/native-trigger-only.log" || fail 'wrong trigger-only rejection'
+cmp "$opt_dir/recovered.graph" "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" || fail 'trigger-only rejection changed graph'
+rm "$opt_native/build.yaml"
 python3 - "$opt_native/pubspec.yaml" <<'PY'
 from pathlib import Path
 import sys
