@@ -113,6 +113,45 @@ build_runner 2.16.2; `scripts/correctness_empty_input_mapping.sh` and
 `scripts/watch_smoke_empty_input_mapping.sh` cover lifecycle, filtering,
 collisions, jobs 1/2, failure recovery and watch. Performance is unmeasured.
 
+## Recommended trigger configuration
+
+Stock build triggers (`run_only_if_triggered: true` plus `triggers:`) let builders
+skip files that do not match an import or annotation heuristic without running the
+analyzer. In a Pub workspace (or single package), enable them in the root
+`build.yaml` via `global_options` and aggregated `triggers`:
+
+```yaml
+global_options:
+  mockito:mockBuilder:
+    options:
+      run_only_if_triggered: true
+  riverpod_generator:riverpod_generator:
+    options:
+      run_only_if_triggered: true
+
+triggers:
+  mockito:mockBuilder:
+    - import mockito/annotations.dart
+    - annotation GenerateMocks
+    - annotation GenerateNiceMocks
+  riverpod_generator:riverpod_generator:
+    - import riverpod_annotation/riverpod_annotation.dart
+    - annotation riverpod
+    - annotation Riverpod
+```
+
+Triggers are syntactic heuristics evaluated without resolving imports or types:
+
+- `import` triggers inspect only direct `package:` imports on the primary file
+  and short-circuit before reading `part` files when listed first.
+- `annotation` triggers inspect top-level declarations in the primary file and
+  its readable `part` files.
+- Custom annotation aliases or packages that re-export builder annotations may
+  not match these names; add extra `annotation` (or `import`) triggers for those
+  wrappers.
+- Verify generated outputs with a clean build after enabling triggers to confirm
+  no expected file is skipped.
+
 ## Checks
 
 `scripts/correctness_settings.sh` compares outputs, deletion, errors, and watch

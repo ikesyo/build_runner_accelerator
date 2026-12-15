@@ -1169,13 +1169,9 @@ impl Schedule<'_> {
     }
 }
 
-/// Builders the workspace scheduler cannot execute yet. Declared triggers
-/// alone do not reject a builder: without `run_only_if_triggered` the
-/// builder runs unconditionally, as in stock and the single-package path.
+/// Builders the workspace scheduler cannot execute yet.
 fn workspace_scheduler_rejects(builder: &ConfiguredBuilder) -> bool {
-    builder.definition.is_optional
-        || builder.definition.adds_to_library
-        || builder.runs_only_if_triggered()
+    builder.definition.is_optional || builder.definition.adds_to_library
 }
 
 pub(super) fn run(
@@ -1199,7 +1195,7 @@ pub(super) fn run(
         .any(workspace_scheduler_rejects)
     {
         return Err(io::Error::other(
-            "workspace scheduler requires non-optional builders without shared parts or trigger-only builders",
+            "workspace scheduler requires non-optional builders without shared parts",
         ));
     }
     let DirtyPlan {
@@ -1339,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_rejects_only_trigger_only_builders() {
+    fn scheduler_accepts_trigger_only_and_rejects_optional_or_shared_parts() {
         let mut candidate = builder("a", 0, 0);
         let mut definition = (*candidate.definition).clone();
         definition.triggers = vec![crate::builder::BuilderTrigger {
@@ -1347,7 +1343,6 @@ mod tests {
             value: "Deprecated".into(),
         }];
         candidate.definition = Arc::new(definition);
-        // Declared triggers without the opt-in run unconditionally.
         assert!(!workspace_scheduler_rejects(&candidate));
         candidate.options.insert(
             "run_only_if_triggered".into(),
@@ -1358,7 +1353,19 @@ mod tests {
             "run_only_if_triggered".into(),
             serde_json::Value::Bool(true),
         );
-        assert!(workspace_scheduler_rejects(&candidate));
+        assert!(!workspace_scheduler_rejects(&candidate));
+
+        let mut optional = candidate.clone();
+        let mut optional_def = (*optional.definition).clone();
+        optional_def.is_optional = true;
+        optional.definition = Arc::new(optional_def);
+        assert!(workspace_scheduler_rejects(&optional));
+
+        let mut shared = candidate;
+        let mut shared_def = (*shared.definition).clone();
+        shared_def.adds_to_library = true;
+        shared.definition = Arc::new(shared_def);
+        assert!(workspace_scheduler_rejects(&shared));
     }
 
     #[test]

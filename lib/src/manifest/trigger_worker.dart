@@ -95,10 +95,6 @@ Map<String, List<ManifestTrigger>> normalizedTriggers(
         );
       }
     }
-    triggers.sort((left, right) {
-      final kind = left.kind.compareTo(right.kind);
-      return kind != 0 ? kind : left.value.compareTo(right.value);
-    });
     result[entry.key] = triggers;
   }
   return result;

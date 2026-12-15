@@ -6,8 +6,8 @@
 
 ## Decision
 
-Support `build --workspace` for non-optional normal and post-process builders without shared
-parts or trigger-only execution. Reject workspace watch, output policies,
+Support `build --workspace` for non-optional normal (including trigger-only) and post-process builders without shared
+parts. Reject workspace watch, output policies,
 filters, named configurations and `--define`, as well as overlapping nested
 source sets and unsupported builder shapes. Outside a Pub workspace the option
 uses the ordinary single-package build. The validated two-member fixture is a
@@ -58,7 +58,8 @@ phase and transactional publication model.
 
 `scripts/correctness_workspace.sh` compares separate stock and native Pub
 workspaces with two members. It checks clean/no-op, source edits, deletion,
-rename, failure and recovery, AOT with two workers, lock conflicts,
+rename, failure and recovery, trigger-only execution via root `global_options`
+and aggregated `triggers`, AOT with two workers, lock conflicts,
 individual-scope rejection and topology change rejection. Rust tests cover lock-group release and marker transitions; Dart
 manifest tests check root/member discovery, dev dependencies, selection and
 worker catalog generation. This does not validate workspace watch, filtered

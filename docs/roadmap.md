@@ -39,8 +39,8 @@ not OS signing or Gatekeeper/SmartScreen approval. See
   configurations and `--define`. These are accelerator limitations, not stock
   runner limitations. Validate cross-package invalidation, output selection,
   no-op reuse and failure/recovery against stock before enabling each combination.
-- [ ] Expand workspace builder coverage to optional producers, shared-library
-  parts and trigger-only builders, and support overlapping nested source sets
+- [ ] Expand workspace builder coverage to optional producers and shared-library
+  parts, and support overlapping nested source sets
   and safe individual/workspace state transitions. Preserve transactional
   publication and validate each boundary against stock; see the current
   [workspace subset](launcher-and-release.md#workspace-builds).
