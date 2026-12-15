@@ -82,6 +82,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0068](0068-packed-store-word-checksum.md) | Packed store 64-bit word checksum, direct value reads, and format namespace bump |
 | [0069](0069-analyzer-driver-change-filtering-and-batching.md) | Analyzer driver change filtering, batched invalidation, and fail-closed poison recovery |
 | [0070](0070-api-cutoff-structural-cost-gate.md) | Structural pre-gate for API-signature early cutoff |
+| [0071](0071-process-pool-expansion.md) | Experimental growth limits and first-lease sampling for process workers |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in

@@ -612,8 +612,6 @@ impl WorkerPool {
             return Ok(results);
         }
 
-        self.prepare_for_requests(workspace, requests.len())?;
-        self.initialize_pending_workers(&root, &package, phase_count)?;
         // Resolver-backed batches share the on-disk byte store, so extra
         // workers mostly duplicate each other's analysis warm-up instead of
         // splitting useful work. Roughly half the pool is the measured sweet
@@ -635,14 +633,79 @@ impl WorkerPool {
         } else {
             usize::MAX
         };
-        let results = self.build_parallel_on_current_workers(
+        // Limit new processes only. Dispatch may still use a wider resident
+        // prefix from an earlier phase, subject to the Resolver limit.
+        let lazy = env::var("BUILD_RUNNER_ACCELERATOR_POOL_LAZY").as_deref() == Ok("1");
+        let grain = env::var("BUILD_RUNNER_ACCELERATOR_POOL_GRAIN")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1);
+        let mut demand = expansion_demand(requests.len(), worker_limit, lazy, grain);
+        // Probe only an ordinary, homogeneous batch with a single resident.
+        // This is real work: retain the first result in order, without
+        // publishing it or changing phase visibility for the remaining leases.
+        let mut results = Vec::new();
+        if (2..=16).contains(&requests.len())
+            && self.max_jobs > 1
+            && self.workers.len() == 1
+            && self.initialized_workers == 1
+            && let Ok(mode) = env::var("BUILD_RUNNER_ACCELERATOR_POOL_PROBE")
+            && probe_batch(requests, &mode)
+        {
+            let started = std::time::Instant::now();
+            results = self.build_parallel_on_current_workers(
+                workspace,
+                &requests[..1],
+                overlay,
+                deleted_overlay,
+                visibility,
+                1,
+            )?;
+            let [first] = results.as_slice() else {
+                self.take_dep_graph();
+                return Err(io::Error::other("expected one probe result"));
+            };
+            if first.status != "success" && first.status != "not_triggered" {
+                self.take_dep_graph();
+                return Err(io::Error::other(
+                    first.error.clone().unwrap_or_else(|| "probe failed".into()),
+                ));
+            }
+            if first.status == "success" {
+                demand = probe_demand(
+                    requests.len() - 1,
+                    worker_limit,
+                    first.resolver_used,
+                    first
+                        .execution_us
+                        .map(u128::from)
+                        .unwrap_or_else(|| started.elapsed().as_micros()),
+                );
+            }
+        }
+        let remaining = &requests[results.len()..];
+        if let Err(error) = self
+            .prepare_for_requests(workspace, demand)
+            .and_then(|()| self.initialize_pending_workers(&root, &package, phase_count))
+        {
+            if !results.is_empty() {
+                self.take_dep_graph();
+            }
+            return Err(error);
+        }
+        let tail = self.build_parallel_on_current_workers(
             workspace,
-            requests,
+            remaining,
             overlay,
             deleted_overlay,
             visibility,
             worker_limit,
         )?;
+        if results.is_empty() {
+            results = tail;
+        } else {
+            results.extend(tail);
+        }
         self.record_resolver_usage(requests, &results);
         Ok(results)
     }
@@ -1318,6 +1381,36 @@ fn resolver_worker_cap() -> Option<usize> {
     }
 }
 
+// Post-process actions have no Resolver usage key. Probe them independently
+// without changing their participant limit or recording a Resolver hint.
+fn probe_batch(requests: &[BuildRequest], mode: &str) -> bool {
+    let Some(first) = requests.first() else {
+        return false;
+    };
+    if first.post_process {
+        return mode == "all"
+            && requests.iter().all(|r| {
+                r.post_process && r.builder == first.builder && r.instance_key == first.instance_key
+            });
+    }
+    matches!(mode, "1" | "all") && homogeneous_resolver_usage_key(requests).is_some()
+}
+
+// Experimental break-even estimate for one additional process. The first
+// Resolver call includes cold analysis, which is not a per-input cost.
+fn probe_demand(remaining: usize, limit: usize, resolver: bool, elapsed_us: u128) -> usize {
+    if resolver || elapsed_us.saturating_mul(remaining as u128) < 20_000 {
+        1
+    } else {
+        remaining.min(limit)
+    }
+}
+
+fn expansion_demand(queued: usize, limit: usize, lazy: bool, grain: usize) -> usize {
+    let needed = queued.div_ceil(grain.max(1));
+    if lazy { needed.min(limit) } else { needed }
+}
+
 pub(super) fn target_worker_count(max_jobs: usize, request_count: usize) -> usize {
     max_jobs.max(1).min(request_count.max(1))
 }
@@ -1333,6 +1426,45 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use serde_json::json;
+
+    #[test]
+    fn expansion_and_resolver_participation_are_independent() {
+        let target =
+            |n, cap, lazy, grain| target_worker_count(4, expansion_demand(n, cap, lazy, grain));
+        assert_eq!(target(10, 1, false, 1), 4);
+        assert_eq!(target(10, 1, true, 1), 1);
+        assert_eq!(target(10, 1, false, 4), 3);
+        assert_eq!(target(10, 2, true, 4), 2);
+        assert_eq!(target(16, 2, true, 16), 1);
+        assert_eq!(target(17, 2, true, 16), 2);
+        assert_eq!(target(1000, usize::MAX, true, 16), 4);
+        assert_eq!(target(usize::MAX, usize::MAX, false, 0), 4);
+    }
+
+    #[test]
+    fn probe_preserves_resolver_locality_and_parallelizes_expensive_work() {
+        assert_eq!(probe_demand(9, 2, true, 50_000), 1);
+        assert_eq!(probe_demand(9, 2, false, 1_000), 1);
+        assert_eq!(probe_demand(9, 2, false, 10_000), 2);
+        assert_eq!(probe_demand(4, usize::MAX, false, 5_000), 4);
+        assert_eq!(probe_demand(1, 4, false, 50_000), 1);
+    }
+
+    #[test]
+    fn post_process_probe_does_not_create_resolver_evidence() {
+        use crate::tests::build_request;
+        let mut requests = [build_request(2, true), build_request(2, true)];
+        assert!(!probe_batch(&requests, "1"));
+        assert!(probe_batch(&requests, "all"));
+        assert_eq!(homogeneous_resolver_usage_key(&requests), None);
+        requests[1].post_process = false;
+        assert!(!probe_batch(&requests, "all"));
+        requests[0].post_process = false;
+        assert!(probe_batch(&requests, "1"));
+        assert!(!probe_batch(&requests, "0"));
+        requests[1].instance_key.push('2');
+        assert!(!probe_batch(&requests, "all"));
+    }
 
     fn sample_signature(package: &str) -> PoolSignature {
         PoolSignature {
