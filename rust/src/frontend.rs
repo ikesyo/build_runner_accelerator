@@ -1,9 +1,10 @@
 use crate::builder::{BuilderManifestFile, RustBuildConfig, rust_build_config_from_manifest};
 use crate::cli::Options;
 use crate::worker_kernel::{
-    AOT_COMPILE_LOCK_NAME, BACKGROUND_AOT_LOCK_ENV, EarlyWorkerKind, acquire_background_aot_lock,
-    analysis_prewarm_enabled, early_worker_compile, early_worker_kind, manifest_prewarm_enabled,
-    prewarm_worker_aot, start_analysis_prewarm, start_manifest_analysis_prewarm,
+    AOT_COMPILE_LOCK_NAME, AotCompileLockOwner, BACKGROUND_AOT_LOCK_ENV, EarlyWorkerArtifact,
+    EarlyWorkerKind, acquire_background_aot_lock, analysis_prewarm_enabled, early_worker_compile,
+    early_worker_kind, manifest_prewarm_enabled, prewarm_worker_aot, start_analysis_prewarm,
+    start_manifest_analysis_prewarm,
 };
 use crate::workspace::Workspace;
 use std::fs;
@@ -396,7 +397,7 @@ fn generate_manifest(
     };
     let package_root = workspace.package_root("build_runner_accelerator")?;
     let generator = find_manifest_generator(package_root)?;
-    let mut early = EarlyWorker::prepare(options, worker_entrypoint);
+    let mut early = EarlyWorker::prepare(options, workspace, worker_entrypoint);
     let generation_start = std::time::Instant::now();
     let artifact =
         crate::manifest_generator::resolve(&workspace.root, dart_binary, &generator, || {
@@ -476,7 +477,7 @@ struct EarlyWorker {
     ready: bool,
     /// Invocation-local readiness marker handed to the generator.
     readiness: Option<std::path::PathBuf>,
-    compile: Option<std::thread::JoinHandle<io::Result<std::path::PathBuf>>>,
+    compile: Option<std::thread::JoinHandle<io::Result<EarlyWorkerArtifact>>>,
     /// Entrypoint bytes captured when the compile started, compared
     /// against the final entrypoint before the artifact is kept.
     source: Option<Vec<u8>>,
@@ -485,7 +486,7 @@ struct EarlyWorker {
 }
 
 impl EarlyWorker {
-    fn prepare(options: &Options, worker_entrypoint: &Path) -> Self {
+    fn prepare(options: &Options, workspace: &Workspace, worker_entrypoint: &Path) -> Self {
         cleanup_stale_worker_readiness_markers(worker_entrypoint);
         // Remove any stale copy first so its appearance marks the moment
         // the worker compile can start. When the removal
@@ -503,11 +504,12 @@ impl EarlyWorker {
         };
         // Readiness belongs to this generator invocation, never a restored cache.
         static NEXT_PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let is_regular_build = options.command == "build" && !crate::metrics::plan_only_enabled();
         let kind = if options.worker.is_none() {
             early_worker_kind(
-                options.command == "build"
-                    && options.settings.force_jit
-                    && !crate::metrics::plan_only_enabled(),
+                &workspace.root,
+                is_regular_build,
+                options.settings.force_jit,
             )
         } else {
             None
@@ -525,7 +527,8 @@ impl EarlyWorker {
         } else {
             None
         };
-        // In JIT mode the early compile is useful only when the probes can use it.
+        // In JIT and kernel-first modes the early compile is useful only when
+        // the probes can consume the readiness marker.
         let kind = kind.filter(|kind| *kind == EarlyWorkerKind::Aot || readiness.is_some());
         Self {
             ready,
@@ -539,7 +542,7 @@ impl EarlyWorker {
 
     /// Runs the early catalog helper inside the generator snapshot window.
     /// On success the helper has already written the worker entrypoint, so
-    /// the overlapped AOT compile can start immediately.
+    /// the overlapped compile can start immediately.
     fn run_early_catalog(
         &mut self,
         workspace: &Workspace,
@@ -548,7 +551,13 @@ impl EarlyWorker {
         settings_json: &str,
         generation_start: std::time::Instant,
     ) {
-        if !self.ready || self.kind != Some(EarlyWorkerKind::Aot) || !early_catalog_enabled() {
+        if !self.ready
+            || !matches!(
+                self.kind,
+                Some(EarlyWorkerKind::Aot | EarlyWorkerKind::KernelFirst)
+            )
+            || !early_catalog_enabled()
+        {
             return;
         }
         let helper = package_root.join("tool/generate_worker_catalog.dart");
@@ -622,9 +631,10 @@ impl EarlyWorker {
                     if self.source.as_ref().is_some_and(|source| {
                         fs::read(&self.entrypoint).ok().as_ref() != Some(source)
                     }) {
-                        let _ = fs::remove_file(artifact);
+                        let _ = fs::remove_file(&artifact.path);
                         eprintln!(
-                            "Rust early catalog differed from final worker; discarding early {label}"
+                            "Rust early catalog differed from final worker; discarding early {}",
+                            artifact.kind.label()
                         );
                     }
                 }
@@ -791,6 +801,9 @@ pub(crate) fn run_aot_prewarm(options: &Options) -> io::Result<()> {
     if let Some(analysis_prewarm) = analysis_prewarm {
         analysis_prewarm.wait_for_children();
     }
+    let Some(artifact) = artifact else {
+        return Ok(());
+    };
     // Prewarm does not run the graph-key validation used by build/watch.
     workspace.read_package_config()?;
     println!("AOT prewarm ready: {}", artifact.display());
@@ -826,7 +839,7 @@ pub(crate) fn run_prewarm_detached(
         .join("build_runner_accelerator");
     fs::create_dir_all(&generated_dir)?;
     let lock_path = generated_dir.join(AOT_COMPILE_LOCK_NAME);
-    if !acquire_background_aot_lock(&lock_path)? {
+    if !acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Prewarm)? {
         eprintln!("Rust AOT prewarm is already running; nothing to do");
         return Ok(());
     }

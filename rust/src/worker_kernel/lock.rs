@@ -19,6 +19,51 @@ pub(crate) const AOT_COMPILE_LOCK_NAME: &str = ".aot-background.lock";
 pub(super) const AOT_COMPILE_WAIT_MAX: Duration = Duration::from_secs(300);
 const AOT_COMPILE_POLL: Duration = Duration::from_millis(500);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AotCompileLockOwner {
+    Helper,
+    Prewarm,
+    Compile,
+}
+
+impl AotCompileLockOwner {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Helper => "helper",
+            Self::Prewarm => "prewarm",
+            Self::Compile => "compile",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "helper" => Some(Self::Helper),
+            "prewarm" => Some(Self::Prewarm),
+            "compile" => Some(Self::Compile),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn read_aot_compile_lock_owner(path: &Path) -> io::Result<Option<AotCompileLockOwner>> {
+    let contents = fs::read_to_string(path)?;
+    Ok(parse_aot_compile_lock_owner(&contents))
+}
+
+fn parse_aot_compile_lock_owner(contents: &str) -> Option<AotCompileLockOwner> {
+    let mut owner = None;
+    for line in contents.lines() {
+        if let Some(value) = line.strip_prefix("owner=") {
+            let parsed = AotCompileLockOwner::parse(value)?;
+            if owner.is_some() {
+                return None;
+            }
+            owner = Some(parsed);
+        }
+    }
+    owner
+}
+
 pub(crate) struct BackgroundAotLock {
     pub(super) path: PathBuf,
 }
@@ -87,7 +132,7 @@ pub(crate) fn acquire_deferred_background_aot_lock() -> io::Result<Option<Backgr
         return Ok(None);
     };
     let path = PathBuf::from(path);
-    if acquire_background_aot_lock(&path)? {
+    if acquire_background_aot_lock(&path, AotCompileLockOwner::Helper)? {
         Ok(Some(BackgroundAotLock { path }))
     } else {
         Ok(None)
@@ -180,11 +225,15 @@ pub(super) fn wait_for_aot_winner(
     }
 }
 
-pub(crate) fn acquire_background_aot_lock(path: &Path) -> io::Result<bool> {
+pub(crate) fn acquire_background_aot_lock(
+    path: &Path,
+    owner: AotCompileLockOwner,
+) -> io::Result<bool> {
+    let payload = format!("pid={}\nowner={}\n", std::process::id(), owner.as_str());
     for attempt in 0..2 {
         match OpenOptions::new().write(true).create_new(true).open(path) {
             Ok(mut file) => {
-                if let Err(error) = writeln!(file, "pid={}", std::process::id()) {
+                if let Err(error) = file.write_all(payload.as_bytes()) {
                     remove_if_present(path);
                     return Err(error);
                 }

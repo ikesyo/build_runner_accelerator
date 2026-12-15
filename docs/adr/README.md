@@ -83,6 +83,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0069](0069-analyzer-driver-change-filtering-and-batching.md) | Analyzer driver change filtering, batched invalidation, and fail-closed poison recovery |
 | [0070](0070-api-cutoff-structural-cost-gate.md) | Structural pre-gate for API-signature early cutoff |
 | [0071](0071-trigger-preskip-prefilter.md) | Rust trigger pre-skip pre-filter |
+| [0072](0072-workspace-kernel-first-and-helper-lock-boundary.md) | Workspace kernel-first startup and background helper lock boundary |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in

@@ -66,6 +66,11 @@ fn run() -> io::Result<()> {
             options.command, options.build_arguments
         ));
     }
+    let helper_bypass = is_background_aot_helper_bypass(
+        &options,
+        env::var_os(worker_kernel::BACKGROUND_AOT_HELPER_ENV).as_deref(),
+        env::var_os(worker_kernel::BACKGROUND_AOT_LOCK_ENV).as_deref(),
+    );
     // A background AOT helper owns its compile lock from process start:
     // exits before the prewarm body runs (a coordination conflict, the
     // workspace-mode rejection) must not leave the lock behind for the
@@ -101,6 +106,9 @@ fn run() -> io::Result<()> {
     } else {
         None
     };
+    if helper_bypass {
+        return frontend::run_aot_prewarm(&options);
+    }
     let original_root = options.root.clone();
     let discovery = if options.settings.workspace {
         if env::var("BUILD_RUNNER_ACCELERATOR_PLAN_ONLY").as_deref() == Ok("1") {
@@ -240,6 +248,54 @@ fn run() -> io::Result<()> {
     }
 }
 
+/// Pure AOT compilation helpers spawned for the generated worker do not touch
+/// build graphs, outputs, manifests, or workspace markers. When every helper
+/// invariant holds (verified before taking any lock guard), they bypass
+/// workspace discovery, coordination/workspace locks, and workspace-mode state
+/// checks and rely solely on their compile lock.
+fn is_background_aot_helper_bypass(
+    options: &cli::Options,
+    helper_env: Option<&std::ffi::OsStr>,
+    lock_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    if options.command != "prewarm"
+        || helper_env.is_none()
+        || options.settings.workspace
+        || options.background
+    {
+        return false;
+    }
+    let Some(worker) = options.worker.as_deref() else {
+        return false;
+    };
+    let Some(lock_path) = lock_env.map(std::path::PathBuf::from) else {
+        return false;
+    };
+    let Ok(canonical_root) = workspace::canonicalize(&options.root) else {
+        return false;
+    };
+    let expected_worker = canonical_root.join(frontend::WORKER_ENTRYPOINT_PATH);
+    let worker_path = std::path::Path::new(worker);
+    let resolved_worker = if worker_path.is_absolute() {
+        worker_path.to_path_buf()
+    } else {
+        canonical_root.join(worker_path)
+    };
+    let Ok(canonical_worker) = workspace::canonicalize(&resolved_worker) else {
+        return false;
+    };
+    if canonical_worker != expected_worker {
+        return false;
+    }
+    let Some(expected_lock) = canonical_worker
+        .parent()
+        .map(|dir| dir.join(worker_kernel::AOT_COMPILE_LOCK_NAME))
+    else {
+        return false;
+    };
+    lock_path == expected_lock
+}
+
 fn print_usage() {
     print!(
         r#"build_runner_accelerator <build|watch|prewarm> [options]
@@ -258,4 +314,144 @@ Watch topology changes and watch after retained output history are unsupported.
 Legacy stock output-policy history requires explicit recovery; see docs/compatibility-cleanup.md#safe-recovery.
 "#
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_background_aot_helper_bypass;
+    use std::ffi::OsStr;
+    use std::fs;
+
+    #[test]
+    fn background_aot_helper_bypass_requires_all_invariants() {
+        let dir = crate::test_support::TempDir::new("helper-bypass");
+        let root = crate::workspace::canonicalize(dir.path()).unwrap();
+        let worker = root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
+        fs::create_dir_all(worker.parent().unwrap()).unwrap();
+        fs::write(&worker, "// worker\n").unwrap();
+        let custom_worker = root.join("custom_worker.dart");
+        fs::write(&custom_worker, "// custom\n").unwrap();
+        let other_dir = crate::test_support::TempDir::new("helper-bypass-other");
+        let other_worker = other_dir
+            .path()
+            .join(crate::frontend::WORKER_ENTRYPOINT_PATH);
+        fs::create_dir_all(other_worker.parent().unwrap()).unwrap();
+        fs::write(&other_worker, "// other\n").unwrap();
+
+        let expected_lock = worker
+            .parent()
+            .unwrap()
+            .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+        let parse = |args: &[&str]| {
+            crate::cli::Options::parse(args.iter().map(|arg| (*arg).to_owned())).unwrap()
+        };
+        let root_str = root.to_string_lossy().into_owned();
+        let worker_str = worker.to_string_lossy().into_owned();
+
+        // Exact generated worker + matching lock path + helper env => bypass.
+        let valid = parse(&["prewarm", "--root", &root_str, "--worker", &worker_str]);
+        assert!(is_background_aot_helper_bypass(
+            &valid,
+            Some(OsStr::new("1")),
+            Some(expected_lock.as_os_str()),
+        ));
+
+        // Relative generated worker path also resolves to the expected worker.
+        let relative = parse(&[
+            "prewarm",
+            "--root",
+            &root_str,
+            "--worker",
+            crate::frontend::WORKER_ENTRYPOINT_PATH,
+        ]);
+        assert!(is_background_aot_helper_bypass(
+            &relative,
+            Some(OsStr::new("1")),
+            Some(expected_lock.as_os_str()),
+        ));
+
+        // Missing helper env => no bypass.
+        assert!(!is_background_aot_helper_bypass(
+            &valid,
+            None,
+            Some(expected_lock.as_os_str()),
+        ));
+
+        // Missing or mismatched lock path => no bypass.
+        assert!(!is_background_aot_helper_bypass(
+            &valid,
+            Some(OsStr::new("1")),
+            None,
+        ));
+        let wrong_lock = root.join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+        assert!(!is_background_aot_helper_bypass(
+            &valid,
+            Some(OsStr::new("1")),
+            Some(wrong_lock.as_os_str()),
+        ));
+
+        // --workspace or --background => no bypass.
+        let ws = parse(&[
+            "prewarm",
+            "--root",
+            &root_str,
+            "--worker",
+            &worker_str,
+            "--workspace",
+        ]);
+        assert!(!is_background_aot_helper_bypass(
+            &ws,
+            Some(OsStr::new("1")),
+            Some(expected_lock.as_os_str()),
+        ));
+        let bg = parse(&[
+            "prewarm",
+            "--root",
+            &root_str,
+            "--worker",
+            &worker_str,
+            "--background",
+        ]);
+        assert!(!is_background_aot_helper_bypass(
+            &bg,
+            Some(OsStr::new("1")),
+            Some(expected_lock.as_os_str()),
+        ));
+
+        // Non-prewarm command => no bypass.
+        let build = parse(&["build", "--root", &root_str, "--worker", &worker_str]);
+        assert!(!is_background_aot_helper_bypass(
+            &build,
+            Some(OsStr::new("1")),
+            Some(expected_lock.as_os_str()),
+        ));
+
+        // Missing --worker => no bypass.
+        let no_worker = parse(&["prewarm", "--root", &root_str]);
+        assert!(!is_background_aot_helper_bypass(
+            &no_worker,
+            Some(OsStr::new("1")),
+            Some(expected_lock.as_os_str()),
+        ));
+
+        // Worker override (custom path or another root's generated worker) => no bypass.
+        let custom_str = custom_worker.to_string_lossy().into_owned();
+        let custom = parse(&["prewarm", "--root", &root_str, "--worker", &custom_str]);
+        assert!(!is_background_aot_helper_bypass(
+            &custom,
+            Some(OsStr::new("1")),
+            Some(expected_lock.as_os_str()),
+        ));
+        let other_str = other_worker.to_string_lossy().into_owned();
+        let other = parse(&["prewarm", "--root", &root_str, "--worker", &other_str]);
+        let other_lock = other_worker
+            .parent()
+            .unwrap()
+            .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+        assert!(!is_background_aot_helper_bypass(
+            &other,
+            Some(OsStr::new("1")),
+            Some(other_lock.as_os_str()),
+        ));
+    }
 }

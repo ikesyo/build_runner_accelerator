@@ -1,8 +1,9 @@
 use super::compile::link_sdk_bin;
 use super::lock::background_aot_lock_is_stale;
 use super::{
-    ANALYSIS_PREWARM_ACTIVE, WorkerArtifact, acquire_background_aot_lock, analysis_prewarm_enabled,
-    catch_worker_compile_panic, parse_depfile_dependencies, pinned_worker_artifact_is_current,
+    ANALYSIS_PREWARM_ACTIVE, AotCompileLockOwner, EarlyWorkerKind, WorkerArtifact,
+    acquire_background_aot_lock, analysis_prewarm_enabled, catch_worker_compile_panic,
+    parse_depfile_dependencies, pinned_worker_artifact_is_current, read_aot_compile_lock_owner,
     spawn_analysis_prewarm,
 };
 use std::fs::{self, OpenOptions};
@@ -815,7 +816,7 @@ fn background_lock_is_single_flight() {
             let path = path.clone();
             thread::spawn(move || {
                 gate.wait();
-                acquire_background_aot_lock(&path).unwrap()
+                acquire_background_aot_lock(&path, AotCompileLockOwner::Helper).unwrap()
             })
         })
         .collect::<Vec<_>>();
@@ -881,7 +882,7 @@ fn aot_wait_retries_share_the_deadline() {
         .unwrap()
     );
     let lock_path = root.join(super::AOT_COMPILE_LOCK_NAME);
-    assert!(acquire_background_aot_lock(&lock_path).unwrap());
+    assert!(acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Compile).unwrap());
     let deadline = std::time::Instant::now();
     for _ in 0..2 {
         assert!(
@@ -1058,4 +1059,622 @@ fn aot_compile_lock_active_reflects_presence_and_staleness() {
         .set_times(fs::FileTimes::new().set_modified(expired))
         .unwrap();
     assert!(!super::aot_compile_lock_is_active(root));
+}
+
+#[test]
+fn compile_lock_owner_roundtrips_and_rejects_unknown() {
+    let dir = crate::test_support::TempDir::new("lock-owner-roundtrip");
+    let lock = dir.path().join(super::AOT_COMPILE_LOCK_NAME);
+    for owner in [
+        AotCompileLockOwner::Helper,
+        AotCompileLockOwner::Prewarm,
+        AotCompileLockOwner::Compile,
+    ] {
+        let _ = fs::remove_file(&lock);
+        assert!(acquire_background_aot_lock(&lock, owner).unwrap());
+        assert_eq!(read_aot_compile_lock_owner(&lock).unwrap(), Some(owner));
+    }
+    for payload in [
+        "pid=123\n",
+        "",
+        "pid=123\nowner=other\n",
+        "owner=helper\nowner=prewarm\n",
+    ] {
+        fs::write(&lock, payload).unwrap();
+        assert_eq!(
+            read_aot_compile_lock_owner(&lock).unwrap(),
+            None,
+            "expected unknown owner for {payload:?}"
+        );
+    }
+}
+
+#[test]
+fn early_worker_kind_selection_matrix() {
+    use super::policy::AotRequest;
+    use super::select_early_worker_kind;
+
+    // Workspace participant + Unix + regular build + Synchronous + shared cache => KernelFirst.
+    assert_eq!(
+        select_early_worker_kind(
+            AotRequest::Synchronous,
+            false,
+            true,
+            false,
+            true,
+            true,
+            true
+        ),
+        Some(EarlyWorkerKind::KernelFirst)
+    );
+    // Single package keeps early Aot.
+    assert_eq!(
+        select_early_worker_kind(
+            AotRequest::Synchronous,
+            false,
+            true,
+            false,
+            false,
+            true,
+            true
+        ),
+        Some(EarlyWorkerKind::Aot)
+    );
+    // Missing shared cache keeps synchronous early Aot.
+    assert_eq!(
+        select_early_worker_kind(
+            AotRequest::Synchronous,
+            false,
+            true,
+            false,
+            true,
+            false,
+            true
+        ),
+        Some(EarlyWorkerKind::Aot)
+    );
+    // Non-Unix keeps synchronous early Aot.
+    assert_eq!(
+        select_early_worker_kind(
+            AotRequest::Synchronous,
+            false,
+            true,
+            false,
+            true,
+            true,
+            false
+        ),
+        Some(EarlyWorkerKind::Aot)
+    );
+    // Non-regular build (prewarm / plan-only) keeps early Aot.
+    assert_eq!(
+        select_early_worker_kind(
+            AotRequest::Synchronous,
+            false,
+            false,
+            false,
+            true,
+            true,
+            true
+        ),
+        Some(EarlyWorkerKind::Aot)
+    );
+    // Force always keeps early Aot, even in a workspace.
+    assert_eq!(
+        select_early_worker_kind(AotRequest::Force, false, true, false, true, true, true),
+        Some(EarlyWorkerKind::Aot)
+    );
+    // Background (watch) never runs early compilation.
+    assert_eq!(
+        select_early_worker_kind(AotRequest::Background, false, true, false, true, true, true),
+        None
+    );
+    // Force-JIT keeps early Kernel on regular builds only.
+    assert_eq!(
+        select_early_worker_kind(AotRequest::Disabled, false, true, true, true, true, true),
+        Some(EarlyWorkerKind::Kernel)
+    );
+    assert_eq!(
+        select_early_worker_kind(AotRequest::Disabled, false, false, true, true, true, true),
+        None
+    );
+    assert_eq!(
+        select_early_worker_kind(AotRequest::Disabled, false, true, false, true, true, true),
+        None
+    );
+    // Explicit artifact overrides disable early compilation.
+    assert_eq!(
+        select_early_worker_kind(AotRequest::Synchronous, true, true, false, true, true, true),
+        None
+    );
+    assert_eq!(
+        select_early_worker_kind(AotRequest::Force, true, true, false, true, true, true),
+        None
+    );
+}
+
+#[test]
+fn aot_metadata_stability_check_rejects_modified_dependency_and_skips_snapshots() {
+    let dir = crate::test_support::TempDir::new("aot-stability-check");
+    let root = crate::workspace::canonicalize(dir.path()).unwrap();
+    fs::create_dir_all(root.join(".dart_tool")).unwrap();
+    fs::create_dir_all(root.join("sdk/lib/_internal")).unwrap();
+    fs::write(root.join("pubspec.yaml"), "name: stability_test\n").unwrap();
+    fs::write(
+        root.join(".dart_tool/package_config.json"),
+        r#"{"configVersion":2,"packages":[]}"#,
+    )
+    .unwrap();
+    fs::write(root.join("sdk/version"), "3.13.3").unwrap();
+    fs::write(
+        root.join("sdk/lib/_internal/allowed_experiments.json"),
+        "{}",
+    )
+    .unwrap();
+    let sdk_file = root.join("sdk/lib/core.dart");
+    fs::write(&sdk_file, "// sdk\n").unwrap();
+    let workspace = crate::workspace::Workspace::load(root.clone()).unwrap();
+    let worker = root.join("worker.dart");
+    let source_snapshot = root.join("._worker-aot-source-test.dart");
+    let dep = root.join("dep.dart");
+    let artifact = root.join("worker");
+    let config_snapshot = super::compile::CompilerConfigSnapshot::create(&workspace).unwrap();
+    fs::write(&worker, "// worker\n").unwrap();
+    fs::write(&source_snapshot, "// worker\n").unwrap();
+    fs::write(&dep, "// before\n").unwrap();
+    fs::write(&artifact, "binary").unwrap();
+
+    let escape = |path: &Path| {
+        path.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace(' ', "\\ ")
+    };
+    let depfile = root.join("worker.d");
+    fs::write(
+        &depfile,
+        format!(
+            "out: {} {} {} {}\n",
+            escape(&source_snapshot),
+            escape(&dep),
+            escape(&config_snapshot.path),
+            escape(&sdk_file),
+        ),
+    )
+    .unwrap();
+
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    let set_mtime = |path: &Path, time: std::time::SystemTime| {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(time))
+            .unwrap();
+    };
+    // Make snapshots and SDK newer than compile_started, while dep is older: must pass.
+    let compile_started = std::time::SystemTime::now();
+    set_mtime(&dep, past);
+    set_mtime(&source_snapshot, future);
+    set_mtime(&config_snapshot.path, future);
+    set_mtime(&sdk_file, future);
+    let outcome = super::shared_cache::build_aot_metadata_checked(
+        &workspace,
+        &root.join("sdk"),
+        &worker,
+        &source_snapshot,
+        &config_snapshot.path,
+        &depfile,
+        &artifact,
+        "stability-key",
+        Some((compile_started, Some(&source_snapshot))),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        super::shared_cache::AotMetadataOutcome::Ready(_)
+    ));
+
+    // A non-snapshot dependency modified at or after compile_started must be rejected.
+    set_mtime(&dep, compile_started);
+    let outcome = super::shared_cache::build_aot_metadata_checked(
+        &workspace,
+        &root.join("sdk"),
+        &worker,
+        &source_snapshot,
+        &config_snapshot.path,
+        &depfile,
+        &artifact,
+        "stability-key",
+        Some((compile_started, Some(&source_snapshot))),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        super::shared_cache::AotMetadataOutcome::UnstableDependency(path) if path == dep
+    ));
+
+    // A deleted dependency must also be treated as unstable.
+    fs::remove_file(&dep).unwrap();
+    let outcome = super::shared_cache::build_aot_metadata_checked(
+        &workspace,
+        &root.join("sdk"),
+        &worker,
+        &source_snapshot,
+        &config_snapshot.path,
+        &depfile,
+        &artifact,
+        "stability-key",
+        Some((compile_started, Some(&source_snapshot))),
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        super::shared_cache::AotMetadataOutcome::UnstableDependency(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_only_helper_isolates_local_aot_sdk_and_skips_unstable_publish() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = PREWARM_TEST_LOCK.lock().unwrap();
+    let dir = crate::test_support::TempDir::new("shared-only-helper");
+    let root = crate::workspace::canonicalize(dir.path()).unwrap();
+    let shared_cache = root.join("shared-cache");
+    let saved_cache = std::env::var_os("BUILD_RUNNER_ACCELERATOR_CACHE");
+    let saved_dart_sdk = std::env::var_os("DART_SDK");
+    // SAFETY: serialized by PREWARM_TEST_LOCK.
+    unsafe {
+        std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", &shared_cache);
+        std::env::remove_var("DART_SDK");
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fs::create_dir_all(root.join(".dart_tool/build_runner_accelerator")).unwrap();
+        fs::create_dir_all(root.join("sdk/bin")).unwrap();
+        fs::create_dir_all(root.join("sdk/lib/_internal")).unwrap();
+        fs::write(
+            root.join("pubspec.yaml"),
+            "name: helper_test\nworkspace:\n  - a\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".dart_tool/package_config.json"),
+            r#"{"configVersion":2,"packages":[]}"#,
+        )
+        .unwrap();
+        fs::write(root.join("sdk/version"), "3.13.3").unwrap();
+        fs::write(
+            root.join("sdk/lib/_internal/allowed_experiments.json"),
+            "{}",
+        )
+        .unwrap();
+
+        let dep = root.join("dep.dart");
+        fs::write(&dep, "// dep v1\n").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        OpenOptions::new()
+            .write(true)
+            .open(&dep)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(past))
+            .unwrap();
+
+        let worker = root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
+        fs::write(&worker, "// catalog v1\n").unwrap();
+
+        // Fake `dart compile exe` that writes a dummy executable + depfile referencing dep.dart.
+        let fake_dart = root.join("sdk/bin/dart");
+        let touch_marker = root.join("touch-dep-during-compile");
+        fs::write(
+            &fake_dart,
+            format!(
+                r#"#!/bin/sh
+depfile=""
+out=""
+src=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --depfile=*) depfile="${{1#--depfile=}}" ;;
+    -o) shift; out="$1" ;;
+    *.dart) src="$1" ;;
+  esac
+  shift
+done
+if [ -f "{touch}" ]; then
+  printf '// dep edited during compile\n' > "{dep}"
+fi
+printf 'fake-aot-bytes' > "$out"
+chmod +x "$out"
+printf '%s: %s {dep}\n' "$out" "$src" > "$depfile"
+"#,
+                touch = touch_marker.display(),
+                dep = dep.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_dart, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let workspace = crate::workspace::Workspace::load(root.clone()).unwrap();
+        let dart_str = fake_dart.to_string_lossy().into_owned();
+        let worker_str = worker.to_string_lossy().into_owned();
+        let helper_mode = super::compile::AotCompileMode {
+            lock_owner: AotCompileLockOwner::Helper,
+            is_helper: true,
+            shared_only: true,
+        };
+
+        // 1. Shared-only helper publishes to shared cache without creating `aot-sdk/`.
+        let published = super::compile::prepare_worker_aot_with_mode(
+            &workspace,
+            &dart_str,
+            &worker_str,
+            helper_mode,
+        )
+        .unwrap()
+        .expect("stable helper compile should publish to shared cache");
+        assert!(published.starts_with(&shared_cache));
+        assert!(published.is_file());
+        assert!(
+            !root
+                .join(".dart_tool/build_runner_accelerator/aot-sdk")
+                .exists(),
+            "shared-only helper must not create or mutate workspace-local aot-sdk"
+        );
+
+        // 2. Foreground build with a newer catalog restores/holds its own local slot;
+        //    an old-catalog helper publishing concurrently must not overwrite it.
+        let local_aot = root.join(".dart_tool/build_runner_accelerator/aot-sdk/bin/dynamic_worker");
+        fs::create_dir_all(local_aot.parent().unwrap()).unwrap();
+        fs::write(&local_aot, b"new-catalog-verified-worker").unwrap();
+        fs::write(&worker, "// catalog v2\n").unwrap();
+        let published_v2 = super::compile::prepare_worker_aot_with_mode(
+            &workspace,
+            &dart_str,
+            &worker_str,
+            helper_mode,
+        )
+        .unwrap()
+        .expect("v2 helper compile should publish to shared cache");
+        assert_ne!(published_v2, published);
+        assert_eq!(
+            fs::read(&local_aot).unwrap(),
+            b"new-catalog-verified-worker",
+            "shared-only helper must never overwrite workspace-local AOT slot"
+        );
+
+        // 3. Dependency edited during compilation discards publish without error.
+        fs::write(&worker, "// catalog v3\n").unwrap();
+        fs::write(&touch_marker, b"1").unwrap();
+        let ctx_v3 =
+            super::compile::prepare_aot_context(&workspace, &dart_str, &worker_str).unwrap();
+        let skipped = super::compile::prepare_worker_aot_with_mode(
+            &workspace,
+            &dart_str,
+            &worker_str,
+            helper_mode,
+        )
+        .unwrap();
+        assert!(
+            skipped.is_none(),
+            "unstable helper compile must skip publish"
+        );
+        assert!(
+            super::shared_cache::current_shared_aot(&ctx_v3)
+                .unwrap()
+                .is_none(),
+            "skipped helper compile must not publish to shared cache"
+        );
+    }));
+    // SAFETY: serialized by PREWARM_TEST_LOCK.
+    unsafe {
+        match saved_cache {
+            Some(value) => std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", value),
+            None => std::env::remove_var("BUILD_RUNNER_ACCELERATOR_CACHE"),
+        }
+        match saved_dart_sdk {
+            Some(value) => std::env::set_var("DART_SDK", value),
+            None => std::env::remove_var("DART_SDK"),
+        }
+    }
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn early_kernel_first_settles_readiness_on_aot_hit_and_errors() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = PREWARM_TEST_LOCK.lock().unwrap();
+    let dir = crate::test_support::TempDir::new("early-kernel-first");
+    let root = crate::workspace::canonicalize(dir.path()).unwrap();
+    let shared_cache = root.join("shared-cache");
+    let saved_cache = std::env::var_os("BUILD_RUNNER_ACCELERATOR_CACHE");
+    let saved_dart_sdk = std::env::var_os("DART_SDK");
+    // SAFETY: serialized by PREWARM_TEST_LOCK.
+    unsafe {
+        std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", &shared_cache);
+        std::env::remove_var("DART_SDK");
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fs::create_dir_all(root.join(".dart_tool/build_runner_accelerator")).unwrap();
+        fs::create_dir_all(root.join("sdk/bin")).unwrap();
+        fs::create_dir_all(root.join("sdk/lib/_internal")).unwrap();
+        fs::write(
+            root.join("pubspec.yaml"),
+            "name: early_kf_test\nworkspace:\n  - a\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".dart_tool/package_config.json"),
+            r#"{"configVersion":2,"packages":[]}"#,
+        )
+        .unwrap();
+        fs::write(root.join("sdk/version"), "3.13.3").unwrap();
+        fs::write(
+            root.join("sdk/lib/_internal/allowed_experiments.json"),
+            "{}",
+        )
+        .unwrap();
+        let worker = root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
+        fs::write(&worker, "// worker\n").unwrap();
+        let workspace = crate::workspace::Workspace::load(root.clone()).unwrap();
+        let worker_str = worker.to_string_lossy().into_owned();
+
+        // 1. Probe error (missing dart binary) settles readiness to unavailable.
+        let readiness = root.join(".dart_tool/build_runner_accelerator/.early-worker-probe.json");
+        fs::write(&readiness, r#"{"state":"pending"}"#).unwrap();
+        let res = super::early_worker_compile(
+            EarlyWorkerKind::KernelFirst,
+            &workspace,
+            &root.join("sdk/bin/missing-dart").to_string_lossy(),
+            &worker_str,
+            Some(&readiness),
+        )
+        .join()
+        .unwrap();
+        assert!(res.is_err());
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&readiness).unwrap()).unwrap();
+        assert_eq!(state["state"], "unavailable");
+
+        // 2. Cold AOT + failing kernel compile settles readiness to unavailable.
+        let failing_dart = root.join("sdk/bin/dart");
+        fs::write(&failing_dart, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&failing_dart, fs::Permissions::from_mode(0o755)).unwrap();
+        let dart_str = failing_dart.to_string_lossy().into_owned();
+        fs::write(&readiness, r#"{"state":"pending"}"#).unwrap();
+        let res = super::early_worker_compile(
+            EarlyWorkerKind::KernelFirst,
+            &workspace,
+            &dart_str,
+            &worker_str,
+            Some(&readiness),
+        )
+        .join()
+        .unwrap();
+        assert!(res.is_err());
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&readiness).unwrap()).unwrap();
+        assert_eq!(state["state"], "unavailable");
+
+        // 3. Restorable shared AOT produces AOT readiness without invoking the failing dart binary.
+        let ctx = super::compile::prepare_aot_context(&workspace, &dart_str, &worker_str).unwrap();
+        let (shared_aot, shared_dep, shared_meta) =
+            super::shared_cache::shared_aot_target_paths(&ctx).unwrap();
+        fs::create_dir_all(shared_aot.parent().unwrap()).unwrap();
+        fs::write(&shared_aot, b"cached-aot-binary").unwrap();
+        fs::set_permissions(&shared_aot, fs::Permissions::from_mode(0o755)).unwrap();
+        let escape = |path: &Path| {
+            path.to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace(' ', "\\ ")
+        };
+        fs::write(&shared_dep, format!("out: {}\n", escape(&worker))).unwrap();
+        let metadata = super::shared_cache::build_aot_metadata(
+            &workspace,
+            &ctx.sdk_root,
+            &ctx.worker_path,
+            &ctx.worker_path,
+            &root.join(".dart_tool/package_config.json"),
+            &shared_dep,
+            &shared_aot,
+            &ctx.cache_key,
+        )
+        .unwrap();
+        fs::write(&shared_meta, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+        fs::write(&readiness, r#"{"state":"pending"}"#).unwrap();
+        let artifact = super::early_worker_compile(
+            EarlyWorkerKind::KernelFirst,
+            &workspace,
+            &dart_str,
+            &worker_str,
+            Some(&readiness),
+        )
+        .join()
+        .unwrap()
+        .unwrap();
+        assert_eq!(artifact.kind, super::EarlyArtifactKind::Aot);
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&readiness).unwrap()).unwrap();
+        assert_eq!(state["state"], "ready");
+        assert_eq!(state["kind"], "aot");
+        assert_eq!(state["path"], artifact.path.to_string_lossy().as_ref());
+
+        // 4. Cold AOT + succeeding kernel compile produces kernel readiness with
+        //    package_config metadata and spawns no background helper.
+        fs::write(&worker, "// worker v2 (cold AOT)\n").unwrap();
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        OpenOptions::new()
+            .write(true)
+            .open(&worker)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(past))
+            .unwrap();
+        fs::write(
+            &failing_dart,
+            r#"#!/bin/sh
+depfile=""
+out=""
+src=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --depfile=*) depfile="${1#--depfile=}" ;;
+    -o) shift; out="$1" ;;
+    *.dart) src="$1" ;;
+  esac
+  shift
+done
+printf 'fake-kernel-bytes' > "$out"
+printf '%s: %s\n' "$out" "$src" > "$depfile"
+"#,
+        )
+        .unwrap();
+        fs::write(&readiness, r#"{"state":"pending"}"#).unwrap();
+        let artifact = super::early_worker_compile(
+            EarlyWorkerKind::KernelFirst,
+            &workspace,
+            &dart_str,
+            &worker_str,
+            Some(&readiness),
+        )
+        .join()
+        .unwrap()
+        .unwrap();
+        assert_eq!(artifact.kind, super::EarlyArtifactKind::Kernel);
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&readiness).unwrap()).unwrap();
+        assert_eq!(state["state"], "ready");
+        assert_eq!(state["kind"], "kernel");
+        assert_eq!(state["path"], artifact.path.to_string_lossy().as_ref());
+        let (expected_config, expected_config_source) = workspace.compiler_package_config();
+        assert_eq!(
+            state["package_config"],
+            expected_config.to_string_lossy().as_ref()
+        );
+        assert_eq!(state["package_config_source"], expected_config_source);
+        assert!(
+            !root
+                .join(".dart_tool/build_runner_accelerator")
+                .join(super::AOT_COMPILE_LOCK_NAME)
+                .exists(),
+            "early kernel-first must not spawn a background helper"
+        );
+    }));
+    // SAFETY: serialized by PREWARM_TEST_LOCK.
+    unsafe {
+        match saved_cache {
+            Some(value) => std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", value),
+            None => std::env::remove_var("BUILD_RUNNER_ACCELERATOR_CACHE"),
+        }
+        match saved_dart_sdk {
+            Some(value) => std::env::set_var("DART_SDK", value),
+            None => std::env::remove_var("DART_SDK"),
+        }
+    }
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
 }

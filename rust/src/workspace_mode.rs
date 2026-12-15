@@ -53,9 +53,12 @@ pub(crate) fn has_marker(root: &Path) -> io::Result<bool> {
 }
 
 /// Called with locks for every output package, before graph reuse or recovery.
-/// A detached `prewarm --workspace` child already owns the compile lock at
-/// `info.root` (`owned_aot_lock`) and must not reject itself, while still
-/// rejecting any unowned compile lock or any compile lock in a member.
+/// Background AOT helpers (`owner=helper`) run outside workspace locks and do
+/// not touch build graphs or outputs, so their compile lock is allowed to
+/// coexist with workspace execution. Explicit `prewarm`, synchronous
+/// `compile`, and unknown/legacy compile locks remain rejected unless the
+/// caller is the detached `prewarm --workspace` child that owns the lock at
+/// `info.root` (`owned_aot_lock`).
 pub(crate) fn prepare(info: &WorkspaceDiscovery, owned_aot_lock: Option<&Path>) -> io::Result<()> {
     let marker = info.root.join(MARKER);
     let has_marker = exists(&marker)?;
@@ -68,8 +71,23 @@ pub(crate) fn prepare(info: &WorkspaceDiscovery, owned_aot_lock: Option<&Path>) 
     for root in info.output_packages.values() {
         let state = root.join(".dart_tool/build_runner_accelerator");
         let aot_lock = state.join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
-        if exists(&aot_lock)? && !(root == &info.root && owned_aot_lock == Some(aot_lock.as_path()))
-        {
+        let blocking_lock = match fs::symlink_metadata(&aot_lock) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    true
+                } else {
+                    match crate::worker_kernel::read_aot_compile_lock_owner(&aot_lock) {
+                        Ok(Some(crate::worker_kernel::AotCompileLockOwner::Helper)) => false,
+                        Ok(_) => true,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                        Err(_) => true,
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if blocking_lock && !(root == &info.root && owned_aot_lock == Some(aot_lock.as_path())) {
             return Err(io::Error::other(format!(
                 "background worker compilation lock exists at {}; wait for it to finish or follow the recovery guide before building the workspace",
                 root.display()
@@ -185,5 +203,83 @@ mod tests {
         info.output_packages.remove("member");
         assert!(prepare(&info, None).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_prepare_allows_only_helper_compile_locks() {
+        let dir = crate::test_support::TempDir::new("workspace-mode-lock-owners");
+        let root = dir.path().to_path_buf();
+        let member = root.join("member");
+        fs::create_dir_all(root.join(".dart_tool/build_runner_accelerator")).unwrap();
+        fs::create_dir_all(member.join(".dart_tool/build_runner_accelerator")).unwrap();
+        let info = WorkspaceDiscovery {
+            root: root.clone(),
+            current_package: "root".into(),
+            build_workspace: true,
+            output_packages: BTreeMap::from([
+                ("root".into(), root.clone()),
+                ("member".into(), member.clone()),
+            ]),
+        };
+        let root_lock = root
+            .join(".dart_tool/build_runner_accelerator")
+            .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+        let member_lock = member
+            .join(".dart_tool/build_runner_accelerator")
+            .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+
+        // Prewarm, compile, and unknown/legacy lock files remain rejected.
+        for payload in [
+            "pid=123\nowner=prewarm\n",
+            "pid=123\nowner=compile\n",
+            "pid=123\n",
+            "pid=123\nowner=unknown\n",
+            "pid=123\nowner=helper\nowner=helper\n",
+            "",
+        ] {
+            fs::write(&root_lock, payload).unwrap();
+            assert!(
+                prepare(&info, None).is_err(),
+                "expected prepare to reject root lock: {payload:?}"
+            );
+            fs::remove_file(&root_lock).unwrap();
+
+            fs::write(&member_lock, payload).unwrap();
+            assert!(
+                prepare(&info, None).is_err(),
+                "expected prepare to reject member lock: {payload:?}"
+            );
+            fs::remove_file(&member_lock).unwrap();
+        }
+
+        // A detached prewarm child still owns its own root lock, but never a member lock.
+        fs::write(&root_lock, "pid=123\nowner=prewarm\n").unwrap();
+        assert!(prepare(&info, Some(&root_lock)).is_ok());
+        fs::write(&member_lock, "pid=456\nowner=prewarm\n").unwrap();
+        assert!(prepare(&info, Some(&root_lock)).is_err());
+        fs::remove_file(&member_lock).unwrap();
+        fs::remove_file(&root_lock).unwrap();
+        fs::remove_file(root.join(MARKER)).unwrap();
+
+        // Individual graph or journal state is still rejected even when a helper lock exists.
+        fs::write(&root_lock, "pid=123\nowner=helper\n").unwrap();
+        let member_graph = member.join(".dart_tool/build_runner_accelerator/graph-v3.bin");
+        fs::write(&member_graph, b"individual").unwrap();
+        assert!(prepare(&info, None).is_err());
+        assert!(!has_marker(&root).unwrap());
+        fs::remove_file(&member_graph).unwrap();
+
+        let member_journal =
+            member.join(".dart_tool/build_runner_accelerator/graph-v3.commit-undo/journal.json");
+        fs::create_dir_all(member_journal.parent().unwrap()).unwrap();
+        fs::write(&member_journal, b"{}").unwrap();
+        assert!(prepare(&info, None).is_err());
+        assert!(!has_marker(&root).unwrap());
+        fs::remove_file(&member_journal).unwrap();
+
+        // Helper locks at both root and member are allowed.
+        fs::write(&member_lock, "pid=456\nowner=helper\n").unwrap();
+        prepare(&info, None).unwrap();
+        assert!(has_marker(&root).unwrap());
     }
 }

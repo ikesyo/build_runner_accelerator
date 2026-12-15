@@ -203,5 +203,105 @@ if grep -Fq 'Rust worker AOT compile: elapsed_us=' "$temporary_dir/ws-bg-build.l
   fail 'workspace build after background prewarm recompiled the worker AOT'
 fi
 
-printf 'prewarm-background: background=yes idempotent=yes single-flight=yes waited=%s launcher=yes workspace=yes\n' \
-  "$wait_marker"
+# --- Pub workspace kernel-first + background AOT helper (Unix) --------------
+ws_kf_status=skipped
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) ;;
+  *)
+    ws_kf="$workspace_parent/ws-kf"
+    ws_kf_cache="$temporary_dir/shared-cache-ws-kf"
+    cp -R "$ws_bg_fixture_dir" "$ws_kf"
+    find "$ws_kf" -name .dart_tool -type d -prune -exec rm -rf {} +
+    (cd "$ws_kf" && PUB_CACHE="$pub_cache" "$dart_bin" \
+      --suppress-analytics pub get --offline >/dev/null) ||
+      fail "pub get failed: $ws_kf"
+
+    # (a) Cold workspace build starts on kernel and spawns an after-exit helper.
+    BUILD_RUNNER_ACCELERATOR_CACHE="$ws_kf_cache" \
+      run_runner "$ws_kf" "$temporary_dir/ws-kf-cold.log" build --workspace ||
+      fail 'cold workspace kernel-first build failed'
+    [[ -f "$ws_kf/a/lib/model.g.dart" && -f "$ws_kf/b/lib/model.g.dart" ]] ||
+      fail 'cold workspace kernel-first build produced no member outputs'
+    grep -Fq 'Rust worker AOT cache miss; using kernel while AOT compiles in background' \
+      "$temporary_dir/ws-kf-cold.log" ||
+      fail 'cold workspace build did not start on kernel with background AOT helper'
+    if grep -Fq 'Rust worker AOT compile: elapsed_us=' "$temporary_dir/ws-kf-cold.log"; then
+      fail 'cold workspace build compiled worker AOT synchronously'
+    fi
+
+    ws_kf_generated="$ws_kf/.dart_tool/build_runner_accelerator"
+    ws_kf_lock="$ws_kf_generated/.aot-background.lock"
+    shared_aot_ready() {
+      local cache_dir=$1
+      [[ -d "$cache_dir/worker-aot" ]] &&
+        find "$cache_dir/worker-aot" -maxdepth 2 -type f -name '*.sdk' 2>/dev/null | grep -q .
+    }
+    kf_timeout_seconds=$(verification_timeout_seconds VERIFY_BUILD_TIMEOUT_SECONDS 300) || exit 2
+    kf_deadline=$((SECONDS + kf_timeout_seconds))
+    until { [[ -f "$ws_kf_lock" ]] && grep -Fq 'owner=helper' "$ws_kf_lock" 2>/dev/null; } ||
+        shared_aot_ready "$ws_kf_cache"; do
+      (( SECONDS < kf_deadline )) ||
+        fail "workspace background AOT helper did not start within ${kf_timeout_seconds}s"
+      sleep 0.1
+    done
+
+    # (b) Immediate rebuild while helper is running succeeds without lock errors.
+    cp "$ws_kf/a/lib/model.dart" "$temporary_dir/ws-kf-a-model.orig.dart"
+    printf '\n// rebuild while helper runs\n' >>"$ws_kf/a/lib/model.dart"
+    BUILD_RUNNER_ACCELERATOR_CACHE="$ws_kf_cache" \
+      run_runner "$ws_kf" "$temporary_dir/ws-kf-during.log" build --workspace ||
+      fail 'workspace rebuild while background AOT helper is running failed'
+
+    # Wait for the helper to publish to the shared cache and release its lock.
+    kf_deadline=$((SECONDS + kf_timeout_seconds))
+    until shared_aot_ready "$ws_kf_cache" && [[ ! -f "$ws_kf_lock" ]]; do
+      (( SECONDS < kf_deadline )) ||
+        fail "workspace background AOT helper did not finish within ${kf_timeout_seconds}s"
+      sleep 0.5
+    done
+    if grep -Fq 'using kernel' "$temporary_dir/ws-kf-during.log" &&
+        [[ -e "$ws_kf_generated/aot-sdk" ]]; then
+      fail 'workspace background AOT helper mutated workspace-local aot-sdk'
+    fi
+
+    # (c) Dirty build after helper finishes restores and uses AOT without recompiling.
+    cp "$temporary_dir/ws-kf-a-model.orig.dart" "$ws_kf/a/lib/model.dart"
+    BUILD_RUNNER_ACCELERATOR_CACHE="$ws_kf_cache" \
+      run_runner "$ws_kf" "$temporary_dir/ws-kf-after.log" build --workspace ||
+      fail 'workspace build after background AOT helper failed'
+    aot_artifact "$ws_kf" ||
+      fail 'workspace build after helper did not materialize the AOT artifact'
+    if grep -Fq 'Rust worker AOT compile: elapsed_us=' "$temporary_dir/ws-kf-after.log"; then
+      fail 'workspace build after helper recompiled the worker AOT'
+    fi
+    if grep -Fq 'Rust worker AOT cache miss' "$temporary_dir/ws-kf-after.log"; then
+      fail 'workspace build after helper missed the shared AOT cache'
+    fi
+
+    # (d) Generated workspace outputs match stock build_runner byte-for-byte.
+    ws_kf_fast_outputs="$temporary_dir/ws-kf-fast-outputs"
+    mkdir -p "$ws_kf_fast_outputs/a" "$ws_kf_fast_outputs/b"
+    cp "$ws_kf/a/lib"/*.g.dart "$ws_kf_fast_outputs/a/"
+    cp "$ws_kf/b/lib"/*.g.dart "$ws_kf_fast_outputs/b/"
+    ws_kf_stock="$workspace_parent/ws-kf-stock"
+    cp -R "$ws_bg_fixture_dir" "$ws_kf_stock"
+    find "$ws_kf_stock" -name .dart_tool -type d -prune -exec rm -rf {} +
+    (cd "$ws_kf_stock" && PUB_CACHE="$pub_cache" "$dart_bin" \
+      --suppress-analytics pub get --offline >/dev/null) ||
+      fail "pub get failed: $ws_kf_stock"
+    (cd "$ws_kf_stock" && PUB_CACHE="$pub_cache" "$dart_bin" \
+      --suppress-analytics run build_runner build --workspace) \
+      >"$temporary_dir/ws-kf-stock.log" 2>&1 ||
+      fail 'stock workspace reference build failed'
+    for member in a b; do
+      for reference in "$ws_kf_stock/$member/lib"/*.g.dart; do
+        cmp "$reference" "$ws_kf_fast_outputs/$member/$(basename "$reference")" ||
+          fail "workspace kernel-first output differs from stock ($member/$(basename "$reference"))"
+      done
+    done
+    ws_kf_status=yes
+    ;;
+esac
+
+printf 'prewarm-background: background=yes idempotent=yes single-flight=yes waited=%s launcher=yes workspace=yes workspace_kernel_first=%s\n' \
+  "$wait_marker" "$ws_kf_status"
