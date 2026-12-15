@@ -6556,6 +6556,12 @@ fn trigger_preskip_predicate_handles_annotation_import_and_ambiguous_forms() {
         "// import foo from bar\nclass Plain {}\n",
         &imp_triggers
     ));
+    // Many `import` occurrences in comments exhaust the trivia-scan budget
+    // and conservatively keep the action instead of scanning quadratically.
+    assert!(!trigger_preskip_proves_untriggered(
+        &format!("{}class Plain {{}}\n", "// import\n".repeat(2000)),
+        &imp_triggers
+    ));
     // Deferred import with matching URI -> keep; non-matching deferred -> skip.
     assert!(!trigger_preskip_proves_untriggered(
         "import 'package:foo/bar.dart' deferred as foo;\n",

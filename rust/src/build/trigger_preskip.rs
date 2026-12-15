@@ -109,6 +109,11 @@ fn may_match_import_trigger(source: &str, triggers: &[BuilderTrigger]) -> bool {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    // Bound total trivia scanning: comment-heavy sources with many `import`
+    // occurrences in comments would otherwise rescan the comment suffix per
+    // occurrence (quadratic). Exceeding the budget keeps the action, which
+    // is always safe.
+    let mut trivia_budget = len.saturating_mul(4).saturating_add(4096);
     while i + 6 <= len {
         if &bytes[i..i + 6] != b"import" {
             let finder = IMPORT_FINDER.get_or_init(|| memchr::memmem::Finder::new(b"import"));
@@ -125,6 +130,10 @@ fn may_match_import_trigger(source: &str, triggers: &[BuilderTrigger]) -> bool {
             // Unterminated block comment — ambiguous; keep the action.
             return true;
         };
+        match trivia_budget.checked_sub(after_trivia - (i + 6)) {
+            Some(remaining) => trivia_budget = remaining,
+            None => return true,
+        }
         if !starts_string_literal(bytes, after_trivia) {
             // An identifier or end of input after `import` cannot be an
             // import directive (comment/string text, member name, ...). Any
@@ -147,6 +156,10 @@ fn may_match_import_trigger(source: &str, triggers: &[BuilderTrigger]) -> bool {
             // Unterminated block comment after literal — ambiguous; keep.
             return true;
         };
+        match trivia_budget.checked_sub(after_literal_trivia - after_literal) {
+            Some(remaining) => trivia_budget = remaining,
+            None => return true,
+        }
         if starts_string_literal(bytes, after_literal_trivia) {
             // Adjacent string literals (`import 'package:' 'foo/bar.dart';`) — ambiguous; keep.
             return true;
