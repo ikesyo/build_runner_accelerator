@@ -13,16 +13,19 @@ pub(crate) use compile::dart_sdk_root_for_binary;
 pub(crate) use lock::BackgroundAotLock;
 pub(crate) use lock::{
     AOT_COMPILE_LOCK_NAME, AotCompileLockOwner, acquire_background_aot_lock,
-    acquire_deferred_background_aot_lock, aot_compile_lock_is_active, read_aot_compile_lock_owner,
-    read_regular_aot_compile_lock_owner, wait_for_background_spawner_exit,
+    acquire_deferred_background_aot_lock, aot_compile_lock_is_active,
+    is_valid_aot_compile_lock_token, parse_aot_compile_lock_owner,
+    read_regular_aot_compile_lock_metadata, wait_for_background_spawner_exit,
 };
+#[cfg(test)]
+pub(crate) use lock::{acquire_background_aot_lock_with, read_aot_compile_lock_owner};
 #[allow(unused_imports)]
 // Preserve the existing crate::worker_kernel::BACKGROUND_AOT_SPAWNER_ENV path.
 pub(crate) use policy::BACKGROUND_AOT_SPAWNER_ENV;
 pub(crate) use policy::{
     BACKGROUND_AOT_AFTER_EXIT_ENV, BACKGROUND_AOT_HELPER_ENV, BACKGROUND_AOT_LOCK_ENV,
-    analysis_prewarm_enabled, apply_default_worker_aot_policy, background_aot_requested,
-    env_flag_disabled, manifest_prewarm_enabled,
+    BACKGROUND_AOT_LOCK_TOKEN_ENV, analysis_prewarm_enabled, apply_default_worker_aot_policy,
+    background_aot_requested, env_flag_disabled, manifest_prewarm_enabled,
 };
 #[cfg(test)]
 pub(crate) use shared_cache::aot_cache_key;
@@ -38,7 +41,10 @@ use policy::{
     AotRequest, aot_request, configured_prewarm_jobs, configured_worker_aot,
     configured_worker_kernel, default_prewarm_jobs,
 };
-use shared_cache::{kernel_stamp_is_current, restore_shared_aot, shared_aot_cache_writable};
+use shared_cache::{
+    kernel_stamp_is_current, restore_shared_aot, shared_aot_cache_writable,
+    shared_aot_slot_writable,
+};
 
 use crate::workspace::{Workspace, canonicalize};
 use std::env;
@@ -82,9 +88,14 @@ pub(crate) fn resolve_worker_artifact(
                 if let Some(kernel) = configured_worker_kernel()? {
                     return Ok(WorkerArtifact::Kernel(kernel));
                 }
-                match current_or_restored_aot(workspace, dart_binary, worker_executable) {
-                    Ok(Some(aot)) => return Ok(WorkerArtifact::Aot(aot)),
-                    Ok(None) => {
+                match prepare_aot_context(workspace, dart_binary, worker_executable).and_then(
+                    |context| {
+                        let aot = current_or_restored_aot_from_context(&context)?;
+                        Ok((aot, context))
+                    },
+                ) {
+                    Ok((Some(aot), _)) => return Ok(WorkerArtifact::Aot(aot)),
+                    Ok((None, context)) => {
                         // Cold cache: a synchronous AOT compile blocks the
                         // first action for tens of seconds, while a kernel
                         // compile is several times faster and its workers
@@ -99,14 +110,14 @@ pub(crate) fn resolve_worker_artifact(
                         // Workspace-participant helpers publish only to the
                         // machine-wide shared cache (never mutating
                         // workspace-local `aot-sdk`), so kernel-first requires
-                        // a writable shared cache. Platforms without a liveness
-                        // probe spawn no helper at all and also keep the
-                        // synchronous compile, so their AOT cache still gets
-                        // populated.
+                        // a writable publish slot (`worker-aot/<key>/`).
+                        // Platforms without a liveness probe spawn no helper
+                        // at all and also keep the synchronous compile, so
+                        // their AOT cache still gets populated.
                         let can_kernel_first = if !cfg!(unix) {
                             false
                         } else if pub_workspace_participant(root) {
-                            let writable = shared_aot_cache_writable(root);
+                            let writable = shared_aot_slot_writable(&context);
                             if !writable && shared_cache_root(root).is_some() {
                                 eprintln!(
                                     "Rust shared AOT cache is not writable; compiling AOT synchronously"
@@ -119,10 +130,11 @@ pub(crate) fn resolve_worker_artifact(
                         if can_kernel_first {
                             match prepare_worker_kernel(root, dart_binary, worker_executable) {
                                 Ok(kernel) => {
-                                    start_background_aot_compile(
-                                        workspace,
+                                    start_background_aot_compile_with_context(
+                                        root,
                                         dart_binary,
                                         worker_executable,
+                                        &context,
                                         "kernel",
                                     );
                                     return Ok(WorkerArtifact::Kernel(kernel));
@@ -448,6 +460,10 @@ pub(crate) fn early_worker_kind(
         || !matches!(configured_worker_kernel(), Ok(None));
     let request = aot_request();
     let workspace_participant = pub_workspace_participant(root);
+    // Before the worker entrypoint exists, the content-derived cache key is
+    // not yet known; probe the shared `worker-aot/` parent here and let
+    // `resolve_worker_artifact` check the exact `worker-aot/<key>/` publish
+    // slot once `AotContext` is prepared.
     let shared_cache_available = request == AotRequest::Synchronous
         && cfg!(unix)
         && is_regular_build
@@ -609,10 +625,11 @@ fn current_or_restored_aot_from_context(context: &AotContext) -> io::Result<Opti
 /// Kick off the background AOT compile for a cold cache, mirroring the
 /// messages the background policy prints. Failures are reported and
 /// swallowed: the caller proceeds on a fallback artifact either way.
-fn start_background_aot_compile(
-    workspace: &Workspace,
+fn start_background_aot_compile_with_context(
+    root: &Path,
     dart_binary: &str,
     worker_executable: &str,
+    context: &AotContext,
     fallback: &str,
 ) {
     // The helper defers its compile until the spawning process exits;
@@ -621,14 +638,11 @@ fn start_background_aot_compile(
     // is meant to stay out of the way of, so no helper is started.
     #[cfg(not(unix))]
     {
-        let _ = (workspace, dart_binary, worker_executable, fallback);
+        let _ = (root, dart_binary, worker_executable, context, fallback);
     }
     #[cfg(unix)]
     {
-        let root = &workspace.root;
-        match prepare_aot_context(workspace, dart_binary, worker_executable).and_then(|context| {
-            spawn_background_worker_aot(root, dart_binary, worker_executable, &context, true)
-        }) {
+        match spawn_background_worker_aot(root, dart_binary, worker_executable, context, true) {
             Ok(true) => eprintln!(
                 "Rust worker AOT cache miss; using {fallback} while AOT compiles in background"
             ),

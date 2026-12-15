@@ -820,13 +820,14 @@ fn background_lock_is_single_flight() {
             })
         })
         .collect::<Vec<_>>();
-    let owners = handles
+    let locks: Vec<_> = handles
         .into_iter()
         .map(|handle| handle.join().unwrap())
-        .filter(|owned| *owned)
-        .count();
+        .collect();
+    let owners = locks.iter().filter(|lock| lock.is_some()).count();
     assert_eq!(owners, 1);
-    let _ = fs::remove_file(path);
+    drop(locks);
+    assert!(!path.exists());
 }
 
 #[test]
@@ -882,7 +883,9 @@ fn aot_wait_retries_share_the_deadline() {
         .unwrap()
     );
     let lock_path = root.join(super::AOT_COMPILE_LOCK_NAME);
-    assert!(acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Compile).unwrap());
+    let _lock = acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Compile)
+        .unwrap()
+        .expect("fresh compile lock must be acquired");
     let deadline = std::time::Instant::now();
     for _ in 0..2 {
         assert!(
@@ -893,6 +896,7 @@ fn aot_wait_retries_share_the_deadline() {
     }
     assert!(deadline.elapsed() < std::time::Duration::from_secs(1));
     assert!(lock_path.is_file());
+    drop(_lock);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1064,29 +1068,172 @@ fn aot_compile_lock_active_reflects_presence_and_staleness() {
 #[test]
 fn compile_lock_owner_roundtrips_and_rejects_unknown() {
     let dir = crate::test_support::TempDir::new("lock-owner-roundtrip");
-    let lock = dir.path().join(super::AOT_COMPILE_LOCK_NAME);
+    let lock_path = dir.path().join(super::AOT_COMPILE_LOCK_NAME);
     for owner in [
         AotCompileLockOwner::Helper,
         AotCompileLockOwner::Prewarm,
         AotCompileLockOwner::Compile,
     ] {
-        let _ = fs::remove_file(&lock);
-        assert!(acquire_background_aot_lock(&lock, owner).unwrap());
-        assert_eq!(read_aot_compile_lock_owner(&lock).unwrap(), Some(owner));
+        let lock = acquire_background_aot_lock(&lock_path, owner)
+            .unwrap()
+            .expect("lock acquisition must succeed");
+        assert_eq!(
+            read_aot_compile_lock_owner(&lock_path).unwrap(),
+            Some(owner)
+        );
+        let metadata = super::read_regular_aot_compile_lock_metadata(&lock_path)
+            .unwrap()
+            .expect("lock metadata must parse");
+        assert_eq!(metadata.owner, owner);
+        assert_eq!(metadata.token.as_deref(), Some(lock.token()));
+        drop(lock);
+        assert!(!lock_path.exists());
     }
     for payload in [
         "pid=123\n",
         "",
         "pid=123\nowner=other\n",
         "owner=helper\nowner=prewarm\n",
+        "pid=123\nowner=helper\ntoken=a\ntoken=b\n",
+        "pid=123\nowner=helper\ntoken=\n",
+        "pid=123\nowner=helper\ntoken=bad token\n",
     ] {
-        fs::write(&lock, payload).unwrap();
+        fs::write(&lock_path, payload).unwrap();
         assert_eq!(
-            read_aot_compile_lock_owner(&lock).unwrap(),
+            read_aot_compile_lock_owner(&lock_path).unwrap(),
             None,
             "expected unknown owner for {payload:?}"
         );
     }
+}
+
+#[test]
+fn background_lock_drop_preserves_newer_generation_and_foreign_locks() {
+    let dir = crate::test_support::TempDir::new("lock-drop-generation");
+    let lock_path = dir.path().join(super::AOT_COMPILE_LOCK_NAME);
+
+    // Generation 1 acquires the lock.
+    let gen1 = acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Helper)
+        .unwrap()
+        .expect("gen1 acquisition must succeed");
+    let gen1_token = gen1.token().to_owned();
+
+    // Simulate stale recovery removing gen1's file and gen2 acquiring a new lock.
+    fs::remove_file(&lock_path).unwrap();
+    let gen2 = acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Helper)
+        .unwrap()
+        .expect("gen2 acquisition must succeed");
+    let gen2_token = gen2.token().to_owned();
+    assert_ne!(gen1_token, gen2_token);
+
+    // Dropping the stale gen1 guard must NOT remove gen2's lock file.
+    drop(gen1);
+    assert!(lock_path.is_file());
+    let on_disk = super::read_regular_aot_compile_lock_metadata(&lock_path)
+        .unwrap()
+        .expect("gen2 lock must remain intact");
+    assert_eq!(on_disk.token.as_deref(), Some(gen2_token.as_str()));
+
+    // Dropping a guard whose token does not match a legacy (tokenless) lock must not remove it.
+    drop(gen2);
+    assert!(!lock_path.exists());
+    fs::write(&lock_path, "pid=999\nowner=prewarm\n").unwrap();
+    let foreign_guard = super::BackgroundAotLock::from_verified(lock_path.clone(), gen1_token);
+    drop(foreign_guard);
+    assert!(lock_path.is_file());
+    fs::remove_file(&lock_path).unwrap();
+
+    // Handing off a lock leaves it on disk until the verified child guard drops.
+    let handed = acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Prewarm)
+        .unwrap()
+        .expect("hand-off acquisition must succeed");
+    let handed_token = handed.token().to_owned();
+    handed.hand_off();
+    assert!(lock_path.is_file());
+    let child_guard = super::BackgroundAotLock::from_verified(lock_path.clone(), handed_token);
+    drop(child_guard);
+    assert!(!lock_path.exists());
+}
+
+#[test]
+fn acquire_background_aot_lock_falls_back_when_hard_link_unsupported() {
+    let dir = crate::test_support::TempDir::new("lock-hardlink-fallback");
+    let lock_path = dir.path().join(super::AOT_COMPILE_LOCK_NAME);
+    let lock = super::acquire_background_aot_lock_with(
+        &lock_path,
+        AotCompileLockOwner::Helper,
+        |_src, _dst| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+    )
+    .unwrap()
+    .expect("direct fallback acquisition must succeed");
+    let metadata = super::read_regular_aot_compile_lock_metadata(&lock_path)
+        .unwrap()
+        .expect("fallback lock metadata must parse");
+    assert_eq!(metadata.owner, AotCompileLockOwner::Helper);
+    assert_eq!(metadata.token.as_deref(), Some(lock.token()));
+    // Second acquisition while held still sees contention.
+    assert!(
+        super::acquire_background_aot_lock_with(
+            &lock_path,
+            AotCompileLockOwner::Helper,
+            |_src, _dst| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+        )
+        .unwrap()
+        .is_none()
+    );
+    drop(lock);
+    assert!(!lock_path.exists());
+}
+
+#[test]
+fn helper_exits_cleanly_and_releases_lock_when_worker_absent() {
+    let dir = crate::test_support::TempDir::new("helper-missing-worker");
+    let root = crate::workspace::canonicalize(dir.path()).unwrap();
+    let generated = root.join(".dart_tool/build_runner_accelerator");
+    fs::create_dir_all(&generated).unwrap();
+    fs::write(root.join("pubspec.yaml"), "name: helper_missing_worker\n").unwrap();
+    fs::write(
+        root.join(".dart_tool/package_config.json"),
+        r#"{"configVersion":2,"packages":[]}"#,
+    )
+    .unwrap();
+    let worker = root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
+    let lock_path = generated.join(super::AOT_COMPILE_LOCK_NAME);
+    let lock = acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Helper)
+        .unwrap()
+        .expect("helper lock acquisition must succeed");
+
+    // Worker file does not exist on disk (e.g. removed during manifest regeneration).
+    assert!(!worker.exists());
+    let root_str = root.to_string_lossy().into_owned();
+    let worker_str = worker.to_string_lossy().into_owned();
+    let options = crate::cli::Options::parse(
+        ["prewarm", "--root", &root_str, "--worker", &worker_str]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .unwrap();
+    crate::frontend::run_aot_prewarm(
+        &options,
+        crate::frontend::PrewarmExecution::Helper {
+            owned_lock: Some(lock.path()),
+        },
+    )
+    .expect("helper must exit cleanly when worker entrypoint is absent");
+    // Must not have demoted to User and regenerated the worker or manifest.
+    assert!(!worker.exists());
+    assert!(!generated.join("builder-manifest.json").exists());
+
+    // Direct `prewarm_worker_aot` as helper also returns Ok(None) if worker is absent.
+    let workspace = crate::workspace::Workspace::load(root.clone()).unwrap();
+    assert_eq!(
+        super::prewarm_worker_aot(&workspace, "dart", &worker_str, true, Some(lock.path()))
+            .unwrap(),
+        None
+    );
+
+    drop(lock);
+    assert!(!lock_path.exists());
 }
 
 #[test]
@@ -2000,8 +2147,9 @@ printf '%s: %s\n' "$out" "$src" > "$depfile"
             fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        // 2. Writable shared cache + failing kernel compile falls back to synchronous AOT
-        //    without spawning a background helper.
+        // 2. Writable `worker-aot/` parent but unwritable target key slot
+        //    (`worker-aot/<key>`) falls back to synchronous AOT on resolve
+        //    without spawning a helper.
         // SAFETY: serialized by PREWARM_TEST_LOCK.
         unsafe {
             std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", &writable_cache);
@@ -2011,6 +2159,58 @@ printf '%s: %s\n' "$out" "$src" > "$depfile"
             super::early_worker_kind(&root, true, false),
             Some(EarlyWorkerKind::KernelFirst)
         );
+        let context = super::compile::prepare_aot_context(&workspace, &dart_str, &worker_str)
+            .expect("AOT context must prepare");
+        let slot_dir =
+            super::shared_cache::shared_aot_dir(&context.workspace.root, &context.cache_key)
+                .expect("shared AOT slot dir must resolve");
+        fs::create_dir_all(slot_dir.parent().unwrap()).unwrap();
+
+        // 2a. Target key slot is a regular file.
+        fs::remove_dir_all(root.join(".dart_tool/build_runner_accelerator/aot-sdk")).unwrap();
+        fs::write(&slot_dir, b"not a slot directory").unwrap();
+        assert!(super::shared_cache::shared_aot_cache_writable(&root));
+        assert!(!super::shared_cache::shared_aot_slot_writable(&context));
+        let spawns_before = super::compile::background_helper_spawn_count();
+        let artifact =
+            super::resolve_worker_artifact(&workspace, &dart_str, &worker_str, true).unwrap();
+        assert!(
+            matches!(artifact, WorkerArtifact::Aot(_)),
+            "file-occupied shared AOT key slot must fall back to synchronous AOT"
+        );
+        assert_eq!(
+            super::compile::background_helper_spawn_count(),
+            spawns_before,
+            "synchronous fallback on file-occupied key slot must not spawn a helper"
+        );
+        fs::remove_file(&slot_dir).unwrap();
+
+        // 2b. Target key slot is a read-only directory (when not running as root).
+        if unsafe { libc::geteuid() != 0 } {
+            fs::remove_dir_all(root.join(".dart_tool/build_runner_accelerator/aot-sdk")).unwrap();
+            fs::create_dir_all(&slot_dir).unwrap();
+            fs::set_permissions(&slot_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(super::shared_cache::shared_aot_cache_writable(&root));
+            assert!(!super::shared_cache::shared_aot_slot_writable(&context));
+            let spawns_before = super::compile::background_helper_spawn_count();
+            let artifact =
+                super::resolve_worker_artifact(&workspace, &dart_str, &worker_str, true).unwrap();
+            assert!(
+                matches!(artifact, WorkerArtifact::Aot(_)),
+                "read-only shared AOT key slot must fall back to synchronous AOT"
+            );
+            assert_eq!(
+                super::compile::background_helper_spawn_count(),
+                spawns_before,
+                "synchronous fallback on read-only key slot must not spawn a helper"
+            );
+            fs::set_permissions(&slot_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::remove_dir_all(&slot_dir).unwrap();
+        }
+
+        // 3. Writable shared cache + failing kernel compile falls back to synchronous AOT
+        //    without spawning a background helper.
+        assert!(super::shared_cache::shared_aot_slot_writable(&context));
         fs::remove_dir_all(root.join(".dart_tool/build_runner_accelerator/aot-sdk")).unwrap();
         let spawns_before = super::compile::background_helper_spawn_count();
         let artifact =

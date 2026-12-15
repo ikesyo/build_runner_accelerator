@@ -95,16 +95,8 @@ pub(crate) fn shared_cache_root(workspace_root: &Path) -> Option<PathBuf> {
     )
 }
 
-/// Lightweight writability check for the machine-wide shared AOT cache,
-/// invoked only on cold-cache kernel-first decisions so warm paths incur no
-/// extra filesystem I/O. Returns `false` when the shared cache root is unset,
-/// points to a non-directory, or cannot create files under `worker-aot/`.
-pub(super) fn shared_aot_cache_writable(workspace_root: &Path) -> bool {
-    let Some(root) = shared_cache_root(workspace_root) else {
-        return false;
-    };
-    let dir = root.join("worker-aot");
-    if fs::create_dir_all(&dir).is_err() {
+fn dir_is_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
         return false;
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -127,10 +119,36 @@ pub(super) fn shared_aot_cache_writable(workspace_root: &Path) -> bool {
     false
 }
 
+/// Lightweight writability check for the machine-wide shared AOT cache root
+/// (`worker-aot/`), used by `early_worker_kind` before the worker entrypoint
+/// exists and before the content-derived cache key is known. Returns `false`
+/// when the shared cache root is unset, points to a non-directory, or cannot
+/// create files under `worker-aot/`. `resolve_worker_artifact` performs a
+/// key-specific probe via [`shared_aot_slot_writable`] once the AOT context is
+/// available.
+pub(super) fn shared_aot_cache_writable(workspace_root: &Path) -> bool {
+    let Some(root) = shared_cache_root(workspace_root) else {
+        return false;
+    };
+    dir_is_writable(&root.join("worker-aot"))
+}
+
+/// Writability check for the actual shared AOT publish directory
+/// (`worker-aot/<key>/`) derived from `context`, invoked on cold-cache
+/// kernel-first resolution so a read-only or file-occupied target slot falls
+/// back to synchronous AOT compilation instead of spawning a helper that
+/// cannot publish.
+pub(super) fn shared_aot_slot_writable(context: &AotContext) -> bool {
+    let Some(dir) = shared_aot_dir(&context.workspace.root, &context.cache_key) else {
+        return false;
+    };
+    dir_is_writable(&dir)
+}
+
 /// Directory holding the shared copy of one compiled worker artifact, keyed
 /// by the content-derived cache key so different workspaces and checkouts
 /// publish and restore the same slot.
-fn shared_aot_dir(workspace_root: &Path, cache_key: &str) -> Option<PathBuf> {
+pub(super) fn shared_aot_dir(workspace_root: &Path, cache_key: &str) -> Option<PathBuf> {
     Some(
         shared_cache_root(workspace_root)?
             .join("worker-aot")

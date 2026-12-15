@@ -70,30 +70,43 @@ fn run() -> io::Result<()> {
         &options,
         env::var_os(worker_kernel::BACKGROUND_AOT_HELPER_ENV).as_deref(),
         env::var_os(worker_kernel::BACKGROUND_AOT_LOCK_ENV).as_deref(),
+        env::var_os(worker_kernel::BACKGROUND_AOT_LOCK_TOKEN_ENV).as_deref(),
         env::var_os(worker_kernel::BACKGROUND_AOT_AFTER_EXIT_ENV).as_deref(),
     );
     // A verified detached prewarm child or non-deferred background AOT helper
     // owns its compile lock from process start: exits before the prewarm body
-    // runs (a coordination conflict, the workspace-mode rejection) must not
-    // leave the lock behind for the next build to trip on. The guard lives
-    // until main returns.
+    // runs (a coordination conflict, the workspace-mode rejection, or an
+    // absent worker entrypoint) must not leave the lock behind for the next
+    // build to trip on. The guard lives until main returns and only removes
+    // the lock if its on-disk token still matches this generation.
     // Verified after-exit helpers are the exception: they acquire the lock
     // only once their spawner has exited, so there is no lock to own yet, and
     // owning one here could remove a lock another helper holds when this
     // helper finds it contended. Unverified/user invocations never own an
     // inherited lock or enter deferred lock acquisition.
     let _background_lock = match &prewarm_role {
-        PrewarmRole::DetachedPrewarmChild { lock_path }
-        | PrewarmRole::BackgroundHelper {
+        PrewarmRole::DetachedPrewarmChild {
             lock_path,
+            lock_token,
+        } => Some(worker_kernel::BackgroundAotLock::from_verified(
+            lock_path.clone(),
+            lock_token.clone(),
+        )),
+        PrewarmRole::BackgroundHelper {
+            lock_path,
+            lock_token: Some(lock_token),
             after_exit: false,
             ..
         } => Some(worker_kernel::BackgroundAotLock::from_verified(
             lock_path.clone(),
+            lock_token.clone(),
         )),
         PrewarmRole::User
         | PrewarmRole::BackgroundHelper {
             after_exit: true, ..
+        }
+        | PrewarmRole::BackgroundHelper {
+            lock_token: None, ..
         } => None,
     };
     // A verified after-exit helper waits for its spawning build before taking
@@ -104,10 +117,18 @@ fn run() -> io::Result<()> {
     let _deferred_lock = match &prewarm_role {
         PrewarmRole::BackgroundHelper {
             lock_path,
+            worker_path,
             after_exit: true,
             ..
         } => {
             if !worker_kernel::wait_for_background_spawner_exit() {
+                return Ok(());
+            }
+            if !worker_path.is_file() {
+                eprintln!(
+                    "Rust worker background AOT skipped: worker entrypoint is absent ({})",
+                    worker_path.display()
+                );
                 return Ok(());
             }
             match worker_kernel::acquire_deferred_background_aot_lock(lock_path)? {
@@ -123,6 +144,15 @@ fn run() -> io::Result<()> {
             after_exit: false, ..
         } => None,
     };
+    if let PrewarmRole::BackgroundHelper { worker_path, .. } = &prewarm_role
+        && !worker_path.is_file()
+    {
+        eprintln!(
+            "Rust worker background AOT skipped: worker entrypoint is absent ({})",
+            worker_path.display()
+        );
+        return Ok(());
+    }
     let active_compile_lock = _background_lock
         .as_ref()
         .or(_deferred_lock.as_ref())
@@ -301,8 +331,11 @@ enum PrewarmRole {
     User,
     /// Verified detached `prewarm --background` child spawned by
     /// `spawn_detached_prewarm`. Owns the pre-acquired `owner=prewarm` compile
-    /// lock at `lock_path`.
-    DetachedPrewarmChild { lock_path: std::path::PathBuf },
+    /// lock at `lock_path` whose on-disk token matches `lock_token`.
+    DetachedPrewarmChild {
+        lock_path: std::path::PathBuf,
+        lock_token: String,
+    },
     /// Verified background AOT helper spawned by `spawn_background_worker_aot`.
     /// Pure helpers for the generated worker (`bypass_workspace_locks == true`)
     /// bypass workspace discovery, coordination/workspace locks, and
@@ -311,15 +344,65 @@ enum PrewarmRole {
     /// path while still running as helpers.
     BackgroundHelper {
         lock_path: std::path::PathBuf,
+        /// Per-acquisition token verified against the on-disk lock for
+        /// non-deferred helpers; `None` for after-exit helpers, which acquire
+        /// a fresh tokenized lock after their spawner exits.
+        lock_token: Option<String>,
+        worker_path: std::path::PathBuf,
         bypass_workspace_locks: bool,
         after_exit: bool,
     },
+}
+
+fn resolve_worker_path_without_requiring_file(
+    canonical_root: &std::path::Path,
+    worker: &str,
+) -> Option<std::path::PathBuf> {
+    let worker_path = std::path::Path::new(worker);
+    let resolved = if worker_path.is_absolute() {
+        worker_path.to_path_buf()
+    } else {
+        canonical_root.join(worker_path)
+    };
+    if let Ok(canonical) = workspace::canonicalize(&resolved) {
+        return Some(canonical);
+    }
+    // Walk upward past absent normal components so a transiently deleted
+    // worker file (for example during manifest regeneration) still resolves
+    // against its canonical existing ancestor, while dangling symlinks or
+    // non-normal segments over missing paths are rejected.
+    let mut current = resolved.as_path();
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(current) {
+            Ok(_) => {
+                if tail.is_empty() {
+                    return None;
+                }
+                let mut result = workspace::canonicalize(current).ok()?;
+                for component in tail.into_iter().rev() {
+                    result.push(component);
+                }
+                return Some(result);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(std::path::Component::Normal(name)) = current.components().next_back()
+                else {
+                    return None;
+                };
+                tail.push(name.to_os_string());
+                current = current.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 fn classify_prewarm_role(
     options: &cli::Options,
     helper_env: Option<&std::ffi::OsStr>,
     lock_env: Option<&std::ffi::OsStr>,
+    lock_token_env: Option<&std::ffi::OsStr>,
     after_exit_env: Option<&std::ffi::OsStr>,
 ) -> PrewarmRole {
     if options.command != "prewarm" || options.background {
@@ -331,6 +414,9 @@ fn classify_prewarm_role(
     let Ok(canonical_root) = workspace::canonicalize(&options.root) else {
         return PrewarmRole::User;
     };
+    let valid_token = lock_token_env
+        .and_then(|value| value.to_str())
+        .filter(|token| worker_kernel::is_valid_aot_compile_lock_token(token));
     if helper_env.is_some() {
         if options.settings.workspace {
             return PrewarmRole::User;
@@ -338,16 +424,12 @@ fn classify_prewarm_role(
         let Some(worker) = options.worker.as_deref() else {
             return PrewarmRole::User;
         };
-        let worker_path = std::path::Path::new(worker);
-        let resolved_worker = if worker_path.is_absolute() {
-            worker_path.to_path_buf()
-        } else {
-            canonical_root.join(worker_path)
-        };
-        let Ok(canonical_worker) = workspace::canonicalize(&resolved_worker) else {
+        let Some(resolved_worker) =
+            resolve_worker_path_without_requiring_file(&canonical_root, worker)
+        else {
             return PrewarmRole::User;
         };
-        let Some(expected_lock) = canonical_worker
+        let Some(expected_lock) = resolved_worker
             .parent()
             .map(|dir| dir.join(worker_kernel::AOT_COMPILE_LOCK_NAME))
         else {
@@ -357,18 +439,30 @@ fn classify_prewarm_role(
             return PrewarmRole::User;
         }
         let after_exit = after_exit_env.is_some();
-        if !after_exit
-            && worker_kernel::read_regular_aot_compile_lock_owner(&lock_path)
+        let lock_token = if after_exit {
+            None
+        } else {
+            let Some(token) = valid_token else {
+                return PrewarmRole::User;
+            };
+            let matches_on_disk = worker_kernel::read_regular_aot_compile_lock_metadata(&lock_path)
                 .ok()
                 .flatten()
-                != Some(worker_kernel::AotCompileLockOwner::Helper)
-        {
-            return PrewarmRole::User;
-        }
+                .is_some_and(|metadata| {
+                    metadata.owner == worker_kernel::AotCompileLockOwner::Helper
+                        && metadata.token.as_deref() == Some(token)
+                });
+            if !matches_on_disk {
+                return PrewarmRole::User;
+            }
+            Some(token.to_owned())
+        };
         let expected_worker = canonical_root.join(frontend::WORKER_ENTRYPOINT_PATH);
-        let bypass_workspace_locks = canonical_worker == expected_worker;
+        let bypass_workspace_locks = resolved_worker == expected_worker;
         return PrewarmRole::BackgroundHelper {
             lock_path,
+            lock_token,
+            worker_path: resolved_worker,
             bypass_workspace_locks,
             after_exit,
         };
@@ -376,6 +470,9 @@ fn classify_prewarm_role(
     if after_exit_env.is_some() {
         return PrewarmRole::User;
     }
+    let Some(token) = valid_token else {
+        return PrewarmRole::User;
+    };
     let expected_lock = canonical_root
         .join(".dart_tool")
         .join("build_runner_accelerator")
@@ -383,14 +480,20 @@ fn classify_prewarm_role(
     if lock_path != expected_lock {
         return PrewarmRole::User;
     }
-    if worker_kernel::read_regular_aot_compile_lock_owner(&lock_path)
+    let matches_on_disk = worker_kernel::read_regular_aot_compile_lock_metadata(&lock_path)
         .ok()
         .flatten()
-        != Some(worker_kernel::AotCompileLockOwner::Prewarm)
-    {
+        .is_some_and(|metadata| {
+            metadata.owner == worker_kernel::AotCompileLockOwner::Prewarm
+                && metadata.token.as_deref() == Some(token)
+        });
+    if !matches_on_disk {
         return PrewarmRole::User;
     }
-    PrewarmRole::DetachedPrewarmChild { lock_path }
+    PrewarmRole::DetachedPrewarmChild {
+        lock_path,
+        lock_token: token.to_owned(),
+    }
 }
 
 fn print_usage() {
@@ -466,10 +569,13 @@ mod tests {
                 &valid,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                None,
                 Some(OsStr::new("1")),
             ),
             PrewarmRole::BackgroundHelper {
                 lock_path: expected_lock.clone(),
+                lock_token: None,
+                worker_path: worker.clone(),
                 bypass_workspace_locks: true,
                 after_exit: true,
             }
@@ -479,35 +585,48 @@ mod tests {
                 &relative,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                None,
                 Some(OsStr::new("1")),
             ),
             PrewarmRole::BackgroundHelper {
                 lock_path: expected_lock.clone(),
+                lock_token: None,
+                worker_path: worker.clone(),
                 bypass_workspace_locks: true,
                 after_exit: true,
             }
         );
 
-        // Non-deferred helper requires an on-disk `owner=helper` lock file.
+        // Non-deferred helper requires an on-disk `owner=helper` lock file with
+        // a matching acquisition token; missing, legacy, wrong-owner, or
+        // mismatched-token locks classify as User.
+        let helper_token = "helper-token-gen1";
         assert_eq!(
             classify_prewarm_role(
                 &valid,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                Some(OsStr::new(helper_token)),
                 None,
             ),
             PrewarmRole::User
         );
-        fs::write(&expected_lock, "pid=123\nowner=prewarm\n").unwrap();
+        fs::write(
+            &expected_lock,
+            format!("pid=123\nowner=prewarm\ntoken={helper_token}\n"),
+        )
+        .unwrap();
         assert_eq!(
             classify_prewarm_role(
                 &valid,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                Some(OsStr::new(helper_token)),
                 None,
             ),
             PrewarmRole::User
         );
+        // Legacy lock without token cannot be inherited.
         fs::write(&expected_lock, "pid=123\nowner=helper\n").unwrap();
         assert_eq!(
             classify_prewarm_role(
@@ -515,26 +634,121 @@ mod tests {
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
                 None,
+                None,
+            ),
+            PrewarmRole::User
+        );
+        assert_eq!(
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new(helper_token)),
+                None,
+            ),
+            PrewarmRole::User
+        );
+        // Same owner kind (`owner=helper`) with a different token cannot be inherited.
+        fs::write(
+            &expected_lock,
+            format!("pid=123\nowner=helper\ntoken={helper_token}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new("helper-token-gen2")),
+                None,
+            ),
+            PrewarmRole::User
+        );
+        assert_eq!(
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                None,
+                None,
+            ),
+            PrewarmRole::User
+        );
+        // Matching owner + token classifies as BackgroundHelper.
+        assert_eq!(
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new(helper_token)),
+                None,
             ),
             PrewarmRole::BackgroundHelper {
                 lock_path: expected_lock.clone(),
+                lock_token: Some(helper_token.to_owned()),
+                worker_path: worker.clone(),
                 bypass_workspace_locks: true,
                 after_exit: false,
             }
         );
 
+        // Temporarily absent worker entrypoint must NOT demote a verified helper
+        // (either non-deferred with matching token or after-exit) to User.
+        fs::remove_file(&worker).unwrap();
+        assert_eq!(
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new(helper_token)),
+                None,
+            ),
+            PrewarmRole::BackgroundHelper {
+                lock_path: expected_lock.clone(),
+                lock_token: Some(helper_token.to_owned()),
+                worker_path: worker.clone(),
+                bypass_workspace_locks: true,
+                after_exit: false,
+            }
+        );
+        assert_eq!(
+            classify_prewarm_role(
+                &relative,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                None,
+                Some(OsStr::new("1")),
+            ),
+            PrewarmRole::BackgroundHelper {
+                lock_path: expected_lock.clone(),
+                lock_token: None,
+                worker_path: worker.clone(),
+                bypass_workspace_locks: true,
+                after_exit: true,
+            }
+        );
+        fs::write(&worker, "// worker\n").unwrap();
+
         // Legitimate worker override helpers keep the locked path (`bypass_workspace_locks: false`).
         let custom = parse(&["prewarm", "--root", &root_str, "--worker", &custom_str]);
-        fs::write(&custom_lock, "pid=123\nowner=helper\n").unwrap();
+        let custom_token = "custom-helper-token";
+        fs::write(
+            &custom_lock,
+            format!("pid=123\nowner=helper\ntoken={custom_token}\n"),
+        )
+        .unwrap();
         assert_eq!(
             classify_prewarm_role(
                 &custom,
                 Some(OsStr::new("1")),
                 Some(custom_lock.as_os_str()),
+                Some(OsStr::new(custom_token)),
                 None,
             ),
             PrewarmRole::BackgroundHelper {
                 lock_path: custom_lock.clone(),
+                lock_token: Some(custom_token.to_owned()),
+                worker_path: custom_worker.clone(),
                 bypass_workspace_locks: false,
                 after_exit: false,
             }
@@ -544,10 +758,13 @@ mod tests {
                 &custom,
                 Some(OsStr::new("1")),
                 Some(custom_lock.as_os_str()),
+                None,
                 Some(OsStr::new("1")),
             ),
             PrewarmRole::BackgroundHelper {
                 lock_path: custom_lock.clone(),
+                lock_token: None,
+                worker_path: custom_worker.clone(),
                 bypass_workspace_locks: false,
                 after_exit: true,
             }
@@ -558,6 +775,7 @@ mod tests {
                 &custom,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                Some(OsStr::new(helper_token)),
                 None,
             ),
             PrewarmRole::User
@@ -568,31 +786,85 @@ mod tests {
                 &other,
                 Some(OsStr::new("1")),
                 Some(other_lock.as_os_str()),
+                None,
                 Some(OsStr::new("1")),
             ),
             PrewarmRole::BackgroundHelper {
                 lock_path: other_lock.clone(),
+                lock_token: None,
+                worker_path: other_worker.clone(),
                 bypass_workspace_locks: false,
                 after_exit: true,
             }
         );
 
-        // Verified detached prewarm child requires no helper/after-exit env and `owner=prewarm`.
+        // Verified detached prewarm child requires no helper/after-exit env,
+        // `owner=prewarm`, and a matching acquisition token.
         let ws = parse(&["prewarm", "--root", &root_str, "--workspace"]);
-        fs::write(&expected_lock, "pid=123\nowner=prewarm\n").unwrap();
+        let prewarm_token = "prewarm-token-gen1";
+        fs::write(
+            &expected_lock,
+            format!("pid=123\nowner=prewarm\ntoken={prewarm_token}\n"),
+        )
+        .unwrap();
         assert_eq!(
-            classify_prewarm_role(&ws, None, Some(expected_lock.as_os_str()), None),
+            classify_prewarm_role(
+                &ws,
+                None,
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new(prewarm_token)),
+                None,
+            ),
             PrewarmRole::DetachedPrewarmChild {
                 lock_path: expected_lock.clone(),
+                lock_token: prewarm_token.to_owned(),
             }
+        );
+        // Same owner kind (`owner=prewarm`) with a different or missing token
+        // must NOT inherit another process's lock.
+        assert_eq!(
+            classify_prewarm_role(
+                &ws,
+                None,
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new("prewarm-token-gen2")),
+                None,
+            ),
+            PrewarmRole::User
+        );
+        assert_eq!(
+            classify_prewarm_role(&ws, None, Some(expected_lock.as_os_str()), None, None),
+            PrewarmRole::User
+        );
+        // Legacy `owner=prewarm` lock without token must NOT be inherited.
+        fs::write(&expected_lock, "pid=123\nowner=prewarm\n").unwrap();
+        assert_eq!(
+            classify_prewarm_role(
+                &ws,
+                None,
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new(prewarm_token)),
+                None,
+            ),
+            PrewarmRole::User
+        );
+        assert_eq!(
+            classify_prewarm_role(&ws, None, Some(expected_lock.as_os_str()), None, None),
+            PrewarmRole::User
         );
 
         // Leaked helper env on `prewarm --workspace` must classify as User (never own/delete lock).
+        fs::write(
+            &expected_lock,
+            format!("pid=123\nowner=prewarm\ntoken={prewarm_token}\n"),
+        )
+        .unwrap();
         assert_eq!(
             classify_prewarm_role(
                 &ws,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                Some(OsStr::new(prewarm_token)),
                 None,
             ),
             PrewarmRole::User
@@ -603,7 +875,8 @@ mod tests {
                 &ws,
                 None,
                 Some(expected_lock.as_os_str()),
-                Some(OsStr::new("1"))
+                Some(OsStr::new(prewarm_token)),
+                Some(OsStr::new("1")),
             ),
             PrewarmRole::User
         );
@@ -612,31 +885,50 @@ mod tests {
                 &ws,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                Some(OsStr::new(prewarm_token)),
                 Some(OsStr::new("1")),
             ),
             PrewarmRole::User
         );
         // Leaked lock env pointing to a helper or compile lock must not classify as DetachedPrewarmChild.
         for foreign in [
-            "pid=123\nowner=helper\n",
-            "pid=123\nowner=compile\n",
-            "pid=123\n",
+            format!("pid=123\nowner=helper\ntoken={prewarm_token}\n"),
+            format!("pid=123\nowner=compile\ntoken={prewarm_token}\n"),
+            "pid=123\n".to_owned(),
         ] {
             fs::write(&expected_lock, foreign).unwrap();
             assert_eq!(
-                classify_prewarm_role(&ws, None, Some(expected_lock.as_os_str()), None),
+                classify_prewarm_role(
+                    &ws,
+                    None,
+                    Some(expected_lock.as_os_str()),
+                    Some(OsStr::new(prewarm_token)),
+                    None,
+                ),
                 PrewarmRole::User
             );
         }
         fs::remove_file(&expected_lock).unwrap();
         assert_eq!(
-            classify_prewarm_role(&ws, None, Some(expected_lock.as_os_str()), None),
+            classify_prewarm_role(
+                &ws,
+                None,
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new(prewarm_token)),
+                None,
+            ),
             PrewarmRole::User
         );
 
         // Missing lock env, --background, non-prewarm, or missing --worker => User.
         assert_eq!(
-            classify_prewarm_role(&valid, Some(OsStr::new("1")), None, Some(OsStr::new("1"))),
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                None,
+                None,
+                Some(OsStr::new("1")),
+            ),
             PrewarmRole::User
         );
         let bg = parse(&[
@@ -652,6 +944,7 @@ mod tests {
                 &bg,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                None,
                 Some(OsStr::new("1")),
             ),
             PrewarmRole::User
@@ -662,6 +955,7 @@ mod tests {
                 &build,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                None,
                 Some(OsStr::new("1")),
             ),
             PrewarmRole::User
@@ -672,6 +966,7 @@ mod tests {
                 &no_worker,
                 Some(OsStr::new("1")),
                 Some(expected_lock.as_os_str()),
+                None,
                 Some(OsStr::new("1")),
             ),
             PrewarmRole::User

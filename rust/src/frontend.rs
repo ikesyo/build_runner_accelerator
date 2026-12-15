@@ -1,9 +1,10 @@
 use crate::builder::{BuilderManifestFile, RustBuildConfig, rust_build_config_from_manifest};
 use crate::cli::Options;
 use crate::worker_kernel::{
-    AOT_COMPILE_LOCK_NAME, AotCompileLockOwner, BACKGROUND_AOT_LOCK_ENV, EarlyWorkerArtifact,
-    EarlyWorkerKind, acquire_background_aot_lock, analysis_prewarm_enabled, early_worker_compile,
-    early_worker_kind, manifest_prewarm_enabled, prewarm_worker_aot, start_analysis_prewarm,
+    AOT_COMPILE_LOCK_NAME, AotCompileLockOwner, BACKGROUND_AOT_LOCK_ENV,
+    BACKGROUND_AOT_LOCK_TOKEN_ENV, EarlyWorkerArtifact, EarlyWorkerKind,
+    acquire_background_aot_lock, analysis_prewarm_enabled, early_worker_compile, early_worker_kind,
+    manifest_prewarm_enabled, prewarm_worker_aot, start_analysis_prewarm,
     start_manifest_analysis_prewarm,
 };
 use crate::workspace::Workspace;
@@ -812,10 +813,26 @@ pub(crate) fn run_aot_prewarm(
         // Preparing a manifest here would use this process's own
         // (default) options and could regenerate the entrypoint under
         // a different configuration than the spawner's.
-        options
+        let worker = options
             .worker
             .clone()
-            .ok_or_else(|| io::Error::other("background AOT helper requires an explicit worker"))?
+            .ok_or_else(|| io::Error::other("background AOT helper requires an explicit worker"))?;
+        let worker_path = {
+            let path = Path::new(&worker);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                workspace.root.join(path)
+            }
+        };
+        if !worker_path.is_file() {
+            eprintln!(
+                "Rust worker background AOT skipped: worker entrypoint is absent ({})",
+                worker_path.display()
+            );
+            return Ok(());
+        }
+        worker
     } else {
         let build_config = prepare_native_frontend_with_lock(
             options,
@@ -887,19 +904,25 @@ pub(crate) fn run_prewarm_detached(
         .join("build_runner_accelerator");
     fs::create_dir_all(&generated_dir)?;
     let lock_path = generated_dir.join(AOT_COMPILE_LOCK_NAME);
-    if !acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Prewarm)? {
+    let Some(lock) = acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Prewarm)? else {
         eprintln!("Rust AOT prewarm is already running; nothing to do");
         return Ok(());
-    }
+    };
     // Release workspace/coordination locks before spawning the detached child
     // so a workspace prewarm child can acquire its exclusive locks without
     // racing its own parent. The compile lock stays held until the child takes
-    // ownership (or is removed below if spawning fails).
+    // ownership (or drops cleanly if spawning fails).
     drop(workspace_lock);
     drop(coordination);
-    let result = spawn_detached_prewarm(options, &workspace, &generated_dir, &lock_path);
-    if result.is_err() {
-        let _ = fs::remove_file(&lock_path);
+    let result = spawn_detached_prewarm(
+        options,
+        &workspace,
+        &generated_dir,
+        lock.path(),
+        lock.token(),
+    );
+    if result.is_ok() {
+        lock.hand_off();
     }
     result
 }
@@ -909,6 +932,7 @@ fn spawn_detached_prewarm(
     workspace: &Workspace,
     generated_dir: &Path,
     lock_path: &Path,
+    lock_token: &str,
 ) -> io::Result<()> {
     use std::fs::OpenOptions;
     let log_path = generated_dir.join("prewarm.log");
@@ -932,6 +956,7 @@ fn spawn_detached_prewarm(
         .arg(dart_binary)
         .current_dir(&workspace.root)
         .env(BACKGROUND_AOT_LOCK_ENV, lock_path)
+        .env(BACKGROUND_AOT_LOCK_TOKEN_ENV, lock_token)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_stdout))
         .stderr(Stdio::from(log_stderr));

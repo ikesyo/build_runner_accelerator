@@ -1,10 +1,11 @@
 use super::lock::{
-    AOT_COMPILE_WAIT_MAX, AotCompileLockOwner, BackgroundAotLock, acquire_background_aot_lock,
-    aot_compile_lock_path, wait_for_aot_winner,
+    AOT_COMPILE_WAIT_MAX, AotCompileLockOwner, acquire_background_aot_lock, aot_compile_lock_path,
+    wait_for_aot_winner,
 };
 use super::policy::{
     BACKGROUND_AOT_AFTER_EXIT_ENV, BACKGROUND_AOT_HELPER_ENV, BACKGROUND_AOT_LOCK_ENV,
-    BACKGROUND_AOT_SPAWNER_ENV, compile_prewarm_enabled, sdk_summary_prewarm_enabled,
+    BACKGROUND_AOT_LOCK_TOKEN_ENV, BACKGROUND_AOT_SPAWNER_ENV, compile_prewarm_enabled,
+    sdk_summary_prewarm_enabled,
 };
 use super::shared_cache::{
     AotMetadataOutcome, aot_cache_key_with_worker_digest, aot_metadata_is_current,
@@ -276,7 +277,28 @@ pub(super) fn prepare_worker_aot_with_mode(
     worker_executable: &str,
     mode: AotCompileMode<'_>,
 ) -> io::Result<Option<PathBuf>> {
-    let context = prepare_aot_context(workspace, dart_binary, worker_executable)?;
+    let context = match prepare_aot_context(workspace, dart_binary, worker_executable) {
+        Ok(context) => context,
+        Err(error) if mode.is_helper && error.kind() == io::ErrorKind::NotFound => {
+            let candidate = {
+                let path = Path::new(worker_executable);
+                if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    workspace.root.join(path)
+                }
+            };
+            if !candidate.is_file() {
+                eprintln!(
+                    "Rust worker background AOT skipped: worker entrypoint is absent ({})",
+                    candidate.display()
+                );
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
     let shared_targets = if mode.shared_only {
         Some(shared_aot_target_paths(&context)?)
     } else {
@@ -317,10 +339,8 @@ pub(super) fn prepare_worker_aot_with_mode(
     // keeps a duplicate compile safe, just wasteful.
     let _compile_lock = match &lock_path {
         Some(lock_path) if mode.owned_lock != Some(lock_path.as_path()) => {
-            if acquire_background_aot_lock(lock_path, mode.lock_owner)? {
-                Some(BackgroundAotLock {
-                    path: lock_path.clone(),
-                })
+            if let Some(lock) = acquire_background_aot_lock(lock_path, mode.lock_owner)? {
+                Some(lock)
             } else if !mode.shared_only {
                 match wait_for_aot_winner(&context, lock_path, mode.owned_lock, wait_deadline)? {
                     Some(aot) => return Ok(Some(aot)),
@@ -406,7 +426,17 @@ pub(super) fn prepare_worker_aot_with_mode(
             .root
             .join(crate::frontend::WORKER_ENTRYPOINT_PATH)
     {
-        let snapshot = WorkerSourceSnapshot::create(&context.worker_path)?;
+        let snapshot = match WorkerSourceSnapshot::create(&context.worker_path) {
+            Ok(snapshot) => snapshot,
+            Err(error) if mode.is_helper && error.kind() == io::ErrorKind::NotFound => {
+                eprintln!(
+                    "Rust worker background AOT skipped: worker entrypoint is absent ({})",
+                    context.worker_path.display()
+                );
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         if digest_file(&snapshot.path)? != context.worker_digest {
             return Err(io::Error::other(
                 "worker source changed while preparing the AOT compile",
@@ -547,19 +577,17 @@ pub(super) fn spawn_background_worker_aot(
     // exited: holding it during the wait would leave a fresh-looking
     // stale lock behind if the helper is killed with its build, and
     // would block a retry on an artifact nobody is compiling.
-    if !after_exit && !acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Helper)? {
-        return Ok(false);
-    }
-
-    let current_exe = match env::current_exe() {
-        Ok(path) => path,
-        Err(error) => {
-            if !after_exit {
-                remove_if_present(&lock_path);
-            }
-            return Err(error);
-        }
+    let acquired_lock = if after_exit {
+        None
+    } else {
+        let Some(lock) = acquire_background_aot_lock(&lock_path, AotCompileLockOwner::Helper)?
+        else {
+            return Ok(false);
+        };
+        Some(lock)
     };
+
+    let current_exe = env::current_exe()?;
     let mut command = Command::new(current_exe);
     command
         .args(["prewarm", "--root"])
@@ -578,8 +606,12 @@ pub(super) fn spawn_background_worker_aot(
     if after_exit {
         command
             .env(BACKGROUND_AOT_AFTER_EXIT_ENV, "1")
-            .env(BACKGROUND_AOT_SPAWNER_ENV, std::process::id().to_string());
+            .env(BACKGROUND_AOT_SPAWNER_ENV, std::process::id().to_string())
+            .env_remove(BACKGROUND_AOT_LOCK_TOKEN_ENV);
     } else {
+        if let Some(lock) = &acquired_lock {
+            command.env(BACKGROUND_AOT_LOCK_TOKEN_ENV, lock.token());
+        }
         command
             .env_remove(BACKGROUND_AOT_AFTER_EXIT_ENV)
             .env_remove(BACKGROUND_AOT_SPAWNER_ENV);
@@ -587,6 +619,9 @@ pub(super) fn spawn_background_worker_aot(
     let result = command.spawn();
     match result {
         Ok(mut child) => {
+            if let Some(lock) = acquired_lock {
+                lock.hand_off();
+            }
             // Reap the helper while the foreground process remains alive
             // (notably during watch). If the foreground process exits first,
             // the child can finish after a successful exit. Cancellation/failure
@@ -597,11 +632,8 @@ pub(super) fn spawn_background_worker_aot(
             Ok(true)
         }
         Err(error) => {
-            // An after-exit spawn never acquired the lock; it may belong
-            // to another compile in progress.
-            if !after_exit {
-                remove_if_present(&lock_path);
-            }
+            // `acquired_lock` (if any) drops here and removes the lock only if
+            // its on-disk token still matches this acquisition.
             Err(error)
         }
     }
