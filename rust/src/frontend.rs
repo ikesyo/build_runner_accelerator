@@ -182,12 +182,10 @@ fn validate_native_manifest(
             let settings = &options.settings;
             if settings.workspace {
                 if config.builders.iter().any(|builder| {
-                    builder.definition.is_optional
-                        || builder.definition.adds_to_library
-                        || builder.runs_only_if_triggered()
+                    builder.definition.is_optional || builder.definition.adds_to_library
                 }) {
                     return unsupported(
-                        "--workspace currently supports non-optional builders without shared parts or trigger-only builders",
+                        "--workspace currently supports non-optional builders without shared parts",
                     );
                 }
                 if workspace.overlapping_watch_sources()?.is_some() {
@@ -1219,6 +1217,220 @@ mod tests {
         assert!(recent.exists());
         assert!(unrelated.exists());
         assert!(marker_directory.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_manifest_validation_allows_trigger_only_and_keeps_other_rejections() {
+        let root = std::env::temp_dir().join(format!(
+            "accelerator-workspace-trigger-validation-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dart_tool = root.join(".dart_tool");
+        fs::create_dir_all(&dart_tool).unwrap();
+        fs::write(root.join("pubspec.yaml"), "name: app\n").unwrap();
+        let root_uri = format!(
+            "file://{}",
+            crate::workspace::canonicalize(&root)
+                .unwrap()
+                .to_string_lossy()
+        );
+        fs::write(
+            dart_tool.join("package_config.json"),
+            serde_json::json!({
+                "configVersion": 2,
+                "packages": [{
+                    "name": "app",
+                    "rootUri": root_uri,
+                    "packageUri": "lib/"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let workspace = crate::workspace::Workspace::load(root.clone()).unwrap();
+        let canonical_root = crate::workspace::canonicalize(&root).unwrap();
+        let worker = root.join("worker.dart");
+        fs::write(&worker, "// worker").unwrap();
+
+        let make_manifest =
+            |is_optional: bool, adds_to_library: bool, run_only_if_triggered: bool| {
+                let mut options = serde_json::Map::new();
+                if run_only_if_triggered {
+                    options.insert(
+                        "run_only_if_triggered".into(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+                let triggers = serde_json::json!([
+                    {"kind": "import", "value": "app/marker.dart"},
+                    {"kind": "annotation", "value": "Marker"}
+                ]);
+                let raw = serde_json::json!({
+                    "version": 11,
+                    "asset_sources": {},
+                    "fingerprint": "same",
+                    "trigger_digest": "stock",
+                    "worker_entrypoint": worker,
+                    "worker_source_digest": crate::digest::worker_source_digest(b"// worker"),
+                    "definitions": [{
+                        "id": "app:copy",
+                        "kind": "normal",
+                        "extensions": [{
+                            "input_suffix": ".dart",
+                            "input_match": "suffix",
+                            "input_anchored": false,
+                            "output_suffixes": [".out.dart"]
+                        }],
+                        "build_to": "source",
+                        "phase": 0,
+                        "is_optional": is_optional,
+                        "output_is_optional": false,
+                        "adds_to_library": adds_to_library,
+                        "required_input_suffixes": [],
+                        "excluded_input_suffixes": [],
+                        "generate_for": [],
+                        "generate_for_exclude": [],
+                        "target_sources": [],
+                        "target_sources_exclude": [],
+                        "options": {},
+                        "triggers": triggers
+                    }],
+                    "builders": [{
+                        "id": "app:copy",
+                        "kind": "normal",
+                        "build_to": "source",
+                        "phase": 0,
+                        "target": "app:app",
+                        "package": "app",
+                        "is_root": true,
+                        "is_optional": is_optional,
+                        "output_is_optional": false,
+                        "adds_to_library": adds_to_library,
+                        "required_input_suffixes": [],
+                        "excluded_input_suffixes": [],
+                        "generate_for": ["**"],
+                        "generate_for_exclude": [],
+                        "target_sources": ["lib/**"],
+                        "target_sources_exclude": [],
+                        "options": options,
+                        "triggers": triggers,
+                        "target_order": 0,
+                        "target_dependencies": [],
+                        "package_dependencies": []
+                    }]
+                });
+                serde_json::from_value::<crate::builder::BuilderManifestFile>(raw).unwrap()
+            };
+
+        let mut ws_options = crate::cli::Options::parse(
+            [
+                "build".into(),
+                "--root".into(),
+                root.to_string_lossy().into_owned(),
+                "--workspace".into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        ws_options
+            .workspace_output_packages
+            .insert("app".into(), canonical_root);
+
+        // Trigger-only normal builder is accepted in workspace mode.
+        assert!(
+            super::validate_native_manifest(
+                &ws_options,
+                &workspace,
+                make_manifest(false, false, true),
+                false,
+            )
+            .is_ok()
+        );
+
+        // Optional builder remains rejected in workspace mode.
+        let optional_err = super::validate_native_manifest(
+            &ws_options,
+            &workspace,
+            make_manifest(true, false, false),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            optional_err.to_string().contains(
+                "--workspace currently supports non-optional builders without shared parts"
+            ),
+            "unexpected error: {optional_err}"
+        );
+
+        // Shared-part builder remains rejected in workspace mode.
+        let shared_err = super::validate_native_manifest(
+            &ws_options,
+            &workspace,
+            make_manifest(false, true, false),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            shared_err.to_string().contains(
+                "--workspace currently supports non-optional builders without shared parts"
+            ),
+            "unexpected error: {shared_err}"
+        );
+
+        // Shared-library trigger-only builder remains rejected in single-package mode.
+        let single_options = crate::cli::Options::parse(
+            [
+                "build".into(),
+                "--root".into(),
+                root.to_string_lossy().into_owned(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let shared_trigger_err = super::validate_native_manifest(
+            &single_options,
+            &workspace,
+            make_manifest(false, true, true),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            shared_trigger_err
+                .to_string()
+                .contains("shared-library trigger-only builders are outside the supported subset"),
+            "unexpected error: {shared_trigger_err}"
+        );
+
+        // Build filters / output policies combined with trigger-only remain rejected.
+        let filtered_options = crate::cli::Options::parse(
+            [
+                "build".into(),
+                "--root".into(),
+                root.to_string_lossy().into_owned(),
+                "--build-filter=lib/**".into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let filter_err = super::validate_native_manifest(
+            &filtered_options,
+            &workspace,
+            make_manifest(false, false, true),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            filter_err.to_string().contains(
+                "output policies/build filters with optional, post-process, trigger-only or zero-output builders are outside the supported subset"
+            ),
+            "unexpected error: {filter_err}"
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }

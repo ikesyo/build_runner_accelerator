@@ -153,10 +153,10 @@ a direct stock invocation, including ordinary builds and watches; native fails b
 
 `build --workspace` resolves the Pub workspace from the current package and
 writes source outputs in all output packages. Outside a Pub workspace it builds
-the current package. Workspace builds currently accept non-optional normal and post-process
-builders without shared parts or trigger-only execution, and reject overlapping
+the current package. Workspace builds currently accept non-optional normal (including trigger-only) and post-process
+builders without shared parts, and reject overlapping
 nested source sets. Output package paths must resolve inside the workspace root
-and must be distinct. Validated fixtures cover a normal builder and JSON Serializable with source_gen
+and must be distinct. Validated fixtures cover normal and trigger-only builders and JSON Serializable with source_gen
 combining and part cleanup in two members; other configurations require their
 own stock comparison. `watch`, build
 filters, output policies, named configs and `--define` are unsupported with

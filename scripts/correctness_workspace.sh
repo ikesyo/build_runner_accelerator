@@ -222,11 +222,11 @@ cp "$opt_dir/manifest.json" "$manifest"
 cp "$opt_native/gen/build.yaml" "$opt_dir/generator.yaml"
 printf '    is_optional: true\n' >> "$opt_native/gen/build.yaml"
 if opt_run_native unsupported; then fail 'optional workspace builder was accepted'; fi
-grep -Fq -- '--workspace currently supports non-optional builders without shared parts or trigger-only builders' "$opt_dir/native-unsupported.log" || fail 'wrong optional-builder rejection'
+grep -Fq -- '--workspace currently supports non-optional builders without shared parts' "$opt_dir/native-unsupported.log" || fail 'wrong optional-builder rejection'
 cmp "$opt_dir/recovered.graph" "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" || fail 'unsupported builder changed graph'
 cp "$opt_dir/generator.yaml" "$opt_native/gen/build.yaml"
 # Declared triggers without run_only_if_triggered run unconditionally, as in
-# stock; only the opt-in is unsupported in workspace builds.
+# stock.
 for fixture in "$opt_stock" "$opt_native"; do
   cat >> "$fixture/gen/build.yaml" <<'YAML'
 
@@ -251,17 +251,49 @@ triggers = [
 ]
 assert {'kind': 'annotation', 'value': 'Deprecated'} in triggers, triggers
 PY
-cp "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" "$opt_dir/recovered.graph"
-cat > "$opt_native/build.yaml" <<'YAML'
+# Opt into trigger-only execution via root global_options plus aggregated
+# triggers (gen/build.yaml declares annotation Deprecated; root adds import).
+for fixture in "$opt_stock" "$opt_native"; do
+  cat > "$fixture/build.yaml" <<'YAML'
 global_options:
   ws_gen:copy:
     options:
       run_only_if_triggered: true
+
+triggers:
+  ws_gen:copy:
+    - import ws_a/marker.dart
 YAML
-if opt_run_native trigger-only; then fail 'trigger-only workspace builder was accepted'; fi
-grep -Fq -- '--workspace currently supports non-optional builders without shared parts or trigger-only builders' "$opt_dir/native-trigger-only.log" || fail 'wrong trigger-only rejection'
-cmp "$opt_dir/recovered.graph" "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" || fail 'trigger-only rejection changed graph'
-rm "$opt_native/build.yaml"
+done
+opt_run_stock trigger-not-fired
+BUILD_RUNNER_ACCELERATOR_METRICS=1 opt_run_native trigger-not-fired 2
+opt_compare trigger-not-fired
+[[ ! -e "$opt_native/a/lib/input.gen" && ! -e "$opt_native/a/lib/renamed.gen" && ! -e "$opt_native/a/lib/second.gen" && ! -e "$opt_native/b/lib/new.gen" ]] || fail 'untriggered workspace build left stale outputs'
+grep -Fq '"status":"not_triggered"' "$opt_dir/native-trigger-not-fired.log" || fail 'untriggered workspace build did not record not_triggered'
+python3 - "$opt_native/.dart_tool/build_runner_accelerator/builder-manifest.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+data = json.loads(Path(sys.argv[1]).read_text())
+triggers = [
+    trigger
+    for builder in data['builders']
+    for trigger in builder.get('triggers', [])
+]
+assert {'kind': 'annotation', 'value': 'Deprecated'} in triggers, triggers
+assert {'kind': 'import', 'value': 'ws_a/marker.dart'} in triggers, triggers
+PY
+for fixture in "$opt_stock" "$opt_native"; do
+  printf "import 'package:ws_a/marker.dart';\nclass ImportTriggered {}\n" > "$fixture/a/lib/input.txt"
+  printf "@Deprecated('workspace trigger')\nclass AnnotationTriggered {}\n" > "$fixture/b/lib/new.txt"
+done
+opt_run_stock trigger-fired
+opt_run_native trigger-fired 2
+opt_compare trigger-fired
+[[ -f "$opt_native/a/lib/input.gen" && -f "$opt_native/b/lib/new.gen" ]] || fail 'triggered workspace inputs did not produce outputs'
+[[ ! -e "$opt_native/a/lib/renamed.gen" && ! -e "$opt_native/a/lib/second.gen" ]] || fail 'untriggered workspace inputs unexpectedly produced outputs'
+cp "$opt_native/.dart_tool/build_runner_accelerator/graph-v3.bin" "$opt_dir/recovered.graph"
+rm "$opt_stock/build.yaml" "$opt_native/build.yaml"
 python3 - "$opt_native/pubspec.yaml" <<'PY'
 from pathlib import Path
 import sys
@@ -394,7 +426,7 @@ mv "$opt_dir/updated-build.yaml" "$replacement/build.yaml"
 wait_for_watch_text "$member_native/a/lib/input.gen" 'updated: '
 wait_for_watch_text "$member_native/a/lib/second.gen" 'updated: '
 diff -r "$repo_root/fixtures/workspace_option_app/b/lib" "$member_native/b/lib" || fail 'member watch changed sibling output'
-printf 'workspace: PASS stock/native=yes member-only=yes member-watch=yes aot=yes jobs=2 noop=yes edit=yes delete=yes rename=yes failure-recovery=yes state-transition=yes topology-rejection=yes\n'
+printf 'workspace: PASS stock/native=yes member-only=yes member-watch=yes aot=yes jobs=2 noop=yes edit=yes delete=yes rename=yes failure-recovery=yes triggers=yes state-transition=yes topology-rejection=yes\n'
 }
 
 run_json_group() {

@@ -37,9 +37,9 @@ void main() {
     );
     expect(result['triggers'], {
       'sample:builder': [
-        {'kind': 'annotation', 'value': 'Additional'},
-        {'kind': 'annotation', 'value': 'Marker'},
         {'kind': 'import', 'value': 'sample/annotation.dart'},
+        {'kind': 'annotation', 'value': 'Marker'},
+        {'kind': 'annotation', 'value': 'Additional'},
       ],
       'sample:other': [
         {'kind': 'import', 'value': 'sample/other.dart'},
