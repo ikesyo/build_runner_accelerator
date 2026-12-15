@@ -233,9 +233,10 @@ impl Drop for BackgroundAotLock {
             return;
         }
         // Only remove the lock file if it is still a regular file carrying
-        // this guard's exact acquisition token, so stale recovery followed by
-        // another generation's acquisition can never be clobbered by an older
-        // guard's drop.
+        // this guard's exact acquisition token, avoiding deletion of a lock
+        // already replaced by another generation after stale recovery (the
+        // check and unlink are separate filesystem operations; see ADR 0072
+        // Known Limitations for the residual TOCTOU window).
         if let Ok(Some(metadata)) = read_regular_aot_compile_lock_metadata(&self.path)
             && metadata.token.as_deref() == Some(self.token.as_str())
         {

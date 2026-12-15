@@ -358,28 +358,40 @@ fn resolve_worker_path_without_requiring_file(
     canonical_root: &std::path::Path,
     worker: &str,
 ) -> Option<std::path::PathBuf> {
+    resolve_worker_path_without_requiring_file_with(canonical_root, worker, |path| {
+        workspace::canonicalize(path)
+    })
+}
+
+fn resolve_worker_path_without_requiring_file_with<F>(
+    canonical_root: &std::path::Path,
+    worker: &str,
+    mut canonicalize: F,
+) -> Option<std::path::PathBuf>
+where
+    F: FnMut(&std::path::Path) -> io::Result<std::path::PathBuf>,
+{
     let worker_path = std::path::Path::new(worker);
     let resolved = if worker_path.is_absolute() {
         worker_path.to_path_buf()
     } else {
         canonical_root.join(worker_path)
     };
-    if let Ok(canonical) = workspace::canonicalize(&resolved) {
+    if let Ok(canonical) = canonicalize(&resolved) {
         return Some(canonical);
     }
     // Walk upward past absent normal components so a transiently deleted
     // worker file (for example during manifest regeneration) still resolves
-    // against its canonical existing ancestor, while dangling symlinks or
-    // non-normal segments over missing paths are rejected.
+    // against its canonical existing ancestor. If the target itself reappears
+    // before `symlink_metadata`, retrying `canonicalize` resolves it while
+    // still rejecting dangling symlinks and non-normal segments over missing
+    // paths.
     let mut current = resolved.as_path();
     let mut tail = Vec::new();
     loop {
         match std::fs::symlink_metadata(current) {
             Ok(_) => {
-                if tail.is_empty() {
-                    return None;
-                }
-                let mut result = workspace::canonicalize(current).ok()?;
+                let mut result = canonicalize(current).ok()?;
                 for component in tail.into_iter().rev() {
                     result.push(component);
                 }
@@ -518,7 +530,10 @@ Legacy stock output-policy history requires explicit recovery; see docs/compatib
 
 #[cfg(test)]
 mod tests {
-    use super::{PrewarmRole, classify_prewarm_role};
+    use super::{
+        PrewarmRole, classify_prewarm_role, resolve_worker_path_without_requiring_file,
+        resolve_worker_path_without_requiring_file_with,
+    };
     use std::ffi::OsStr;
     use std::fs;
 
@@ -971,5 +986,56 @@ mod tests {
             ),
             PrewarmRole::User
         );
+    }
+
+    #[test]
+    fn resolve_worker_path_handles_reappearing_file_and_rejects_dangling_symlink() {
+        let dir = crate::test_support::TempDir::new("resolve-worker-path");
+        let root = crate::workspace::canonicalize(dir.path()).unwrap();
+        let worker = root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
+        fs::create_dir_all(worker.parent().unwrap()).unwrap();
+
+        // Reproduce the reappearance sequence: initial `canonicalize` fails
+        // because the worker is transiently absent, then the worker is
+        // recreated before `symlink_metadata` observes `tail.is_empty()`.
+        let mut calls = 0usize;
+        let resolved = resolve_worker_path_without_requiring_file_with(
+            &root,
+            crate::frontend::WORKER_ENTRYPOINT_PATH,
+            |path| {
+                calls += 1;
+                let result = crate::workspace::canonicalize(path);
+                if calls == 1 {
+                    assert!(result.is_err());
+                    fs::write(&worker, "// recreated worker\n").unwrap();
+                }
+                result
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(resolved, Some(worker.clone()));
+
+        // A persistently absent worker still resolves via its canonical parent.
+        fs::remove_file(&worker).unwrap();
+        assert_eq!(
+            resolve_worker_path_without_requiring_file(
+                &root,
+                crate::frontend::WORKER_ENTRYPOINT_PATH,
+            ),
+            Some(worker.clone())
+        );
+
+        // A dangling symlink still fails the retried `canonicalize` and is rejected.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("missing_target.dart"), &worker).unwrap();
+            assert_eq!(
+                resolve_worker_path_without_requiring_file(
+                    &root,
+                    crate::frontend::WORKER_ENTRYPOINT_PATH,
+                ),
+                None
+            );
+        }
     }
 }
