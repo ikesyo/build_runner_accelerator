@@ -41,6 +41,15 @@ pub(crate) fn prepare_native_frontend(
     workspace: &Workspace,
     state: &crate::graph::GraphState,
 ) -> io::Result<NativeFrontend> {
+    prepare_native_frontend_with_lock(options, workspace, state, None)
+}
+
+fn prepare_native_frontend_with_lock(
+    options: &Options,
+    workspace: &Workspace,
+    state: &crate::graph::GraphState,
+    owned_lock: Option<&Path>,
+) -> io::Result<NativeFrontend> {
     // Detect the state-dependent watch boundary before preparing a manifest.
     let retained_output_state =
         matches!(options.command.as_str(), "build" | "watch") && state.retained_output_state;
@@ -48,7 +57,7 @@ pub(crate) fn prepare_native_frontend(
         return unsupported("watch after retained output state is unsupported");
     }
 
-    let manifest = prepare_manifest(options, workspace)?;
+    let manifest = prepare_manifest(options, workspace, owned_lock)?;
     let config = validate_native_manifest(options, workspace, manifest, retained_output_state)?;
     // Validate cutoff keys up front: watch prepares its worker pool
     // before the first planning pass, so a bad key must fail here
@@ -62,7 +71,11 @@ pub(crate) fn prepare_native_frontend(
 }
 
 /// Prepare and validate cache identity without deciding supported state transitions.
-fn prepare_manifest(options: &Options, workspace: &Workspace) -> io::Result<BuilderManifestFile> {
+fn prepare_manifest(
+    options: &Options,
+    workspace: &Workspace,
+    owned_lock: Option<&Path>,
+) -> io::Result<BuilderManifestFile> {
     if let Some(name) = options.settings.config_path()?
         && !workspace.root.join(name.clone()).is_file()
     {
@@ -86,6 +99,7 @@ fn prepare_manifest(options: &Options, workspace: &Workspace) -> io::Result<Buil
                     &manifest_fingerprint,
                     &manifest_path,
                     &worker_entrypoint,
+                    owned_lock,
                 )
                 .map_err(|error| {
                     contextual_error("dynamic builder manifest generation failed", error)
@@ -376,6 +390,7 @@ fn generate_manifest(
     fingerprint: &str,
     manifest_path: &Path,
     worker_entrypoint: &Path,
+    owned_lock: Option<&Path>,
 ) -> io::Result<()> {
     let _wall = crate::wall::Span::new("manifest_generate");
     // Cache hits are checked by the graph-key read before actions. On a miss,
@@ -397,7 +412,7 @@ fn generate_manifest(
     };
     let package_root = workspace.package_root("build_runner_accelerator")?;
     let generator = find_manifest_generator(package_root)?;
-    let mut early = EarlyWorker::prepare(options, workspace, worker_entrypoint);
+    let mut early = EarlyWorker::prepare(options, workspace, worker_entrypoint, owned_lock);
     let generation_start = std::time::Instant::now();
     let artifact =
         crate::manifest_generator::resolve(&workspace.root, dart_binary, &generator, || {
@@ -483,10 +498,16 @@ struct EarlyWorker {
     source: Option<Vec<u8>>,
     entrypoint: std::path::PathBuf,
     kind: Option<EarlyWorkerKind>,
+    owned_lock: Option<std::path::PathBuf>,
 }
 
 impl EarlyWorker {
-    fn prepare(options: &Options, workspace: &Workspace, worker_entrypoint: &Path) -> Self {
+    fn prepare(
+        options: &Options,
+        workspace: &Workspace,
+        worker_entrypoint: &Path,
+        owned_lock: Option<&Path>,
+    ) -> Self {
         cleanup_stale_worker_readiness_markers(worker_entrypoint);
         // Remove any stale copy first so its appearance marks the moment
         // the worker compile can start. When the removal
@@ -537,6 +558,7 @@ impl EarlyWorker {
             source: None,
             entrypoint: worker_entrypoint.to_path_buf(),
             kind,
+            owned_lock: owned_lock.map(Path::to_path_buf),
         }
     }
 
@@ -579,8 +601,14 @@ impl EarlyWorker {
             Ok(status) if status.success() && self.entrypoint.is_file() => {
                 self.maybe_start(workspace, dart_binary);
                 if crate::metrics::full_enabled() {
+                    let kind_prefix = match self.kind {
+                        Some(EarlyWorkerKind::Aot) => "aot",
+                        Some(EarlyWorkerKind::Kernel) => "kernel",
+                        Some(EarlyWorkerKind::KernelFirst) => "kernel_first",
+                        None => "worker",
+                    };
                     eprintln!(
-                        "Rust manifest early catalog: elapsed_us={} aot_started={}",
+                        "Rust manifest early catalog: elapsed_us={} {kind_prefix}_started={}",
                         generation_start.elapsed().as_micros(),
                         self.compile.is_some()
                     );
@@ -614,6 +642,7 @@ impl EarlyWorker {
                 dart_binary,
                 &self.entrypoint.to_string_lossy(),
                 self.readiness.as_deref(),
+                self.owned_lock.as_deref(),
             ));
         }
     }
@@ -755,14 +784,29 @@ pub(crate) fn worker_executable(options: &Options, config: &RustBuildConfig) -> 
         .ok_or_else(|| io::Error::other("builder manifest has no worker entrypoint"))
 }
 
-pub(crate) fn run_aot_prewarm(options: &Options) -> io::Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrewarmExecution<'a> {
+    /// Explicit user `prewarm` or verified detached `prewarm --background` child.
+    User { owned_lock: Option<&'a Path> },
+    /// Verified background AOT helper spawned by a build or watch run.
+    Helper { owned_lock: Option<&'a Path> },
+}
+
+pub(crate) fn run_aot_prewarm(
+    options: &Options,
+    execution: PrewarmExecution<'_>,
+) -> io::Result<()> {
     // The background compile lock is owned by main (taken at process
     // start, before any check that can exit early). For an after-exit
     // helper, main has already waited for the spawning build to exit
     // and acquired the lock before any coordination lock was taken;
     // a contended deferred lock makes main exit before dispatch.
+    let (is_helper, owned_lock) = match execution {
+        PrewarmExecution::User { owned_lock } => (false, owned_lock),
+        PrewarmExecution::Helper { owned_lock } => (true, owned_lock),
+    };
     let workspace = load_prewarm_workspace(options)?;
-    let worker = if std::env::var_os(crate::worker_kernel::BACKGROUND_AOT_HELPER_ENV).is_some() {
+    let worker = if is_helper {
         // A helper spawned by a build or watch run compiles the worker
         // source its spawner selected, exactly as it lies on disk.
         // Preparing a manifest here would use this process's own
@@ -773,8 +817,12 @@ pub(crate) fn run_aot_prewarm(options: &Options) -> io::Result<()> {
             .clone()
             .ok_or_else(|| io::Error::other("background AOT helper requires an explicit worker"))?
     } else {
-        let build_config =
-            prepare_native_frontend(options, &workspace, &crate::graph::GraphState::default())?;
+        let build_config = prepare_native_frontend_with_lock(
+            options,
+            &workspace,
+            &crate::graph::GraphState::default(),
+            owned_lock,
+        )?;
         let build_config = build_config.config;
         worker_executable(options, &build_config)?
     };
@@ -797,7 +845,7 @@ pub(crate) fn run_aot_prewarm(options: &Options) -> io::Result<()> {
     let analysis_prewarm = analysis_prewarm_enabled()
         .then(|| start_analysis_prewarm(&workspace.root, dart_binary, &package_roots))
         .flatten();
-    let artifact = prewarm_worker_aot(&workspace, dart_binary, &worker)?;
+    let artifact = prewarm_worker_aot(&workspace, dart_binary, &worker, is_helper, owned_lock)?;
     if let Some(analysis_prewarm) = analysis_prewarm {
         analysis_prewarm.wait_for_children();
     }
@@ -872,7 +920,11 @@ fn spawn_detached_prewarm(
     let log_stderr = log_stdout.try_clone()?;
     let dart_binary = options.dart_binary.as_deref().unwrap_or("dart");
     let mut command = detached_prewarm_command()?;
-    command.env_remove(crate::process::SUPERVISION_CONTEXT);
+    command
+        .env_remove(crate::process::SUPERVISION_CONTEXT)
+        .env_remove(crate::worker_kernel::BACKGROUND_AOT_HELPER_ENV)
+        .env_remove(crate::worker_kernel::BACKGROUND_AOT_AFTER_EXIT_ENV)
+        .env_remove(crate::worker_kernel::BACKGROUND_AOT_SPAWNER_ENV);
     command
         .args(["prewarm", "--root"])
         .arg(&workspace.root)

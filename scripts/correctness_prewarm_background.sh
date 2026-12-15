@@ -203,6 +203,30 @@ if grep -Fq 'Rust worker AOT compile: elapsed_us=' "$temporary_dir/ws-bg-build.l
   fail 'workspace build after background prewarm recompiled the worker AOT'
 fi
 
+# Leaked helper/lock/after-exit env vars on a user `prewarm --workspace` must
+# neither claim nor delete another process's compile lock, nor exit 0 early.
+# Invoke `$fast_bin` directly so worker.sh's env allowlist does not strip the
+# leaked helper/after-exit/spawner variables.
+ws_bg_lock="$ws_bg/.dart_tool/build_runner_accelerator/.aot-background.lock"
+printf 'pid=999999\nowner=prewarm\n' >"$ws_bg_lock"
+if env \
+    "PUB_CACHE=$pub_cache" \
+    "BUILD_RUNNER_ACCELERATOR_CACHE=$ws_bg_cache" \
+    "BUILD_RUNNER_ACCELERATOR_WORKER_AOT=1" \
+    "BUILD_RUNNER_ACCELERATOR_WORKER_AOT_BACKGROUND_HELPER=1" \
+    "BUILD_RUNNER_ACCELERATOR_WORKER_AOT_BACKGROUND_LOCK=$ws_bg_lock" \
+    "BUILD_RUNNER_ACCELERATOR_WORKER_AOT_BACKGROUND_AFTER_EXIT=1" \
+    "BUILD_RUNNER_ACCELERATOR_WORKER_AOT_BACKGROUND_SPAWNER=$$" \
+    "$fast_bin" prewarm --workspace --root "$ws_bg" --dart "$dart_bin" \
+    >"$temporary_dir/ws-bg-leaked-env.log" 2>&1; then
+  rm -f -- "$ws_bg_lock"
+  fail 'user prewarm --workspace with leaked helper env unexpectedly succeeded over foreign prewarm lock'
+fi
+if [[ ! -f "$ws_bg_lock" ]] || ! grep -Fq 'owner=prewarm' "$ws_bg_lock"; then
+  fail 'user prewarm --workspace with leaked helper env modified or deleted foreign compile lock'
+fi
+rm -f -- "$ws_bg_lock"
+
 # --- Pub workspace kernel-first + background AOT helper (Unix) --------------
 ws_kf_status=skipped
 case "$(uname -s)" in
@@ -238,11 +262,13 @@ case "$(uname -s)" in
     }
     kf_timeout_seconds=$(verification_timeout_seconds VERIFY_BUILD_TIMEOUT_SECONDS 300) || exit 2
     kf_deadline=$((SECONDS + kf_timeout_seconds))
-    until { [[ -f "$ws_kf_lock" ]] && grep -Fq 'owner=helper' "$ws_kf_lock" 2>/dev/null; } ||
-        shared_aot_ready "$ws_kf_cache"; do
+    until [[ -f "$ws_kf_lock" ]] && grep -Fq 'owner=helper' "$ws_kf_lock" 2>/dev/null; do
+      if shared_aot_ready "$ws_kf_cache"; then
+        fail 'workspace background AOT helper finished before concurrent rebuild could be verified'
+      fi
       (( SECONDS < kf_deadline )) ||
         fail "workspace background AOT helper did not start within ${kf_timeout_seconds}s"
-      sleep 0.1
+      sleep 0.05
     done
 
     # (b) Immediate rebuild while helper is running succeeds without lock errors.
@@ -251,6 +277,8 @@ case "$(uname -s)" in
     BUILD_RUNNER_ACCELERATOR_CACHE="$ws_kf_cache" \
       run_runner "$ws_kf" "$temporary_dir/ws-kf-during.log" build --workspace ||
       fail 'workspace rebuild while background AOT helper is running failed'
+    grep -Fq 'using kernel' "$temporary_dir/ws-kf-during.log" ||
+      fail 'workspace rebuild while helper was active did not run on kernel'
 
     # Wait for the helper to publish to the shared cache and release its lock.
     kf_deadline=$((SECONDS + kf_timeout_seconds))
@@ -259,8 +287,7 @@ case "$(uname -s)" in
         fail "workspace background AOT helper did not finish within ${kf_timeout_seconds}s"
       sleep 0.5
     done
-    if grep -Fq 'using kernel' "$temporary_dir/ws-kf-during.log" &&
-        [[ -e "$ws_kf_generated/aot-sdk" ]]; then
+    if [[ -e "$ws_kf_generated/aot-sdk" ]]; then
       fail 'workspace background AOT helper mutated workspace-local aot-sdk'
     fi
 

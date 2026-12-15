@@ -282,4 +282,53 @@ mod tests {
         prepare(&info, None).unwrap();
         assert!(has_marker(&root).unwrap());
     }
+
+    #[test]
+    fn workspace_prepare_never_rejects_concurrent_helper_lock_acquisition() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = crate::test_support::TempDir::new("workspace-mode-lock-race");
+        let root = dir.path().to_path_buf();
+        let member = root.join("member");
+        fs::create_dir_all(root.join(".dart_tool/build_runner_accelerator")).unwrap();
+        fs::create_dir_all(member.join(".dart_tool/build_runner_accelerator")).unwrap();
+        let info = WorkspaceDiscovery {
+            root: root.clone(),
+            current_package: "root".into(),
+            build_workspace: true,
+            output_packages: BTreeMap::from([
+                ("root".into(), root.clone()),
+                ("member".into(), member.clone()),
+            ]),
+        };
+        let root_lock = root
+            .join(".dart_tool/build_runner_accelerator")
+            .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = Arc::clone(&done);
+        let writer_lock = root_lock.clone();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..250 {
+                assert!(
+                    crate::worker_kernel::acquire_background_aot_lock(
+                        &writer_lock,
+                        crate::worker_kernel::AotCompileLockOwner::Helper,
+                    )
+                    .unwrap()
+                );
+                let _ = fs::remove_file(&writer_lock);
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+        let mut checks = 0usize;
+        while !done.load(Ordering::Acquire) || checks < 50 {
+            prepare(&info, None).unwrap();
+            checks += 1;
+        }
+        writer.join().unwrap();
+        assert!(has_marker(&root).unwrap());
+    }
 }

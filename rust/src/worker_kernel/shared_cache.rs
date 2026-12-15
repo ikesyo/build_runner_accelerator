@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const AOT_METADATA_VERSION: u32 = 3;
 const AOT_CACHE_KEY_VERSION: &str = "v2";
@@ -92,6 +93,38 @@ pub(crate) fn shared_cache_root(workspace_root: &Path) -> Option<PathBuf> {
             .join(".cache")
             .join("build_runner_accelerator"),
     )
+}
+
+/// Lightweight writability check for the machine-wide shared AOT cache,
+/// invoked only on cold-cache kernel-first decisions so warm paths incur no
+/// extra filesystem I/O. Returns `false` when the shared cache root is unset,
+/// points to a non-directory, or cannot create files under `worker-aot/`.
+pub(super) fn shared_aot_cache_writable(workspace_root: &Path) -> bool {
+    let Some(root) = shared_cache_root(workspace_root) else {
+        return false;
+    };
+    let dir = root.join("worker-aot");
+    if fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..8 {
+        let probe = dir.join(format!(
+            "._write-probe-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                remove_if_present(&probe);
+                return true;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Directory holding the shared copy of one compiled worker artifact, keyed

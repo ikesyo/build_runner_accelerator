@@ -1,12 +1,11 @@
 use super::compile::{AotContext, current_aot_from_context, remove_if_present};
-use super::policy::{
-    BACKGROUND_AOT_AFTER_EXIT_ENV, BACKGROUND_AOT_LOCK_ENV, BACKGROUND_AOT_SPAWNER_ENV,
-};
+use super::policy::{BACKGROUND_AOT_AFTER_EXIT_ENV, BACKGROUND_AOT_SPAWNER_ENV};
 use super::shared_cache::restore_shared_aot;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +49,27 @@ pub(crate) fn read_aot_compile_lock_owner(path: &Path) -> io::Result<Option<AotC
     Ok(parse_aot_compile_lock_owner(&contents))
 }
 
+/// Read the compile lock owner only when `path` is a regular (non-symlink)
+/// file. Missing files, symlinks, non-files, and malformed/legacy payloads
+/// return `Ok(None)`.
+pub(crate) fn read_regular_aot_compile_lock_owner(
+    path: &Path,
+) -> io::Result<Option<AotCompileLockOwner>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Ok(None);
+    }
+    match read_aot_compile_lock_owner(path) {
+        Ok(owner) => Ok(owner),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn parse_aot_compile_lock_owner(contents: &str) -> Option<AotCompileLockOwner> {
     let mut owner = None;
     for line in contents.lines() {
@@ -69,6 +89,12 @@ pub(crate) struct BackgroundAotLock {
 }
 
 impl BackgroundAotLock {
+    /// Wrap a compile lock path whose ownership has already been verified for
+    /// this process (a verified detached prewarm child or background helper).
+    pub(crate) fn from_verified(path: PathBuf) -> Self {
+        Self { path }
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -84,12 +110,6 @@ pub(crate) fn aot_compile_lock_is_active(root: &Path) -> bool {
         .join("build_runner_accelerator")
         .join(AOT_COMPILE_LOCK_NAME);
     lock_path.is_file() && !background_aot_lock_is_stale(&lock_path)
-}
-
-pub(crate) fn take_background_aot_lock() -> Option<BackgroundAotLock> {
-    env::var_os(BACKGROUND_AOT_LOCK_ENV).map(|path| BackgroundAotLock {
-        path: PathBuf::from(path),
-    })
 }
 
 /// In a background AOT helper marked with
@@ -123,17 +143,17 @@ pub(crate) fn wait_for_background_spawner_exit() -> bool {
     true
 }
 
-/// Acquires the compile lock for an after-exit helper, which is spawned
-/// without holding it (see [`BACKGROUND_AOT_SPAWNER_ENV`]). `Ok(None)`
+/// Acquires the compile lock for a verified after-exit helper, which is
+/// spawned without holding it (see [`BACKGROUND_AOT_SPAWNER_ENV`]). `Ok(None)`
 /// means another compile already holds the lock and this helper's work
 /// is redundant.
-pub(crate) fn acquire_deferred_background_aot_lock() -> io::Result<Option<BackgroundAotLock>> {
-    let Some(path) = env::var_os(BACKGROUND_AOT_LOCK_ENV) else {
-        return Ok(None);
-    };
-    let path = PathBuf::from(path);
-    if acquire_background_aot_lock(&path, AotCompileLockOwner::Helper)? {
-        Ok(Some(BackgroundAotLock { path }))
+pub(crate) fn acquire_deferred_background_aot_lock(
+    lock_path: &Path,
+) -> io::Result<Option<BackgroundAotLock>> {
+    if acquire_background_aot_lock(lock_path, AotCompileLockOwner::Helper)? {
+        Ok(Some(BackgroundAotLock {
+            path: lock_path.to_path_buf(),
+        }))
     } else {
         Ok(None)
     }
@@ -167,12 +187,6 @@ pub(super) fn aot_compile_lock_path(context: &AotContext) -> Option<PathBuf> {
         .map(|dir| dir.join(AOT_COMPILE_LOCK_NAME))
 }
 
-/// Whether this process already owns the workspace compile lock — spawned
-/// background helpers receive the path they own through the environment.
-pub(super) fn background_aot_lock_owned(lock_path: &Path) -> bool {
-    env::var_os(BACKGROUND_AOT_LOCK_ENV).is_some_and(|owned| owned == lock_path)
-}
-
 /// Wait for another process's compile to publish a usable artifact. Returns
 /// the artifact path on success, `None` when the lock is already self-owned
 /// or free, when it is abandoned or outlives the wait bound, or when the
@@ -181,9 +195,10 @@ pub(super) fn background_aot_lock_owned(lock_path: &Path) -> bool {
 pub(super) fn wait_for_aot_winner(
     context: &AotContext,
     lock_path: &Path,
+    owned_lock: Option<&Path>,
     deadline: Instant,
 ) -> io::Result<Option<PathBuf>> {
-    if background_aot_lock_owned(lock_path)
+    if owned_lock == Some(lock_path)
         || !lock_path.is_file()
         || background_aot_lock_is_stale(lock_path)
     {
@@ -225,15 +240,58 @@ pub(super) fn wait_for_aot_winner(
     }
 }
 
-pub(crate) fn acquire_background_aot_lock(
-    path: &Path,
-    owner: AotCompileLockOwner,
-) -> io::Result<bool> {
-    let payload = format!("pid={}\nowner={}\n", std::process::id(), owner.as_str());
+struct TempLockFile {
+    path: PathBuf,
+}
+
+impl TempLockFile {
+    fn create(parent: &Path, payload: &[u8]) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = parent.join(format!(
+                "._aot-background-lock-{}-{}.tmp",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            };
+            let guard = Self { path };
+            file.write_all(payload)?;
+            file.flush()?;
+            drop(file);
+            return Ok(guard);
+        }
+    }
+}
+
+impl Drop for TempLockFile {
+    fn drop(&mut self) {
+        remove_if_present(&self.path);
+    }
+}
+
+fn is_hard_link_unsupported(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV | libc::EMLINK | libc::EPERM)
+    ) {
+        return true;
+    }
+    false
+}
+
+fn acquire_background_aot_lock_direct(path: &Path, payload: &[u8]) -> io::Result<bool> {
     for attempt in 0..2 {
         match OpenOptions::new().write(true).create_new(true).open(path) {
             Ok(mut file) => {
-                if let Err(error) = file.write_all(payload.as_bytes()) {
+                if let Err(error) = file.write_all(payload) {
                     remove_if_present(path);
                     return Err(error);
                 }
@@ -247,6 +305,39 @@ pub(crate) fn acquire_background_aot_lock(
                 remove_if_present(path);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn acquire_background_aot_lock(
+    path: &Path,
+    owner: AotCompileLockOwner,
+) -> io::Result<bool> {
+    let payload = format!("pid={}\nowner={}\n", std::process::id(), owner.as_str());
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("AOT compile lock path has no parent directory"))?;
+    // Write owner metadata into a unique temporary file first, then publish
+    // exclusively via hard link so concurrent readers (`workspace_mode::prepare`)
+    // never observe an empty or partially written lock file.
+    let temp = TempLockFile::create(parent, payload.as_bytes())?;
+    for attempt in 0..2 {
+        match fs::hard_link(&temp.path, path) {
+            Ok(()) => return Ok(true),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && attempt == 0
+                    && background_aot_lock_is_stale(path) =>
+            {
+                remove_if_present(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) if is_hard_link_unsupported(&error) => {
+                drop(temp);
+                return acquire_background_aot_lock_direct(path, payload.as_bytes());
+            }
             Err(error) => return Err(error),
         }
     }

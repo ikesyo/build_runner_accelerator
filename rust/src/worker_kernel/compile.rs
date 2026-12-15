@@ -1,6 +1,6 @@
 use super::lock::{
     AOT_COMPILE_WAIT_MAX, AotCompileLockOwner, BackgroundAotLock, acquire_background_aot_lock,
-    aot_compile_lock_path, background_aot_lock_owned, wait_for_aot_winner,
+    aot_compile_lock_path, wait_for_aot_winner,
 };
 use super::policy::{
     BACKGROUND_AOT_AFTER_EXIT_ENV, BACKGROUND_AOT_HELPER_ENV, BACKGROUND_AOT_LOCK_ENV,
@@ -40,7 +40,7 @@ pub(super) struct AotContext {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct AotCompileMode {
+pub(super) struct AotCompileMode<'a> {
     pub(super) lock_owner: AotCompileLockOwner,
     /// Background helpers verify that no non-snapshot dependency changed
     /// during compilation, discarding publication instead of failing if one did.
@@ -48,6 +48,9 @@ pub(super) struct AotCompileMode {
     /// Workspace-participant helpers publish only to the content-keyed shared
     /// cache and never mutate the workspace-local `aot-sdk` facade or slot.
     pub(super) shared_only: bool,
+    /// Verified compile lock already owned by this process (for a detached
+    /// prewarm child or background helper), never inferred blindly from env.
+    pub(super) owned_lock: Option<&'a Path>,
 }
 
 /// A compile-only snapshot in the selected config's directory: relative URIs
@@ -244,10 +247,24 @@ pub(super) fn prepare_worker_aot(
     dart_binary: &str,
     worker_executable: &str,
 ) -> io::Result<PathBuf> {
+    prepare_worker_aot_with_owned_lock(workspace, dart_binary, worker_executable, None)
+}
+
+pub(super) fn prepare_worker_aot_with_owned_lock(
+    workspace: &Workspace,
+    dart_binary: &str,
+    worker_executable: &str,
+    owned_lock: Option<&Path>,
+) -> io::Result<PathBuf> {
     let mode = AotCompileMode {
-        lock_owner: AotCompileLockOwner::Compile,
+        lock_owner: if owned_lock.is_some() {
+            AotCompileLockOwner::Prewarm
+        } else {
+            AotCompileLockOwner::Compile
+        },
         is_helper: false,
         shared_only: false,
+        owned_lock,
     };
     prepare_worker_aot_with_mode(workspace, dart_binary, worker_executable, mode)?
         .ok_or_else(|| io::Error::other("worker AOT compilation produced no artifact"))
@@ -257,7 +274,7 @@ pub(super) fn prepare_worker_aot_with_mode(
     workspace: &Workspace,
     dart_binary: &str,
     worker_executable: &str,
-    mode: AotCompileMode,
+    mode: AotCompileMode<'_>,
 ) -> io::Result<Option<PathBuf>> {
     let context = prepare_aot_context(workspace, dart_binary, worker_executable)?;
     let shared_targets = if mode.shared_only {
@@ -284,13 +301,13 @@ pub(super) fn prepare_worker_aot_with_mode(
     // Single-flight: one process compiles per workspace at a time. A loser
     // waits for the winner's published artifact — compiles produce identical
     // content under the same cache key, so waiting is strictly better than
-    // duplicating them. The env-var path marks a lock this process already
-    // owns (a spawned background helper); everything else is external.
+    // duplicating them. `mode.owned_lock` marks a verified lock this process
+    // already owns; everything else is external.
     let lock_path = aot_compile_lock_path(&context);
     let wait_deadline = Instant::now() + AOT_COMPILE_WAIT_MAX;
     if !mode.shared_only
         && let Some(lock_path) = &lock_path
-        && let Some(aot) = wait_for_aot_winner(&context, lock_path, wait_deadline)?
+        && let Some(aot) = wait_for_aot_winner(&context, lock_path, mode.owned_lock, wait_deadline)?
     {
         return Ok(Some(aot));
     }
@@ -299,13 +316,13 @@ pub(super) fn prepare_worker_aot_with_mode(
     // here: wait for it once, then compile anyway — atomic temp-file publish
     // keeps a duplicate compile safe, just wasteful.
     let _compile_lock = match &lock_path {
-        Some(lock_path) if !background_aot_lock_owned(lock_path) => {
+        Some(lock_path) if mode.owned_lock != Some(lock_path.as_path()) => {
             if acquire_background_aot_lock(lock_path, mode.lock_owner)? {
                 Some(BackgroundAotLock {
                     path: lock_path.clone(),
                 })
             } else if !mode.shared_only {
-                match wait_for_aot_winner(&context, lock_path, wait_deadline)? {
+                match wait_for_aot_winner(&context, lock_path, mode.owned_lock, wait_deadline)? {
                     Some(aot) => return Ok(Some(aot)),
                     None => None,
                 }
@@ -506,6 +523,14 @@ pub(super) fn prepare_worker_aot_with_mode(
     publish.map(Some)
 }
 
+#[cfg(test)]
+static BACKGROUND_HELPER_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn background_helper_spawn_count() -> u64 {
+    BACKGROUND_HELPER_SPAWN_COUNT.load(Ordering::SeqCst)
+}
+
 pub(super) fn spawn_background_worker_aot(
     root: &Path,
     dart_binary: &str,
@@ -513,6 +538,9 @@ pub(super) fn spawn_background_worker_aot(
     context: &AotContext,
     after_exit: bool,
 ) -> io::Result<bool> {
+    #[cfg(test)]
+    BACKGROUND_HELPER_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+
     let lock_path = aot_compile_lock_path(context)
         .ok_or_else(|| io::Error::other("AOT SDK directory has no parent"))?;
     // An after-exit helper acquires the lock itself once the spawner has
@@ -551,6 +579,10 @@ pub(super) fn spawn_background_worker_aot(
         command
             .env(BACKGROUND_AOT_AFTER_EXIT_ENV, "1")
             .env(BACKGROUND_AOT_SPAWNER_ENV, std::process::id().to_string());
+    } else {
+        command
+            .env_remove(BACKGROUND_AOT_AFTER_EXIT_ENV)
+            .env_remove(BACKGROUND_AOT_SPAWNER_ENV);
     }
     let result = command.spawn();
     match result {

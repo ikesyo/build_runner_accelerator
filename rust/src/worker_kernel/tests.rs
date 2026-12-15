@@ -886,7 +886,7 @@ fn aot_wait_retries_share_the_deadline() {
     let deadline = std::time::Instant::now();
     for _ in 0..2 {
         assert!(
-            super::lock::wait_for_aot_winner(&context, &lock_path, deadline)
+            super::lock::wait_for_aot_winner(&context, &lock_path, None, deadline)
                 .unwrap()
                 .is_none()
         );
@@ -1324,10 +1324,12 @@ fn shared_only_helper_isolates_local_aot_sdk_and_skips_unstable_publish() {
     let shared_cache = root.join("shared-cache");
     let saved_cache = std::env::var_os("BUILD_RUNNER_ACCELERATOR_CACHE");
     let saved_dart_sdk = std::env::var_os("DART_SDK");
+    let saved_worker_aot = std::env::var_os("BUILD_RUNNER_ACCELERATOR_WORKER_AOT");
     // SAFETY: serialized by PREWARM_TEST_LOCK.
     unsafe {
         std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", &shared_cache);
         std::env::remove_var("DART_SDK");
+        std::env::set_var("BUILD_RUNNER_ACCELERATOR_WORKER_AOT", "1");
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         fs::create_dir_all(root.join(".dart_tool/build_runner_accelerator")).unwrap();
@@ -1361,11 +1363,15 @@ fn shared_only_helper_isolates_local_aot_sdk_and_skips_unstable_publish() {
             .unwrap();
 
         let worker = root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
-        fs::write(&worker, "// catalog v1\n").unwrap();
-
-        // Fake `dart compile exe` that writes a dummy executable + depfile referencing dep.dart.
-        let fake_dart = root.join("sdk/bin/dart");
         let touch_marker = root.join("touch-dep-during-compile");
+        let v1_gate_enabled = root.join("v1-gate-enabled");
+        let v1_started = root.join("v1-started");
+        let v1_release = root.join("v1-release");
+
+        // Fake `dart compile exe` that embeds the catalog tag into an executable
+        // script and supports deterministic start-notification + release waiting
+        // for the v1 catalog to reproduce the concurrent publish/restore order.
+        let fake_dart = root.join("sdk/bin/dart");
         fs::write(
             &fake_dart,
             format!(
@@ -1381,13 +1387,32 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+tag="unknown"
+if grep -Fq 'catalog v1' "$src"; then
+  tag="worker-v1"
+elif grep -Fq 'catalog v2' "$src"; then
+  tag="worker-v2"
+elif grep -Fq 'catalog v3' "$src"; then
+  tag="worker-v3"
+fi
+if [ "$tag" = "worker-v1" ] && [ -f "{v1_gate}" ]; then
+  printf 'started\n' > "{v1_started}"
+  waited=0
+  while [ ! -f "{v1_release}" ] && [ "$waited" -lt 250 ]; do
+    sleep 0.02
+    waited=$((waited + 1))
+  done
+fi
 if [ -f "{touch}" ]; then
   printf '// dep edited during compile\n' > "{dep}"
 fi
-printf 'fake-aot-bytes' > "$out"
+printf '#!/bin/sh\nprintf "%s\\n"\n' "$tag" > "$out"
 chmod +x "$out"
 printf '%s: %s {dep}\n' "$out" "$src" > "$depfile"
 "#,
+                v1_gate = v1_gate_enabled.display(),
+                v1_started = v1_started.display(),
+                v1_release = v1_release.display(),
                 touch = touch_marker.display(),
                 dep = dep.display(),
             ),
@@ -1402,31 +1427,10 @@ printf '%s: %s {dep}\n' "$out" "$src" > "$depfile"
             lock_owner: AotCompileLockOwner::Helper,
             is_helper: true,
             shared_only: true,
+            owned_lock: None,
         };
 
-        // 1. Shared-only helper publishes to shared cache without creating `aot-sdk/`.
-        let published = super::compile::prepare_worker_aot_with_mode(
-            &workspace,
-            &dart_str,
-            &worker_str,
-            helper_mode,
-        )
-        .unwrap()
-        .expect("stable helper compile should publish to shared cache");
-        assert!(published.starts_with(&shared_cache));
-        assert!(published.is_file());
-        assert!(
-            !root
-                .join(".dart_tool/build_runner_accelerator/aot-sdk")
-                .exists(),
-            "shared-only helper must not create or mutate workspace-local aot-sdk"
-        );
-
-        // 2. Foreground build with a newer catalog restores/holds its own local slot;
-        //    an old-catalog helper publishing concurrently must not overwrite it.
-        let local_aot = root.join(".dart_tool/build_runner_accelerator/aot-sdk/bin/dynamic_worker");
-        fs::create_dir_all(local_aot.parent().unwrap()).unwrap();
-        fs::write(&local_aot, b"new-catalog-verified-worker").unwrap();
+        // 1. Pre-publish v2 via shared-only helper and verify it never creates `aot-sdk/`.
         fs::write(&worker, "// catalog v2\n").unwrap();
         let published_v2 = super::compile::prepare_worker_aot_with_mode(
             &workspace,
@@ -1436,12 +1440,82 @@ printf '%s: %s {dep}\n' "$out" "$src" > "$depfile"
         )
         .unwrap()
         .expect("v2 helper compile should publish to shared cache");
-        assert_ne!(published_v2, published);
-        assert_eq!(
-            fs::read(&local_aot).unwrap(),
-            b"new-catalog-verified-worker",
-            "shared-only helper must never overwrite workspace-local AOT slot"
+        assert!(published_v2.starts_with(&shared_cache));
+        assert!(published_v2.is_file());
+        assert!(
+            !root
+                .join(".dart_tool/build_runner_accelerator/aot-sdk")
+                .exists(),
+            "shared-only helper must not create or mutate workspace-local aot-sdk"
         );
+
+        // 2. Concurrent old-helper vs new-foreground regression in exact order:
+        //    (a) v1 helper snapshots v1 and pauses mid-compile;
+        //    (b) foreground switches to v2, restores + validates v2 from shared cache;
+        //    (c) v1 helper is released and completes its publish;
+        //    (d) foreground's verified v2 executable still executes as v2.
+        fs::write(&worker, "// catalog v1\n").unwrap();
+        fs::write(&v1_gate_enabled, b"1").unwrap();
+        let helper_workspace = workspace.clone();
+        let helper_dart = dart_str.clone();
+        let helper_worker = worker_str.clone();
+        let v1_thread = std::thread::spawn(move || {
+            super::compile::prepare_worker_aot_with_mode(
+                &helper_workspace,
+                &helper_dart,
+                &helper_worker,
+                helper_mode,
+            )
+        });
+        let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !v1_started.is_file() {
+            assert!(
+                std::time::Instant::now() < start_deadline,
+                "v1 helper did not enter compilation"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Foreground now builds v2 and restores v2 into workspace-local aot-sdk while v1 compiles.
+        fs::write(&worker, "// catalog v2\n").unwrap();
+        let fg_artifact =
+            super::resolve_worker_artifact(&workspace, &dart_str, &worker_str, true).unwrap();
+        let WorkerArtifact::Aot(v2_local_path) = fg_artifact else {
+            panic!("expected foreground to restore v2 AOT from shared cache, got {fg_artifact:?}");
+        };
+        let before_release = std::process::Command::new(&v2_local_path).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&before_release.stdout).trim(),
+            "worker-v2"
+        );
+
+        // Release v1 helper so it finishes compiling and publishes after v2 was restored/verified.
+        fs::write(&v1_release, b"1").unwrap();
+        let published_v1 = v1_thread
+            .join()
+            .unwrap()
+            .unwrap()
+            .expect("v1 helper should finish publishing to its own shared slot");
+        assert!(published_v1.starts_with(&shared_cache));
+        assert_ne!(published_v1, published_v2);
+
+        // Foreground's verified v2 worker path must remain untouched and execute as v2.
+        let after_release = std::process::Command::new(&v2_local_path).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&after_release.stdout).trim(),
+            "worker-v2",
+            "v1 helper publish must not overwrite foreground's verified v2 worker"
+        );
+        assert!(
+            pinned_worker_artifact_is_current(
+                &workspace,
+                &dart_str,
+                &worker_str,
+                &WorkerArtifact::Aot(v2_local_path),
+            )
+            .unwrap()
+        );
+        fs::remove_file(&v1_gate_enabled).unwrap();
 
         // 3. Dependency edited during compilation discards publish without error.
         fs::write(&worker, "// catalog v3\n").unwrap();
@@ -1475,6 +1549,10 @@ printf '%s: %s {dep}\n' "$out" "$src" > "$depfile"
         match saved_dart_sdk {
             Some(value) => std::env::set_var("DART_SDK", value),
             None => std::env::remove_var("DART_SDK"),
+        }
+        match saved_worker_aot {
+            Some(value) => std::env::set_var("BUILD_RUNNER_ACCELERATOR_WORKER_AOT", value),
+            None => std::env::remove_var("BUILD_RUNNER_ACCELERATOR_WORKER_AOT"),
         }
     }
     if let Err(payload) = result {
@@ -1531,6 +1609,7 @@ fn early_kernel_first_settles_readiness_on_aot_hit_and_errors() {
             &root.join("sdk/bin/missing-dart").to_string_lossy(),
             &worker_str,
             Some(&readiness),
+            None,
         )
         .join()
         .unwrap();
@@ -1551,6 +1630,7 @@ fn early_kernel_first_settles_readiness_on_aot_hit_and_errors() {
             &dart_str,
             &worker_str,
             Some(&readiness),
+            None,
         )
         .join()
         .unwrap();
@@ -1592,6 +1672,7 @@ fn early_kernel_first_settles_readiness_on_aot_hit_and_errors() {
             &dart_str,
             &worker_str,
             Some(&readiness),
+            None,
         )
         .join()
         .unwrap()
@@ -1633,12 +1714,14 @@ printf '%s: %s\n' "$out" "$src" > "$depfile"
         )
         .unwrap();
         fs::write(&readiness, r#"{"state":"pending"}"#).unwrap();
+        let spawns_before = super::compile::background_helper_spawn_count();
         let artifact = super::early_worker_compile(
             EarlyWorkerKind::KernelFirst,
             &workspace,
             &dart_str,
             &worker_str,
             Some(&readiness),
+            None,
         )
         .join()
         .unwrap()
@@ -1655,12 +1738,135 @@ printf '%s: %s\n' "$out" "$src" > "$depfile"
             expected_config.to_string_lossy().as_ref()
         );
         assert_eq!(state["package_config_source"], expected_config_source);
-        assert!(
-            !root
-                .join(".dart_tool/build_runner_accelerator")
-                .join(super::AOT_COMPILE_LOCK_NAME)
-                .exists(),
+        assert_eq!(
+            super::compile::background_helper_spawn_count(),
+            spawns_before,
             "early kernel-first must not spawn a background helper"
+        );
+
+        // 5. Panic inside early compile settles readiness to unavailable.
+        fs::write(&readiness, r#"{"state":"pending"}"#).unwrap();
+        let panic_res =
+            super::early_worker_compile_with(&workspace, &worker_str, Some(&readiness), |_| {
+                panic!("injected early compile panic")
+            })
+            .join()
+            .unwrap();
+        assert!(panic_res.is_err());
+        let state: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&readiness).unwrap()).unwrap();
+        assert_eq!(state["state"], "unavailable");
+    }));
+    // SAFETY: serialized by PREWARM_TEST_LOCK.
+    unsafe {
+        match saved_cache {
+            Some(value) => std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", value),
+            None => std::env::remove_var("BUILD_RUNNER_ACCELERATOR_CACHE"),
+        }
+        match saved_dart_sdk {
+            Some(value) => std::env::set_var("DART_SDK", value),
+            None => std::env::remove_var("DART_SDK"),
+        }
+    }
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn background_mode_and_watch_upgrade_restore_shared_only_helper_aot() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = PREWARM_TEST_LOCK.lock().unwrap();
+    let dir = crate::test_support::TempDir::new("bg-restore-shared");
+    let root = crate::workspace::canonicalize(dir.path()).unwrap();
+    let shared_cache = root.join("shared-cache");
+    let saved_cache = std::env::var_os("BUILD_RUNNER_ACCELERATOR_CACHE");
+    let saved_dart_sdk = std::env::var_os("DART_SDK");
+    let saved_worker_aot = std::env::var_os("BUILD_RUNNER_ACCELERATOR_WORKER_AOT");
+    // SAFETY: serialized by PREWARM_TEST_LOCK.
+    unsafe {
+        std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", &shared_cache);
+        std::env::remove_var("DART_SDK");
+        std::env::set_var("BUILD_RUNNER_ACCELERATOR_WORKER_AOT", "background");
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fs::create_dir_all(root.join(".dart_tool/build_runner_accelerator")).unwrap();
+        fs::create_dir_all(root.join("sdk/bin")).unwrap();
+        fs::create_dir_all(root.join("sdk/lib/_internal")).unwrap();
+        fs::write(
+            root.join("pubspec.yaml"),
+            "name: bg_restore_test\nworkspace:\n  - a\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".dart_tool/package_config.json"),
+            r#"{"configVersion":2,"packages":[]}"#,
+        )
+        .unwrap();
+        fs::write(root.join("sdk/version"), "3.13.3").unwrap();
+        fs::write(
+            root.join("sdk/lib/_internal/allowed_experiments.json"),
+            "{}",
+        )
+        .unwrap();
+        let worker = root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
+        fs::write(&worker, "// bg worker\n").unwrap();
+        let fake_dart = root.join("sdk/bin/dart");
+        fs::write(
+            &fake_dart,
+            r#"#!/bin/sh
+depfile=""
+out=""
+src=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --depfile=*) depfile="${1#--depfile=}" ;;
+    -o) shift; out="$1" ;;
+    *.dart) src="$1" ;;
+  esac
+  shift
+done
+printf '#!/bin/sh\nprintf "bg-shared-aot\\n"\n' > "$out"
+chmod +x "$out"
+printf '%s: %s\n' "$out" "$src" > "$depfile"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_dart, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let workspace = crate::workspace::Workspace::load(root.clone()).unwrap();
+        let dart_str = fake_dart.to_string_lossy().into_owned();
+        let worker_str = worker.to_string_lossy().into_owned();
+
+        // Workspace participant helper publishes only to shared cache.
+        let published = super::prewarm_worker_aot(&workspace, &dart_str, &worker_str, true, None)
+            .unwrap()
+            .expect("helper should publish to shared cache");
+        assert!(published.starts_with(&shared_cache));
+        let aot_sdk = root.join(".dart_tool/build_runner_accelerator/aot-sdk");
+        assert!(!aot_sdk.exists());
+
+        // Watch upgrade (`background_worker_aot_if_ready`) restores from shared cache.
+        let upgraded = super::background_worker_aot_if_ready(&workspace, &dart_str, &worker_str)
+            .unwrap()
+            .expect("watch promotion must restore shared-only helper AOT");
+        assert!(upgraded.starts_with(&aot_sdk));
+        assert!(aot_sdk.join("version").exists());
+
+        // Background initial resolution also restores from shared cache without spawning a helper.
+        fs::remove_dir_all(&aot_sdk).unwrap();
+        let spawns_before = super::compile::background_helper_spawn_count();
+        let resolved =
+            super::resolve_worker_artifact(&workspace, &dart_str, &worker_str, true).unwrap();
+        assert!(
+            matches!(resolved, WorkerArtifact::Aot(path) if path.starts_with(&aot_sdk)),
+            "AotRequest::Background must restore shared-only helper AOT"
+        );
+        assert_eq!(
+            super::compile::background_helper_spawn_count(),
+            spawns_before,
+            "restoring shared AOT in Background mode must not spawn a redundant helper"
         );
     }));
     // SAFETY: serialized by PREWARM_TEST_LOCK.
@@ -1672,6 +1878,166 @@ printf '%s: %s\n' "$out" "$src" > "$depfile"
         match saved_dart_sdk {
             Some(value) => std::env::set_var("DART_SDK", value),
             None => std::env::remove_var("DART_SDK"),
+        }
+        match saved_worker_aot {
+            Some(value) => std::env::set_var("BUILD_RUNNER_ACCELERATOR_WORKER_AOT", value),
+            None => std::env::remove_var("BUILD_RUNNER_ACCELERATOR_WORKER_AOT"),
+        }
+    }
+    if let Err(payload) = result {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unwritable_shared_cache_and_kernel_failure_fall_back_to_sync_aot() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = PREWARM_TEST_LOCK.lock().unwrap();
+    let dir = crate::test_support::TempDir::new("unwritable-shared-cache");
+    let root = crate::workspace::canonicalize(dir.path()).unwrap();
+    let file_as_cache = root.join("cache-is-a-file");
+    let writable_cache = root.join("writable-cache");
+    let saved_cache = std::env::var_os("BUILD_RUNNER_ACCELERATOR_CACHE");
+    let saved_dart_sdk = std::env::var_os("DART_SDK");
+    let saved_worker_aot = std::env::var_os("BUILD_RUNNER_ACCELERATOR_WORKER_AOT");
+    // SAFETY: serialized by PREWARM_TEST_LOCK.
+    unsafe {
+        std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", &file_as_cache);
+        std::env::remove_var("DART_SDK");
+        std::env::set_var("BUILD_RUNNER_ACCELERATOR_WORKER_AOT", "1");
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fs::write(&file_as_cache, b"not a directory").unwrap();
+        fs::create_dir_all(root.join(".dart_tool/build_runner_accelerator")).unwrap();
+        fs::create_dir_all(root.join("sdk/bin")).unwrap();
+        fs::create_dir_all(root.join("sdk/lib/_internal")).unwrap();
+        fs::write(
+            root.join("pubspec.yaml"),
+            "name: fallback_test\nworkspace:\n  - a\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".dart_tool/package_config.json"),
+            r#"{"configVersion":2,"packages":[]}"#,
+        )
+        .unwrap();
+        fs::write(root.join("sdk/version"), "3.13.3").unwrap();
+        fs::write(
+            root.join("sdk/lib/_internal/allowed_experiments.json"),
+            "{}",
+        )
+        .unwrap();
+        let worker = root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
+        fs::write(&worker, "// worker\n").unwrap();
+
+        // Fake dart that fails `compile kernel` and succeeds `compile exe`.
+        let fake_dart = root.join("sdk/bin/dart");
+        fs::write(
+            &fake_dart,
+            r#"#!/bin/sh
+mode=""
+depfile=""
+out=""
+src=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    kernel|exe) mode="$1" ;;
+    --depfile=*) depfile="${1#--depfile=}" ;;
+    -o) shift; out="$1" ;;
+    *.dart) src="$1" ;;
+  esac
+  shift
+done
+if [ "$mode" = "kernel" ]; then
+  exit 1
+fi
+printf '#!/bin/sh\nprintf "sync-aot\\n"\n' > "$out"
+chmod +x "$out"
+printf '%s: %s\n' "$out" "$src" > "$depfile"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_dart, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let workspace = crate::workspace::Workspace::load(root.clone()).unwrap();
+        let dart_str = fake_dart.to_string_lossy().into_owned();
+        let worker_str = worker.to_string_lossy().into_owned();
+
+        // 1. Unwritable shared cache (regular file) disables kernel-first in both early and resolve.
+        assert!(!super::shared_cache::shared_aot_cache_writable(&root));
+        assert_eq!(
+            super::early_worker_kind(&root, true, false),
+            Some(EarlyWorkerKind::Aot)
+        );
+        let spawns_before = super::compile::background_helper_spawn_count();
+        let artifact =
+            super::resolve_worker_artifact(&workspace, &dart_str, &worker_str, true).unwrap();
+        assert!(
+            matches!(artifact, WorkerArtifact::Aot(_)),
+            "unwritable shared cache must fall back to synchronous AOT"
+        );
+        assert_eq!(
+            super::compile::background_helper_spawn_count(),
+            spawns_before,
+            "synchronous fallback on unwritable shared cache must not spawn a helper"
+        );
+
+        // Also check read-only directory when not running as root.
+        if unsafe { libc::geteuid() != 0 } {
+            let ro_dir = root.join("ro-cache");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            // SAFETY: serialized by PREWARM_TEST_LOCK.
+            unsafe {
+                std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", &ro_dir);
+            }
+            assert!(!super::shared_cache::shared_aot_cache_writable(&root));
+            assert_eq!(
+                super::early_worker_kind(&root, true, false),
+                Some(EarlyWorkerKind::Aot)
+            );
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 2. Writable shared cache + failing kernel compile falls back to synchronous AOT
+        //    without spawning a background helper.
+        // SAFETY: serialized by PREWARM_TEST_LOCK.
+        unsafe {
+            std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", &writable_cache);
+        }
+        assert!(super::shared_cache::shared_aot_cache_writable(&root));
+        assert_eq!(
+            super::early_worker_kind(&root, true, false),
+            Some(EarlyWorkerKind::KernelFirst)
+        );
+        fs::remove_dir_all(root.join(".dart_tool/build_runner_accelerator/aot-sdk")).unwrap();
+        let spawns_before = super::compile::background_helper_spawn_count();
+        let artifact =
+            super::resolve_worker_artifact(&workspace, &dart_str, &worker_str, true).unwrap();
+        assert!(
+            matches!(artifact, WorkerArtifact::Aot(_)),
+            "kernel compile failure must fall back to synchronous AOT"
+        );
+        assert_eq!(
+            super::compile::background_helper_spawn_count(),
+            spawns_before,
+            "kernel compile failure fallback must not spawn a background helper"
+        );
+    }));
+    // SAFETY: serialized by PREWARM_TEST_LOCK.
+    unsafe {
+        match saved_cache {
+            Some(value) => std::env::set_var("BUILD_RUNNER_ACCELERATOR_CACHE", value),
+            None => std::env::remove_var("BUILD_RUNNER_ACCELERATOR_CACHE"),
+        }
+        match saved_dart_sdk {
+            Some(value) => std::env::set_var("DART_SDK", value),
+            None => std::env::remove_var("DART_SDK"),
+        }
+        match saved_worker_aot {
+            Some(value) => std::env::set_var("BUILD_RUNNER_ACCELERATOR_WORKER_AOT", value),
+            None => std::env::remove_var("BUILD_RUNNER_ACCELERATOR_WORKER_AOT"),
         }
     }
     if let Err(payload) = result {

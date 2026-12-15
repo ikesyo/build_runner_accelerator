@@ -66,48 +66,80 @@ fn run() -> io::Result<()> {
             options.command, options.build_arguments
         ));
     }
-    let helper_bypass = is_background_aot_helper_bypass(
+    let prewarm_role = classify_prewarm_role(
         &options,
         env::var_os(worker_kernel::BACKGROUND_AOT_HELPER_ENV).as_deref(),
         env::var_os(worker_kernel::BACKGROUND_AOT_LOCK_ENV).as_deref(),
+        env::var_os(worker_kernel::BACKGROUND_AOT_AFTER_EXIT_ENV).as_deref(),
     );
-    // A background AOT helper owns its compile lock from process start:
-    // exits before the prewarm body runs (a coordination conflict, the
-    // workspace-mode rejection) must not leave the lock behind for the
-    // next build to trip on. The guard lives until main returns.
-    // After-exit helpers are the exception: they acquire the lock only
-    // once their spawner has exited (in run_aot_prewarm), so there is
-    // no lock to own yet, and owning one here could remove a lock
-    // another helper holds when this helper finds it contended.
-    let _background_lock = if options.command == "prewarm"
-        && env::var_os(worker_kernel::BACKGROUND_AOT_AFTER_EXIT_ENV).is_none()
-    {
-        worker_kernel::take_background_aot_lock()
-    } else {
-        None
+    // A verified detached prewarm child or non-deferred background AOT helper
+    // owns its compile lock from process start: exits before the prewarm body
+    // runs (a coordination conflict, the workspace-mode rejection) must not
+    // leave the lock behind for the next build to trip on. The guard lives
+    // until main returns.
+    // Verified after-exit helpers are the exception: they acquire the lock
+    // only once their spawner has exited, so there is no lock to own yet, and
+    // owning one here could remove a lock another helper holds when this
+    // helper finds it contended. Unverified/user invocations never own an
+    // inherited lock or enter deferred lock acquisition.
+    let _background_lock = match &prewarm_role {
+        PrewarmRole::DetachedPrewarmChild { lock_path }
+        | PrewarmRole::BackgroundHelper {
+            lock_path,
+            after_exit: false,
+            ..
+        } => Some(worker_kernel::BackgroundAotLock::from_verified(
+            lock_path.clone(),
+        )),
+        PrewarmRole::User
+        | PrewarmRole::BackgroundHelper {
+            after_exit: true, ..
+        } => None,
     };
-    // An after-exit helper waits for its spawning build before taking
+    // A verified after-exit helper waits for its spawning build before taking
     // any lock: an idle helper holding the workspace coordination lock
     // could reject a concurrent workspace build. If the build outlives
     // the wait, the helper exits without compiling. The workspace-mode
     // rejection further below rechecks state after the wait.
-    let _deferred_lock = if options.command == "prewarm"
-        && env::var_os(worker_kernel::BACKGROUND_AOT_AFTER_EXIT_ENV).is_some()
-    {
-        if !worker_kernel::wait_for_background_spawner_exit() {
-            return Ok(());
+    let _deferred_lock = match &prewarm_role {
+        PrewarmRole::BackgroundHelper {
+            lock_path,
+            after_exit: true,
+            ..
+        } => {
+            if !worker_kernel::wait_for_background_spawner_exit() {
+                return Ok(());
+            }
+            match worker_kernel::acquire_deferred_background_aot_lock(lock_path)? {
+                Some(lock) => Some(lock),
+                // Another compile already holds the lock; this helper's
+                // work is redundant.
+                None => return Ok(()),
+            }
         }
-        match worker_kernel::acquire_deferred_background_aot_lock()? {
-            Some(lock) => Some(lock),
-            // Another compile already holds the lock; this helper's
-            // work is redundant.
-            None => return Ok(()),
-        }
-    } else {
-        None
+        PrewarmRole::User
+        | PrewarmRole::DetachedPrewarmChild { .. }
+        | PrewarmRole::BackgroundHelper {
+            after_exit: false, ..
+        } => None,
     };
-    if helper_bypass {
-        return frontend::run_aot_prewarm(&options);
+    let active_compile_lock = _background_lock
+        .as_ref()
+        .or(_deferred_lock.as_ref())
+        .map(worker_kernel::BackgroundAotLock::path);
+    if matches!(
+        prewarm_role,
+        PrewarmRole::BackgroundHelper {
+            bypass_workspace_locks: true,
+            ..
+        }
+    ) {
+        return frontend::run_aot_prewarm(
+            &options,
+            frontend::PrewarmExecution::Helper {
+                owned_lock: active_compile_lock,
+            },
+        );
     }
     let original_root = options.root.clone();
     let discovery = if options.settings.workspace {
@@ -183,7 +215,7 @@ fn run() -> io::Result<()> {
                 }
             }
         }
-        let owned_aot_lock = if options.command == "prewarm" {
+        let owned_aot_lock = if matches!(prewarm_role, PrewarmRole::DetachedPrewarmChild { .. }) {
             _background_lock
                 .as_ref()
                 .map(worker_kernel::BackgroundAotLock::path)
@@ -235,7 +267,17 @@ fn run() -> io::Result<()> {
             if options.background {
                 frontend::run_prewarm_detached(&options, _workspace_lock, _coordination)
             } else {
-                frontend::run_aot_prewarm(&options)
+                let execution = match prewarm_role {
+                    PrewarmRole::BackgroundHelper { .. } => frontend::PrewarmExecution::Helper {
+                        owned_lock: active_compile_lock,
+                    },
+                    PrewarmRole::DetachedPrewarmChild { .. } | PrewarmRole::User => {
+                        frontend::PrewarmExecution::User {
+                            owned_lock: active_compile_lock,
+                        }
+                    }
+                };
+                frontend::run_aot_prewarm(&options, execution)
             }
         }
         command => {
@@ -248,52 +290,107 @@ fn run() -> io::Result<()> {
     }
 }
 
-/// Pure AOT compilation helpers spawned for the generated worker do not touch
-/// build graphs, outputs, manifests, or workspace markers. When every helper
-/// invariant holds (verified before taking any lock guard), they bypass
-/// workspace discovery, coordination/workspace locks, and workspace-mode state
-/// checks and rely solely on their compile lock.
-fn is_background_aot_helper_bypass(
+/// Verified execution role for `prewarm` invocations, determined once before
+/// taking any compile-lock guard and carried consistently through lock
+/// ownership, workspace-mode exceptions, and compile mode selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PrewarmRole {
+    /// Normal user execution (or any invocation whose internal env vars fail
+    /// verification). Never owns an inherited compile lock, never waits for a
+    /// spawner or takes a deferred lock, and never skips manifest preparation.
+    User,
+    /// Verified detached `prewarm --background` child spawned by
+    /// `spawn_detached_prewarm`. Owns the pre-acquired `owner=prewarm` compile
+    /// lock at `lock_path`.
+    DetachedPrewarmChild { lock_path: std::path::PathBuf },
+    /// Verified background AOT helper spawned by `spawn_background_worker_aot`.
+    /// Pure helpers for the generated worker (`bypass_workspace_locks == true`)
+    /// bypass workspace discovery, coordination/workspace locks, and
+    /// workspace-mode checks and rely solely on their compile lock. Worker
+    /// override helpers (`bypass_workspace_locks == false`) retain the locked
+    /// path while still running as helpers.
+    BackgroundHelper {
+        lock_path: std::path::PathBuf,
+        bypass_workspace_locks: bool,
+        after_exit: bool,
+    },
+}
+
+fn classify_prewarm_role(
     options: &cli::Options,
     helper_env: Option<&std::ffi::OsStr>,
     lock_env: Option<&std::ffi::OsStr>,
-) -> bool {
-    if options.command != "prewarm"
-        || helper_env.is_none()
-        || options.settings.workspace
-        || options.background
-    {
-        return false;
+    after_exit_env: Option<&std::ffi::OsStr>,
+) -> PrewarmRole {
+    if options.command != "prewarm" || options.background {
+        return PrewarmRole::User;
     }
-    let Some(worker) = options.worker.as_deref() else {
-        return false;
-    };
     let Some(lock_path) = lock_env.map(std::path::PathBuf::from) else {
-        return false;
+        return PrewarmRole::User;
     };
     let Ok(canonical_root) = workspace::canonicalize(&options.root) else {
-        return false;
+        return PrewarmRole::User;
     };
-    let expected_worker = canonical_root.join(frontend::WORKER_ENTRYPOINT_PATH);
-    let worker_path = std::path::Path::new(worker);
-    let resolved_worker = if worker_path.is_absolute() {
-        worker_path.to_path_buf()
-    } else {
-        canonical_root.join(worker_path)
-    };
-    let Ok(canonical_worker) = workspace::canonicalize(&resolved_worker) else {
-        return false;
-    };
-    if canonical_worker != expected_worker {
-        return false;
+    if helper_env.is_some() {
+        if options.settings.workspace {
+            return PrewarmRole::User;
+        }
+        let Some(worker) = options.worker.as_deref() else {
+            return PrewarmRole::User;
+        };
+        let worker_path = std::path::Path::new(worker);
+        let resolved_worker = if worker_path.is_absolute() {
+            worker_path.to_path_buf()
+        } else {
+            canonical_root.join(worker_path)
+        };
+        let Ok(canonical_worker) = workspace::canonicalize(&resolved_worker) else {
+            return PrewarmRole::User;
+        };
+        let Some(expected_lock) = canonical_worker
+            .parent()
+            .map(|dir| dir.join(worker_kernel::AOT_COMPILE_LOCK_NAME))
+        else {
+            return PrewarmRole::User;
+        };
+        if lock_path != expected_lock {
+            return PrewarmRole::User;
+        }
+        let after_exit = after_exit_env.is_some();
+        if !after_exit
+            && worker_kernel::read_regular_aot_compile_lock_owner(&lock_path)
+                .ok()
+                .flatten()
+                != Some(worker_kernel::AotCompileLockOwner::Helper)
+        {
+            return PrewarmRole::User;
+        }
+        let expected_worker = canonical_root.join(frontend::WORKER_ENTRYPOINT_PATH);
+        let bypass_workspace_locks = canonical_worker == expected_worker;
+        return PrewarmRole::BackgroundHelper {
+            lock_path,
+            bypass_workspace_locks,
+            after_exit,
+        };
     }
-    let Some(expected_lock) = canonical_worker
-        .parent()
-        .map(|dir| dir.join(worker_kernel::AOT_COMPILE_LOCK_NAME))
-    else {
-        return false;
-    };
-    lock_path == expected_lock
+    if after_exit_env.is_some() {
+        return PrewarmRole::User;
+    }
+    let expected_lock = canonical_root
+        .join(".dart_tool")
+        .join("build_runner_accelerator")
+        .join(worker_kernel::AOT_COMPILE_LOCK_NAME);
+    if lock_path != expected_lock {
+        return PrewarmRole::User;
+    }
+    if worker_kernel::read_regular_aot_compile_lock_owner(&lock_path)
+        .ok()
+        .flatten()
+        != Some(worker_kernel::AotCompileLockOwner::Prewarm)
+    {
+        return PrewarmRole::User;
+    }
+    PrewarmRole::DetachedPrewarmChild { lock_path }
 }
 
 fn print_usage() {
@@ -318,27 +415,31 @@ Legacy stock output-policy history requires explicit recovery; see docs/compatib
 
 #[cfg(test)]
 mod tests {
-    use super::is_background_aot_helper_bypass;
+    use super::{PrewarmRole, classify_prewarm_role};
     use std::ffi::OsStr;
     use std::fs;
 
     #[test]
-    fn background_aot_helper_bypass_requires_all_invariants() {
-        let dir = crate::test_support::TempDir::new("helper-bypass");
+    fn prewarm_role_classification_and_leaked_env_invariants() {
+        let dir = crate::test_support::TempDir::new("prewarm-role");
         let root = crate::workspace::canonicalize(dir.path()).unwrap();
         let worker = root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
         fs::create_dir_all(worker.parent().unwrap()).unwrap();
         fs::write(&worker, "// worker\n").unwrap();
         let custom_worker = root.join("custom_worker.dart");
         fs::write(&custom_worker, "// custom\n").unwrap();
-        let other_dir = crate::test_support::TempDir::new("helper-bypass-other");
-        let other_worker = other_dir
-            .path()
-            .join(crate::frontend::WORKER_ENTRYPOINT_PATH);
+        let other_dir = crate::test_support::TempDir::new("prewarm-role-other");
+        let other_root = crate::workspace::canonicalize(other_dir.path()).unwrap();
+        let other_worker = other_root.join(crate::frontend::WORKER_ENTRYPOINT_PATH);
         fs::create_dir_all(other_worker.parent().unwrap()).unwrap();
         fs::write(&other_worker, "// other\n").unwrap();
 
         let expected_lock = worker
+            .parent()
+            .unwrap()
+            .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+        let custom_lock = root.join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+        let other_lock = other_worker
             .parent()
             .unwrap()
             .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
@@ -347,16 +448,10 @@ mod tests {
         };
         let root_str = root.to_string_lossy().into_owned();
         let worker_str = worker.to_string_lossy().into_owned();
+        let custom_str = custom_worker.to_string_lossy().into_owned();
+        let other_str = other_worker.to_string_lossy().into_owned();
 
-        // Exact generated worker + matching lock path + helper env => bypass.
         let valid = parse(&["prewarm", "--root", &root_str, "--worker", &worker_str]);
-        assert!(is_background_aot_helper_bypass(
-            &valid,
-            Some(OsStr::new("1")),
-            Some(expected_lock.as_os_str()),
-        ));
-
-        // Relative generated worker path also resolves to the expected worker.
         let relative = parse(&[
             "prewarm",
             "--root",
@@ -364,46 +459,186 @@ mod tests {
             "--worker",
             crate::frontend::WORKER_ENTRYPOINT_PATH,
         ]);
-        assert!(is_background_aot_helper_bypass(
-            &relative,
-            Some(OsStr::new("1")),
-            Some(expected_lock.as_os_str()),
-        ));
 
-        // Missing helper env => no bypass.
-        assert!(!is_background_aot_helper_bypass(
-            &valid,
-            None,
-            Some(expected_lock.as_os_str()),
-        ));
+        // After-exit generated worker helper needs no pre-existing lock file.
+        assert_eq!(
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new("1")),
+            ),
+            PrewarmRole::BackgroundHelper {
+                lock_path: expected_lock.clone(),
+                bypass_workspace_locks: true,
+                after_exit: true,
+            }
+        );
+        assert_eq!(
+            classify_prewarm_role(
+                &relative,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new("1")),
+            ),
+            PrewarmRole::BackgroundHelper {
+                lock_path: expected_lock.clone(),
+                bypass_workspace_locks: true,
+                after_exit: true,
+            }
+        );
 
-        // Missing or mismatched lock path => no bypass.
-        assert!(!is_background_aot_helper_bypass(
-            &valid,
-            Some(OsStr::new("1")),
-            None,
-        ));
-        let wrong_lock = root.join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
-        assert!(!is_background_aot_helper_bypass(
-            &valid,
-            Some(OsStr::new("1")),
-            Some(wrong_lock.as_os_str()),
-        ));
+        // Non-deferred helper requires an on-disk `owner=helper` lock file.
+        assert_eq!(
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                None,
+            ),
+            PrewarmRole::User
+        );
+        fs::write(&expected_lock, "pid=123\nowner=prewarm\n").unwrap();
+        assert_eq!(
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                None,
+            ),
+            PrewarmRole::User
+        );
+        fs::write(&expected_lock, "pid=123\nowner=helper\n").unwrap();
+        assert_eq!(
+            classify_prewarm_role(
+                &valid,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                None,
+            ),
+            PrewarmRole::BackgroundHelper {
+                lock_path: expected_lock.clone(),
+                bypass_workspace_locks: true,
+                after_exit: false,
+            }
+        );
 
-        // --workspace or --background => no bypass.
-        let ws = parse(&[
-            "prewarm",
-            "--root",
-            &root_str,
-            "--worker",
-            &worker_str,
-            "--workspace",
-        ]);
-        assert!(!is_background_aot_helper_bypass(
-            &ws,
-            Some(OsStr::new("1")),
-            Some(expected_lock.as_os_str()),
-        ));
+        // Legitimate worker override helpers keep the locked path (`bypass_workspace_locks: false`).
+        let custom = parse(&["prewarm", "--root", &root_str, "--worker", &custom_str]);
+        fs::write(&custom_lock, "pid=123\nowner=helper\n").unwrap();
+        assert_eq!(
+            classify_prewarm_role(
+                &custom,
+                Some(OsStr::new("1")),
+                Some(custom_lock.as_os_str()),
+                None,
+            ),
+            PrewarmRole::BackgroundHelper {
+                lock_path: custom_lock.clone(),
+                bypass_workspace_locks: false,
+                after_exit: false,
+            }
+        );
+        assert_eq!(
+            classify_prewarm_role(
+                &custom,
+                Some(OsStr::new("1")),
+                Some(custom_lock.as_os_str()),
+                Some(OsStr::new("1")),
+            ),
+            PrewarmRole::BackgroundHelper {
+                lock_path: custom_lock.clone(),
+                bypass_workspace_locks: false,
+                after_exit: true,
+            }
+        );
+        // Mismatched lock path on a worker override falls back to User.
+        assert_eq!(
+            classify_prewarm_role(
+                &custom,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                None,
+            ),
+            PrewarmRole::User
+        );
+        let other = parse(&["prewarm", "--root", &root_str, "--worker", &other_str]);
+        assert_eq!(
+            classify_prewarm_role(
+                &other,
+                Some(OsStr::new("1")),
+                Some(other_lock.as_os_str()),
+                Some(OsStr::new("1")),
+            ),
+            PrewarmRole::BackgroundHelper {
+                lock_path: other_lock.clone(),
+                bypass_workspace_locks: false,
+                after_exit: true,
+            }
+        );
+
+        // Verified detached prewarm child requires no helper/after-exit env and `owner=prewarm`.
+        let ws = parse(&["prewarm", "--root", &root_str, "--workspace"]);
+        fs::write(&expected_lock, "pid=123\nowner=prewarm\n").unwrap();
+        assert_eq!(
+            classify_prewarm_role(&ws, None, Some(expected_lock.as_os_str()), None),
+            PrewarmRole::DetachedPrewarmChild {
+                lock_path: expected_lock.clone(),
+            }
+        );
+
+        // Leaked helper env on `prewarm --workspace` must classify as User (never own/delete lock).
+        assert_eq!(
+            classify_prewarm_role(
+                &ws,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                None,
+            ),
+            PrewarmRole::User
+        );
+        // Leaked AFTER_EXIT on `prewarm --workspace` must also classify as User.
+        assert_eq!(
+            classify_prewarm_role(
+                &ws,
+                None,
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new("1"))
+            ),
+            PrewarmRole::User
+        );
+        assert_eq!(
+            classify_prewarm_role(
+                &ws,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new("1")),
+            ),
+            PrewarmRole::User
+        );
+        // Leaked lock env pointing to a helper or compile lock must not classify as DetachedPrewarmChild.
+        for foreign in [
+            "pid=123\nowner=helper\n",
+            "pid=123\nowner=compile\n",
+            "pid=123\n",
+        ] {
+            fs::write(&expected_lock, foreign).unwrap();
+            assert_eq!(
+                classify_prewarm_role(&ws, None, Some(expected_lock.as_os_str()), None),
+                PrewarmRole::User
+            );
+        }
+        fs::remove_file(&expected_lock).unwrap();
+        assert_eq!(
+            classify_prewarm_role(&ws, None, Some(expected_lock.as_os_str()), None),
+            PrewarmRole::User
+        );
+
+        // Missing lock env, --background, non-prewarm, or missing --worker => User.
+        assert_eq!(
+            classify_prewarm_role(&valid, Some(OsStr::new("1")), None, Some(OsStr::new("1"))),
+            PrewarmRole::User
+        );
         let bg = parse(&[
             "prewarm",
             "--root",
@@ -412,46 +647,34 @@ mod tests {
             &worker_str,
             "--background",
         ]);
-        assert!(!is_background_aot_helper_bypass(
-            &bg,
-            Some(OsStr::new("1")),
-            Some(expected_lock.as_os_str()),
-        ));
-
-        // Non-prewarm command => no bypass.
+        assert_eq!(
+            classify_prewarm_role(
+                &bg,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new("1")),
+            ),
+            PrewarmRole::User
+        );
         let build = parse(&["build", "--root", &root_str, "--worker", &worker_str]);
-        assert!(!is_background_aot_helper_bypass(
-            &build,
-            Some(OsStr::new("1")),
-            Some(expected_lock.as_os_str()),
-        ));
-
-        // Missing --worker => no bypass.
+        assert_eq!(
+            classify_prewarm_role(
+                &build,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new("1")),
+            ),
+            PrewarmRole::User
+        );
         let no_worker = parse(&["prewarm", "--root", &root_str]);
-        assert!(!is_background_aot_helper_bypass(
-            &no_worker,
-            Some(OsStr::new("1")),
-            Some(expected_lock.as_os_str()),
-        ));
-
-        // Worker override (custom path or another root's generated worker) => no bypass.
-        let custom_str = custom_worker.to_string_lossy().into_owned();
-        let custom = parse(&["prewarm", "--root", &root_str, "--worker", &custom_str]);
-        assert!(!is_background_aot_helper_bypass(
-            &custom,
-            Some(OsStr::new("1")),
-            Some(expected_lock.as_os_str()),
-        ));
-        let other_str = other_worker.to_string_lossy().into_owned();
-        let other = parse(&["prewarm", "--root", &root_str, "--worker", &other_str]);
-        let other_lock = other_worker
-            .parent()
-            .unwrap()
-            .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
-        assert!(!is_background_aot_helper_bypass(
-            &other,
-            Some(OsStr::new("1")),
-            Some(other_lock.as_os_str()),
-        ));
+        assert_eq!(
+            classify_prewarm_role(
+                &no_worker,
+                Some(OsStr::new("1")),
+                Some(expected_lock.as_os_str()),
+                Some(OsStr::new("1")),
+            ),
+            PrewarmRole::User
+        );
     }
 }
