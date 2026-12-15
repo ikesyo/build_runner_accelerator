@@ -120,7 +120,17 @@ fn run() -> io::Result<()> {
             options.settings.workspace = false;
         }
     }
-    let _coordination = if discovery.as_ref().is_some_and(|info| info.build_workspace) {
+    let is_workspace = discovery.as_ref().is_some_and(|info| info.build_workspace);
+    if options.command == "prewarm"
+        && options.background
+        && is_workspace
+        && workspace_mode::has_marker(&options.root)?
+        && worker_kernel::aot_compile_lock_is_active(&options.root)
+    {
+        eprintln!("Rust AOT prewarm is already running; nothing to do");
+        return Ok(());
+    }
+    let _coordination = if is_workspace {
         Some(workspace_lock::WorkspaceCoordination::acquire(
             &options.root,
             true,
@@ -133,59 +143,58 @@ fn run() -> io::Result<()> {
     } else {
         None
     };
-    // Hold exclusive ownership throughout native execution, including watch.
-    let _workspace_lock = match options.command.as_str() {
-        "build" | "watch" => Some(if let Some(info) = &discovery {
-            if info.build_workspace {
-                workspace_lock::WorkspaceLock::acquire_all(
-                    info.output_packages
-                        .values()
-                        .map(std::path::PathBuf::as_path),
-                )?
-            } else {
-                workspace_lock::WorkspaceLock::acquire(&options.root)?
-            }
-        } else {
-            workspace_lock::WorkspaceLock::acquire(&options.root)?
-        }),
-        _ => None,
+    // Hold exclusive ownership throughout native execution, including watch
+    // and workspace prewarm (which writes workspace manifest/worker/marker state).
+    let _workspace_lock = if is_workspace {
+        let info = discovery.as_ref().unwrap();
+        Some(workspace_lock::WorkspaceLock::acquire_all(
+            info.output_packages
+                .values()
+                .map(std::path::PathBuf::as_path),
+        )?)
+    } else if matches!(options.command.as_str(), "build" | "watch") {
+        Some(workspace_lock::WorkspaceLock::acquire(&options.root)?)
+    } else {
+        None
     };
-    if matches!(options.command.as_str(), "build" | "watch") {
-        if let Some(info) = &discovery {
-            if info.build_workspace {
-                let checked = workspace_discovery::discover(&original_root)?;
-                if checked != *info {
+    if is_workspace {
+        let info = discovery.as_ref().unwrap();
+        let checked = workspace_discovery::discover(&original_root)?;
+        if checked != *info {
+            return frontend::unsupported(
+                "workspace configuration changed while acquiring locks; retry",
+            );
+        }
+        options.workspace_output_packages = info.output_packages.clone();
+        if matches!(options.command.as_str(), "build" | "watch") {
+            for root in info.output_packages.values() {
+                if root.join(frontend::STOCK_OUTPUT_POLICY_STATE).exists() {
                     return frontend::unsupported(
-                        "workspace configuration changed while acquiring locks; retry",
+                        "legacy stock output-policy history cannot be reused; follow docs/compatibility-cleanup.md#safe-recovery",
                     );
                 }
-                options.workspace_output_packages = info.output_packages.clone();
-                for root in info.output_packages.values() {
-                    if root.join(frontend::STOCK_OUTPUT_POLICY_STATE).exists() {
-                        return frontend::unsupported(
-                            "legacy stock output-policy history cannot be reused; follow docs/compatibility-cleanup.md#safe-recovery",
-                        );
-                    }
-                }
-                workspace_mode::prepare(info)?;
-            } else {
-                workspace_mode::reject_individual_after_workspace(&options.root)?;
             }
-        } else {
-            workspace_mode::reject_individual_after_workspace(&options.root)?;
         }
-        if options
+        let owned_aot_lock = if options.command == "prewarm" {
+            _background_lock
+                .as_ref()
+                .map(worker_kernel::BackgroundAotLock::path)
+        } else {
+            None
+        };
+        workspace_mode::prepare(info, owned_aot_lock)?;
+    } else {
+        workspace_mode::reject_individual_after_workspace(&options.root)?;
+    }
+    if matches!(options.command.as_str(), "build" | "watch")
+        && options
             .root
             .join(frontend::STOCK_OUTPUT_POLICY_STATE)
             .exists()
-        {
-            return frontend::unsupported(
-                "legacy stock output-policy history cannot be reused; stop all builders and reset both build states as described in docs/compatibility-cleanup.md#safe-recovery",
-            );
-        }
-    }
-    if options.command == "prewarm" {
-        workspace_mode::reject_individual_after_workspace(&options.root)?;
+    {
+        return frontend::unsupported(
+            "legacy stock output-policy history cannot be reused; stop all builders and reset both build states as described in docs/compatibility-cleanup.md#safe-recovery",
+        );
     }
     if matches!(options.command.as_str(), "build" | "watch") && !options.settings.only_check {
         options.settings.legacy_keep_modified_outputs =
@@ -214,7 +223,13 @@ fn run() -> io::Result<()> {
             worker_kernel::apply_default_worker_aot_policy(&options.command);
             watch::run(&options)
         }
-        "prewarm" => frontend::run_aot_prewarm(&options),
+        "prewarm" => {
+            if options.background {
+                frontend::run_prewarm_detached(&options, _workspace_lock, _coordination)
+            } else {
+                frontend::run_aot_prewarm(&options)
+            }
+        }
         command => {
             print_usage();
             Err(io::Error::new(
@@ -235,7 +250,7 @@ Options: --root PATH --dart PATH --jobs N --interval-ms N --worker PACKAGE:EXECU
 --define BUILDER=OPTION=VALUE --release | --no-release | -r --config NAME | -c NAME
 --enable-experiment NAME (repeat or comma-separate)
 --build-filter PATH (build/watch), --only-check | --keep-modified-outputs (build only)
---workspace (build only; non-optional builders, no filters/policies/config/defines)
+--workspace (build/prewarm; non-optional builders, no filters/policies/config/defines)
 --delete-conflicting-outputs | -d (retired; no effect), --help | -h, --version
 Output policies and filters support the validated normal-builder demand subset.
 Unsupported manifest/state/API transitions fail before output/graph publication.

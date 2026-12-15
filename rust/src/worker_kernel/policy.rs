@@ -175,12 +175,13 @@ pub(super) fn sdk_summary_prewarm_enabled(root: &Path) -> bool {
     !root.join(".dart_tool/build_resolvers/sdk.sum").is_file()
 }
 
-pub(super) fn prewarm_jobs() -> usize {
-    if let Ok(value) = env::var("BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_JOBS")
-        && let Ok(jobs) = value.parse::<usize>()
-    {
-        return jobs;
-    }
+pub(super) fn configured_prewarm_jobs() -> Option<usize> {
+    env::var("BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_JOBS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+}
+
+pub(super) fn default_prewarm_jobs() -> usize {
     // The AOT compile is mostly single-threaded; spend about half the
     // machine on prewarm.
     thread::available_parallelism()

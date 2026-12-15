@@ -45,7 +45,13 @@ void main() {
       expect(settings.onlyCheck, expected['only_check']);
       expect(settings.keepModifiedOutputs, expected['keep_modified_outputs']);
       expect(settings.deletionFlag, expected['deletion']);
-      if (c['name'] == 'build --workspace') expect(settings.workspace, isTrue);
+      if (const {
+        'build --workspace',
+        'prewarm --workspace',
+        'prewarm --background --workspace',
+      }.contains(c['name'])) {
+        expect(settings.workspace, isTrue);
+      }
     });
   }
 }

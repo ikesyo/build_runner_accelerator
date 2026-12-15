@@ -63,6 +63,8 @@ To warm the worker before the first build, run this after pub get:
 
 ```bash
 dart run build_runner_accelerator prewarm --background
+# For Pub workspaces:
+dart run build_runner_accelerator prewarm --background --workspace
 ```
 
 Prewarm prepares caches but does not run build actions. It is optional.

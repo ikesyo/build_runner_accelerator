@@ -122,11 +122,11 @@ The launcher recognizes these options:
 | `--only-check`, `--keep-modified-outputs` | Build-only output policies for the normal-builder demand subset; see [output policies](#output-policies). |
 | `--build-filter PATTERN` | Select build/watch outputs; syntax and manifest limits are in [ADR 0032](adr/0032-native-build-filter-demand-and-output-state.md). |
 | `--api-cutoff BUILDER` | Opt a builder into the API-signature early cutoff; repeatable. See [API-signature early cutoff](#api-signature-early-cutoff). |
-| `--workspace` | Build all packages in a Pub workspace within the subset below. |
+| `--workspace` | Build or prewarm all packages in a Pub workspace within the subset below. |
 | `--define`, `--release`, `--no-release`, `--config` | Resolve `build_runner` settings; see [configuration](configuration.md). |
 | `--enable-experiment NAME` | Enable Dart language experiments in generated workers; repeat or comma-separate. Shared-part imports require `enhanced-parts`. |
 | `--delete-conflicting-outputs`, `-d` | Accepted retired flags throughout the supported runner window; they have no effect and are never added automatically. |
-| `prewarm [--background]` | Prepare caches without running builders. |
+| `prewarm [--background] [--workspace]` | Prepare caches without running builders. |
 
 Unsupported commands and options fail before native download or workspace
 setup. Configuration values retain their token boundaries, even when they
@@ -171,8 +171,12 @@ dependencies and phase barriers are preserved, and outputs plus graph are
 published only after all actions succeed. See [ADR 0046](adr/0046-workspace-action-scheduler.md).
 Switching between workspace and individual-package builds, or changing the set
 of output packages, requires the [state reset](compatibility-cleanup.md#safe-recovery).
-Individual-package prewarm also requires that reset after
-a workspace build.
+`prewarm --workspace` prepares the workspace manifest, worker AOT, and shared
+SDK summary under the same lock and scope rules (skipping member source sweeps
+by default; see [Prewarm](#prewarm)). Running `prewarm --workspace` alone
+establishes workspace scope (even before any workspace build), so
+individual-package builds and prewarms in members are rejected afterwards
+until that reset.
 If a background worker compilation lock exists in an output package, the
 workspace build fails; wait for compilation to finish before retrying.
 Pending publication recovery must be resolved before any reset. See
@@ -398,22 +402,59 @@ dart pub get
 dart run build_runner_accelerator prewarm --background
 ```
 
+For Pub workspaces, pass `--workspace` (with or without `--background`):
+
+```bash
+dart pub get
+dart run build_runner_accelerator prewarm --background --workspace
+```
+
+Root-only `prewarm` prepares only the root package's manifest, worker, and
+sources and does not prepare a workspace build; use `--workspace` when warming
+caches for `build --workspace`. Running `prewarm --workspace` alone establishes
+workspace scope (writing the workspace-mode marker), so individual-package
+builds and prewarms in members are rejected afterwards until you follow the
+[state reset](compatibility-cleanup.md#safe-recovery). Outside a Pub workspace,
+`prewarm --workspace` falls back to single-package prewarm.
+
+In Pub workspace mode, `prewarm --workspace` prepares the workspace manifest,
+worker AOT, and shared SDK summary, and skips the member source analysis sweep
+by default. In synthetic multi-package workspace measurements, sweeping member
+sources added substantial prewarm time for little first-build recovery because
+generated part files do not exist yet during prewarm (so many byte-store
+entries miss the keys the build later consults) and the dependency-parse cache
+(`dep_parse`) is not warmed. Consequently, the first `build --workspace` still
+pays analysis-cache creation on cold caches. To opt into sweeping member
+sources, set `BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_DIRS` (for example
+`lib` or `lib,test`) to sweep those subdirectories across each output package;
+`none` keeps SDK-summary warming only.
+
 Background prewarm returns promptly and logs to
-`.dart_tool/build_runner_accelerator/prewarm.log`. A worker AOT compile lock
-prevents duplicate worker AOT compiles. Prewarm runs no build actions. It fails
-explicitly when native execution is unavailable or unsupported. Filters and other
-build-only arguments are rejected. Set `BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM=0` to
-skip its analysis sweep.
+`.dart_tool/build_runner_accelerator/prewarm.log` (at the workspace root for
+`--workspace`). A worker AOT compile lock prevents duplicate worker AOT
+compiles. Prewarm runs no build actions. It fails explicitly when native
+execution is unavailable or unsupported. Filters and other build-only arguments
+are rejected, and `--workspace` also rejects named configs and `--define`. Set
+`BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM=0` to disable analysis prewarm
+entirely (both source sweeps and SDK-summary warming).
 
 ### CI caches
 
 Restore the cache directory selected by `BUILD_RUNNER_ACCELERATOR_CACHE`
 before running foreground `prewarm` or `build`, then save it using your CI
-provider. Include OS/architecture, package version, SDK, resolved dependencies
-and relevant source changes in the provider's cache key. The cache holds both
-worker AOT artifacts and analyzer entries; no accelerator key command is needed.
-Build and prewarm validate restored artifacts and regenerate stale entries.
-Internal keys, metadata and cache layouts are not public persistence APIs.
+provider. For Pub workspaces, warm the cache with `prewarm --workspace` rather
+than root-only `prewarm`, since root prewarm does not prepare a workspace
+build's manifest or worker AOT. By default `prewarm --workspace` skips member
+source sweeps (warming only the shared SDK summary alongside the manifest and
+worker AOT), so the first workspace build still populates the analyzer byte
+store and dependency-parse cache (`dep_parse`). Opting into member sweeps with
+`BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_DIRS` targets analyzer byte-store
+entries only; `dep_parse` stays cold until the first build. Include
+OS/architecture, package version, SDK, resolved dependencies and relevant source
+changes in the provider's cache key. The cache holds both worker AOT artifacts
+and analyzer entries; no accelerator key command is needed. Build and prewarm
+validate restored artifacts and regenerate stale entries. Internal keys,
+metadata and cache layouts are not public persistence APIs.
 
 ## Binary selection and integrity
 

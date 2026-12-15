@@ -13,7 +13,7 @@ pub(crate) use compile::dart_sdk_root_for_binary;
 pub(crate) use lock::BackgroundAotLock;
 pub(crate) use lock::{
     AOT_COMPILE_LOCK_NAME, acquire_background_aot_lock, acquire_deferred_background_aot_lock,
-    take_background_aot_lock, wait_for_background_spawner_exit,
+    aot_compile_lock_is_active, take_background_aot_lock, wait_for_background_spawner_exit,
 };
 #[allow(unused_imports)]
 // Preserve the existing crate::worker_kernel::BACKGROUND_AOT_SPAWNER_ENV path.
@@ -32,7 +32,8 @@ use compile::{
     prepare_worker_kernel, replace_file, spawn_background_worker_aot,
 };
 use policy::{
-    AotRequest, aot_request, configured_worker_aot, configured_worker_kernel, prewarm_jobs,
+    AotRequest, aot_request, configured_prewarm_jobs, configured_worker_aot,
+    configured_worker_kernel, default_prewarm_jobs,
 };
 use shared_cache::{kernel_stamp_is_current, restore_shared_aot};
 
@@ -344,14 +345,22 @@ pub(crate) fn early_worker_kind(force_jit: bool) -> Option<EarlyWorkerKind> {
     }
 }
 
-/// Spawn JIT `AnalysisDriver` processes that resolve the workspace package's
-/// sources into the shared byte store, priming both cold-start caches in one
-/// `prewarm` step. The caller joins with [`AnalysisPrewarm::wait_for_children`];
-/// `None` means the shared byte store is disabled, the accelerator package
-/// cannot be located, the workspace has no package config yet, or another
-/// prewarm window already owns the shards.
-pub(crate) fn start_analysis_prewarm(root: &Path, dart_binary: &str) -> Option<AnalysisPrewarm> {
-    spawn_analysis_prewarm(root, dart_binary, "prewarm")
+/// Spawn JIT `AnalysisDriver` processes that prime the shared analyzer caches
+/// during `prewarm`. In single-package mode (`package_roots` empty), shards
+/// resolve the package's default source directories into the shared byte store.
+/// In workspace mode (`package_roots` non-empty), the default is SDK-summary
+/// warming only (`--dirs none`); setting
+/// `BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_DIRS` opts into sweeping those
+/// subdirectories across each output package root. The caller joins with
+/// [`AnalysisPrewarm::wait_for_children`]; `None` means the shared byte store
+/// is disabled, the accelerator package cannot be located, the workspace has
+/// no package config yet, or another prewarm window already owns the shards.
+pub(crate) fn start_analysis_prewarm(
+    root: &Path,
+    dart_binary: &str,
+    package_roots: &[PathBuf],
+) -> Option<AnalysisPrewarm> {
+    spawn_analysis_prewarm_options(root, dart_binary, "prewarm", None, None, package_roots)
 }
 
 /// Same spawner bound to the manifest-generation window: the shards fill the
@@ -536,7 +545,83 @@ fn prewarm_script_path(root: &Path) -> Option<PathBuf> {
 static ANALYSIS_PREWARM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn spawn_analysis_prewarm(root: &Path, dart_binary: &str, window: &str) -> Option<AnalysisPrewarm> {
-    spawn_analysis_prewarm_options(root, dart_binary, window, None, None)
+    spawn_analysis_prewarm_options(root, dart_binary, window, None, None, &[])
+}
+
+fn analysis_prewarm_package_root_args(root: &Path, package_roots: &[PathBuf]) -> Vec<PathBuf> {
+    package_roots
+        .iter()
+        .map(|package_root| {
+            let relative = package_root.strip_prefix(root).unwrap_or(package_root);
+            if relative.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                relative.to_path_buf()
+            }
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AnalysisPrewarmPlan {
+    dirs: Option<String>,
+    sdk_summary_only: bool,
+    shards: usize,
+    package_roots: Vec<PathBuf>,
+}
+
+fn analysis_prewarm_dirs_is_sdk_summary_only(dirs: Option<&str>) -> bool {
+    dirs.is_some_and(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .all(|dir| dir.is_empty() || dir == "none")
+    })
+}
+
+fn resolve_analysis_prewarm_dirs(
+    explicit_dirs: Option<&str>,
+    env_dirs: Option<&str>,
+    workspace_mode: bool,
+) -> Option<String> {
+    explicit_dirs
+        .map(str::to_owned)
+        .or_else(|| {
+            env_dirs
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| workspace_mode.then(|| "none".to_owned()))
+}
+
+fn plan_analysis_prewarm(
+    root: &Path,
+    explicit_jobs: Option<usize>,
+    default_jobs: usize,
+    explicit_dirs: Option<&str>,
+    env_dirs: Option<&str>,
+    package_roots: &[PathBuf],
+) -> AnalysisPrewarmPlan {
+    let workspace_mode = !package_roots.is_empty();
+    let dirs = resolve_analysis_prewarm_dirs(explicit_dirs, env_dirs, workspace_mode);
+    let sdk_summary_only = analysis_prewarm_dirs_is_sdk_summary_only(dirs.as_deref());
+    let shards = match explicit_jobs {
+        Some(0) => 0,
+        _ if sdk_summary_only => 1,
+        Some(jobs) => jobs,
+        None => default_jobs,
+    };
+    let package_roots = if sdk_summary_only {
+        Vec::new()
+    } else {
+        analysis_prewarm_package_root_args(root, package_roots)
+    };
+    AnalysisPrewarmPlan {
+        dirs,
+        sdk_summary_only,
+        shards,
+        package_roots,
+    }
 }
 
 fn spawn_analysis_prewarm_options(
@@ -545,6 +630,7 @@ fn spawn_analysis_prewarm_options(
     window: &str,
     jobs: Option<usize>,
     dirs: Option<&str>,
+    package_roots: &[PathBuf],
 ) -> Option<AnalysisPrewarm> {
     if env_flag_disabled("BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM")
         || !crate::worker::shared_analysis_cache_enabled()
@@ -561,8 +647,18 @@ fn spawn_analysis_prewarm_options(
         ANALYSIS_PREWARM_ACTIVE.store(false, Ordering::Release);
         return None;
     };
-    let shards = jobs.unwrap_or_else(prewarm_jobs);
-    if shards == 0 {
+    let explicit_jobs = jobs.or_else(configured_prewarm_jobs);
+    let default_jobs = default_prewarm_jobs();
+    let env_dirs = env::var("BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_DIRS").ok();
+    let plan = plan_analysis_prewarm(
+        root,
+        explicit_jobs,
+        default_jobs,
+        dirs,
+        env_dirs.as_deref(),
+        package_roots,
+    );
+    if plan.shards == 0 {
         ANALYSIS_PREWARM_ACTIVE.store(false, Ordering::Release);
         return None;
     }
@@ -570,12 +666,7 @@ fn spawn_analysis_prewarm_options(
         ANALYSIS_PREWARM_ACTIVE.store(false, Ordering::Release);
         return None;
     };
-    let dirs = dirs.map(str::to_owned).or_else(|| {
-        env::var("BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_DIRS")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-    });
-    let children: Vec<Child> = (0..shards)
+    let children: Vec<Child> = (0..plan.shards)
         .filter_map(|shard| {
             let mut command = Command::new(dart_binary);
             command
@@ -584,9 +675,12 @@ fn spawn_analysis_prewarm_options(
                 .arg("--shard")
                 .arg(shard.to_string())
                 .arg("--shards")
-                .arg(shards.to_string());
-            if let Some(dirs) = &dirs {
+                .arg(plan.shards.to_string());
+            if let Some(dirs) = &plan.dirs {
                 command.arg("--dirs").arg(dirs);
+            }
+            for package_root in &plan.package_roots {
+                command.arg("--package-root").arg(package_root);
             }
             command
                 .current_dir(root)
@@ -605,8 +699,13 @@ fn spawn_analysis_prewarm_options(
         ANALYSIS_PREWARM_ACTIVE.store(false, Ordering::Release);
         None
     } else {
+        let activity = if plan.sdk_summary_only {
+            "warming SDK summary"
+        } else {
+            "resolving workspace sources"
+        };
         eprintln!(
-            "analysis prewarm[{window}]: {} shard(s) resolving workspace sources",
+            "analysis prewarm[{window}]: {} shard(s) {activity}",
             children.len()
         );
         Some(AnalysisPrewarm { children })

@@ -91,6 +91,7 @@ Future<void> main(List<String> args) async {
   var shard = 0;
   var shards = 1;
   var warmDirs = _defaultWarmDirs;
+  final packageRoots = <String>[];
   for (var i = 0; i < args.length; i++) {
     switch (args[i]) {
       case '--shard':
@@ -103,6 +104,8 @@ Future<void> main(List<String> args) async {
             .map((d) => d.trim())
             .where((d) => d.isNotEmpty && d != 'none')
             .toList();
+      case '--package-root':
+        packageRoots.add(args[++i]);
     }
   }
 
@@ -170,19 +173,27 @@ Future<void> main(List<String> args) async {
   );
   final session = driver.currentSession;
 
-  final files = <String>[];
-  for (final dir in warmDirs) {
-    final directory = Directory(p.join(root, dir));
-    if (!directory.existsSync()) continue;
-    files.addAll(
-      directory
-          .listSync(recursive: true)
-          .whereType<File>()
-          .map((file) => file.path)
-          .where((path) => path.endsWith('.dart')),
-    );
+  final scanRoots = packageRoots.isEmpty
+      ? [root]
+      : [
+          for (final packageRoot in packageRoots)
+            p.normalize(p.join(root, packageRoot)),
+        ];
+  final fileSet = <String>{};
+  for (final scanRoot in scanRoots) {
+    for (final dir in warmDirs) {
+      final directory = Directory(p.join(scanRoot, dir));
+      if (!directory.existsSync()) continue;
+      fileSet.addAll(
+        directory
+            .listSync(recursive: true)
+            .whereType<File>()
+            .map((file) => file.path)
+            .where((path) => path.endsWith('.dart')),
+      );
+    }
   }
-  files.sort();
+  final files = fileSet.toList()..sort();
 
   var warmed = 0;
   final stopwatch = Stopwatch()..start();

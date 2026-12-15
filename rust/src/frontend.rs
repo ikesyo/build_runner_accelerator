@@ -760,9 +760,6 @@ pub(crate) fn worker_executable(options: &Options, config: &RustBuildConfig) -> 
 }
 
 pub(crate) fn run_aot_prewarm(options: &Options) -> io::Result<()> {
-    if options.background {
-        return run_prewarm_detached(options);
-    }
     // The background compile lock is owned by main (taken at process
     // start, before any check that can exit early). For an after-exit
     // helper, main has already waited for the spawning build to exit
@@ -786,12 +783,23 @@ pub(crate) fn run_aot_prewarm(options: &Options) -> io::Result<()> {
         worker_executable(options, &build_config)?
     };
     let dart_binary = options.dart_binary.as_deref().unwrap_or("dart");
-    // Warm the shared analyzer byte store alongside the worker AOT compile:
-    // the JIT prewarm overlaps the compile and continues to completion.
-    // Opt out with BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM=0 for serial
-    // foreground/CI runs where the sweep cost has nothing to hide behind.
+    let package_roots: Vec<std::path::PathBuf> = if options.settings.workspace {
+        options
+            .workspace_output_packages
+            .values()
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Prime analyzer caches alongside the worker AOT compile: single-package
+    // prewarm sweeps default source directories into the shared byte store,
+    // while workspace prewarm warms only the shared SDK summary by default
+    // unless BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_DIRS opts into a
+    // member sweep. Opt out completely with
+    // BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM=0.
     let analysis_prewarm = analysis_prewarm_enabled()
-        .then(|| start_analysis_prewarm(&workspace.root, dart_binary))
+        .then(|| start_analysis_prewarm(&workspace.root, dart_binary, &package_roots))
         .flatten();
     let artifact = prewarm_worker_aot(&workspace, dart_binary, &worker)?;
     if let Some(analysis_prewarm) = analysis_prewarm {
@@ -817,7 +825,11 @@ fn load_prewarm_workspace(options: &Options) -> io::Result<Workspace> {
 /// taken here and passed to the child through the environment, which both
 /// makes a second `--background` invocation a no-op and lets concurrent
 /// builds wait for the published artifact instead of recompiling.
-fn run_prewarm_detached(options: &Options) -> io::Result<()> {
+pub(crate) fn run_prewarm_detached(
+    options: &Options,
+    workspace_lock: Option<crate::workspace_lock::WorkspaceLock>,
+    coordination: Option<crate::workspace_lock::WorkspaceCoordination>,
+) -> io::Result<()> {
     // Fail fast on an unresolved workspace before touching the lock.
     // The canonical workspace root must back every path the child recomputes:
     // the compile-lock comparison in `prepare_worker_aot` is textual.
@@ -832,6 +844,12 @@ fn run_prewarm_detached(options: &Options) -> io::Result<()> {
         eprintln!("Rust AOT prewarm is already running; nothing to do");
         return Ok(());
     }
+    // Release workspace/coordination locks before spawning the detached child
+    // so a workspace prewarm child can acquire its exclusive locks without
+    // racing its own parent. The compile lock stays held until the child takes
+    // ownership (or is removed below if spawning fails).
+    drop(workspace_lock);
+    drop(coordination);
     let result = spawn_detached_prewarm(options, &workspace, &generated_dir, &lock_path);
     if result.is_err() {
         let _ = fs::remove_file(&lock_path);

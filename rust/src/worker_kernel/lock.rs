@@ -23,6 +23,24 @@ pub(crate) struct BackgroundAotLock {
     pub(super) path: PathBuf,
 }
 
+impl BackgroundAotLock {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Whether the workspace-root AOT compile lock currently exists and has not
+/// expired. Used by `prewarm --background --workspace` to exit as a no-op
+/// before taking exclusive workspace locks while a workspace prewarm or build
+/// compile is already in flight.
+pub(crate) fn aot_compile_lock_is_active(root: &Path) -> bool {
+    let lock_path = root
+        .join(".dart_tool")
+        .join("build_runner_accelerator")
+        .join(AOT_COMPILE_LOCK_NAME);
+    lock_path.is_file() && !background_aot_lock_is_stale(&lock_path)
+}
+
 pub(crate) fn take_background_aot_lock() -> Option<BackgroundAotLock> {
     env::var_os(BACKGROUND_AOT_LOCK_ENV).map(|path| BackgroundAotLock {
         path: PathBuf::from(path),

@@ -293,6 +293,7 @@ pub(super) fn prepare_worker_aot(
             "sdk-summary",
             Some(1),
             Some("none"),
+            &[],
         )
     } else {
         None
