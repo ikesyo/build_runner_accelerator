@@ -21,11 +21,17 @@ locks. Use the same lock files as individual native builds; failure to acquire
 any lock releases all acquired locks. Stock processes still require external
 serialization as in ADR 0040.
 
-Workspace execution also holds an exclusive coordination lock against prewarm,
-which takes a shared coordination lock and can still overlap ordinary
-individual-package builds. After workspace state exists, individual prewarm
-requires the same scope reset as an individual build, so it cannot replace
-the workspace worker catalog.
+Workspace execution (`build --workspace` and `prewarm --workspace`) holds an
+exclusive coordination lock and acquires all output-package locks. Individual
+prewarm still takes a shared coordination lock and can overlap ordinary
+individual-package builds. `prewarm --workspace` prepares the workspace
+manifest, worker AOT, and shared SDK summary, defaulting to SDK-summary-only
+analysis warming with `BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM_DIRS` as an
+opt-in for member source sweeps. It writes the workspace-mode marker even
+before any workspace build runs, establishing durable workspace scope;
+consequently, individual builds and individual prewarms in members are
+rejected afterwards until a cold state reset, so they cannot replace the
+workspace worker catalog or mix scopes.
 
 Keep the workspace graph and undo journal at the Pub workspace root. Before
 workspace execution, reject existing individual native graphs or unfinished

@@ -36,9 +36,11 @@ Topology changes and watch after retained output history are unsupported.
     case 'prewarm':
       buffer.write(
         '''  --background           Prepare caches in a detached process
+  --workspace            Prepare caches for all Pub workspace packages (supported subset)
 
-Prepares caches without running builders. Build filters, output policies and
-workspace builds are unsupported.
+Prepares caches without running builders. Build filters and output policies are
+unsupported. Workspace prewarm excludes named configs and --define; optional,
+shared-part and trigger-only builders are unsupported in workspaces.
 ''',
       );
   }

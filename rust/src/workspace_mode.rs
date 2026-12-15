@@ -47,8 +47,16 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Whether the workspace-mode state marker currently exists at `root`.
+pub(crate) fn has_marker(root: &Path) -> io::Result<bool> {
+    exists(&root.join(MARKER))
+}
+
 /// Called with locks for every output package, before graph reuse or recovery.
-pub(crate) fn prepare(info: &WorkspaceDiscovery) -> io::Result<()> {
+/// A detached `prewarm --workspace` child already owns the compile lock at
+/// `info.root` (`owned_aot_lock`) and must not reject itself, while still
+/// rejecting any unowned compile lock or any compile lock in a member.
+pub(crate) fn prepare(info: &WorkspaceDiscovery, owned_aot_lock: Option<&Path>) -> io::Result<()> {
     let marker = info.root.join(MARKER);
     let has_marker = exists(&marker)?;
     let expected = marker_content(info)?;
@@ -59,7 +67,9 @@ pub(crate) fn prepare(info: &WorkspaceDiscovery) -> io::Result<()> {
     }
     for root in info.output_packages.values() {
         let state = root.join(".dart_tool/build_runner_accelerator");
-        if exists(&state.join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME))? {
+        let aot_lock = state.join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+        if exists(&aot_lock)? && !(root == &info.root && owned_aot_lock == Some(aot_lock.as_path()))
+        {
             return Err(io::Error::other(format!(
                 "background worker compilation lock exists at {}; wait for it to finish or follow the recovery guide before building the workspace",
                 root.display()
@@ -141,12 +151,12 @@ mod tests {
         let graph = member.join(".dart_tool/build_runner_accelerator/graph-v3.bin");
         fs::create_dir_all(graph.parent().unwrap()).unwrap();
         fs::write(&graph, b"individual state").unwrap();
-        assert!(prepare(&info).is_err());
+        assert!(prepare(&info, None).is_err());
         assert!(!root.join(MARKER).exists());
         fs::remove_file(graph).unwrap();
         let root_graph = root.join(".dart_tool/build_runner_accelerator/graph-v3.bin");
         fs::write(&root_graph, b"root individual state").unwrap();
-        assert!(prepare(&info).is_err());
+        assert!(prepare(&info, None).is_err());
         assert!(!root.join(MARKER).exists());
         assert_eq!(fs::read(&root_graph).unwrap(), b"root individual state");
         fs::remove_file(root_graph).unwrap();
@@ -154,15 +164,26 @@ mod tests {
             .join(".dart_tool/build_runner_accelerator")
             .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
         fs::write(&aot_lock, b"background compilation").unwrap();
-        assert!(prepare(&info).is_err());
-        assert!(!root.join(MARKER).exists());
-        fs::remove_file(aot_lock).unwrap();
-        prepare(&info).unwrap();
-        prepare(&info).unwrap();
+        assert!(prepare(&info, None).is_err());
+        assert!(!has_marker(&root).unwrap());
+        // A detached workspace prewarm child owns the root compile lock and
+        // may proceed, but a foreign lock in a member is still rejected.
+        let member_aot_lock = member
+            .join(".dart_tool/build_runner_accelerator")
+            .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
+        fs::write(&member_aot_lock, b"member background compilation").unwrap();
+        assert!(prepare(&info, Some(&aot_lock)).is_err());
+        assert!(prepare(&info, Some(&member_aot_lock)).is_err());
+        assert!(!has_marker(&root).unwrap());
+        fs::remove_file(&member_aot_lock).unwrap();
+        prepare(&info, Some(&aot_lock)).unwrap();
+        assert!(has_marker(&root).unwrap());
+        fs::remove_file(&aot_lock).unwrap();
+        prepare(&info, None).unwrap();
         assert!(reject_individual_after_workspace(&root).is_err());
         assert!(reject_individual_after_workspace(&member).is_err());
         info.output_packages.remove("member");
-        assert!(prepare(&info).is_err());
+        assert!(prepare(&info, None).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

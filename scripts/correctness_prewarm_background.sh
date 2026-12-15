@@ -27,11 +27,15 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 fail() {
-  local prewarm_log="$workspace/.dart_tool/build_runner_accelerator/prewarm.log"
-  if [[ -f "$prewarm_log" ]]; then
-    printf '%s\n' "--- $prewarm_log ---" >&2
-    sed -n '1,260p' "$prewarm_log" >&2
-  fi
+  local log_root
+  for log_root in "$workspace" "${ws_bg:-}"; do
+    [[ -n "$log_root" ]] || continue
+    local prewarm_log="$log_root/.dart_tool/build_runner_accelerator/prewarm.log"
+    if [[ -f "$prewarm_log" ]]; then
+      printf '%s\n' "--- $prewarm_log ---" >&2
+      sed -n '1,260p' "$prewarm_log" >&2
+    fi
+  done
   VERIFY_SCRIPT_LABEL=prewarm-background VERIFY_FAIL_LOG_DIR="$temporary_dir" verification_fail "$@"
 }
 
@@ -167,5 +171,37 @@ if grep -Fq 'Rust worker AOT compile: elapsed_us=' "$temporary_dir/launcher.log"
   fail 'dart launcher prewarm recompiled a warm worker'
 fi
 
-printf 'prewarm-background: background=yes idempotent=yes single-flight=yes waited=%s launcher=yes\n' \
+# --- Pub workspace detached prewarm -----------------------------------------
+ws_bg_fixture_dir="$repo_root/fixtures/workspace_json_app"
+ws_bg="$workspace_parent/ws-bg"
+ws_bg_cache="$temporary_dir/shared-cache-ws-bg"
+cp -R "$ws_bg_fixture_dir" "$ws_bg"
+find "$ws_bg" -name .dart_tool -type d -prune -exec rm -rf {} +
+(cd "$ws_bg" && PUB_CACHE="$pub_cache" "$dart_bin" \
+  --suppress-analytics pub get --offline >/dev/null) ||
+  fail "pub get failed: $ws_bg"
+
+BUILD_RUNNER_ACCELERATOR_CACHE="$ws_bg_cache" \
+  run_runner "$ws_bg/a" "$temporary_dir/ws-bg1.log" prewarm --background --workspace ||
+  fail 'workspace background prewarm failed to start'
+BUILD_RUNNER_ACCELERATOR_CACHE="$ws_bg_cache" \
+  run_runner "$ws_bg" "$temporary_dir/ws-bg2.log" prewarm --background --workspace ||
+  fail 'second workspace background prewarm failed'
+grep -Fq 'already running' "$temporary_dir/ws-bg2.log" ||
+  fail 'second workspace background prewarm was not recognized as a no-op'
+
+wait_for_background "$ws_bg"
+aot_artifact "$ws_bg" ||
+  fail 'workspace background prewarm published no AOT artifact'
+
+BUILD_RUNNER_ACCELERATOR_CACHE="$ws_bg_cache" \
+  run_runner "$ws_bg" "$temporary_dir/ws-bg-build.log" build --workspace ||
+  fail 'workspace build after background prewarm failed'
+[[ -f "$ws_bg/a/lib/model.g.dart" && -f "$ws_bg/b/lib/model.g.dart" ]] ||
+  fail 'workspace build after background prewarm produced no member outputs'
+if grep -Fq 'Rust worker AOT compile: elapsed_us=' "$temporary_dir/ws-bg-build.log"; then
+  fail 'workspace build after background prewarm recompiled the worker AOT'
+fi
+
+printf 'prewarm-background: background=yes idempotent=yes single-flight=yes waited=%s launcher=yes workspace=yes\n' \
   "$wait_marker"

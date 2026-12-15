@@ -936,3 +936,126 @@ fn analysis_prewarm_enabled_follows_env() {
         }
     }
 }
+
+#[test]
+fn analysis_prewarm_package_root_args_relativizes_workspace_members() {
+    let root = Path::new("/tmp/workspace");
+    let args = super::analysis_prewarm_package_root_args(
+        root,
+        &[
+            root.to_path_buf(),
+            root.join("packages/a"),
+            root.join("b"),
+            PathBuf::from("/other/pkg"),
+        ],
+    );
+    assert_eq!(
+        args,
+        vec![
+            PathBuf::from("."),
+            PathBuf::from("packages/a"),
+            PathBuf::from("b"),
+            PathBuf::from("/other/pkg"),
+        ]
+    );
+}
+
+#[test]
+fn analysis_prewarm_plan_skips_member_sweep_in_workspace_mode_by_default() {
+    let root = Path::new("/tmp/workspace");
+    let members = [root.join("a"), root.join("b")];
+
+    // Single-package default keeps the full default directory sweep.
+    let single = super::plan_analysis_prewarm(root, None, 4, None, None, &[]);
+    assert_eq!(single.dirs, None);
+    assert!(!single.sdk_summary_only);
+    assert_eq!(single.shards, 4);
+    assert!(single.package_roots.is_empty());
+
+    // Workspace default warms only the SDK summary on a single shard.
+    let ws_default = super::plan_analysis_prewarm(root, None, 4, None, None, &members);
+    assert_eq!(ws_default.dirs.as_deref(), Some("none"));
+    assert!(ws_default.sdk_summary_only);
+    assert_eq!(ws_default.shards, 1);
+    assert!(ws_default.package_roots.is_empty());
+
+    // Single-core automatic default (default_jobs == 0) still runs 1 shard for
+    // SDK-summary-only workspace warming, while single-package source sweep
+    // stays at 0 to avoid contending on a single core.
+    let ws_single_core = super::plan_analysis_prewarm(root, None, 0, None, None, &members);
+    assert_eq!(ws_single_core, ws_default);
+    let single_one_core = super::plan_analysis_prewarm(root, None, 0, None, None, &[]);
+    assert!(!single_one_core.sdk_summary_only);
+    assert_eq!(single_one_core.shards, 0);
+
+    // Blank env value behaves like unset in both modes.
+    let ws_blank = super::plan_analysis_prewarm(root, None, 4, None, Some("   "), &members);
+    assert_eq!(ws_blank, ws_default);
+    let single_blank = super::plan_analysis_prewarm(root, None, 4, None, Some("  "), &[]);
+    assert_eq!(single_blank, single);
+
+    // Explicit env dirs opt workspace mode into sweeping each member package.
+    let ws_opt_in = super::plan_analysis_prewarm(root, None, 4, None, Some("lib"), &members);
+    assert_eq!(ws_opt_in.dirs.as_deref(), Some("lib"));
+    assert!(!ws_opt_in.sdk_summary_only);
+    assert_eq!(ws_opt_in.shards, 4);
+    assert_eq!(
+        ws_opt_in.package_roots,
+        vec![PathBuf::from("a"), PathBuf::from("b")]
+    );
+
+    // Explicit jobs override the automatic default for source sweeps, while
+    // SDK-summary-only mode stays capped at 1 shard for any non-zero count.
+    let ws_opt_in_jobs =
+        super::plan_analysis_prewarm(root, Some(2), 0, None, Some("lib"), &members);
+    assert_eq!(ws_opt_in_jobs.shards, 2);
+    let ws_summary_jobs = super::plan_analysis_prewarm(root, Some(4), 0, None, None, &members);
+    assert_eq!(ws_summary_jobs.shards, 1);
+
+    // Mixed dirs containing a real directory still sweep.
+    let ws_mixed = super::plan_analysis_prewarm(root, None, 3, None, Some("none, lib"), &members);
+    assert!(!ws_mixed.sdk_summary_only);
+    assert_eq!(ws_mixed.shards, 3);
+    assert_eq!(ws_mixed.package_roots.len(), 2);
+
+    // Explicit "none" keeps SDK-summary-only mode in single-package and workspace runs.
+    let single_none = super::plan_analysis_prewarm(root, None, 4, None, Some(" none , "), &[]);
+    assert!(single_none.sdk_summary_only);
+    assert_eq!(single_none.shards, 1);
+    let ws_none = super::plan_analysis_prewarm(root, None, 4, None, Some("none"), &members);
+    assert!(ws_none.sdk_summary_only);
+    assert_eq!(ws_none.shards, 1);
+    assert!(ws_none.package_roots.is_empty());
+
+    // Explicit caller dirs (e.g. SDK summary helper) override env dirs.
+    let explicit =
+        super::plan_analysis_prewarm(root, Some(1), 4, Some("none"), Some("lib"), &members);
+    assert_eq!(explicit.dirs.as_deref(), Some("none"));
+    assert!(explicit.sdk_summary_only);
+    assert_eq!(explicit.shards, 1);
+    assert!(explicit.package_roots.is_empty());
+
+    // Explicit JOBS=0 disables spawning even in SDK-summary-only mode.
+    let disabled = super::plan_analysis_prewarm(root, Some(0), 4, None, None, &members);
+    assert_eq!(disabled.shards, 0);
+}
+
+#[test]
+fn aot_compile_lock_active_reflects_presence_and_staleness() {
+    let dir = crate::test_support::TempDir::new("lock-active");
+    let root = dir.path();
+    let state = root.join(".dart_tool/build_runner_accelerator");
+    fs::create_dir_all(&state).unwrap();
+    assert!(!super::aot_compile_lock_is_active(root));
+    let lock = state.join(super::AOT_COMPILE_LOCK_NAME);
+    fs::write(&lock, "pid=1\n").unwrap();
+    assert!(super::aot_compile_lock_is_active(root));
+    let expired = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+    OpenOptions::new()
+        .write(true)
+        .open(&lock)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(expired))
+        .unwrap();
+    assert!(!super::aot_compile_lock_is_active(root));
+}
