@@ -15,6 +15,7 @@ fixture_dir="$repo_root/fixtures/current_json_app"
 dart_bin=$(resolve_toolchain_dart)
 pub_cache=$(resolve_toolchain_pub_cache)
 temporary_dir=$(mktemp -d)
+temporary_dir=$(cd -P -- "$temporary_dir" && pwd -P)
 # Keep the machine-wide accelerator cache hermetic: these scenarios assert
 # on whether a workspace compiles or reuses its AOT worker.
 export BUILD_RUNNER_ACCELERATOR_CACHE="$temporary_dir/shared-cache"

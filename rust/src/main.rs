@@ -390,13 +390,30 @@ where
     let mut tail = Vec::new();
     loop {
         match std::fs::symlink_metadata(current) {
-            Ok(_) => {
-                let mut result = canonicalize(current).ok()?;
-                for component in tail.into_iter().rev() {
-                    result.push(component);
+            Ok(_) => match canonicalize(current) {
+                Ok(mut result) => {
+                    for component in tail.into_iter().rev() {
+                        result.push(component);
+                    }
+                    return Some(result);
                 }
-                return Some(result);
-            }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match std::fs::symlink_metadata(current) {
+                        Ok(_) => return None,
+                        Err(meta_error) if meta_error.kind() == io::ErrorKind::NotFound => {
+                            let Some(std::path::Component::Normal(name)) =
+                                current.components().next_back()
+                            else {
+                                return None;
+                            };
+                            tail.push(name.to_os_string());
+                            current = current.parent()?;
+                        }
+                        Err(_) => return None,
+                    }
+                }
+                Err(_) => return None,
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let Some(std::path::Component::Normal(name)) = current.components().next_back()
                 else {
@@ -1015,8 +1032,35 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(resolved, Some(worker.clone()));
 
-        // A persistently absent worker still resolves via its canonical parent.
+        // Reproduce the disappearance sequence: initial `canonicalize` fails
+        // while the worker is absent, the worker reappears before
+        // `symlink_metadata`, and is then removed before the retry
+        // `canonicalize`. Path resolution must continue walking upward instead
+        // of returning `None` and demoting the helper to `User`.
         fs::remove_file(&worker).unwrap();
+        let mut vanish_calls = 0usize;
+        let resolved_after_vanish = resolve_worker_path_without_requiring_file_with(
+            &root,
+            crate::frontend::WORKER_ENTRYPOINT_PATH,
+            |path| {
+                vanish_calls += 1;
+                if vanish_calls == 1 {
+                    let result = crate::workspace::canonicalize(path);
+                    assert!(result.is_err());
+                    fs::write(&worker, "// transient worker\n").unwrap();
+                    return result;
+                }
+                if vanish_calls == 2 {
+                    assert_eq!(path, worker.as_path());
+                    fs::remove_file(&worker).unwrap();
+                }
+                crate::workspace::canonicalize(path)
+            },
+        );
+        assert_eq!(vanish_calls, 3);
+        assert_eq!(resolved_after_vanish, Some(worker.clone()));
+
+        // A persistently absent worker still resolves via its canonical parent.
         assert_eq!(
             resolve_worker_path_without_requiring_file(
                 &root,

@@ -14,6 +14,14 @@ pub(super) const AOT_METADATA_VERSION: u32 = 3;
 const AOT_CACHE_KEY_VERSION: &str = "v2";
 pub(super) const KERNEL_STAMP_VERSION: u32 = 1;
 
+/// Require non-snapshot dependencies to predate compilation by more than the
+/// filesystem timestamp settle margin so coarse-timestamp filesystems cannot
+/// pair an edited file's digest with an executable compiled from older bytes.
+#[cfg(unix)]
+const DEPENDENCY_STABILITY_SETTLE: std::time::Duration = crate::file_stamp::STAMP_SETTLE;
+#[cfg(not(unix))]
+const DEPENDENCY_STABILITY_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct AotMetadata {
     pub(super) format: u32,
@@ -442,7 +450,10 @@ pub(super) fn build_aot_metadata_checked(
                 }
                 Err(error) => return Err(error),
             };
-            if modified >= compile_started {
+            let settled_before_compile = compile_started
+                .duration_since(modified)
+                .is_ok_and(|age| age > DEPENDENCY_STABILITY_SETTLE);
+            if !settled_before_compile {
                 return Ok(AotMetadataOutcome::UnstableDependency(dependency));
             }
         }

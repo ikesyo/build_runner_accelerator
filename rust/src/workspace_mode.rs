@@ -311,11 +311,6 @@ mod tests {
 
     #[test]
     fn workspace_prepare_never_rejects_concurrent_helper_lock_acquisition() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
         let dir = crate::test_support::TempDir::new("workspace-mode-lock-race");
         let root = dir.path().to_path_buf();
         let member = root.join("member");
@@ -333,8 +328,6 @@ mod tests {
         let root_lock = root
             .join(".dart_tool/build_runner_accelerator")
             .join(crate::worker_kernel::AOT_COMPILE_LOCK_NAME);
-        let done = Arc::new(AtomicBool::new(false));
-        let writer_done = Arc::clone(&done);
         let writer_lock = root_lock.clone();
         let writer = std::thread::spawn(move || {
             for _ in 0..250 {
@@ -346,10 +339,9 @@ mod tests {
                 .expect("single writer must acquire compile lock");
                 drop(lock);
             }
-            writer_done.store(true, Ordering::Release);
         });
         let mut checks = 0usize;
-        while !done.load(Ordering::Acquire) || checks < 50 {
+        while !writer.is_finished() || checks < 50 {
             prepare(&info, None).unwrap();
             checks += 1;
         }
@@ -359,11 +351,6 @@ mod tests {
 
     #[test]
     fn workspace_prepare_retries_transient_empty_lock_and_fallback_acquisition() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-
         let dir = crate::test_support::TempDir::new("workspace-mode-empty-lock-retry");
         let root = dir.path().to_path_buf();
         let member = root.join("member");
@@ -412,8 +399,6 @@ mod tests {
 
         // 4. Hard-link-unsupported fallback racing concurrently against prepare
         //    never causes a spurious workspace rejection.
-        let done = Arc::new(AtomicBool::new(false));
-        let writer_done = Arc::clone(&done);
         let writer_lock = root_lock.clone();
         let writer = thread::spawn(move || {
             for _ in 0..250 {
@@ -426,10 +411,9 @@ mod tests {
                 .expect("fallback direct acquisition must succeed");
                 drop(lock);
             }
-            writer_done.store(true, Ordering::Release);
         });
         let mut checks = 0usize;
-        while !done.load(Ordering::Acquire) || checks < 50 {
+        while !writer.is_finished() || checks < 50 {
             prepare(&info, None).unwrap();
             checks += 1;
         }

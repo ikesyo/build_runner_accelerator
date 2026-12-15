@@ -1422,6 +1422,31 @@ fn aot_metadata_stability_check_rejects_modified_dependency_and_skips_snapshots(
         super::shared_cache::AotMetadataOutcome::Ready(_)
     ));
 
+    // A non-snapshot dependency modified within the settle window before
+    // compile_started (including coarse-timestamp FS jitter) must be rejected.
+    for delta in [
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(2),
+    ] {
+        set_mtime(&dep, compile_started - delta);
+        let outcome = super::shared_cache::build_aot_metadata_checked(
+            &workspace,
+            &root.join("sdk"),
+            &worker,
+            &source_snapshot,
+            &config_snapshot.path,
+            &depfile,
+            &artifact,
+            "stability-key",
+            Some((compile_started, Some(&source_snapshot))),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            super::shared_cache::AotMetadataOutcome::UnstableDependency(path) if path == dep
+        ));
+    }
+
     // A non-snapshot dependency modified at or after compile_started must be rejected.
     set_mtime(&dep, compile_started);
     let outcome = super::shared_cache::build_aot_metadata_checked(
@@ -1555,7 +1580,10 @@ if [ -f "{touch}" ]; then
 fi
 printf '#!/bin/sh\nprintf "%s\\n"\n' "$tag" > "$out"
 chmod +x "$out"
-printf '%s: %s {dep}\n' "$out" "$src" > "$depfile"
+esc() {{
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/ /\\ /g'
+}}
+printf '%s: %s %s\n' "$(esc "$out")" "$(esc "$src")" "$(esc "{dep}")" > "$depfile"
 "#,
                 v1_gate = v1_gate_enabled.display(),
                 v1_started = v1_started.display(),
@@ -1856,7 +1884,10 @@ while [ $# -gt 0 ]; do
   shift
 done
 printf 'fake-kernel-bytes' > "$out"
-printf '%s: %s\n' "$out" "$src" > "$depfile"
+esc() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/ /\\ /g'
+}
+printf '%s: %s\n' "$(esc "$out")" "$(esc "$src")" > "$depfile"
 "#,
         )
         .unwrap();
@@ -1976,7 +2007,10 @@ while [ $# -gt 0 ]; do
 done
 printf '#!/bin/sh\nprintf "bg-shared-aot\\n"\n' > "$out"
 chmod +x "$out"
-printf '%s: %s\n' "$out" "$src" > "$depfile"
+esc() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/ /\\ /g'
+}
+printf '%s: %s\n' "$(esc "$out")" "$(esc "$src")" > "$depfile"
 "#,
         )
         .unwrap();
@@ -2101,7 +2135,10 @@ if [ "$mode" = "kernel" ]; then
 fi
 printf '#!/bin/sh\nprintf "sync-aot\\n"\n' > "$out"
 chmod +x "$out"
-printf '%s: %s\n' "$out" "$src" > "$depfile"
+esc() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/ /\\ /g'
+}
+printf '%s: %s\n' "$(esc "$out")" "$(esc "$src")" > "$depfile"
 "#,
         )
         .unwrap();
