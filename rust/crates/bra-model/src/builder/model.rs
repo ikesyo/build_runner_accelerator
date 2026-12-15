@@ -89,6 +89,16 @@ pub struct ConfiguredBuilder {
 }
 
 impl ConfiguredBuilder {
+    /// Whether this application opted in to stock build triggers. Declared
+    /// triggers alone do not gate execution: without this option the builder
+    /// runs unconditionally, matching stock and the single-package path.
+    pub fn runs_only_if_triggered(&self) -> bool {
+        self.options
+            .get("run_only_if_triggered")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
+
     pub fn effective_definition(&self) -> Arc<BuilderDefinition> {
         if self.runtime_extensions.is_none() && self.runtime_post_process_input_extensions.is_none()
         {

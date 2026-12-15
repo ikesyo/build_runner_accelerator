@@ -184,14 +184,10 @@ fn validate_native_manifest(
                 if config.builders.iter().any(|builder| {
                     builder.definition.is_optional
                         || builder.definition.adds_to_library
-                        || builder
-                            .options
-                            .get("run_only_if_triggered")
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true)
+                        || builder.runs_only_if_triggered()
                 }) {
                     return unsupported(
-                        "--workspace currently supports non-optional builders without shared parts or triggers",
+                        "--workspace currently supports non-optional builders without shared parts or trigger-only builders",
                     );
                 }
                 if workspace.overlapping_watch_sources()?.is_some() {
@@ -201,12 +197,7 @@ fn validate_native_manifest(
                 }
             }
             if config.builders.iter().any(|builder| {
-                builder.definition.adds_to_library
-                    && builder
-                        .options
-                        .get("run_only_if_triggered")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
+                builder.definition.adds_to_library && builder.runs_only_if_triggered()
             }) {
                 return unsupported(
                     "shared-library trigger-only builders are outside the supported subset",
@@ -223,10 +214,7 @@ fn validate_native_manifest(
             if (demand_policy || !filters.is_empty())
                 && config.builders.iter().any(|b| {
                     b.definition.is_optional
-                        || b.options
-                            .get("run_only_if_triggered")
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true)
+                        || b.runs_only_if_triggered()
                         || b.definition.kind == crate::builder::BuilderKind::PostProcess
                         || b.effective_definition()
                             .extensions
