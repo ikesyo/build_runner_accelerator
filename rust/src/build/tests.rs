@@ -6642,6 +6642,66 @@ fn trigger_preskip_predicate_handles_annotation_import_and_ambiguous_forms() {
 }
 
 #[test]
+fn prefilters_prioritize_part_and_classify_the_visible_input() -> io::Result<()> {
+    use super::prefilter::{PrefilterDecision::*, Prefilters};
+    use crate::builder::BuilderTrigger;
+
+    let temporary = TemporaryWorkspace::new()?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+    let input = "app|lib/model.dart";
+    let mut builder = configured_builder("trig", "app:default", 0, 0);
+    builder
+        .options
+        .insert("run_only_if_triggered".into(), true.into());
+    Arc::make_mut(&mut builder.definition)
+        .triggers
+        .push(BuilderTrigger {
+            kind: "import".into(),
+            value: "foo/bar.dart".into(),
+        });
+    let mut spec = build_spec(&builder, input, &["app|lib/model.g.dart"]);
+    let action = Arc::get_mut(&mut spec).unwrap();
+    Arc::get_mut(&mut action.instance)
+        .unwrap()
+        .part_directive_suffix = Some(".g.dart".into());
+
+    let disk = BTreeMap::new();
+    let both = Prefilters {
+        part: true,
+        trigger: true,
+    };
+    assert_eq!(both.classify(&workspace, &disk, &spec), Dispatch);
+    fs::create_dir_all(workspace.root.join("lib"))?;
+    fs::write(workspace.root.join("lib/model.dart"), "class Model {}")?;
+    // Both proofs hold for the disk input. Only one result may be recorded.
+    for (part, trigger, expected) in [
+        (true, true, PartEmpty),
+        (false, true, NotTriggered),
+        (true, false, PartEmpty),
+        (false, false, Dispatch),
+    ] {
+        let filters = Prefilters { part, trigger };
+        assert_eq!(filters.classify(&workspace, &disk, &spec), expected);
+    }
+
+    let classify = |source: &[u8]| {
+        let overlay = BTreeMap::from([(input.to_owned(), Arc::from(source))]);
+        both.classify(&workspace, &overlay, &spec)
+    };
+    assert_eq!(classify(b"part 'model.g.dart';"), NotTriggered);
+    assert_eq!(
+        classify(b"import 'package:foo/bar.dart'; part 'model.g.dart';"),
+        Dispatch
+    );
+    assert_eq!(
+        classify(br"import 'package:foo/\x62ar.dart'; part 'model.g.dart';"),
+        Dispatch
+    );
+    assert_eq!(classify(&[0xff]), Dispatch);
+    Ok(())
+}
+
+#[test]
 fn trigger_preskip_spec_gating_and_result_recording() -> io::Result<()> {
     use super::trigger_preskip::{not_triggered_build_result, trigger_preskip_skips};
     use crate::builder::{BuilderKind, BuilderTrigger};

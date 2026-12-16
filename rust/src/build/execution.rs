@@ -11,15 +11,12 @@ use std::ops::{Deref, DerefMut};
 
 use super::cutoff::{BoundaryCounts, BoundaryOutcome, DeferredAction, boundary_outcome};
 use super::dirty::DirtyPlan;
-use super::part_directive::{
-    empty_build_result, part_directive_filter_disabled, part_directive_skips,
-};
+use super::part_directive::empty_build_result;
 use super::planning::PlannedActions;
+use super::prefilter::{PrefilterDecision, Prefilters};
 use super::results::{record_build_result, record_missing_primary_input};
 use super::transaction::PendingTransaction;
-use super::trigger_preskip::{
-    not_triggered_build_result, trigger_preskip_disabled, trigger_preskip_skips,
-};
+use super::trigger_preskip::not_triggered_build_result;
 
 /// Either a caller-supplied resident pool or a pool started for the current
 /// operation. Dereferences to [`WorkerPool`] so callers use both uniformly.
@@ -444,43 +441,24 @@ pub(super) fn run(
                 if transaction.resolver.has_changes() {
                     resolver_needs_reset = true;
                 }
-                // A part-family builder provably emits nothing when its input
-                // does not declare the generated file in a `part` directive,
-                // and a trigger-gated normal builder provably emits nothing
-                // when no configured trigger can fire, so dispatching those
-                // actions to a worker only pays IPC, resolver setup, and
-                // warmup to arrive at the same empty/not_triggered result.
-                // Evaluate the part-directive filter first so actions skipped
-                // by both preserve their existing success-empty recording.
-                let part_disabled = part_directive_filter_disabled();
-                let trigger_disabled = trigger_preskip_disabled();
+                let prefilters = Prefilters::from_env();
                 let mut dispatch_specs = Vec::with_capacity(runnable_phase_specs.len());
                 for spec in runnable_phase_specs {
-                    if !part_disabled
-                        && part_directive_skips(workspace, &transaction.overlay, &spec)
-                    {
-                        part_filtered_actions += 1;
-                        record_build_result(
-                            workspace,
-                            state,
-                            &spec,
-                            empty_build_result(&spec),
-                            &mut transaction,
-                        )?;
-                    } else if !trigger_disabled
-                        && trigger_preskip_skips(workspace, &transaction.overlay, &spec)
-                    {
-                        trigger_filtered_actions += 1;
-                        record_build_result(
-                            workspace,
-                            state,
-                            &spec,
-                            not_triggered_build_result(&spec),
-                            &mut transaction,
-                        )?;
-                    } else {
-                        dispatch_specs.push(spec);
-                    }
+                    let result = match prefilters.classify(workspace, &transaction.overlay, &spec) {
+                        PrefilterDecision::Dispatch => {
+                            dispatch_specs.push(spec);
+                            continue;
+                        }
+                        PrefilterDecision::PartEmpty => {
+                            part_filtered_actions += 1;
+                            empty_build_result(&spec)
+                        }
+                        PrefilterDecision::NotTriggered => {
+                            trigger_filtered_actions += 1;
+                            not_triggered_build_result(&spec)
+                        }
+                    };
+                    record_build_result(workspace, state, &spec, result, &mut transaction)?;
                 }
                 let runnable_phase_specs = dispatch_specs;
                 drop(select);

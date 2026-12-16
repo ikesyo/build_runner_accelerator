@@ -7,15 +7,12 @@ use super::execution::{
     BuilderSlot, ExecutionInputs, ExecutionResult, builder_slot, execution_order,
     init_boundary_metrics, print_execution_metrics, require_settled, spec_slot,
 };
-use super::part_directive::{
-    empty_build_result, part_directive_filter_disabled, part_directive_skips,
-};
+use super::part_directive::empty_build_result;
 use super::planning::PlannedActions;
+use super::prefilter::{PrefilterDecision, Prefilters};
 use super::results::{record_build_result, record_missing_primary_input};
 use super::transaction::PendingTransaction;
-use super::trigger_preskip::{
-    not_triggered_build_result, trigger_preskip_disabled, trigger_preskip_skips,
-};
+use super::trigger_preskip::not_triggered_build_result;
 use super::workspace_ready::{ReadyApplications, ReadyPriority};
 use crate::builder::{BuilderKind, ConfiguredBuilder};
 use crate::frontend::worker_executable;
@@ -832,8 +829,7 @@ impl Schedule<'_> {
                 }
             }
         }
-        let part_disabled = part_directive_filter_disabled();
-        let trigger_disabled = trigger_preskip_disabled();
+        let prefilters = Prefilters::from_env();
         let mut specs = Vec::new();
         for spec in dirty.iter().copied().chain(activated) {
             if let Some((build_to, _)) = self.plan.generated_output_locations.get(&spec.input)
@@ -844,31 +840,22 @@ impl Schedule<'_> {
                 record_missing_primary_input(self.workspace, self.state, spec, self.transaction)?;
                 continue;
             }
-            if !part_disabled
-                && part_directive_skips(self.workspace, &self.transaction.overlay, spec)
+            let result = match prefilters.classify(self.workspace, &self.transaction.overlay, spec)
             {
-                *self.part_filtered_actions += 1;
-                record_build_result(
-                    self.workspace,
-                    self.state,
-                    spec,
-                    empty_build_result(spec),
-                    self.transaction,
-                )?;
-            } else if !trigger_disabled
-                && trigger_preskip_skips(self.workspace, &self.transaction.overlay, spec)
-            {
-                *self.trigger_filtered_actions += 1;
-                record_build_result(
-                    self.workspace,
-                    self.state,
-                    spec,
-                    not_triggered_build_result(spec),
-                    self.transaction,
-                )?;
-            } else {
-                specs.push(spec.clone());
-            }
+                PrefilterDecision::Dispatch => {
+                    specs.push(spec.clone());
+                    continue;
+                }
+                PrefilterDecision::PartEmpty => {
+                    *self.part_filtered_actions += 1;
+                    empty_build_result(spec)
+                }
+                PrefilterDecision::NotTriggered => {
+                    *self.trigger_filtered_actions += 1;
+                    not_triggered_build_result(spec)
+                }
+            };
+            record_build_result(self.workspace, self.state, spec, result, self.transaction)?;
         }
         if self.metrics_enabled && !specs.is_empty() {
             self.dispatch_metrics

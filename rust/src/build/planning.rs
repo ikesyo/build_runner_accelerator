@@ -14,8 +14,7 @@ use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use super::part_directive::{part_directive_filter_disabled, part_directive_skips};
-use super::trigger_preskip::{trigger_preskip_disabled, trigger_preskip_skips};
+use super::prefilter::{PrefilterDecision, Prefilters};
 
 pub(super) struct PlannedActions {
     pub(super) specs: Vec<BuildSpec>,
@@ -236,9 +235,8 @@ pub(super) fn report_plan_only(workspace: &Workspace, plan: &PlannedActions) -> 
         return false;
     }
     let specs = &plan.specs;
-    let part_disabled = part_directive_filter_disabled();
-    let trigger_disabled = trigger_preskip_disabled();
-    if part_disabled && trigger_disabled {
+    let prefilters = Prefilters::from_env();
+    if !prefilters.part && !prefilters.trigger {
         eprintln!(
             "Rust plan only: {} actions expected (part-directive and trigger filters disabled)",
             specs.len()
@@ -253,10 +251,10 @@ pub(super) fn report_plan_only(workspace: &Workspace, plan: &PlannedActions) -> 
         let mut part_filtered = 0usize;
         let mut trigger_filtered = 0usize;
         for spec in specs {
-            if !part_disabled && part_directive_skips(workspace, &overlay, spec) {
-                part_filtered += 1;
-            } else if !trigger_disabled && trigger_preskip_skips(workspace, &overlay, spec) {
-                trigger_filtered += 1;
+            match prefilters.classify(workspace, &overlay, spec) {
+                PrefilterDecision::Dispatch => {}
+                PrefilterDecision::PartEmpty => part_filtered += 1,
+                PrefilterDecision::NotTriggered => trigger_filtered += 1,
             }
         }
         let filtered = part_filtered + trigger_filtered;
