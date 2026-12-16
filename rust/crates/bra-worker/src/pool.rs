@@ -930,7 +930,17 @@ impl WorkerPool {
         } else {
             results.extend(tail);
         }
-        self.record_resolver_usage(requests, &results);
+        // A builder-error result can arrive through the single-worker fast
+        // path without an Err. Match probe and parallel failure semantics:
+        // discard dependency reports and record no Resolver hints.
+        if results
+            .iter()
+            .any(|result| result.status != "success" && result.status != "not_triggered")
+        {
+            self.take_dep_graph();
+        } else {
+            self.record_resolver_usage(requests, &results);
+        }
         Ok(results)
     }
 
@@ -1129,7 +1139,7 @@ impl WorkerPool {
     /// the instance classified as resolver-backed for the rest of this session.
     fn record_resolver_usage(&mut self, requests: &[BuildRequest], results: &[BuildResult]) {
         for (request, result) in requests.iter().zip(results) {
-            if result.status != "success" {
+            if request.post_process || result.status != "success" {
                 continue;
             }
             let key = (request.builder.clone(), request.instance_key.clone());

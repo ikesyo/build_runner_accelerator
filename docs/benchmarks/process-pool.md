@@ -11,8 +11,11 @@ initialize concurrently and join a shared queue. Small batches from a
 builder already classified as Resolver-backed in an earlier phase skip
 re-probing and dispatch directly on the resident worker.
 
-Per-run and summary data files are not retained. Regenerate the core
-measurements with `scripts/run_adaptive_v2_multicore.sh` (Python 3,
+Per-run and summary data files are not retained. The retained harness
+regenerates the core measurements; some supplementary experiments
+reported below (additional skew patterns, larger pair counts, extra
+sizes) were run with one-off variants and are not reproduced by it.
+Regenerate the core measurements with `scripts/run_adaptive_v2_multicore.sh` (Python 3,
 NumPy >= 1.22, offline pub cache populated for the fixture packages). Comparisons are paired against eager expansion on the
 same release binary with randomized run order, warmups excluded, and
 normal timing separated from metrics/memory measurement. Statistics are
@@ -111,6 +114,9 @@ delayed detection of heavy inputs.
 ## Correctness
 
 Generated output is byte-identical to stock build_runner in 23/23
-stock-check cases, including failure rollback and recovery.
+stock-check cases, including failure rollback. The stock checks compare
+clean native builds at successive source states; native incremental
+transitions are covered by the correctness suites, and failure recovery
+is compared separately against eager native execution.
 `bash scripts/verify.sh` and the `VERIFY_ARBITRARY_BUILDER=1` variant
 pass with the default in place.
