@@ -61,9 +61,11 @@ NO_CI_SCRIPTS = {
     'create_release_manifest.py',
     'generate_application_fixture.py', 'generate_closure_fixture.py',
     'generate_json_serializable_fixture.sh',
-    'measure_process.py',
-    'probe_worker_dependencies.py',
+    'measure_process.py', 'pool_validation_v2.py',
+    'probe_worker_dependencies.py', 'process_pool.py',
+    'run_adaptive_v2_multicore.sh',
     'summarize_ci_timings.py', 'summarize_frontend_wall.py',
+    'summarize_pool_validation_v2.py',
     'verify.sh',
 }
 
