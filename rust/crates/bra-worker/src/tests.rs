@@ -1963,7 +1963,7 @@ exit 0
     }
 }
 
-fn build_request(phase: u32, post_process: bool) -> BuildRequest {
+pub(super) fn build_request(phase: u32, post_process: bool) -> BuildRequest {
     BuildRequest {
         part_phase_index: None,
         builder: "example:builder".to_owned(),

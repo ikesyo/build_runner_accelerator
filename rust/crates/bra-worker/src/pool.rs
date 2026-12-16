@@ -1,3 +1,5 @@
+mod dispatch;
+
 use super::client::{WorkerClient, WorkerClientMetrics};
 use super::demand::{FilteredDemandCoordinator, LazyBuildState};
 use super::request::BuildRequest;
@@ -548,6 +550,90 @@ impl WorkerPool {
         Ok(())
     }
 
+    /// Expands the pool up to `min(max_jobs, demand)` while immediately
+    /// dispatching `requests` on already-initialized resident workers. Newly
+    /// started workers initialize concurrently and join the shared `InputQueue`
+    /// as soon as they become ready, hiding startup latency behind useful work.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "streaming expansion needs workspace, initialization, and batch dispatch context"
+    )]
+    fn expand_and_build_parallel(
+        &mut self,
+        workspace: &dyn WorkerRuntime,
+        demand: usize,
+        root: &Path,
+        package: &str,
+        phase_count: usize,
+        requests: &[BuildRequest],
+        overlay: &BTreeMap<String, Arc<[u8]>>,
+        deleted_overlay: &BTreeSet<String>,
+        visibility: &AssetVisibility,
+        worker_limit: usize,
+    ) -> io::Result<Vec<BuildResult>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let target =
+            target_worker_count(self.max_jobs.min(worker_limit), demand.min(requests.len()));
+        self.initialize_pending_workers(root, package, phase_count)?;
+        if target <= self.workers.len() {
+            return self.build_parallel_on_current_workers(
+                workspace,
+                requests,
+                overlay,
+                deleted_overlay,
+                visibility,
+                worker_limit,
+            );
+        }
+        let _wall = bra_telemetry::wall::Span::new("dispatch_join");
+        // Probes always start from an initialized pool. Reuse its pinned
+        // artifact, staged digests and capabilities for every new slot.
+        let artifact = self
+            .worker_artifact
+            .as_ref()
+            .ok_or_else(|| io::Error::other("initialized pool lacks worker artifact"))?;
+        let (values, added) = dispatch::run(
+            &mut self.workers,
+            target,
+            requests.len(),
+            || {
+                let mut worker = WorkerClient::start(
+                    workspace,
+                    &self.dart_binary,
+                    &self.worker_executable,
+                    artifact,
+                )?;
+                worker.stage_asset_digests(self.asset_digests.clone());
+                worker.initialize(
+                    root,
+                    package,
+                    phase_count,
+                    &self.input_restrictions,
+                    self.retained_output_guard,
+                )?;
+                if self.native_overlay && !worker.shared_parts_capable {
+                    return Err(io::Error::other("worker lacks shared-library-parts-v1"));
+                }
+                Ok(worker)
+            },
+            lease_runner(
+                workspace,
+                requests,
+                overlay,
+                deleted_overlay,
+                visibility,
+                Some(package),
+            ),
+        )?;
+        self.worker_starts += added.len() as u64;
+        self.worker_initializes += added.len() as u64;
+        self.workers.extend(added);
+        self.initialized_workers = self.workers.len();
+        Ok(values)
+    }
+
     fn retire_workers(&mut self, keep: usize) {
         if self.workers.len() <= keep {
             return;
@@ -612,8 +698,6 @@ impl WorkerPool {
             return Ok(results);
         }
 
-        self.prepare_for_requests(workspace, requests.len())?;
-        self.initialize_pending_workers(&root, &package, phase_count)?;
         // Resolver-backed batches share the on-disk byte store, so extra
         // workers mostly duplicate each other's analysis warm-up instead of
         // splitting useful work. Roughly half the pool is the measured sweet
@@ -635,14 +719,212 @@ impl WorkerPool {
         } else {
             usize::MAX
         };
-        let results = self.build_parallel_on_current_workers(
-            workspace,
-            requests,
-            overlay,
-            deleted_overlay,
-            visibility,
-            worker_limit,
-        )?;
+        // Limit new processes only. Dispatch may still use a wider resident
+        // prefix from an earlier phase, subject to the Resolver limit.
+        let probe_env = env::var("BUILD_RUNNER_ACCELERATOR_POOL_PROBE").ok();
+        let adaptive = probe_env.as_deref() == Some("adaptive-v2");
+        let mut demand = initial_expansion_demand(requests.len(), worker_limit, adaptive);
+        // A probe is a real lease. Keep each result private and in order
+        // until the whole batch succeeds. Only probe a single warm resident
+        // (or a homogeneous post-process batch when the pool still has room
+        // to expand).
+        let mut results = Vec::new();
+        if adaptive && self.max_jobs > 1 && self.initialized_workers >= 1 && probe_batch(requests) {
+            let is_post_process = requests.first().is_some_and(|r| r.post_process);
+            let run_small_probe = (2..=16).contains(&requests.len())
+                && self.workers.len() == 1
+                && self.initialized_workers == 1;
+            let run_post_process_probe = is_post_process
+                && requests.len() >= 2
+                && self.workers.len() < self.max_jobs.min(requests.len())
+                && !run_small_probe;
+            // A builder instance already classified as Resolver-backed in an
+            // earlier phase (e.g. a watch broad edit after the initial
+            // build) does not need re-observation: dispatch the small batch
+            // as one lease on the resident instead of probe chunks. First
+            // encounters still probe, so late non-Resolver work behind a
+            // Resolver prefix is still detected within that batch.
+            let known_resolver = run_small_probe
+                && homogeneous_resolver_usage_key(requests)
+                    .is_some_and(|key| self.resolver_usage.get(&key) == Some(&true));
+            if known_resolver {
+                demand = 1;
+            }
+
+            if run_small_probe && !known_resolver {
+                let metrics = self.workers[0].metrics();
+                let startup_us =
+                    u128::from(metrics.worker_start_us) + u128::from(metrics.worker_initialize_us);
+                let parallelism = thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1);
+                let mut index = 0usize;
+                let mut step = 0usize;
+                while index < requests.len() {
+                    let max_chunk = if step < 2 { 1 } else { 2 };
+                    let chunk_len = max_chunk.min(requests.len() - index);
+                    let chunk = &requests[index..index + chunk_len];
+                    let started = std::time::Instant::now();
+                    let lease = self.build_parallel_on_current_workers(
+                        workspace,
+                        chunk,
+                        overlay,
+                        deleted_overlay,
+                        visibility,
+                        1,
+                    )?;
+                    if lease.len() != chunk_len {
+                        self.take_dep_graph();
+                        return Err(io::Error::other("expected matching probe result count"));
+                    }
+                    let chunk_wall = started.elapsed().as_micros();
+                    let remaining = requests.len() - index - chunk_len;
+                    let mut max_non_resolver_us = None;
+                    for result in lease {
+                        match result.status.as_str() {
+                            "success" => {
+                                // A Resolver prefix can precede CPU-heavy actions.
+                                if !result.resolver_used {
+                                    let elapsed = result
+                                        .execution_us
+                                        .map(u128::from)
+                                        .unwrap_or(chunk_wall / chunk_len as u128);
+                                    max_non_resolver_us = Some(
+                                        max_non_resolver_us
+                                            .map_or(elapsed, |prev: u128| prev.max(elapsed)),
+                                    );
+                                }
+                            }
+                            "not_triggered" => {}
+                            _ => {
+                                self.take_dep_graph();
+                                return Err(io::Error::other(
+                                    result.error.unwrap_or_else(|| "probe failed".into()),
+                                ));
+                            }
+                        }
+                        results.push(result);
+                    }
+                    demand = if remaining == 0 {
+                        1
+                    } else if let Some(elapsed) = max_non_resolver_us {
+                        adaptive_demand(
+                            remaining,
+                            1,
+                            self.max_jobs.min(worker_limit),
+                            false,
+                            elapsed,
+                            startup_us,
+                            parallelism,
+                        )
+                    } else {
+                        1
+                    };
+                    index += chunk_len;
+                    step += 1;
+                    if demand > 1 || remaining <= 1 {
+                        break;
+                    }
+                }
+            } else if run_post_process_probe {
+                let metrics = self.workers[0].metrics();
+                let startup_us =
+                    u128::from(metrics.worker_start_us) + u128::from(metrics.worker_initialize_us);
+                let parallelism = thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1);
+                let current_workers = self.workers.len();
+                demand = current_workers;
+                let max_probes = 3.min(requests.len() - 1);
+                for (index, request) in requests[..max_probes].iter().enumerate() {
+                    let started = std::time::Instant::now();
+                    let mut lease = self.build_parallel_on_current_workers(
+                        workspace,
+                        std::slice::from_ref(request),
+                        overlay,
+                        deleted_overlay,
+                        visibility,
+                        1,
+                    )?;
+                    if lease.len() != 1 {
+                        self.take_dep_graph();
+                        return Err(io::Error::other("expected one probe result"));
+                    }
+                    let result = lease.remove(0);
+                    let remaining = requests.len() - index - 1;
+                    match result.status.as_str() {
+                        "success" => {
+                            let elapsed = result
+                                .execution_us
+                                .map(u128::from)
+                                .unwrap_or_else(|| started.elapsed().as_micros());
+                            demand = adaptive_demand(
+                                remaining,
+                                current_workers,
+                                self.max_jobs,
+                                false,
+                                elapsed,
+                                startup_us,
+                                parallelism,
+                            );
+                            results.push(result);
+                            break;
+                        }
+                        "not_triggered" => {
+                            results.push(result);
+                        }
+                        _ => {
+                            self.take_dep_graph();
+                            return Err(io::Error::other(
+                                result.error.unwrap_or_else(|| "probe failed".into()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let remaining = &requests[results.len()..];
+        let tail = if adaptive {
+            let tail_result = self.expand_and_build_parallel(
+                workspace,
+                demand,
+                &root,
+                &package,
+                phase_count,
+                remaining,
+                overlay,
+                deleted_overlay,
+                visibility,
+                worker_limit,
+            );
+            if tail_result.is_err() {
+                self.take_dep_graph();
+            }
+            tail_result?
+        } else {
+            if let Err(error) = self
+                .prepare_for_requests(workspace, demand)
+                .and_then(|()| self.initialize_pending_workers(&root, &package, phase_count))
+            {
+                if !results.is_empty() {
+                    self.take_dep_graph();
+                }
+                return Err(error);
+            }
+            self.build_parallel_on_current_workers(
+                workspace,
+                remaining,
+                overlay,
+                deleted_overlay,
+                visibility,
+                worker_limit,
+            )?
+        };
+        if results.is_empty() {
+            results = tail;
+        } else {
+            results.extend(tail);
+        }
         self.record_resolver_usage(requests, &results);
         Ok(results)
     }
@@ -814,120 +1096,21 @@ impl WorkerPool {
             .initialized
             .as_ref()
             .map(|signature| signature.package.as_str());
-        use super::scheduling::InputQueue;
-        use std::sync::mpsc;
-        use std::time::Instant;
-        let result = thread::scope(|scope| {
-            let (completed, completions) = mpsc::channel();
-            let mut senders = Vec::new();
-            let mut handles = Vec::new();
-            for (index, worker) in self.workers.iter_mut().take(worker_count).enumerate() {
-                let (sender, receiver) =
-                    mpsc::sync_channel::<(std::ops::Range<usize>, Option<Instant>)>(1);
-                senders.push(sender);
-                let completed = completed.clone();
-                let context = bra_telemetry::capture();
-                handles.push(scope.spawn(move || {
-                    let _context = bra_telemetry::attach(context);
-                    while let Ok((range, queued)) = receiver.recv() {
-                        let lease = super::request::annotate_batch(
-                            bra_telemetry::wall::Span::new("worker_lease"),
-                            &requests[range.clone()],
-                            package,
-                        );
-                        if let Some(queued) = queued {
-                            lease.attribute("queue.wait.us", queued.elapsed().as_micros() as u64);
-                        }
-                        let started = Instant::now();
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            worker.build_batch(
-                                workspace,
-                                &requests[range.clone()],
-                                overlay,
-                                deleted_overlay,
-                                visibility,
-                            )
-                        }))
-                        .unwrap_or_else(|_| Err(io::Error::other("worker thread panicked")));
-                        let failed = result.is_err();
-                        if completed
-                            .send((index, range, started.elapsed(), result))
-                            .is_err()
-                            || failed
-                        {
-                            break;
-                        }
-                    }
-                }));
-            }
-            drop(completed);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut inputs = InputQueue::new(requests.len());
-                let mut running = vec![None; worker_count];
-                let mut results = std::iter::repeat_with(|| None)
-                    .take(requests.len())
-                    .collect::<Vec<_>>();
-                let mut finished = 0;
-                while finished < requests.len() {
-                    for worker in 0..worker_count {
-                        if running[worker].is_none()
-                            && let Some(range) = inputs.take(worker_count)
-                        {
-                            senders[worker]
-                                .send((range.clone(), bra_telemetry::enabled().then(Instant::now)))
-                                .map_err(|_| io::Error::other("input worker disconnected"))?;
-                            running[worker] = Some(range);
-                        }
-                    }
-                    let (worker, range, elapsed, batch) = {
-                        let _wait = bra_telemetry::wall::Span::new("controller_wait");
-                        completions.recv().map_err(|_| {
-                            io::Error::other("input completion channel disconnected")
-                        })?
-                    };
-                    if running.get_mut(worker).and_then(Option::take) != Some(range.clone()) {
-                        return Err(io::Error::other(
-                            "input completion does not match its lease",
-                        ));
-                    }
-                    let batch = batch?;
-                    if batch.len() != range.len() {
-                        return Err(io::Error::other("input lease result count mismatch"));
-                    }
-                    for result in &batch {
-                        if result.status != "success" && result.status != "not_triggered" {
-                            return Err(io::Error::other(
-                                result
-                                    .error
-                                    .clone()
-                                    .unwrap_or_else(|| "Builder failed".into()),
-                            ));
-                        }
-                    }
-                    inputs.observe_results(elapsed, &batch);
-                    finished += range.len();
-                    for (index, result) in range.zip(batch) {
-                        results[index] = Some(result);
-                    }
-                }
-                results
-                    .into_iter()
-                    .map(|result| {
-                        result.ok_or_else(|| io::Error::other("input scheduler lost a result"))
-                    })
-                    .collect()
-            }))
-            .unwrap_or_else(|_| Err(io::Error::other("input controller panicked")));
-            drop(senders);
-            let joined = handles
-                .into_iter()
-                .map(|handle| handle.join())
-                .collect::<Vec<_>>();
-            if joined.into_iter().any(|join| join.is_err()) {
-                return Err(io::Error::other("worker thread panicked"));
-            }
-            result
-        });
+        let result = dispatch::run(
+            &mut self.workers,
+            worker_count,
+            requests.len(),
+            || unreachable!("resident dispatch never adds workers"),
+            lease_runner(
+                workspace,
+                requests,
+                overlay,
+                deleted_overlay,
+                visibility,
+                package,
+            ),
+        )
+        .map(|(values, _)| values);
         if result.is_err() {
             // All dispatched workers have joined, so discard even dependency
             // edges reported by peers after the controller observed failure.
@@ -1318,6 +1501,87 @@ fn resolver_worker_cap() -> Option<usize> {
     }
 }
 
+fn lease_runner<'a>(
+    workspace: &'a dyn WorkerWorkspace,
+    requests: &'a [BuildRequest],
+    overlay: &'a BTreeMap<String, Arc<[u8]>>,
+    deleted_overlay: &'a BTreeSet<String>,
+    visibility: &'a AssetVisibility,
+    package: Option<&'a str>,
+) -> impl Fn(
+    &mut WorkerClient,
+    std::ops::Range<usize>,
+    Option<std::time::Instant>,
+) -> io::Result<Vec<BuildResult>>
++ Sync
++ 'a {
+    move |worker, range, queued| {
+        let batch = &requests[range];
+        let lease = super::request::annotate_batch(
+            bra_telemetry::wall::Span::new("worker_lease"),
+            batch,
+            package,
+        );
+        if let Some(queued) = queued {
+            lease.attribute("queue.wait.us", queued.elapsed().as_micros() as u64);
+        }
+        worker.build_batch(workspace, batch, overlay, deleted_overlay, visibility)
+    }
+}
+
+// Post-process actions have no Resolver usage key. Probe them independently
+// without changing their participant limit or recording a Resolver hint.
+fn probe_batch(requests: &[BuildRequest]) -> bool {
+    let Some(first) = requests.first() else {
+        return false;
+    };
+    if first.post_process {
+        return requests.iter().all(|r| {
+            r.post_process && r.builder == first.builder && r.instance_key == first.instance_key
+        });
+    }
+    homogeneous_resolver_usage_key(requests).is_some()
+}
+
+// Compare whole waves of remaining actions with the measured cost of
+// starting and initializing each extra process. Additional workers start
+// concurrently across up to `parallelism` CPUs, so extra startup cost scales
+// with startup waves rather than linearly with extra process count. Prefer
+// fewer slots on ties. Resolver setup is process-local, so do not
+// extrapolate its cost.
+fn adaptive_demand(
+    remaining: usize,
+    current: usize,
+    limit: usize,
+    resolver: bool,
+    elapsed_us: u128,
+    startup_us: u128,
+    parallelism: usize,
+) -> usize {
+    let current = current.max(1).min(limit.max(1));
+    if resolver {
+        return current;
+    }
+    let max_slots = remaining.min(limit).max(current);
+    let par = parallelism.max(1);
+    (current..=max_slots)
+        .min_by_key(|&slots| {
+            let extra = slots.saturating_sub(current);
+            let startup_waves = if extra == 0 { 0 } else { extra.div_ceil(par) };
+            elapsed_us
+                .saturating_mul(remaining.div_ceil(slots) as u128)
+                .saturating_add(startup_us.saturating_mul(startup_waves as u128))
+        })
+        .unwrap_or(current)
+}
+
+// Adaptive expansion applies the Resolver participation limit before
+// starting processes; eager expansion requests a worker per queued action
+// and lets the pool ceiling cap it.
+fn initial_expansion_demand(queued: usize, limit: usize, adaptive: bool) -> usize {
+    if adaptive { queued.min(limit) } else { queued }
+}
+
 pub(super) fn target_worker_count(max_jobs: usize, request_count: usize) -> usize {
     max_jobs.max(1).min(request_count.max(1))
 }
@@ -1333,6 +1597,48 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use serde_json::json;
+
+    #[test]
+    fn expansion_and_resolver_participation_are_independent() {
+        let target =
+            |n, cap, adaptive| target_worker_count(4, initial_expansion_demand(n, cap, adaptive));
+        assert_eq!(target(10, 1, false), 4);
+        assert_eq!(target(10, 1, true), 1);
+        assert_eq!(target(10, 2, true), 2);
+        assert_eq!(target(3, usize::MAX, true), 3);
+        assert_eq!(target(1000, usize::MAX, true), 4);
+        assert_eq!(target(usize::MAX, usize::MAX, false), 4);
+    }
+
+    #[test]
+    fn post_process_probe_does_not_create_resolver_evidence() {
+        use crate::tests::build_request;
+        let mut requests = [build_request(2, true), build_request(2, true)];
+        assert!(probe_batch(&requests));
+        assert_eq!(homogeneous_resolver_usage_key(&requests), None);
+        requests[1].post_process = false;
+        assert!(!probe_batch(&requests));
+        requests[0].post_process = false;
+        assert!(probe_batch(&requests));
+        requests[1].instance_key.push('2');
+        assert!(!probe_batch(&requests));
+    }
+
+    #[test]
+    fn adaptive_accounts_for_parallel_startup_waves_and_current_workers() {
+        // Serial startup from 1 worker charges each extra process in full.
+        assert_eq!(adaptive_demand(15, 1, 4, true, 90_000, 10_000, 1), 1);
+        assert_eq!(adaptive_demand(14, 1, 4, false, 100, 10_000, 1), 1);
+        assert_eq!(adaptive_demand(12, 1, 4, false, 15_000, 30_000, 1), 2);
+        // With 4-way parallel startup, 1->4 costs 1 startup wave instead of 3.
+        assert_eq!(adaptive_demand(12, 1, 4, false, 15_000, 30_000, 4), 4);
+        // Post-process phase with 2 resident workers: cheap cleanup stays at 2.
+        assert_eq!(adaptive_demand(63, 2, 4, false, 100, 13_000, 2), 2);
+        assert_eq!(adaptive_demand(499, 2, 4, false, 100, 13_000, 2), 2);
+        // Very large or expensive post-process phase expands to 4 in parallel.
+        assert_eq!(adaptive_demand(999, 2, 4, false, 100, 13_000, 2), 4);
+        assert_eq!(adaptive_demand(20, 2, 4, false, 5_000, 13_000, 2), 4);
+    }
 
     fn sample_signature(package: &str) -> PoolSignature {
         PoolSignature {
