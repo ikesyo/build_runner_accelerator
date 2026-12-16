@@ -623,6 +623,27 @@ pub(super) fn run(
             pruned_optional = false;
             resolver_needs_reset = true;
         }
+        if !options.api_cutoff.is_empty()
+            && !options.settings.only_check
+            && let Some(digests) = active_pool.asset_digests()
+        {
+            let missing = super::cutoff::missing_source_fingerprints(
+                state,
+                specs,
+                &transaction,
+                &expected_outputs,
+                digests,
+                || workspace.external_packages(),
+            );
+            if !missing.is_empty() {
+                let _backfill = crate::wall::Span::new("cutoff_fingerprint_backfill");
+                let results =
+                    active_pool.api_fingerprint_query(workspace, &missing, &plan.visibility)?;
+                state.merge_api_fingerprints(super::cutoff::fingerprint_records_from_evidence(
+                    &missing, &results,
+                ));
+            }
+        }
         pool_metrics = Some(active_pool.metrics());
     }
     if !pruned_optional {

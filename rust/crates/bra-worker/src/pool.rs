@@ -328,6 +328,11 @@ impl WorkerPool {
         }
     }
 
+    /// Returns the current build's staged `asset-digests-v1` map, if set.
+    pub fn asset_digests(&self) -> Option<&BTreeMap<String, String>> {
+        self.asset_digests.as_deref()
+    }
+
     /// Reuses workers only for an identical workspace/configuration signature.
     /// A changed signature clears resolver-use hints and restarts the resident
     /// processes; each newly admitted process must pass worker IPC checks.
