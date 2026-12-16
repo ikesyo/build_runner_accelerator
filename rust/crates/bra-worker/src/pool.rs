@@ -722,7 +722,7 @@ impl WorkerPool {
         // Limit new processes only. Dispatch may still use a wider resident
         // prefix from an earlier phase, subject to the Resolver limit.
         let probe_env = env::var("BUILD_RUNNER_ACCELERATOR_POOL_PROBE").ok();
-        let adaptive = probe_env.as_deref() == Some("adaptive-v2");
+        let adaptive = adaptive_pool_enabled(probe_env.as_deref());
         let mut demand = initial_expansion_demand(requests.len(), worker_limit, adaptive);
         // A probe is a real lease. Keep each result private and in order
         // until the whole batch succeeds. Only probe a single warm resident
@@ -1529,6 +1529,39 @@ fn lease_runner<'a>(
     }
 }
 
+// Resolve whether adaptive pool expansion is enabled from
+// `BUILD_RUNNER_ACCELERATOR_POOL_PROBE`. Unset or empty defaults to adaptive
+// expansion (ADR 0073); `0`, `off`, `false`, or `none` opt out to eager
+// expansion.
+fn adaptive_pool_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("adaptive-v2") => true,
+        Some(value)
+            if value.eq_ignore_ascii_case("0")
+                || value.eq_ignore_ascii_case("off")
+                || value.eq_ignore_ascii_case("false")
+                || value.eq_ignore_ascii_case("none") =>
+        {
+            false
+        }
+        Some(value) => {
+            // An unrecognized value must not silently opt out of the
+            // default (a typo would otherwise lose the benefit with no
+            // signal); warn once per process and fall back to eager
+            // expansion.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "BUILD_RUNNER_ACCELERATOR_POOL_PROBE={value} is not recognized; \
+                     using eager expansion (unset for the adaptive default, \
+                     or 0/off/false/none to opt out explicitly)"
+                );
+            });
+            false
+        }
+    }
+}
+
 // Post-process actions have no Resolver usage key. Probe them independently
 // without changing their participant limit or recording a Resolver hint.
 fn probe_batch(requests: &[BuildRequest]) -> bool {
@@ -1638,6 +1671,20 @@ mod tests {
         // Very large or expensive post-process phase expands to 4 in parallel.
         assert_eq!(adaptive_demand(999, 2, 4, false, 100, 13_000, 2), 4);
         assert_eq!(adaptive_demand(20, 2, 4, false, 5_000, 13_000, 2), 4);
+    }
+
+    #[test]
+    fn adaptive_pool_enabled_defaults_on_and_supports_opt_out() {
+        assert!(adaptive_pool_enabled(None));
+        assert!(adaptive_pool_enabled(Some("")));
+        assert!(adaptive_pool_enabled(Some("   ")));
+        assert!(adaptive_pool_enabled(Some("adaptive-v2")));
+        assert!(!adaptive_pool_enabled(Some("0")));
+        assert!(!adaptive_pool_enabled(Some("off")));
+        assert!(!adaptive_pool_enabled(Some("OFF")));
+        assert!(!adaptive_pool_enabled(Some("false")));
+        assert!(!adaptive_pool_enabled(Some("none")));
+        assert!(!adaptive_pool_enabled(Some("unknown")));
     }
 
     fn sample_signature(package: &str) -> PoolSignature {

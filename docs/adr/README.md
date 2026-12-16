@@ -84,6 +84,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0070](0070-api-cutoff-structural-cost-gate.md) | Structural pre-gate for API-signature early cutoff |
 | [0071](0071-trigger-preskip-prefilter.md) | Rust trigger pre-skip pre-filter |
 | [0072](0072-workspace-kernel-first-and-helper-lock-boundary.md) | Workspace kernel-first startup and background helper lock boundary |
+| [0073](0073-process-pool-expansion.md) | Demand-based streaming expansion for process workers |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in
