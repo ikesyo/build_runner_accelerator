@@ -10,6 +10,7 @@ import subprocess as sp
 import sys
 import time
 import resource
+import random
 import re
 
 repo = Path.cwd()
@@ -157,14 +158,21 @@ def build(lane, jobs, mode):
             rss = max(rss, current_rss)
             pss = max(pss, current_pss)
             time.sleep(.002)
-        assert rss >= pss > 0, (rss, pss)
     log = proc.communicate(timeout=120)[0].decode()
     wall = time.perf_counter()-start
     used = cpu()-before
-    if mode == 'memory' and 'No work to do' not in log and not proc.returncode:
-        assert peak_live >= 2, 'missed the worker process'
     if proc.returncode:
         raise RuntimeError(log[-3000:])
+    if mode == 'memory':
+        if rss == 0:
+            # The sampler saw nothing (for example, the child exited before
+            # the first poll). Report unavailable instead of failing a
+            # successful build or recording a misleading zero.
+            rss = pss = None
+        else:
+            assert rss >= pss > 0, (rss, pss)
+            if 'No work to do' not in log:
+                assert peak_live >= 2, 'missed the worker process'
     def metric(name):
         return sum(map(int, re.findall(name+r'=(\d+)', log)))
     return [round(wall*1000, 3), round(used*1000, 3), rss, pss,
@@ -225,7 +233,19 @@ def watch(emit, variant='adaptive-v2', repeats=5):
     import tempfile
     setup('json')
     rng = random.Random(531)
+    # Precompute target digests so an intermediate build cannot poison the
+    # expected value for a stage.
     expected = {}
+    for stage in ('base', 'one', 'broad'):
+        for p in lib.glob('model_*'):
+            p.unlink()
+        clean()
+        sources('json', 10, stage)
+        build('main', 4, 'check')
+        files = generated()
+        assert len(files) == 10
+        expected[stage] = hashlib.sha256(
+            b''.join(p.read_bytes() for p in files)).hexdigest()
     for pair in range(repeats):
         for lane in rng.sample(['main', variant], 2):
             for p in lib.glob('model_*'):
@@ -247,8 +267,21 @@ def watch(emit, variant='adaptive-v2', repeats=5):
                             sources('json', 10, stage)
                         while True:
                             data = os.pread(log.fileno(), 1000000, 0)
-                            if (b'Watching ' in data and
-                                    data.count(b'Build completed (Rust frontend)') > idx):
+                            # A source edit can produce an intermediate build;
+                            # when the target digest is known, wait for the
+                            # outputs to represent this stage, not just for a
+                            # completion count.
+                            done = (b'Watching ' in data and
+                                    data.count(b'Build completed (Rust frontend)') > idx)
+                            if done and stage in expected:
+                                try:
+                                    files = generated()
+                                    done = len(files) == 10 and hashlib.sha256(
+                                        b''.join(p.read_bytes() for p in files)
+                                    ).hexdigest() == expected[stage]
+                                except OSError:
+                                    done = False
+                            if done:
                                 break
                             if proc.poll() is not None or time.perf_counter()-start > 20:
                                 raise RuntimeError(data[-1500:])

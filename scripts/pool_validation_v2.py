@@ -312,10 +312,20 @@ def watch_cycle(lane, jobs, expected, edits):
                     pool.sources('json', 10, mode)
                 while True:
                     data = os.pread(log.fileno(), 2_000_000, 0)
-                    if (
+                    # A source edit can produce an intermediate build; wait
+                    # until the outputs represent the target state, not just
+                    # for an assumed completion count.
+                    done = (
                         b'Watching ' in data
                         and data.count(b'Build completed (Rust frontend)') > idx
-                    ):
+                    )
+                    if done and mode in expected:
+                        try:
+                            done = digest(10) == expected[mode]
+                        except (OSError, AssertionError):
+                            # Outputs can be transiently missing mid-build.
+                            done = False
+                    if done:
                         break
                     if proc.poll() is not None or time.perf_counter() - start > 30:
                         raise RuntimeError(data[-1500:])
@@ -334,11 +344,19 @@ def watch_cycle(lane, jobs, expected, edits):
     return rows
 
 
+def expected_digests(modes):
+    expected = {}
+    for mode in modes:
+        pool.sources('json', 10, mode)
+        pool.clean()
+        pool.build('off', 4, 'prime')
+        expected[mode] = digest(10)
+    return expected
+
+
 def exp_watch_short(writer, repeats=30, seed=71006):
     reset('json')
-    pool.sources('json', 10, 'base')
-    pool.build('off', 4, 'prime')
-    expected = {'base': digest(10)}
+    expected = expected_digests(['base', 'one', 'reverse'])
     rng = random.Random(seed)
     for pair in range(repeats):
         for lane in rng.sample(LANES, len(LANES)):
@@ -351,9 +369,7 @@ def exp_watch_short(writer, repeats=30, seed=71006):
 
 def exp_watch_long(writer, sessions=15, seed=71007):
     reset('json')
-    pool.sources('json', 10, 'base')
-    pool.build('off', 4, 'prime')
-    expected = {'base': digest(10)}
+    expected = expected_digests(['base', 'one', 'broad', 'reverse'])
     rng = random.Random(seed)
     edits = []
     for step in range(20):
@@ -393,7 +409,8 @@ def run_diagnostics():
             memory = 'rss=n/a pss=n/a'
             if Path('/proc/self/smaps_rollup').exists():
                 _, _, rss, pss, *_ = pool.build(lane, jobs, 'memory')
-                memory = f'rss={rss/1024:5.1f}MiB pss={pss/1024:5.1f}MiB'
+                if rss is not None:
+                    memory = f'rss={rss/1024:5.1f}MiB pss={pss/1024:5.1f}MiB'
             pool.clean()
             wall, cpu, _, _, starts, resolvers, _ = pool.build(lane, jobs, 'metrics')
             # Also grab IPC frame counts from METRICS=1
