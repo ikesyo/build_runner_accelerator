@@ -60,14 +60,20 @@ owned by their producing builder and are never edited automatically.
 Support multiple contributors, ordinary outputs alongside contributions, empty
 contributions, source language overrides, nested/non-lib paths, enhanced-parts
 imports (imports without source are ignored, as in stock), failure/recovery, and resident watch. Source input additions, deletions and renames are supported with downstream
-normal builders, including resolver consumers. Filtered builds and explicit retained-output policy with shared
+normal builders, including resolver consumers. From runner 2.17.2, builders may
+read the generated shared part through `BuildStep` seeing earlier phases'
+contributions, which the phase-scoped overlay and blocked-assets visibility
+already provide, and `required_inputs: ['.dart']` orders a non-shared builder
+after `adds_to_library` contributors. Filtered builds and explicit retained-output policy with shared
 builders are rejected before actions.
 Trigger-only shared builders and post-process deletion of a shared library's
-primary input are also outside this boundary.
+primary input are also outside this boundary. Optional builders ordered after
+the first and at or before the last shared-library contributor phase are
+rejected as outside the supported subset.
 
 ## Stock reference correction
 
-Stock 2.17.1 caches phase-specific accumulated content. `addContribution`
+Stock 2.17.2 caches phase-specific accumulated content. `addContribution`
 invalidates the final content but leaves later phases in `_contentsByPhase`.
 After an input-set change, a normal resolver can consequently observe only the
 first contributor although the final shared part contains both contributors.

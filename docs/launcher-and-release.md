@@ -80,21 +80,26 @@ resolution so those runners also work with Analyzer 14.5 and newer. Runner
 One package and the existing release pipeline cover these resolutions. Runner 2.15.3's default output retention
 is selected internally, with the existing retained-output API safety limits.
 
-For the 2.17 line, the validated and supported version is 2.17.1, which uses
-build 5.0 and build_config 1.4. Builders must themselves allow build 5.0;
-expanding the accelerator's range does not override generator constraints.
+For the 2.17 line, the validated and supported versions are 2.17.1 and 2.17.2,
+which use build 5.0 and build_config 1.4. Builders must themselves allow build
+5.0; expanding the accelerator's range does not override generator constraints.
 Runner 2.17.0 depends on the retracted build 4.1.0 and is outside the validated
-support scope, although the continuous Pub constraint includes it. Use 2.17.1
+support scope, although the continuous Pub constraint includes it. Use 2.17.2
 when selecting a 2.17 release.
 
 Shared-library parts (`adds_to_library: true`) use native phase
-aggregation and transactional part-directive updates. `--enable-experiment`
+aggregation and transactional part-directive updates. From runner 2.17.2,
+builders can also read generated shared parts from earlier phases through
+`BuildStep`. `--enable-experiment`
 enables language experiments for generated workers, including `enhanced-parts`
 for `LibrarySourceSink.addImport`. Shared builders currently require an
-unfiltered build without explicit `--keep-modified-outputs`. Input additions,
-renames and deletions also support downstream normal resolvers. Stock 2.17.1
-has an incremental partial-content cache defect; the comparison corrects an isolated stock copy and additionally checks unmodified
-clean stock outputs. See [ADR 0043](adr/0043-shared-library-parts.md).
+unfiltered build without explicit `--keep-modified-outputs`. Optional builders
+ordered after the first and at or before the last shared-library contributor
+phase are rejected as outside the supported subset. Input additions,
+renames and deletions also support downstream normal resolvers. Stock 2.17.1 and
+2.17.2 have an incremental partial-content cache defect; the comparison corrects
+an isolated stock copy and additionally checks unmodified clean stock outputs.
+See [ADR 0043](adr/0043-shared-library-parts.md).
 
 `dart run` starts the launcher; see the [installation guide](../README.md#installation).
 Worker AOT settings control the generated Dart worker, not the launcher.

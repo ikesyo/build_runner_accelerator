@@ -113,10 +113,17 @@ Future<PackageGraph> loadPackageGraph(
   for (final output in outputPackages) {
     packageNode(output);
   }
+  String? buildRunnerVersion;
   for (final package in orderedPackages) {
     final pubspec = package.name == rootName
         ? rootPubspec
         : _pubspecForPath(package.root.toFilePath());
+    if (package.name == 'build_runner') {
+      final version = pubspec['version'];
+      if (version is String) {
+        buildRunnerVersion = version;
+      }
+    }
     packages[package.name]!.dependencies.addAll(
       _depsFromYaml(
         pubspec,
@@ -125,7 +132,11 @@ Future<PackageGraph> loadPackageGraph(
     );
   }
 
-  return PackageGraph(root: rootNode, allPackages: packages);
+  return PackageGraph(
+    root: rootNode,
+    allPackages: packages,
+    buildRunnerVersion: buildRunnerVersion,
+  );
 }
 
 /// Loads build configuration after the package graph has been resolved.

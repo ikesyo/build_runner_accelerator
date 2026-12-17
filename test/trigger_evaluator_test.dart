@@ -32,7 +32,7 @@ class _FakeBuilderFilesystem implements BuilderFilesystem {
   }
 
   @override
-  Future<AssetContent> contentOf(AssetId id) async {
+  Future<AssetContent> contentOf(AssetId id, {int? phase}) async {
     final content = _contents[id];
     if (content == null) {
       throw AssetNotFoundException(id);
@@ -78,7 +78,7 @@ void main() {
   );
 
   test(
-    'missing parts are not recorded in InputTracker; readable parts are',
+    'missing and readable parts are both recorded in InputTracker',
     () async {
       final primary = AssetId('app', 'lib/main.dart');
       final missingPart = AssetId('app', 'lib/missing.dart');
@@ -105,7 +105,7 @@ void main() {
 
       expect(triggered, isFalse);
       expect(filesystem.readabilityChecks, [missingPart, readablePart]);
-      expect(tracker.inputs, {primary, readablePart});
+      expect(tracker.inputs, {primary, missingPart, readablePart});
     },
   );
 }

@@ -217,6 +217,28 @@ fn validate_native_manifest(
                     "shared-library trigger-only builders are outside the supported subset",
                 );
             }
+            let shared_phase_bounds = config
+                .builders
+                .iter()
+                .filter(|builder| builder.definition.adds_to_library)
+                .map(|builder| builder.phase)
+                .fold(None, |bounds, phase| {
+                    Some(match bounds {
+                        Some((min, max)) => (std::cmp::min(min, phase), std::cmp::max(max, phase)),
+                        None => (phase, phase),
+                    })
+                });
+            if shared_phase_bounds.is_some_and(|(min_phase, max_phase)| {
+                config.builders.iter().any(|builder| {
+                    builder.definition.is_optional
+                        && builder.phase > min_phase
+                        && builder.phase <= max_phase
+                })
+            }) {
+                return unsupported(
+                    "optional builders between the first and last shared-library contributor phases are outside the supported subset",
+                );
+            }
             let demand_policy = (settings.only_check
                 && !config
                     .builders
@@ -1519,6 +1541,139 @@ mod tests {
                 "output policies/build filters with optional, post-process, trigger-only or zero-output builders are outside the supported subset"
             ),
             "unexpected error: {filter_err}"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_library_rejects_optional_builder_between_contributor_phases() {
+        let root = std::env::temp_dir().join(format!(
+            "accelerator-shared-optional-phase-validation-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dart_tool = root.join(".dart_tool");
+        fs::create_dir_all(&dart_tool).unwrap();
+        fs::write(root.join("pubspec.yaml"), "name: app\n").unwrap();
+        let root_uri = format!(
+            "file://{}",
+            crate::workspace::canonicalize(&root)
+                .unwrap()
+                .to_string_lossy()
+        );
+        fs::write(
+            dart_tool.join("package_config.json"),
+            serde_json::json!({
+                "configVersion": 2,
+                "packages": [{
+                    "name": "app",
+                    "rootUri": root_uri,
+                    "packageUri": "lib/"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let workspace = crate::workspace::Workspace::load(root.clone()).unwrap();
+        let worker = root.join("worker.dart");
+        fs::write(&worker, "// worker").unwrap();
+
+        let make_entry =
+            |id: &str, output: &str, phase: usize, is_optional: bool, adds_to_library: bool| {
+                let def = serde_json::json!({
+                    "id": id,
+                    "kind": "normal",
+                    "extensions": [{
+                        "input_suffix": ".dart",
+                        "input_match": "suffix",
+                        "input_anchored": false,
+                        "output_suffixes": [output]
+                    }],
+                    "build_to": "source",
+                    "phase": phase,
+                    "is_optional": is_optional,
+                    "output_is_optional": false,
+                    "adds_to_library": adds_to_library,
+                    "required_input_suffixes": [],
+                    "excluded_input_suffixes": [],
+                    "generate_for": [],
+                    "generate_for_exclude": [],
+                    "target_sources": [],
+                    "target_sources_exclude": [],
+                    "options": {},
+                    "triggers": []
+                });
+                let builder = serde_json::json!({
+                    "id": id,
+                    "kind": "normal",
+                    "build_to": "source",
+                    "phase": phase,
+                    "target": "app:app",
+                    "package": "app",
+                    "is_root": true,
+                    "is_optional": is_optional,
+                    "output_is_optional": false,
+                    "adds_to_library": adds_to_library,
+                    "required_input_suffixes": [],
+                    "excluded_input_suffixes": [],
+                    "generate_for": ["**"],
+                    "generate_for_exclude": [],
+                    "target_sources": ["lib/**"],
+                    "target_sources_exclude": [],
+                    "options": {},
+                    "triggers": [],
+                    "target_order": 0,
+                    "target_dependencies": [],
+                    "package_dependencies": []
+                });
+                (def, builder)
+            };
+
+        let make_manifest = |optional_phase: usize| {
+            let (d0, b0) = make_entry("app:first", ".first.txt", 0, false, true);
+            let (d1, b1) = make_entry("app:opt", ".opt.txt", optional_phase, true, false);
+            let (d2, b2) = make_entry("app:second", ".second.txt", 2, false, true);
+            let raw = serde_json::json!({
+                "version": 11,
+                "asset_sources": {},
+                "fingerprint": "same",
+                "trigger_digest": "stock",
+                "worker_entrypoint": worker,
+                "worker_source_digest": crate::digest::worker_source_digest(b"// worker"),
+                "definitions": [d0, d1, d2],
+                "builders": [b0, b1, b2]
+            });
+            serde_json::from_value::<crate::builder::BuilderManifestFile>(raw).unwrap()
+        };
+
+        let options = crate::cli::Options::parse(
+            [
+                "build".into(),
+                "--root".into(),
+                root.to_string_lossy().into_owned(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+
+        let err = super::validate_native_manifest(&options, &workspace, make_manifest(1), false)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "optional builders between the first and last shared-library contributor phases are outside the supported subset"
+            ),
+            "unexpected error: {err}"
+        );
+
+        assert!(
+            super::validate_native_manifest(&options, &workspace, make_manifest(3), false).is_ok()
+        );
+        assert!(
+            super::validate_native_manifest(&options, &workspace, make_manifest(0), false).is_ok()
         );
 
         fs::remove_dir_all(root).unwrap();

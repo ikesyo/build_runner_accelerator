@@ -26,7 +26,6 @@ builders:
     auto_apply: root_package
     build_to: source
     adds_to_library: true
-    runs_before: [shared_parts_app:summary]
     defaults:
       generate_for: ['lib/model*.dart', 'lib/nested/model*.dart', 'bin/model*.dart']
   summary:
@@ -35,5 +34,6 @@ builders:
     build_extensions: {'.dart': ['.summary']}
     auto_apply: root_package
     build_to: source
+    required_inputs: ['.dart']
     defaults:
       generate_for: ['lib/model*.dart', 'lib/nested/model*.dart', 'bin/model*.dart', 'lib/unrelated.dart']

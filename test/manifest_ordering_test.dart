@@ -172,4 +172,74 @@ void main() {
       throwsStateError,
     );
   });
+
+  test('orders non-shared .dart consumer after addsToLibrary producer', () {
+    final definitions = <String, BuilderOrderDefinition>{
+      'aaa_producer': const BuilderOrderDefinition(
+        requiredInputs: <String>[],
+        buildExtensionOutputs: <Iterable<String>>[
+          <String>['.txt'],
+        ],
+        runsBefore: <String>[],
+        addsToLibrary: true,
+      ),
+      'zzz_consumer': const BuilderOrderDefinition(
+        requiredInputs: <String>['.dart'],
+        buildExtensionOutputs: <Iterable<String>>[],
+        runsBefore: <String>[],
+      ),
+    };
+
+    expect(
+      orderBuilders(
+        <String>['aaa_producer', 'zzz_consumer'],
+        definitions,
+        const {},
+      ),
+      <String>['aaa_producer', 'zzz_consumer'],
+    );
+  });
+
+  test(
+    'does not order addsToLibrary .dart consumer after addsToLibrary producer',
+    () {
+      final definitions = <String, BuilderOrderDefinition>{
+        'aaa_producer': const BuilderOrderDefinition(
+          requiredInputs: <String>[],
+          buildExtensionOutputs: <Iterable<String>>[
+            <String>['.txt'],
+          ],
+          runsBefore: <String>[],
+          addsToLibrary: true,
+        ),
+        'zzz_consumer': const BuilderOrderDefinition(
+          requiredInputs: <String>['.dart'],
+          buildExtensionOutputs: <Iterable<String>>[],
+          runsBefore: <String>[],
+          addsToLibrary: true,
+        ),
+      };
+
+      expect(
+        orderBuilders(
+          <String>['aaa_producer', 'zzz_consumer'],
+          definitions,
+          const {},
+        ),
+        <String>['zzz_consumer', 'aaa_producer'],
+      );
+    },
+  );
+
+  test('runnerOrdersSharedParts requires build_runner >= 2.17.2', () {
+    expect(runnerOrdersSharedParts(null), isFalse);
+    expect(runnerOrdersSharedParts('2.16.2'), isFalse);
+    expect(runnerOrdersSharedParts('2.17.1'), isFalse);
+    expect(runnerOrdersSharedParts('2.17.2'), isTrue);
+    expect(runnerOrdersSharedParts('2.17.3'), isTrue);
+    expect(runnerOrdersSharedParts('2.18.0'), isTrue);
+    expect(runnerOrdersSharedParts('2.17.2-dev'), isFalse);
+    expect(runnerOrdersSharedParts('2.17.2+build.1'), isTrue);
+    expect(runnerOrdersSharedParts('not-a-version'), isFalse);
+  });
 }

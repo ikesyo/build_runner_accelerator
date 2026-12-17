@@ -225,7 +225,7 @@ does not initialize the native worker or resolve a Dart input library.
 Both SDKs overlap package checks with normal-builder lifecycle comparisons.
 The minimum SDK also runs pinned-runner and shared-part JIT comparisons in
 separate lanes. AOT comparisons reuse the installed SDK and release frontend
-in the macOS ARM64 native-build job: pinned runner 2.17.1 and shared parts.
+in the macOS ARM64 native-build job: pinned runner 2.17.2 and shared parts.
 Each probe uses a separate workspace under `RUNNER_TEMP`, keeping comparison
 files outside the publish package and AOT compilation off the package-test runner.
 
@@ -237,7 +237,7 @@ Run the same comparison locally with an installed SDK:
 ```bash
 DART_BIN=/path/to/dart-3.11.0/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_sdk.py --resolution downgrade
 DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_sdk.py --resolution upgrade
-DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_sdk.py --resolution upgrade --runner 2.17.1 --worker-mode aot
+DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_sdk.py --resolution upgrade --runner 2.17.2 --worker-mode aot
 DART_BIN=/path/to/dart-3.13.3/bin/dart bash scripts/run_python_correctness.sh scripts/correctness_shared_parts.py --worker-mode aot --jobs 2
 ```
 
