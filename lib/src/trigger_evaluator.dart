@@ -11,9 +11,11 @@ import 'protocol_messages.dart' show WorkerBuildTrigger;
 
 /// Evaluates a normal action's run-only trigger gate.
 ///
-/// The returned [InputTracker] contains the primary input and every readable
-/// part consulted by an annotation trigger. This makes the heuristic itself
-/// part of invalidation, matching build_runner's trigger implementation.
+/// The returned [InputTracker] contains the primary input and every part
+/// directive consulted by an annotation trigger (including parts that are not
+/// currently readable, such as shared parts that may become readable later).
+/// This makes the heuristic itself part of invalidation, matching
+/// build_runner's trigger implementation.
 Future<bool> evaluateBuildTriggers({
   required List<WorkerBuildTrigger> triggers,
   required AssetId primaryInput,
@@ -74,10 +76,10 @@ Future<List<CompilationUnit>> _readCompilationUnits({
       Uri.parse(directive.uri.stringValue!),
       from: primaryInput,
     );
+    inputTracker.add(partId);
     if (!await filesystem.isReadable(partId, phase, catchInvalidInputs: true)) {
       continue;
     }
-    inputTracker.add(partId);
     final partSource = (await filesystem.contentOf(partId)).stringValue();
     result.add(
       parseString(content: partSource, throwIfDiagnostics: false).unit,
