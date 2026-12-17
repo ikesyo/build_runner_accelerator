@@ -309,6 +309,10 @@ fn merge_api_fingerprints_handles_updates_removals_and_conflicts() {
             ("app|lib/c.dart".to_owned(), fp_record("d-c", "added")),
         ])
     );
+    assert!(state.has_api_fingerprint_report("app|lib/a.dart"));
+    assert!(state.has_api_fingerprint_report("app|lib/b.dart"));
+    assert!(state.has_api_fingerprint_report("app|lib/d.dart"));
+    assert!(!state.has_api_fingerprint_report("app|lib/unseen.dart"));
 
     // Conflicting reports drop evidence for the build and cannot be resurrected until update_assets.
     let mut conflict = GraphState::default();

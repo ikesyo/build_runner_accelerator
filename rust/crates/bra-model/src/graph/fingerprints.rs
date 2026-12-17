@@ -114,6 +114,13 @@ impl FingerprintTracker {
 }
 
 impl GraphState {
+    /// Whether the current build has already received a fingerprint report
+    /// (including an unavailable marker or conflict) for `asset`.
+    pub fn has_api_fingerprint_report(&self, asset: &str) -> bool {
+        self.fingerprint_tracker.reports.contains(asset)
+            || self.fingerprint_tracker.conflicts.contains(asset)
+    }
+
     /// Drops the recorded fingerprints of [assets], whose bytes a
     /// resolver reset is changing. Called by the frontend before
     /// post-reset actions dispatch, so a removal can never merge

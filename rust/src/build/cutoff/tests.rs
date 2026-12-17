@@ -5844,3 +5844,248 @@ fn is_known_generated_tracks_unrecorded_declared_outputs_across_scan_and_hashset
         assert_eq!(counts.no_query_deleted_or_appeared, 0);
     }
 }
+
+#[test]
+fn missing_source_fingerprints_selects_only_unbound_unreported_sources_in_cutoff_closures() {
+    use super::super::transaction::{PendingTransaction, SourceEdit};
+    use std::sync::Arc;
+
+    let partgen = make_test_spec(
+        "partgen",
+        0,
+        "app|lib/shared.dart",
+        "app|lib/shared.g.dart",
+        false,
+    );
+    let summary = make_test_spec(
+        "summary",
+        1,
+        "app|lib/consumer.dart",
+        "app|lib/consumer.txt",
+        true,
+    );
+    let ast_summary = make_test_spec("summary", 1, "app|lib/ast.dart", "app|lib/ast.txt", true);
+    let specs = vec![partgen.clone(), summary.clone(), ast_summary.clone()];
+    let expected_outputs: BTreeSet<String> = specs
+        .iter()
+        .flat_map(|spec| spec.outputs.iter().cloned())
+        .collect();
+
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/consumer.dart",
+                &[
+                    "app|lib/shared.dart",
+                    "app|lib/util.dart",
+                    "app|lib/bom.dart",
+                    "app|lib/edited.dart",
+                    "ext|lib/ext.dart",
+                    "app|lib/stale.dart",
+                    "app|lib/bound.dart",
+                    "app|lib/overlay.dart",
+                    "app|lib/deleted.dart",
+                    "app|lib/conflict.dart",
+                ],
+            ),
+            ("app|lib/shared.dart", &["app|lib/shared.g.dart"]),
+            ("app|lib/shared.g.dart", &[]),
+            ("app|lib/util.dart", &[]),
+            ("app|lib/bom.dart", &[]),
+            ("app|lib/edited.dart", &[]),
+            ("ext|lib/ext.dart", &[]),
+            ("app|lib/stale.dart", &[]),
+            ("app|lib/bound.dart", &[]),
+            ("app|lib/overlay.dart", &[]),
+            ("app|lib/deleted.dart", &[]),
+            ("app|lib/conflict.dart", &[]),
+            ("app|lib/ast.dart", &["app|lib/ast_only.dart"]),
+            ("app|lib/ast_only.dart", &[]),
+            ("app|lib/opt_out_only.dart", &[]),
+        ]),
+        ..GraphState::default()
+    };
+    // `consumer.dart` and `util.dart` were learned during the build; `bom.dart`
+    // was visited and reported unavailable; `stale.dart` carries an outdated
+    // fingerprint from an earlier build; `shared.dart` was cached by an earlier
+    // opted-out action on the same worker and has no report or fingerprint.
+    // `bound.dart` carries a matching record from an earlier build and no
+    // report this build, so only the digest-match guard excludes it.
+    state.asset_fingerprints.insert(
+        "app|lib/bound.dart".into(),
+        ApiFingerprintRecord {
+            digest: "d-bound".into(),
+            fingerprint: "fp-bound".into(),
+        },
+    );
+    state.asset_fingerprints.insert(
+        "app|lib/stale.dart".into(),
+        ApiFingerprintRecord {
+            digest: "stale-old".into(),
+            fingerprint: "fp-stale-old".into(),
+        },
+    );
+    state.merge_api_fingerprints(BTreeMap::from([
+        (
+            "app|lib/consumer.dart".into(),
+            Some(ApiFingerprintRecord {
+                digest: "d-consumer".into(),
+                fingerprint: "fp-consumer".into(),
+            }),
+        ),
+        (
+            "app|lib/util.dart".into(),
+            Some(ApiFingerprintRecord {
+                digest: "d-util".into(),
+                fingerprint: "fp-util".into(),
+            }),
+        ),
+        ("app|lib/bom.dart".into(), None),
+        (
+            "app|lib/conflict.dart".into(),
+            Some(ApiFingerprintRecord {
+                digest: "d-conflict".into(),
+                fingerprint: "fp-conflict-a".into(),
+            }),
+        ),
+    ]));
+    // A second, disagreeing report drops `conflict.dart` evidence for the
+    // rest of the build; backfill must not resurrect it.
+    state.merge_api_fingerprints(BTreeMap::from([(
+        "app|lib/conflict.dart".into(),
+        Some(ApiFingerprintRecord {
+            digest: "d-conflict".into(),
+            fingerprint: "fp-conflict-b".into(),
+        }),
+    )]));
+
+    let mut transaction = PendingTransaction::new(&specs, &state, Vec::new());
+    transaction.pending_actions.insert(
+        partgen.action_key(),
+        crate::graph::ActionState {
+            builder: partgen.instance.builder.id.clone(),
+            input: partgen.input.clone(),
+            status: "success".into(),
+            resolver_entrypoints: vec!["app|lib/opt_out_only.dart".into()],
+            ..Default::default()
+        },
+    );
+    transaction.pending_actions.insert(
+        summary.action_key(),
+        crate::graph::ActionState {
+            builder: summary.instance.builder.id.clone(),
+            input: summary.input.clone(),
+            status: "success".into(),
+            resolver_entrypoints: vec!["app|lib/consumer.dart".into()],
+            ..Default::default()
+        },
+    );
+    transaction.pending_actions.insert(
+        ast_summary.action_key(),
+        crate::graph::ActionState {
+            builder: ast_summary.instance.builder.id.clone(),
+            input: ast_summary.input.clone(),
+            status: "success".into(),
+            resolver_entrypoints: vec!["app|lib/ast.dart".into()],
+            resolver_content_reads: vec!["app|lib/ast_only.dart".into()],
+            ..Default::default()
+        },
+    );
+    transaction.overlay.insert(
+        "app|lib/overlay.dart".into(),
+        Arc::from(b"overlay".as_slice()),
+    );
+    transaction
+        .deleted_overlay
+        .insert("app|lib/deleted.dart".into());
+    transaction.source_edits.insert(
+        "app|lib/edited.dart".into(),
+        SourceEdit {
+            original: Arc::from(b"old".as_slice()),
+            updated: Arc::from(b"new".as_slice()),
+        },
+    );
+
+    let asset_digests = BTreeMap::from([
+        ("app|lib/consumer.dart".into(), "d-consumer".into()),
+        ("app|lib/shared.dart".into(), "d-shared".into()),
+        ("app|lib/util.dart".into(), "d-util".into()),
+        ("app|lib/bom.dart".into(), "d-bom".into()),
+        ("app|lib/edited.dart".into(), "d-edited".into()),
+        ("ext|lib/ext.dart".into(), "d-ext".into()),
+        ("app|lib/stale.dart".into(), "d-stale-new".into()),
+        ("app|lib/bound.dart".into(), "d-bound".into()),
+        ("app|lib/overlay.dart".into(), "d-overlay".into()),
+        ("app|lib/deleted.dart".into(), "d-deleted".into()),
+        ("app|lib/conflict.dart".into(), "d-conflict".into()),
+        ("app|lib/shared.g.dart".into(), "d-shared-g".into()),
+        ("app|lib/ast.dart".into(), "d-ast".into()),
+        ("app|lib/ast_only.dart".into(), "d-ast-only".into()),
+        ("app|lib/opt_out_only.dart".into(), "d-opt-out".into()),
+    ]);
+    let mut external_loads = 0usize;
+    let missing = missing_source_fingerprints(
+        &state,
+        &specs,
+        &transaction,
+        &expected_outputs,
+        &asset_digests,
+        || {
+            external_loads += 1;
+            BTreeSet::from(["ext".to_owned()])
+        },
+    );
+    assert_eq!(external_loads, 1);
+    assert_eq!(
+        missing,
+        vec![
+            ("app|lib/shared.dart".to_owned(), "d-shared".to_owned()),
+            ("app|lib/stale.dart".to_owned(), "d-stale-new".to_owned()),
+        ]
+    );
+
+    let results = BTreeMap::from([
+        (
+            "app|lib/shared.dart".to_owned(),
+            ApiUnitEvidence {
+                fingerprint: Some("fp-shared".to_owned()),
+                deps: Some(vec!["app|lib/shared.g.dart".to_owned()]),
+            },
+        ),
+        (
+            "app|lib/stale.dart".to_owned(),
+            ApiUnitEvidence {
+                fingerprint: None,
+                deps: None,
+            },
+        ),
+    ]);
+    state.merge_api_fingerprints(fingerprint_records_from_evidence(&missing, &results));
+    assert_eq!(
+        state.asset_fingerprints.get("app|lib/shared.dart"),
+        Some(&ApiFingerprintRecord {
+            digest: "d-shared".into(),
+            fingerprint: "fp-shared".into(),
+        })
+    );
+    assert!(!state.asset_fingerprints.contains_key("app|lib/stale.dart"));
+
+    // Once reported, no units remain missing; without unbound external entries
+    // in `asset_digests`, external package scanning is skipped entirely.
+    let mut local_digests = asset_digests;
+    local_digests.remove("ext|lib/ext.dart");
+    let mut second_external_loads = 0usize;
+    let after = missing_source_fingerprints(
+        &state,
+        &specs,
+        &transaction,
+        &expected_outputs,
+        &local_digests,
+        || {
+            second_external_loads += 1;
+            BTreeSet::from(["ext".to_owned()])
+        },
+    );
+    assert!(after.is_empty());
+    assert_eq!(second_external_loads, 0);
+}

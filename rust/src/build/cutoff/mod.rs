@@ -347,21 +347,7 @@ pub(super) fn assess_scheduled_with_gate(
         // it in would block every waiver for the action. Direct
         // reads stay content-keyed through the direct channel (and
         // changed ones already excluded the action above).
-        let direct: BTreeSet<&str> = action.reads.iter().map(String::as_str).collect();
-        let roots: Vec<String> = action
-            .resolver_entrypoints
-            .iter()
-            .cloned()
-            .chain(
-                action
-                    .resolver_reads
-                    .iter()
-                    .filter(|asset| !direct.contains(asset.as_str()))
-                    .cloned(),
-            )
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let roots = action_resolver_roots(action);
         if roots.is_empty() {
             counts.no_roots += 1;
             continue;
@@ -1759,6 +1745,126 @@ pub(super) fn merge_baseline_edges(
         }
         state.resolver_dep_graph.insert(asset, deps);
     }
+}
+
+fn action_resolver_roots(action: &crate::graph::ActionState) -> Vec<String> {
+    let direct: BTreeSet<&str> = action.reads.iter().map(String::as_str).collect();
+    action
+        .resolver_entrypoints
+        .iter()
+        .cloned()
+        .chain(
+            action
+                .resolver_reads
+                .iter()
+                .filter(|asset| !direct.contains(asset.as_str()))
+                .cloned(),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Finds non-generated, non-external source units in the resolver closures of
+/// opted-in actions executed in this transaction that still lack a fingerprint
+/// bound to their current snapshot digest.
+///
+/// An earlier opted-out action on the same resident worker can load a shared
+/// library into the worker's `LibraryCycleGraphLoader` with fingerprint
+/// learning disabled; a later opted-in action on that worker reuses the cached
+/// graph entry without re-loading or fingerprinting the unit (ADR 0056). Under
+/// single-worker or adaptive-pool execution no second cold worker necessarily
+/// visits that unit, so the frontend backfills these missing source units on
+/// the warm resident pool before committing the graph.
+pub(super) fn missing_source_fingerprints(
+    state: &GraphState,
+    specs: &[BuildSpec],
+    transaction: &super::transaction::PendingTransaction,
+    expected_outputs: &BTreeSet<String>,
+    asset_digests: &BTreeMap<String, String>,
+    load_external_packages: impl FnOnce() -> BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let mut roots = BTreeSet::new();
+    for spec in specs {
+        if !spec.instance.api_cutoff {
+            continue;
+        }
+        let Some(action) = transaction.pending_actions.get(&spec.action_key()) else {
+            continue;
+        };
+        if action.status != "success"
+            || !action.resolver_content_reads.is_empty()
+            || (action.resolver_entrypoints.is_empty() && action.resolver_reads.is_empty())
+        {
+            continue;
+        }
+        roots.extend(action_resolver_roots(action));
+    }
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let recorded = GraphView {
+        base: &state.resolver_dep_graph,
+        overrides: None,
+    };
+    let closure = forward_closure(&recorded, &root_refs);
+    let mut load_external = Some(load_external_packages);
+    let mut external_packages: Option<BTreeSet<String>> = None;
+    let mut missing = Vec::new();
+    for asset in &closure {
+        if expected_outputs.contains(asset)
+            || transaction.overlay.contains_key(asset)
+            || transaction.deleted_overlay.contains(asset)
+            || transaction.source_edits.contains_key(asset)
+            || state.has_api_fingerprint_report(asset)
+        {
+            continue;
+        }
+        let Some(digest) = asset_digests.get(asset) else {
+            continue;
+        };
+        let expected_digest = bare_digest(digest);
+        if state
+            .asset_fingerprints
+            .get(asset)
+            .is_some_and(|record| record.digest == expected_digest)
+        {
+            continue;
+        }
+        let external = external_packages
+            .get_or_insert_with(|| load_external.take().expect("external packages loaded once")());
+        if is_external(asset, external) {
+            continue;
+        }
+        missing.push((asset.clone(), digest.clone()));
+    }
+    missing
+}
+
+/// Converts digest-verified `api_fingerprint_query` responses into
+/// graph-mergeable fingerprint records.
+pub(super) fn fingerprint_records_from_evidence(
+    entries: &[(String, String)],
+    results: &BTreeMap<String, ApiUnitEvidence>,
+) -> BTreeMap<String, Option<ApiFingerprintRecord>> {
+    let mut learned = BTreeMap::new();
+    for (asset, digest) in entries {
+        let Some(evidence) = results.get(asset) else {
+            continue;
+        };
+        learned.insert(
+            asset.clone(),
+            evidence
+                .fingerprint
+                .as_ref()
+                .map(|fingerprint| ApiFingerprintRecord {
+                    digest: bare_digest(digest).to_owned(),
+                    fingerprint: fingerprint.clone(),
+                }),
+        );
+    }
+    learned
 }
 
 fn assess_observed_reasons(
