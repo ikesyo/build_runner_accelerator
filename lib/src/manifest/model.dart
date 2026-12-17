@@ -15,10 +15,15 @@ bool _readAddsToLibrary(BuilderDefinition definition) {
 
 /// The package graph data needed while generating the worker manifest.
 class PackageGraph {
-  PackageGraph({required this.root, required this.allPackages});
+  PackageGraph({
+    required this.root,
+    required this.allPackages,
+    this.buildRunnerVersion,
+  });
 
   final PackageInfo root;
   final Map<String, PackageInfo> allPackages;
+  final String? buildRunnerVersion;
 }
 
 class PackageInfo {

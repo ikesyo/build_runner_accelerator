@@ -291,6 +291,7 @@ _NormalizedManifest _normalizeManifest(
         requiredInputs: entry.value.normal!.requiredInputs,
         buildExtensionOutputs: entry.value.normal!.buildExtensions.values,
         runsBefore: entry.value.normal!.runsBefore,
+        addsToLibrary: resolved.sharedPartOrdering && entry.value.addsToLibrary,
       ),
   };
   final globalRunsBefore = <String, Iterable<String>>{

@@ -97,6 +97,7 @@ class ResolvedCatalog {
     required this.orderedTargets,
     required this.targetOrder,
     required this.definitions,
+    required this.sharedPartOrdering,
   });
 
   final String rootPackageName;
@@ -104,6 +105,7 @@ class ResolvedCatalog {
   final List<TargetInfo> orderedTargets;
   final TargetOrder<TargetInfo> targetOrder;
   final Map<String, DefinitionInfo> definitions;
+  final bool sharedPartOrdering;
 }
 
 ResolvedCatalog resolveBuilderCatalog(
@@ -172,6 +174,9 @@ ResolvedCatalog resolveBuilderCatalog(
     orderedTargets: orderedTargets,
     targetOrder: targetOrder,
     definitions: definitions,
+    sharedPartOrdering: runnerOrdersSharedParts(
+      packageGraph.buildRunnerVersion,
+    ),
   );
 }
 

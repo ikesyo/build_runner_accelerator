@@ -1,6 +1,22 @@
 import 'dart:math';
 
+import 'package:pub_semver/pub_semver.dart';
+
 import 'model.dart';
+
+final _sharedPartOrderingMinVersion = Version(2, 17, 2);
+
+/// Whether the resolved `build_runner` [version] applies the 2.17.2+
+/// shared-part ordering rule (synthetic `.part.dart` output for
+/// `adds_to_library` builders).
+bool runnerOrdersSharedParts(String? version) {
+  if (version == null) return false;
+  try {
+    return Version.parse(version) >= _sharedPartOrderingMinVersion;
+  } on FormatException {
+    return false;
+  }
+}
 
 /// Includes paths through targets with no selected builders, and terminates
 /// for cycles. The scheduler needs reachability, not just the SCC ordinal.
@@ -102,11 +118,13 @@ class BuilderOrderDefinition {
     required this.requiredInputs,
     required this.buildExtensionOutputs,
     required this.runsBefore,
+    this.addsToLibrary = false,
   });
 
   final Iterable<String> requiredInputs;
   final Iterable<Iterable<String>> buildExtensionOutputs;
   final Iterable<String> runsBefore;
+  final bool addsToLibrary;
 }
 
 List<String> orderBuilders(
@@ -140,7 +158,12 @@ List<String> orderBuilders(
     for (final childKey in sorted) {
       if (parentKey == childKey) continue;
       final child = definitions[childKey]!;
-      final childOutputs = child.buildExtensionOutputs.expand((value) => value);
+      // An adds_to_library builder implicitly produces a `.part.dart` shared
+      // part for non-shared consumers (matching build_runner's ordering rule).
+      final childOutputs = <String>[
+        ...child.buildExtensionOutputs.expand((value) => value),
+        if (child.addsToLibrary && !parent.addsToLibrary) '.part.dart',
+      ];
       final childProvidesRequiredInput = parent.requiredInputs.any(
         (required) => childOutputs.any((output) => output.endsWith(required)),
       );
