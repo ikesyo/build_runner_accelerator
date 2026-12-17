@@ -1,9 +1,11 @@
 # Shared library parts fixture
 
-Pins build_runner 2.17.1. Two `adds_to_library` builders contribute to each
+Pins build_runner 2.17.2. Two `adds_to_library` builders contribute to each
 library; the first also writes an ordinary output, and the second resolves the
-first phase's contribution. A later normal builder checks the completed
-library throughout the lifecycle, including input-set changes. An optional cache producer verifies
+first phase's contribution. A later normal builder (ordered by
+`required_inputs: ['.dart']`) checks the completed library and reads the
+generated shared part through `BuildStep` throughout the lifecycle, including
+input-set changes. An optional cache producer verifies
 demand and replay behavior, including identical per-input stock/native call histories.
 Generated string literals contain codec-marker text as a framing regression.
 A second optional input keeps its first-pass result during another library's
@@ -26,7 +28,7 @@ failure and recovery, enhanced-parts imports (imports without source are ignored
 It checks rollback both before and after a directive edit has been staged.
 Logs and lockfiles remain in the printed results directory.
 
-Stock 2.17.1 can expose an incomplete library to downstream normal resolvers
+Stock 2.17.2 can expose an incomplete library to downstream normal resolvers
 when the shared-library input set changes. The default comparison uses an
 isolated stock source copy with phase-cache invalidation corrected. It records
 the exact correction and hashes in `stock-reference.json`; Pub cache, lockfiles

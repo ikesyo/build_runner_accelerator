@@ -91,6 +91,14 @@ class _Contributor implements Builder {
   }
 }
 
+AssetId _sharedPartId(AssetId inputId) {
+  final partPath = inputId.changeExtension('.part.dart').path;
+  final path = partPath.startsWith('lib/')
+      ? 'lib/_br_/${partPath.substring('lib/'.length)}'
+      : '_br_/$partPath';
+  return AssetId(inputId.package, path);
+}
+
 class _Summary implements Builder {
   @override
   Map<String, List<String>> get buildExtensions => {
@@ -102,9 +110,15 @@ class _Summary implements Builder {
     final library = await step.resolver.libraryFor(step.inputId);
     final names = library.classes.map((element) => element.name).toList()
       ..sort();
+    final partId = _sharedPartId(step.inputId);
+    final readable = await step.canRead(partId);
+    final partContent = readable ? await step.readAsString(partId) : '';
+    final hasFirst = readable && partContent.contains('FirstGenerated');
+    final hasSecond = readable && partContent.contains('SecondGenerated');
     await step.writeAsString(
       step.allowedOutputs.single,
-      '${names.join(',')}\n',
+      '${names.join(',')}\n'
+      'part readable=$readable first=$hasFirst second=$hasSecond\n',
     );
   }
 }

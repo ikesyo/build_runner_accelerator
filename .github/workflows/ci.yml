@@ -933,8 +933,8 @@ jobs:
               if [[ '${{ matrix.target_id }}' == macos-arm64 ]]; then
                 BUILD_RUNNER_ACCELERATOR_BIN="$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
                   DART_BIN="$(command -v dart)" \
-                  python3 scripts/correctness_sdk.py --resolution upgrade --runner 2.17.1 --worker-mode aot \
-                  --results "$RUNNER_TEMP/runner-2.17.1-aot"
+                  python3 scripts/correctness_sdk.py --resolution upgrade --runner 2.17.2 --worker-mode aot \
+                  --results "$RUNNER_TEMP/runner-2.17.2-aot"
               else
                 python3 scripts/correctness_dependency_window.py \
                   --frontend "$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
@@ -957,11 +957,11 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         if: failure() && (matrix.target_id == 'linux-x64' || matrix.target_id == 'macos-arm64')
         with:
-          name: runner-2.17.1-aot-${{ matrix.target_id }}
+          name: runner-2.17.2-aot-${{ matrix.target_id }}
           path: |-
-            ${{ runner.temp }}/runner-2.17.1-aot/**/*.log
-            ${{ runner.temp }}/runner-2.17.1-aot/**/pubspec.lock
-            ${{ runner.temp }}/runner-2.17.1-aot/**/stock-reference.json
+            ${{ runner.temp }}/runner-2.17.2-aot/**/*.log
+            ${{ runner.temp }}/runner-2.17.2-aot/**/pubspec.lock
+            ${{ runner.temp }}/runner-2.17.2-aot/**/stock-reference.json
 
             ${{ runner.temp }}/shared-parts-aot/**
           if-no-files-found: ignore

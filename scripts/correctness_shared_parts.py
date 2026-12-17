@@ -127,7 +127,10 @@ def main():
     graph = roots[1] / '.dart_tool/build_runner_accelerator/graph-v3.bin'
     build('initial / automatic directive / intermediate resolver view')
     assert 'const seesFirst = true;' in part.read_text(), part.read_text()
-    assert (roots[1] / 'lib/model.summary').read_text() == 'FirstGenerated,Model,SecondGenerated\n'
+    assert (roots[1] / 'lib/model.summary').read_text() == (
+        'FirstGenerated,Model,SecondGenerated\n'
+        'part readable=true first=true second=true\n'
+    )
     # Let published files settle and learn stamp evidence before checking
     # that a stable no-op leaves the graph unchanged.
     time.sleep(3)
@@ -225,7 +228,10 @@ def main():
     build('imports-only ignored / source removal')
     assert not part.exists()
     assert "part '_br_/model.part.dart';" not in (roots[1] / 'lib/model.dart').read_text()
-    assert (roots[1] / 'lib/model.summary').read_text() == 'Recovered\n'
+    assert (roots[1] / 'lib/model.summary').read_text() == (
+        'Recovered\n'
+        'part readable=false first=false second=false\n'
+    )
     build('imports-only no-op')
     write('class Recovered {} // imports\n')
     build('source contributions restored after imports-only')
