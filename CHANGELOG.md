@@ -1,5 +1,61 @@
 # Changelog
 
+## [v0.23.0](https://github.com/ikesyo/build_runner_accelerator/compare/v0.22.0...v0.23.0) - 2026-12-17
+
+### Features
+- feat: notice when the API cutoff is blocked by generated assets by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/327
+- feat: extend the API cutoff to assembled shared parts by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/328
+- feat: break down missing cutoff evidence in metrics by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/334
+- feat: include observation provenance in workspace DAG guard rejections by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/344
+- feat: break down generated-asset cutoff exclusions by blocker by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/349
+- feat: support build triggers in workspace builds by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/353
+### Bug Fixes
+- fix: pre-download the Quint Rust evaluator in CI by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/310
+- fix: floor the default --jobs at two for soft memory readings by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/329
+- fix: allow disabled build triggers in workspace builds by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/352
+- fix: support build_runner 2.17.2 shared-part reads by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/360
+### Performance
+- perf(build): add a release-local profile for faster local rebuilds by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/311
+- perf: memoize ancestor walks across seeds in dirty expansion by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/313
+- perf: make OpenTelemetry an optional default feature by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/314
+- perf: reuse the JIT worker kernel for manifest probes by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/317
+- perf: compute each dep load's content digest once and share it by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/326
+- perf: cut package switch cost by caching views and memoizing the empty digest delta by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/330
+- perf: memoize blocked-assets lists per visibility by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/331
+- perf: cache parsed AssetIds for batch blocked-assets hints by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/332
+- perf: walk sorted hidden list in baseline capture by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/333
+- Wait for cold analysis only when the owner covers the closure by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/324
+- perf: query closure conditional assets and fold pub-cache external units in api cutoff by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/335
+- perf: settle same-phase api cutoff obligations and adopt baseline edges by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/336
+- perf: skip directive baseline check when graph entry is missing by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/337
+- perf: limit planning candidate scan to the builder package by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/338
+- perf: drop the in-memory byte-store cache layer by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/341
+- perf: reuse recorded digests in the initial snapshot via file stamps by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/340
+- perf: word checksum and direct reads for packed stores by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/342
+- perf: rebalance CI lanes to target 5–6 minute PR checks by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/343
+- perf: reuse SDK summary fingerprints across worker processes by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/345
+- perf: skip baseline revalidation when journal candidates are hidden by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/346
+- perf: batch driver change invalidation on phase reset by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/347
+- perf: share dirty expansion walks across deferred obligations by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/348
+- perf: gate API cutoff preflight on structural cost by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/350
+- perf: support prewarm --workspace for Pub workspaces by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/351
+- perf: pre-skip provably untriggered actions in Rust by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/354
+- perf: start workspace builds on kernel while AOT compiles in background by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/355
+- perf(worker): expand process workers adaptively based on measured demand by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/359
+### Dependency Updates
+- chore(deps): update rust crate serde_json to v1.0.157 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/308
+- chore(deps): update rust crate serde to v1.0.230 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/320
+- chore(deps): update node.js to v24.24.0 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/325
+### Documentation
+- docs: note lockfile sync before timing dart run in benchmarks by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/339
+### Other Changes
+- refactor: split the Rust frontend into a Cargo workspace by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/315
+- refactor: extract bra-model crate and move pure helpers into bra-core by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/318
+- refactor: fold wall and telemetry into bra-telemetry behind an otel feature by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/319
+- test: cover the force-jit early kernel fallback and refresh stale docs by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/321
+- refactor: extract bra-worker crate from the worker module by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/322
+- refactor: share part and trigger prefilter decisions across build paths by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/356
+
 ## [v0.22.0](https://github.com/ikesyo/build_runner_accelerator/compare/v0.21.0...v0.22.0) - 2026-12-06
 
 ### Features
