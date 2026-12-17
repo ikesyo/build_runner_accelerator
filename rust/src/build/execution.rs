@@ -637,11 +637,16 @@ pub(super) fn run(
             );
             if !missing.is_empty() {
                 let _backfill = crate::wall::Span::new("cutoff_fingerprint_backfill");
-                let results =
-                    active_pool.api_fingerprint_query(workspace, &missing, &plan.visibility)?;
-                state.merge_api_fingerprints(super::cutoff::fingerprint_records_from_evidence(
-                    &missing, &results,
-                ));
+                // Fingerprints are optional evidence: a failed query leaves
+                // them unbound for content-based invalidation instead of
+                // failing a build whose actions already succeeded.
+                if let Ok(results) =
+                    active_pool.api_fingerprint_query(workspace, &missing, &plan.visibility)
+                {
+                    state.merge_api_fingerprints(super::cutoff::fingerprint_records_from_evidence(
+                        &missing, &results,
+                    ));
+                }
             }
         }
         pool_metrics = Some(active_pool.metrics());

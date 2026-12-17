@@ -699,8 +699,7 @@ impl WorkerPool {
                 deleted_overlay,
                 visibility,
             )?;
-            self.record_resolver_usage(requests, &results);
-            return Ok(results);
+            return Ok(self.finish_batch(requests, results));
         }
 
         // Resolver-backed batches share the on-disk byte store, so extra
@@ -930,9 +929,18 @@ impl WorkerPool {
         } else {
             results.extend(tail);
         }
-        // A builder-error result can arrive through the single-worker fast
-        // path without an Err. Match probe and parallel failure semantics:
-        // discard dependency reports and record no Resolver hints.
+        Ok(self.finish_batch(requests, results))
+    }
+
+    /// Applies batch-level failure semantics to a completed batch: a
+    /// builder-error result can arrive through a single-worker fast path
+    /// without an Err, so discard dependency reports and record no Resolver
+    /// hints unless every result succeeded or was not triggered.
+    fn finish_batch(
+        &mut self,
+        requests: &[BuildRequest],
+        results: Vec<BuildResult>,
+    ) -> Vec<BuildResult> {
         if results
             .iter()
             .any(|result| result.status != "success" && result.status != "not_triggered")
@@ -941,7 +949,7 @@ impl WorkerPool {
         } else {
             self.record_resolver_usage(requests, &results);
         }
-        Ok(results)
+        results
     }
 
     fn take_workspace_preflight_worker(
