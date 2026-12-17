@@ -63,7 +63,9 @@ imports (imports without source are ignored, as in stock), failure/recovery, and
 normal builders, including resolver consumers. Filtered builds and explicit retained-output policy with shared
 builders are rejected before actions.
 Trigger-only shared builders and post-process deletion of a shared library's
-primary input are also outside this boundary.
+primary input are also outside this boundary. Optional builders ordered after
+the first and at or before the last shared-library contributor phase are
+rejected as outside the supported subset.
 
 ## Stock reference correction
 

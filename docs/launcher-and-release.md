@@ -91,7 +91,9 @@ Shared-library parts (`adds_to_library: true`) use native phase
 aggregation and transactional part-directive updates. `--enable-experiment`
 enables language experiments for generated workers, including `enhanced-parts`
 for `LibrarySourceSink.addImport`. Shared builders currently require an
-unfiltered build without explicit `--keep-modified-outputs`. Input additions,
+unfiltered build without explicit `--keep-modified-outputs`. Optional builders
+ordered after the first and at or before the last shared-library contributor
+phase are rejected as outside the supported subset. Input additions,
 renames and deletions also support downstream normal resolvers. Stock 2.17.1
 has an incremental partial-content cache defect; the comparison corrects an isolated stock copy and additionally checks unmodified
 clean stock outputs. See [ADR 0043](adr/0043-shared-library-parts.md).
