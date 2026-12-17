@@ -101,7 +101,7 @@ known-Resolver small-batch re-probe skipping) as the production default:
     dispatch does not go through the probe).
   - Correctness: 23/23 stock `build_runner` byte-parity cases and `verify.sh`
     passed.
-- **Single-package synthetic app** (`scripts/synthetic_app --pure-dart --exact --scale 0.25`,
+- **Single-package synthetic app** (`python3 scripts/synthetic_app/gen_synthetic_app.py OUT --pure-dart --exact --scale 0.25`,
   529 lib / 127 test, `jobs=4`, 2-vCPU Xeon, 5 pairs): clean −9.13% (5/0 wins;
   `workers_active` 4→2, `resolver_resets` 20→10), no-op −5.67%, comment edit
   neutral (+1.01%).
