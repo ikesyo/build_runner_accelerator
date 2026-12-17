@@ -446,7 +446,9 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
   }
 
   @override
-  Future<AssetContent> contentOf(AssetId id) async {
+  Future<AssetContent> contentOf(AssetId id, {int? phase}) async {
+    // Upstream passes `phase` for `_br_` shared parts, but Rust already scopes
+    // overlay content and blocked assets to the current action's phase.
     final committed = _committedOrRequireSource(id);
     if (committed != null) return committed;
     late List<int> bytes;

@@ -32,7 +32,7 @@ class _FakeBuilderFilesystem implements BuilderFilesystem {
   }
 
   @override
-  Future<AssetContent> contentOf(AssetId id) async {
+  Future<AssetContent> contentOf(AssetId id, {int? phase}) async {
     final content = _contents[id];
     if (content == null) {
       throw AssetNotFoundException(id);
