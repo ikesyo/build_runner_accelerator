@@ -10,14 +10,19 @@ pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
     pub(crate) fn new(prefix: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "build-runner-accelerator-{prefix}-{}-{}",
-            std::process::id(),
-            NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed),
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("create temporary test directory");
-        Self(path)
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "build-runner-accelerator-{prefix}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed),
+            ));
+            // PID reuse can leave a directory owned by an earlier test process.
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create temporary test directory {path:?}: {error}"),
+            }
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {
