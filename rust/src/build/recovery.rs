@@ -441,27 +441,21 @@ fn guidance(dir: &Path, error: io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_support::TempDir;
 
-    struct Fixture(PathBuf);
+    struct Fixture(TempDir);
     impl Fixture {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "commit-undo-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(crate::workspace::canonicalize(path).unwrap())
+            // Clock readings can coincide when the recovery suite runs in parallel.
+            let mut dir = TempDir::new("commit-undo");
+            dir.0 = crate::workspace::canonicalize(&dir.0).unwrap();
+            Self(dir)
         }
         fn graph(&self) -> PathBuf {
-            self.0.join("graph.bin")
+            self.0.path().join("graph.bin")
         }
         fn output(&self) -> PathBuf {
-            self.0.join("output")
+            self.0.path().join("output")
         }
         fn prepare(&self) {
             prepare(
@@ -472,12 +466,6 @@ mod tests {
             .unwrap();
         }
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn write(bytes: &[u8], remove_first: bool) -> Change<'_> {
         Change::Write {
             bytes,
@@ -584,7 +572,7 @@ mod tests {
 
         // Mixed commit records only changed outputs with BLAKE3 evidence and leaves unchanged files untouched.
         let mixed = Fixture::new();
-        let unchanged = mixed.0.join("unchanged");
+        let unchanged = mixed.0.path().join("unchanged");
         fs::write(&unchanged, b"same").unwrap();
         fs::write(mixed.output(), b"old").unwrap();
         let paths = prepare(
@@ -625,21 +613,24 @@ mod tests {
     #[test]
     fn cold_commit_removes_only_journaled_new_outputs() {
         let fixture = Fixture::new();
-        fs::write(fixture.0.join("unowned"), b"handwritten").unwrap();
+        fs::write(fixture.0.path().join("unowned"), b"handwritten").unwrap();
         fixture.prepare();
         fs::write(fixture.output(), b"new").unwrap();
         fs::write(fixture.graph(), b"new graph").unwrap();
         recover(&fixture.graph()).unwrap();
         assert!(!fixture.output().exists());
         assert!(!fixture.graph().exists());
-        assert_eq!(fs::read(fixture.0.join("unowned")).unwrap(), b"handwritten");
+        assert_eq!(
+            fs::read(fixture.0.path().join("unowned")).unwrap(),
+            b"handwritten"
+        );
         recover(&fixture.graph()).unwrap();
     }
 
     #[test]
     fn damaged_backup_or_journal_blocks_recovery_before_restoring_any_output() {
         let fixture = Fixture::new();
-        let later = fixture.0.join("z-output");
+        let later = fixture.0.path().join("z-output");
         fs::write(fixture.output(), b"old first").unwrap();
         fs::write(&later, b"old last").unwrap();
         prepare(
@@ -742,7 +733,7 @@ mod tests {
     fn output_undo_and_journal_symlinks_are_rejected_without_mutating_targets() {
         use std::os::unix::fs::symlink;
         let fixture = Fixture::new();
-        let manual = fixture.0.join("manual");
+        let manual = fixture.0.path().join("manual");
         fs::write(&manual, b"new").unwrap();
         symlink(&manual, fixture.output()).unwrap();
         // Even equal bytes must not bypass path safety during preparation.
@@ -764,11 +755,17 @@ mod tests {
         fs::remove_file(fixture.output()).unwrap();
         recover(&fixture.graph()).unwrap();
 
-        fs::create_dir(fixture.0.join("manual-dir")).unwrap();
-        symlink(fixture.0.join("manual-dir"), directory(&fixture.graph())).unwrap();
+        fs::create_dir(fixture.0.path().join("manual-dir")).unwrap();
+        symlink(
+            fixture.0.path().join("manual-dir"),
+            directory(&fixture.graph()),
+        )
+        .unwrap();
         assert!(prepare(&fixture.graph(), BTreeMap::new(), None).is_err());
         assert_eq!(
-            fs::read_dir(fixture.0.join("manual-dir")).unwrap().count(),
+            fs::read_dir(fixture.0.path().join("manual-dir"))
+                .unwrap()
+                .count(),
             0
         );
 
@@ -776,7 +773,7 @@ mod tests {
         let dangling = Fixture::new();
         fs::create_dir(directory(&dangling.graph())).unwrap();
         symlink(
-            dangling.0.join("missing"),
+            dangling.0.path().join("missing"),
             directory(&dangling.graph()).join("journal.json"),
         )
         .unwrap();
