@@ -1,6 +1,9 @@
 //! Build filters select roots, not the graph or the set of allowed outputs.
 use super::{
-    commit, execution::PoolHandle, planning::PlannedActions, results::record_build_result,
+    commit,
+    execution::{FilteredPoolInit, initialize_filtered_pool},
+    planning::PlannedActions,
+    results::record_build_result,
     transaction::PendingTransaction,
 };
 use crate::{
@@ -163,32 +166,18 @@ pub(super) fn run(
     )?;
     let mut pool_metrics = PoolMetrics::default();
     if !dirty_roots.is_empty() {
-        let mut active = PoolHandle::start_or_reuse(pool, options, workspace, config)?;
-        // Resolver metadata from a failed earlier filtered cycle must not be
-        // committed by a later successful build. Drain it before any operation
-        // on the resident pool can fail.
-        drop(active.take_dep_graph());
-        drop(active.take_api_fingerprints());
-        active.prepare_for_filtered_roots(workspace, dirty_roots.len())?;
-        active.set_retained_output_guard(retained_output_guard);
-        active.set_asset_digests(crate::snapshot::asset_digests(current_snapshot, &declared));
-        active.initialize(
-            workspace,
-            &workspace.root_package,
-            config_digest,
-            config.phase_count(),
-            &options.api_cutoff,
-        )?;
-        // A watch worker must not expose an overlay retained from the preceding
-        // build, including files that were generated but are no longer demanded.
-        active.reset_resolver(
-            &workspace.root,
-            &transaction.overlay,
-            BTreeSet::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-            BTreeSet::new(),
-            false,
+        let mut active = initialize_filtered_pool(
+            pool,
+            FilteredPoolInit {
+                options,
+                workspace,
+                build_config: config,
+                config_digest,
+                dirty_root_count: dirty_roots.len(),
+                retained_output_guard,
+                asset_digests: crate::snapshot::asset_digests(current_snapshot, &declared),
+                overlay: &transaction.overlay,
+            },
         )?;
         let built = active.build_filtered(
             workspace,

@@ -46,6 +46,15 @@ impl DerefMut for PoolHandle<'_> {
     }
 }
 
+fn resolve_worker_launch<'a>(
+    options: &'a Options,
+    build_config: &RustBuildConfig,
+) -> io::Result<(&'a str, String)> {
+    let dart_binary = options.dart_binary.as_deref().unwrap_or("dart");
+    let worker_command = worker_executable(options, build_config)?;
+    Ok((dart_binary, worker_command))
+}
+
 impl<'a> PoolHandle<'a> {
     pub(super) fn start_or_reuse(
         pool: Option<&'a mut WorkerPool>,
@@ -56,8 +65,7 @@ impl<'a> PoolHandle<'a> {
         match pool {
             Some(existing) => Ok(Self::Borrowed(existing)),
             None => {
-                let dart_binary = options.dart_binary.as_deref().unwrap_or("dart");
-                let worker_command = worker_executable(options, build_config)?;
+                let (dart_binary, worker_command) = resolve_worker_launch(options, build_config)?;
                 Ok(Self::Owned(Box::new(WorkerPool::start(
                     workspace,
                     dart_binary,
@@ -69,12 +77,98 @@ impl<'a> PoolHandle<'a> {
         }
     }
 
+    /// Borrows a preflight pool unchanged, or creates a deferred pool configured
+    /// with `retained_output_guard` and `asset_digests`. Borrowed pools keep
+    /// their existing configuration so workspace preflight handoff still matches.
+    pub(super) fn start_deferred_or_reuse(
+        pool: Option<&'a mut WorkerPool>,
+        options: &Options,
+        workspace: &Workspace,
+        build_config: &RustBuildConfig,
+        retained_output_guard: bool,
+        asset_digests: BTreeMap<String, String>,
+    ) -> io::Result<Self> {
+        match pool {
+            Some(existing) => Ok(Self::Borrowed(existing)),
+            None => {
+                let (dart_binary, worker_command) = resolve_worker_launch(options, build_config)?;
+                let mut deferred = WorkerPool::start_deferred(
+                    workspace,
+                    dart_binary,
+                    &worker_command,
+                    options.jobs,
+                    options.worker.is_none(),
+                )?;
+                deferred.set_retained_output_guard(retained_output_guard);
+                deferred.set_asset_digests(asset_digests);
+                Ok(Self::Owned(Box::new(deferred)))
+            }
+        }
+    }
+
     pub(super) fn into_owned(self) -> Option<WorkerPool> {
         match self {
             Self::Borrowed(_) => None,
             Self::Owned(pool) => Some(*pool),
         }
     }
+}
+
+/// Drops resolver dependency and API fingerprint reports left on a resident
+/// pool by an earlier call that did not commit.
+pub(super) fn drain_stale_reports(pool: &mut WorkerPool) {
+    drop(pool.take_dep_graph());
+    drop(pool.take_api_fingerprints());
+}
+
+pub(super) struct FilteredPoolInit<'a> {
+    pub(super) options: &'a Options,
+    pub(super) workspace: &'a Workspace,
+    pub(super) build_config: &'a RustBuildConfig,
+    pub(super) config_digest: &'a str,
+    pub(super) dirty_root_count: usize,
+    pub(super) retained_output_guard: bool,
+    pub(super) asset_digests: BTreeMap<String, String>,
+    pub(super) overlay: &'a BTreeMap<String, std::sync::Arc<[u8]>>,
+}
+
+/// Starts or reuses a pool for filtered execution and runs its fixed setup
+/// sequence: drain stale reports before any fallible capacity operation, expand
+/// for `dirty_root_count`, stage guard and digests (without `native_overlay`),
+/// initialize (without preflight reuse), and perform an unconditional full
+/// resolver reset.
+pub(super) fn initialize_filtered_pool<'a>(
+    pool: Option<&'a mut WorkerPool>,
+    init: FilteredPoolInit<'_>,
+) -> io::Result<PoolHandle<'a>> {
+    let mut active =
+        PoolHandle::start_or_reuse(pool, init.options, init.workspace, init.build_config)?;
+    // Resolver metadata from a failed earlier filtered cycle must not be
+    // committed by a later successful build. Drain it before any operation
+    // on the resident pool can fail.
+    drain_stale_reports(&mut active);
+    active.prepare_for_filtered_roots(init.workspace, init.dirty_root_count)?;
+    active.set_retained_output_guard(init.retained_output_guard);
+    active.set_asset_digests(init.asset_digests);
+    active.initialize(
+        init.workspace,
+        &init.workspace.root_package,
+        init.config_digest,
+        init.build_config.phase_count(),
+        &init.options.api_cutoff,
+    )?;
+    // A watch worker must not expose an overlay retained from the preceding
+    // build, including files that were generated but are no longer demanded.
+    active.reset_resolver(
+        &init.workspace.root,
+        init.overlay,
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        false,
+    )?;
+    Ok(active)
 }
 
 pub(super) struct PoolInit<'a> {
@@ -268,8 +362,7 @@ pub(super) fn run(
         // Drop resolver reports a failed earlier call left on a resident
         // pool; they belong to a transaction that never committed. The
         // filtered path does the same before its first pool operation.
-        drop(active_pool.take_dep_graph());
-        drop(active_pool.take_api_fingerprints());
+        drain_stale_reports(&mut active_pool);
         // A preflight that already initialized the pool with this
         // exact signature (ADR 0056 stage 4) leaves the workers in
         // the just-initialized state execution needs; initializing
