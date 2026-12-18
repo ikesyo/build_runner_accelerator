@@ -30,7 +30,10 @@ Future<int> runLauncher(List<String> arguments) async {
     );
   }
   final config = options.config;
+  // A workspace named config lives at the workspace root package, which
+  // only native discovery knows; it validates the file there.
   if (config != null &&
+      !options.workspace &&
       !File(
         '${options.root}/${BuildSettings.configPath(config)}',
       ).existsSync()) {

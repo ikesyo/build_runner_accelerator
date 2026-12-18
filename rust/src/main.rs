@@ -73,6 +73,14 @@ fn run() -> io::Result<()> {
         env::var_os(worker_kernel::BACKGROUND_AOT_LOCK_TOKEN_ENV).as_deref(),
         env::var_os(worker_kernel::BACKGROUND_AOT_AFTER_EXIT_ENV).as_deref(),
     );
+    // --current-package is internal: only the verified detached prewarm
+    // child may name the invoking package, because its root is already the
+    // workspace root. Ordinary invocations always use discovery.
+    if options.current_package.is_some()
+        && !matches!(prewarm_role, PrewarmRole::DetachedPrewarmChild { .. })
+    {
+        return frontend::unsupported("--current-package is an internal argument");
+    }
     // A verified detached prewarm child or non-deferred background AOT helper
     // owns its compile lock from process start: exits before the prewarm body
     // runs (a coordination conflict, the workspace-mode rejection, or an
@@ -184,6 +192,9 @@ fn run() -> io::Result<()> {
     };
     if let Some(info) = &discovery {
         options.root = info.root.clone();
+        if options.current_package.is_none() {
+            options.current_package = Some(info.current_package.clone());
+        }
         if !info.build_workspace {
             // Stock treats --workspace outside a Pub workspace as a single
             // package build; keep the same graph/configuration identity.
@@ -191,6 +202,16 @@ fn run() -> io::Result<()> {
         }
     }
     let is_workspace = discovery.as_ref().is_some_and(|info| info.build_workspace);
+    // The named config lives at the workspace root package. Reject a
+    // missing one before locks, workspace-mode preparation, or a detached
+    // prewarm spawn, so the failure changes no state and background
+    // prewarm reports it synchronously.
+    if is_workspace
+        && let Some(name) = options.settings.config_path()?
+        && !options.root.join(&name).is_file()
+    {
+        return frontend::unsupported(&format!("configuration file not found: {name}"));
+    }
     if options.command == "prewarm"
         && options.background
         && is_workspace
@@ -236,6 +257,13 @@ fn run() -> io::Result<()> {
             );
         }
         options.workspace_output_packages = info.output_packages.clone();
+        if let Some(current) = &options.current_package
+            && !info.output_packages.contains_key(current)
+        {
+            return frontend::unsupported(
+                "current package is not a workspace output package; retry from a workspace member",
+            );
+        }
         if matches!(options.command.as_str(), "build" | "watch") {
             for root in info.output_packages.values() {
                 if root.join(frontend::STOCK_OUTPUT_POLICY_STATE).exists() {
@@ -535,7 +563,7 @@ Options: --root PATH --dart PATH --jobs N --interval-ms N --worker PACKAGE:EXECU
 --define BUILDER=OPTION=VALUE --release | --no-release | -r --config NAME | -c NAME
 --enable-experiment NAME (repeat or comma-separate)
 --build-filter PATH (build/watch), --only-check | --keep-modified-outputs (build only)
---workspace (build/prewarm; non-optional builders, no filters/policies/config/defines)
+--workspace (build/prewarm; non-optional builders, no filters/policies)
 --delete-conflicting-outputs | -d (retired; no effect), --help | -h, --version
 Output policies and filters support the validated normal-builder demand subset.
 Unsupported manifest/state/API transitions fail before output/graph publication.

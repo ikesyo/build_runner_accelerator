@@ -45,6 +45,7 @@ Future<void> generateBuilderManifest(
     packageRoot,
     settings: options.settings,
     buildWorkspace: buildWorkspace || options.buildWorkspace,
+    currentPackage: options.currentPackage,
     onStage: reportStage,
   );
   // Emit the worker entrypoint before probing: the Rust frontend overlaps
@@ -530,6 +531,7 @@ class _Arguments {
     required this.fingerprint,
     required this.settings,
     required this.buildWorkspace,
+    required this.currentPackage,
   });
 
   final String root;
@@ -538,6 +540,7 @@ class _Arguments {
   final String fingerprint;
   final BuildSettings settings;
   final bool buildWorkspace;
+  final String? currentPackage;
 
   static _Arguments parse(List<String> arguments) {
     String? value(String name) {
@@ -569,6 +572,7 @@ class _Arguments {
         (jsonDecode(value('--settings-json') ?? '[]') as List).cast<String>(),
       ),
       buildWorkspace: jsonDecode(value('--workspace-json') ?? 'false') as bool,
+      currentPackage: value('--current-package'),
     );
   }
 }

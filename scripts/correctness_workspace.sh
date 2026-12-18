@@ -739,7 +739,196 @@ done
 printf 'scheduler-reuse: PASS stock/native=yes resolver-dependencies=yes options=yes resets=0\n'
 }
 
-known_groups=(option json scheduler scheduler-reuse)
+run_config_group() {
+  current_label=config
+  ensure_worker_prepared
+  local cfg_dir="$temporary_dir/config"
+  local cfg_stock="$workspace_root/fixtures/config-stock"
+  local cfg_native="$workspace_root/fixtures/config-native"
+  mkdir -p "$cfg_dir"
+  copy_ws_template workspace_config_app "$cfg_stock"
+  copy_ws_template workspace_config_app "$cfg_native"
+cfg_run_stock() {
+  local step=$1 rel=$2
+  shift 2
+  verification_run_stock_build "$cfg_stock/$rel" "workspace-config/stock/$step" \
+    "$cfg_dir/stock-$step.log" "$dart_bin" "$pub_cache" build --workspace "$@"
+}
+cfg_run_native() {
+  local step=$1 rel=$2
+  shift 2
+  VERIFY_COMMAND_LOG="$cfg_dir/native-$step.log" VERIFY_WORKSPACE="$cfg_native/$rel" \
+    BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \
+    build --root "$cfg_native/$rel" --dart "$dart_bin" --workspace --force-jit --jobs 1 "$@"
+}
+cfg_compare() {
+  local dir
+  for dir in lib producer/lib consumer/lib; do
+    diff -r "$cfg_stock/$dir" "$cfg_native/$dir" || fail "outputs differ in $dir: $1"
+  done
+}
+cfg_step() {
+  local step=$1 rel=$2
+  shift 2
+  cfg_run_stock "$step" "$rel" "$@"
+  cfg_run_native "$step" "$rel" "$@"
+  cfg_compare "$step"
+}
+cfg_expect() {
+  # root/producer/consumer label contents; '-' means the output is absent.
+  local root_label=$1 producer_label=$2 consumer_label=$3 variant base
+  for variant in stock native; do
+    base="$workspace_root/fixtures/config-$variant"
+    if [[ "$root_label" == - ]]; then
+      [[ ! -e "$base/lib/root.label.txt" ]] || fail "$variant root label should be absent"
+    else
+      [[ $(cat "$base/lib/root.label.txt") == "$root_label" ]] || fail "$variant root label"
+    fi
+    [[ $(cat "$base/producer/lib/a.label.txt") == "$producer_label" ]] || fail "$variant producer label"
+    if [[ "$consumer_label" == - ]]; then
+      [[ ! -e "$base/consumer/lib/b.label.txt" ]] || fail "$variant consumer label should be absent"
+    else
+      [[ $(cat "$base/consumer/lib/b.label.txt") == "$consumer_label" ]] || fail "$variant consumer label"
+    fi
+  done
+}
+# Root global_options beat member target options in both implementations.
+cfg_step default .
+cfg_expect - root-global root-global
+# The named config is the root package's build.alt.yaml; its target applies
+# to the root package and its global_options to every member.
+cfg_step config-alt . --config alt
+cfg_expect root-alt-global root-alt-global root-alt-global
+cfg_step config-alt-noop . --config alt
+grep -Fq 'No work to do (Rust frontend)' "$cfg_dir/native-config-alt-noop.log" || fail 'config no-op ran work'
+# Editing the selected root config invalidates; editing a member
+# build.alt.yaml does not, because stock ignores it in workspace builds.
+for variant in stock native; do
+  sed -i 's/root-alt-global/root-alt-global2/' "$workspace_root/fixtures/config-$variant/build.alt.yaml"
+done
+cfg_step config-alt-edit . --config alt
+cfg_expect root-alt-global2 root-alt-global2 root-alt-global2
+for variant in stock native; do
+  sed -i 's/from-consumer-alt/from-consumer-alt2/' "$workspace_root/fixtures/config-$variant/consumer/build.alt.yaml"
+done
+cfg_step member-alt-edit . --config alt
+grep -Fq 'No work to do (Rust frontend)' "$cfg_dir/native-member-alt-edit.log" || fail 'member alt edit ran work'
+# Invoking from a member still selects the root named config, and a
+# root-relative define in the same invocation normalizes to that member.
+cfg_step config-alt-from-producer producer --config alt
+cfg_expect root-alt-global2 root-alt-global2 root-alt-global2
+cfg_step config-and-colon-producer producer --config alt --define :label=label=combined
+cfg_expect combined combined combined
+cfg_step back-to-default .
+cfg_expect - root-global root-global
+# Qualified defines apply in every member; root-relative defines normalize
+# against the invoking package.
+cfg_step define-qualified . --define ws_cfg_producer:label=label=v1
+cfg_expect - v1 v1
+cfg_step define-colon-producer producer --define :label=label=colon
+cfg_expect - colon colon
+cfg_step define-colon-consumer consumer --define :label=label=colon
+cfg_expect - root-global root-global
+cfg_step define-duplicate-alias consumer --define :label=label=x --define ws_cfg_root:label=label=y
+cfg_expect - root-global root-global
+cfg_step define-and-config . --config alt --define ws_cfg_producer:label=label=v3
+cfg_expect v3 v3 v3
+# A root-level <package>.build.yaml override replaces that member's config
+# and still applies under a named config.
+for variant in stock native; do
+  cat > "$workspace_root/fixtures/config-$variant/ws_cfg_consumer.build.yaml" <<'YAML'
+targets:
+  $default:
+    builders:
+      ws_cfg_producer:label:
+        enabled: false
+YAML
+done
+cfg_step override-and-config . --config alt
+cfg_expect root-alt-global2 root-alt-global2 -
+rm "$cfg_stock/ws_cfg_consumer.build.yaml" "$cfg_native/ws_cfg_consumer.build.yaml"
+cfg_step override-removed . --config alt
+cfg_expect root-alt-global2 root-alt-global2 root-alt-global2
+# Missing named config fails in both, without publishing.
+if cfg_run_stock config-missing . --config missing; then fail 'stock accepted missing config'; fi
+if cfg_run_native config-missing . --config missing; then fail 'native accepted missing config'; fi
+cfg_compare config-missing
+# On a fresh workspace the same failure writes no workspace-mode marker,
+# and background prewarm reports it synchronously instead of in its log.
+cfg_fresh="$workspace_root/fixtures/config-fresh"
+copy_ws_template workspace_config_app "$cfg_fresh"
+if VERIFY_COMMAND_LOG="$cfg_dir/native-config-missing-fresh.log" VERIFY_WORKSPACE="$cfg_fresh" \
+  BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \
+  build --root "$cfg_fresh" --dart "$dart_bin" --workspace --force-jit --config missing; then
+  fail 'native accepted missing config on fresh workspace'
+fi
+[[ ! -e "$cfg_fresh/.dart_tool/build_runner_accelerator/workspace-mode" ]] || fail 'missing config wrote workspace-mode marker'
+if VERIFY_COMMAND_LOG="$cfg_dir/native-prewarm-missing.log" VERIFY_WORKSPACE="$cfg_fresh/producer" \
+  worker_run_frontend \
+  prewarm --background --root "$cfg_fresh/producer" --dart "$dart_bin" --workspace --config missing; then
+  fail 'background prewarm accepted missing config'
+fi
+grep -Fq 'configuration file not found: build.missing.yaml' "$cfg_dir/native-prewarm-missing.log" || fail 'background prewarm missing-config message'
+# Prewarm accepts the same combinations and the following build reuses them.
+VERIFY_COMMAND_LOG="$cfg_dir/native-prewarm-config.log" VERIFY_WORKSPACE="$cfg_native" \
+  BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \
+  prewarm --root "$cfg_native" --dart "$dart_bin" --workspace --force-jit --config alt
+cfg_run_native prewarm-config-build . --config alt
+cfg_compare prewarm-config-build
+VERIFY_COMMAND_LOG="$cfg_dir/native-prewarm-define.log" VERIFY_WORKSPACE="$cfg_native/producer" \
+  BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \
+  prewarm --root "$cfg_native/producer" --dart "$dart_bin" --workspace --force-jit \
+  --define :label=label=prewarmed
+cfg_step prewarm-define-build producer --define :label=label=prewarmed
+cfg_expect - prewarmed prewarmed
+# Detached prewarm from a member forwards the invoking package; the build
+# after it reuses the prewarmed manifest instead of regenerating it.
+VERIFY_COMMAND_LOG="$cfg_dir/native-prewarm-background.log" VERIFY_WORKSPACE="$cfg_native/producer" \
+  worker_run_frontend \
+  prewarm --background --root "$cfg_native/producer" --dart "$dart_bin" --workspace \
+  --define :label=label=background
+cfg_generated="$cfg_native/.dart_tool/build_runner_accelerator"
+cfg_deadline=$((SECONDS + 300))
+until [[ -f "$cfg_generated/prewarm.log" ]] &&
+    grep -Fq 'AOT prewarm ready:' "$cfg_generated/prewarm.log" &&
+    [[ ! -f "$cfg_generated/.aot-background.lock" ]]; do
+  (( SECONDS < cfg_deadline )) || fail 'background prewarm did not finish'
+  sleep 0.5
+done
+grep -Fq '"label":"background"' "$cfg_generated/builder-manifest.json" || fail 'background prewarm manifest lost the invoking package'
+cp "$cfg_generated/builder-manifest.json" "$cfg_dir/prewarmed-manifest.json"
+cfg_step prewarm-background-build producer --define :label=label=background
+cfg_expect - background background
+cmp "$cfg_dir/prewarmed-manifest.json" "$cfg_generated/builder-manifest.json" || fail 'build regenerated the prewarmed manifest'
+# Through the Dart launcher, a member invocation finds the root named
+# config even when no member build.alt.yaml exists.
+rm "$cfg_native/producer/build.alt.yaml" "$cfg_native/consumer/build.alt.yaml"
+[[ -d "$workspace_root/bin" ]] || cp -R "$repo_root/bin" "$workspace_root/bin"
+verification_run_command_in_dir "$cfg_native/producer" workspace-config/launcher \
+  "$cfg_dir/launcher-config.log" 300 \
+  env PUB_CACHE="$pub_cache" BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 \
+  "$dart_bin" --suppress-analytics run build_runner_accelerator \
+  build --workspace --force-jit --jobs 1 --config alt
+[[ $(cat "$cfg_native/producer/lib/a.label.txt") == root-alt-global2 ]] || fail 'launcher member config label'
+# Filters, output policies and watch stay rejected with --workspace.
+local rejected
+for rejected in "--only-check" "--keep-modified-outputs" "--build-filter lib/root.label.txt"; do
+  # shellcheck disable=SC2086
+  if cfg_run_native "reject-$rejected" . $rejected; then fail "accepted $rejected"; fi
+  grep -Fq -- '--workspace currently supports build and prewarm without filters or output policies' \
+    "$cfg_dir/native-reject-$rejected.log" || fail "wrong rejection for $rejected"
+done
+if VERIFY_COMMAND_LOG="$cfg_dir/native-reject-watch.log" VERIFY_WORKSPACE="$cfg_native" \
+  BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \
+  watch --root "$cfg_native" --dart "$dart_bin" --workspace --force-jit --config alt; then
+  fail 'accepted workspace watch'
+fi
+grep -Fq -- '--workspace currently supports build and prewarm without filters or output policies' \
+  "$cfg_dir/native-reject-watch.log" || fail 'wrong watch rejection'
+printf 'config: PASS named-config=yes define=yes invoking-package=yes prewarm=yes\n'
+}
+
+known_groups=(option json scheduler scheduler-reuse config)
 selection=${WORKSPACE_CASE_GROUP:-}
 if [[ -z "$selection" || "$selection" == all ]]; then
   selection=$(IFS=','; printf '%s' "${known_groups[*]}")
@@ -788,6 +977,7 @@ for group in "${selected_groups[@]}"; do
     json) run_json_group ;;
     scheduler) run_scheduler_group ;;
     scheduler-reuse) run_scheduler_reuse_group ;;
+    config) run_config_group ;;
   esac
   printf 'workspace: PASS group=%s elapsed=%ss\n' "$group" "$(( $(date +%s) - group_started ))"
 done

@@ -22,8 +22,8 @@ String launcherHelpFor(String? command) {
   --workspace            Build all Pub workspace packages (supported subset)
 
 Output policies are mutually exclusive and support normal-builder demand only.
-Workspace builds exclude filters, output policies, named configs and --define;
-optional and shared-part builders are unsupported in workspaces.
+Workspace builds exclude filters and output policies; optional and
+shared-part builders are unsupported in workspaces.
 ''',
       );
     case 'watch':
@@ -39,8 +39,7 @@ Topology changes and watch after retained output history are unsupported.
   --workspace            Prepare caches for all Pub workspace packages (supported subset)
 
 Prepares caches without running builders. Build filters and output policies are
-unsupported. Workspace prewarm excludes named configs and --define; optional
-and shared-part builders are unsupported in workspaces.
+unsupported. Optional and shared-part builders are unsupported in workspaces.
 ''',
       );
   }

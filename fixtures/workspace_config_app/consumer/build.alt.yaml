@@ -1,0 +1,6 @@
+targets:
+  $default:
+    builders:
+      ws_cfg_producer:label:
+        options:
+          label: from-consumer-alt

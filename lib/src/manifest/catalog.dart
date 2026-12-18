@@ -22,6 +22,7 @@ Future<LoadedManifestCatalog> loadManifestCatalog(
   String packageRoot, {
   BuildSettings settings = const BuildSettings(),
   bool buildWorkspace = false,
+  String? currentPackage,
   void Function(String stage)? onStage,
 }) async {
   final paths = buildWorkspace || settings.workspace
@@ -55,7 +56,12 @@ Future<LoadedManifestCatalog> loadManifestCatalog(
         ? graph.allPackages.values.where((package) => package.isRoot)
         : null,
     release: settings.release,
-    overrides: settings.overrides(paths?.currentPackage ?? graph.root.name),
+    // Root-relative `--define :builder` keys normalize against the invoking
+    // package, which the frontend passes explicitly because packageRoot is
+    // already the workspace root.
+    overrides: settings.overrides(
+      currentPackage ?? paths?.currentPackage ?? graph.root.name,
+    ),
   );
   onStage?.call('select-builders');
   return (
@@ -75,11 +81,13 @@ Future<void> generateWorkerCatalog(
   String workerEntrypoint, {
   BuildSettings settings = const BuildSettings(),
   bool buildWorkspace = false,
+  String? currentPackage,
 }) async {
   final loaded = await loadManifestCatalog(
     root,
     settings: settings,
     buildWorkspace: buildWorkspace,
+    currentPackage: currentPackage,
   );
   if (loaded.selected.isNotEmpty) {
     await emitWorkerEntrypoint(

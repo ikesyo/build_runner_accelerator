@@ -1,0 +1,8 @@
+targets:
+  $default:
+    builders:
+      ws_cfg_producer:label:
+        enabled: true
+        generate_for: [lib/b.dart]
+        options:
+          label: consumer-build-yaml

@@ -1,0 +1,15 @@
+targets:
+  $default:
+    builders:
+      ws_cfg_producer:label:
+        enabled: true
+        generate_for: [lib/a.dart]
+        options:
+          label: from-build-yaml
+builders:
+  label:
+    import: "package:ws_cfg_producer/builder.dart"
+    builder_factories: [labelBuilder]
+    build_extensions: {".dart": [".label.txt"]}
+    auto_apply: none
+    build_to: source

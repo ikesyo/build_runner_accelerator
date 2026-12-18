@@ -1,0 +1,12 @@
+targets:
+  $default:
+    builders:
+      ws_cfg_producer:label:
+        enabled: true
+        generate_for: [lib/root.dart]
+        options:
+          label: root-alt-target
+global_options:
+  ws_cfg_producer:label:
+    options:
+      label: root-alt-global

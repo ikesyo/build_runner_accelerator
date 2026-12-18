@@ -21,6 +21,12 @@ pub(crate) struct Options {
     pub(crate) settings: BuildSettings,
     /// Validated by workspace discovery under all output-package locks.
     pub(crate) workspace_output_packages: std::collections::BTreeMap<String, PathBuf>,
+    /// Package the command was invoked from. Stock normalizes root-relative
+    /// `--define :builder` keys against it, which differs from the workspace
+    /// root package when invoked from a member. Set by workspace discovery;
+    /// the detached prewarm child receives it as an internal argument
+    /// because its root is already the workspace root.
+    pub(crate) current_package: Option<String>,
 }
 
 impl Options {
@@ -41,6 +47,7 @@ impl Options {
         let mut show_help = false;
         let mut show_version = false;
         let mut build_arguments = Vec::new();
+        let mut current_package = None;
         while let Some(argument) = args.next() {
             if argument == "--mode" || argument.starts_with("--mode=") {
                 return Err(io::Error::other(
@@ -54,7 +61,13 @@ impl Options {
                 });
             if matches!(
                 name,
-                "--root" | "--dart" | "--worker" | "--interval-ms" | "--jobs" | "--api-cutoff"
+                "--root"
+                    | "--dart"
+                    | "--worker"
+                    | "--interval-ms"
+                    | "--jobs"
+                    | "--api-cutoff"
+                    | "--current-package"
             ) {
                 let value = inline
                     .map(str::to_owned)
@@ -65,6 +78,7 @@ impl Options {
                     "--root" => root = PathBuf::from(value),
                     "--dart" => dart_binary = Some(value),
                     "--worker" => worker = Some(value),
+                    "--current-package" => current_package = Some(value),
                     "--api-cutoff" => {
                         api_cutoff.insert(normalize_builder_key(&value));
                     }
@@ -150,12 +164,10 @@ impl Options {
             && (!matches!(command.as_str(), "build" | "prewarm")
                 || settings.only_check
                 || settings.keep_modified_outputs
-                || !settings.build_filters.is_empty()
-                || settings.config.is_some()
-                || !settings.defines.is_empty())
+                || !settings.build_filters.is_empty())
         {
             return Err(io::Error::other(
-                "--workspace currently supports build and prewarm without filters, output policies, named configs or --define",
+                "--workspace currently supports build and prewarm without filters or output policies",
             ));
         }
         let filtered_command =
@@ -179,6 +191,7 @@ impl Options {
             build_arguments,
             settings,
             workspace_output_packages: std::collections::BTreeMap::new(),
+            current_package,
             command,
         })
     }

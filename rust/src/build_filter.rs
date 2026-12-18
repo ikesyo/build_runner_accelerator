@@ -75,6 +75,7 @@ impl BuildFilter {
 /// do not configure builders. Canonicalize parsed release/config flags while retaining defines.
 pub(crate) fn configuration_arguments(
     settings: &crate::cli::BuildSettings,
+    current_package: Option<&str>,
 ) -> io::Result<Vec<String>> {
     let mut result = Vec::new();
     if settings.workspace {
@@ -90,6 +91,19 @@ pub(crate) fn configuration_arguments(
     for value in &settings.defines {
         result.push("--define".to_owned());
         result.push(value.clone());
+    }
+    // Root-relative define keys (`:builder`) normalize against the invoking
+    // package, so the same spelling from two workspace members selects
+    // different builders and must not share a manifest.
+    if let Some(current) = current_package
+        && settings.defines.iter().any(|value| {
+            value
+                .split('=')
+                .next()
+                .is_some_and(|key| key.replacen('|', ":", 1).starts_with(':'))
+        })
+    {
+        result.push(format!("--current-package={current}"));
     }
     if !settings.experiments.is_empty() {
         result.push(format!(
@@ -108,8 +122,32 @@ mod tests {
         let single = crate::cli::BuildSettings::default();
         let workspace = crate::cli::BuildSettings::parse(&["--workspace".into()]).unwrap();
         assert_ne!(
-            configuration_arguments(&single).unwrap(),
-            configuration_arguments(&workspace).unwrap()
+            configuration_arguments(&single, None).unwrap(),
+            configuration_arguments(&workspace, None).unwrap()
+        );
+    }
+    #[test]
+    fn root_relative_define_identity_includes_invoking_package() {
+        let settings = crate::cli::BuildSettings::parse(&[
+            "--workspace".into(),
+            "--define".into(),
+            ":label=label=x".into(),
+        ])
+        .unwrap();
+        assert_ne!(
+            configuration_arguments(&settings, Some("member_a")).unwrap(),
+            configuration_arguments(&settings, Some("member_b")).unwrap()
+        );
+        // Qualified defines do not depend on the invoking package.
+        let qualified = crate::cli::BuildSettings::parse(&[
+            "--workspace".into(),
+            "--define".into(),
+            "pkg:label=label=x".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            configuration_arguments(&qualified, Some("member_a")).unwrap(),
+            configuration_arguments(&qualified, Some("member_b")).unwrap()
         );
     }
     #[test]
@@ -119,11 +157,11 @@ mod tests {
             crate::cli::BuildSettings::parse(&["--enable-experiment=enhanced-parts".into()])
                 .unwrap();
         assert_ne!(
-            configuration_arguments(&default).unwrap(),
-            configuration_arguments(&enabled).unwrap()
+            configuration_arguments(&default, None).unwrap(),
+            configuration_arguments(&enabled, None).unwrap()
         );
         assert_eq!(
-            configuration_arguments(&enabled).unwrap(),
+            configuration_arguments(&enabled, None).unwrap(),
             ["--enable-experiment=enhanced-parts"]
         );
     }
@@ -167,7 +205,7 @@ mod tests {
     fn filter_demand_does_not_change_configuration_identity() {
         fn canonical(arguments: &[String]) -> Vec<String> {
             let settings = crate::cli::BuildSettings::parse(arguments).unwrap();
-            configuration_arguments(&settings).unwrap()
+            configuration_arguments(&settings, None).unwrap()
         }
         let args = [
             "--define",

@@ -323,6 +323,7 @@ fn settings_fingerprint(options: &Options, workspace: &Workspace) -> io::Result<
     bytes.extend_from_slice(
         &serde_json::to_vec(&crate::build_filter::configuration_arguments(
             &options.settings,
+            options.current_package.as_deref(),
         )?)
         .map_err(io::Error::other)?,
     );
@@ -444,6 +445,7 @@ fn generate_manifest(
                 dart_binary,
                 package_root,
                 &settings_json,
+                options.current_package.as_deref(),
                 generation_start,
             );
         });
@@ -471,6 +473,14 @@ fn generate_manifest(
         .arg(fingerprint)
         .arg("--settings-json")
         .arg(&settings_json)
+        .args(
+            options
+                .current_package
+                .as_ref()
+                .map(|current| ["--current-package".to_owned(), current.clone()])
+                .into_iter()
+                .flatten(),
+        )
         .current_dir(&workspace.root)
         .stderr(Stdio::piped())
         .spawn();
@@ -594,6 +604,7 @@ impl EarlyWorker {
         dart_binary: &str,
         package_root: &Path,
         settings_json: &str,
+        current_package: Option<&str>,
         generation_start: std::time::Instant,
     ) {
         if !self.ready
@@ -618,6 +629,8 @@ impl EarlyWorker {
             .arg(&workspace.root)
             .arg(&self.entrypoint)
             .arg(settings_json)
+            .arg("false")
+            .args(current_package)
             .current_dir(&workspace.root)
             .status();
         match result {
@@ -983,6 +996,9 @@ fn spawn_detached_prewarm(
         .stdout(Stdio::from(log_stdout))
         .stderr(Stdio::from(log_stderr));
     command.args(&options.build_arguments);
+    if let Some(current) = &options.current_package {
+        command.args(["--current-package", current]);
+    }
     if let Some(worker) = &options.worker {
         command.args(["--worker"]).arg(worker);
     }
