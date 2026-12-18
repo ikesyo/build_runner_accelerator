@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.23.1](https://github.com/ikesyo/build_runner_accelerator/compare/v0.23.0...v0.23.1) - 2026-12-18
+
+### Features
+- feat: support named configs and --define in workspace builds by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/366
+### Bug Fixes
+- fix(cutoff): backfill missing source fingerprints in workspace builds by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/365
+### Other Changes
+- refactor: share action preparation between schedulers by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/361
+- refactor: share pool acquisition and setup by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/363
+- refactor: share result validation predicates by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/364
+
 ## [v0.23.0](https://github.com/ikesyo/build_runner_accelerator/compare/v0.22.0...v0.23.0) - 2026-12-17
 
 ### Features
