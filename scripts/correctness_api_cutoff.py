@@ -621,6 +621,19 @@ dependencies:
     for name in ('builder.dart', 'shared.dart', 'util.dart'):
         shutil.copy2(fanout / 'lib' / name, dest / 'producer/lib' / name)
     builder = dest / 'producer/lib/builder.dart'
+    # The opted-out part generator also resolves its input library, like
+    # real code generators. On a single worker this caches shared.dart
+    # with fingerprint learning disabled before the opted-in
+    # summary actions run, so its fingerprint only exists if the
+    # workspace build backfills it after dispatch; without backfill the
+    # first body-only edit below reports missing evidence for all three
+    # consumers instead of waiving them.
+    edit_unique(builder,
+                "    final source = await buildStep.readAsString(buildStep.inputId);\n"
+                "    if (!source.contains('class Shared')) {",
+                "    await buildStep.resolver.libraryFor(buildStep.inputId);\n"
+                "    final source = await buildStep.readAsString(buildStep.inputId);\n"
+                "    if (!source.contains('class Shared')) {")
     write_anchor = "    await buildStep.writeAsString(\n      buildStep.inputId.changeExtension('.g.dart'),"
     edit_unique(builder, write_anchor,
                 "    if (source.contains(\"'shared-missing'\")) {\n      return;\n    }\n"
@@ -1446,7 +1459,10 @@ def run_workspace(tmp):
     ws_subpaths = ('producer/lib', 'consumer_a/lib', 'consumer_b/lib')
     stock_flags = ['build', '--workspace', '--force-jit']
     off_flags = ['--workspace', '--jobs', '2', '--force-jit']
-    on_flags = [*off_flags, '--api-cutoff', WS_SUMMARY_BUILDER]
+    # One worker for the cutoff lane: the opted-out partgen action must warm
+    # the same worker the summary actions run on (see prepare_workspace).
+    on_flags = ['--workspace', '--jobs', '1', '--force-jit',
+                '--api-cutoff', WS_SUMMARY_BUILDER]
     cases = (
         ('clean', 1, 3, 1, 3, None, 'present', f'package:{PRODUCER_PKG}/shared.dart: _SharedParts [partGreeting]', ''),
         ('noop', 0, 0, 0, 0, None, 'present', f'package:{PRODUCER_PKG}/shared.dart: _SharedParts [partGreeting]', ''),
@@ -1534,7 +1550,7 @@ def run_workspace(tmp):
             f'off_dispatch=partgen:{off_p},summary:{off_s} on_dispatch=partgen:{on_p},summary:{on_s} '
             f'boundary={boundary_summary} bytes=identical')
 
-    print(f'workspace-api-cutoff: summary (jobs=2 producer={PRODUCER_PKG} '
+    print(f'workspace-api-cutoff: summary (jobs=1 producer={PRODUCER_PKG} '
           f'consumers={CONSUMER_A_PKG}(2)+{CONSUMER_B_PKG}(1))', flush=True)
     for row in summary_rows:
         print(f'  {row}', flush=True)

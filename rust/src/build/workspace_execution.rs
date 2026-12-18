@@ -5,8 +5,9 @@ use super::action_prep::{
 use super::cutoff::{BoundaryCounts, DeferredAction, DeferredActions};
 use super::dirty::DirtyPlan;
 use super::execution::{
-    BuilderSlot, ExecutionInputs, ExecutionResult, PoolHandle, builder_slot, execution_order,
-    init_boundary_metrics, print_execution_metrics, require_settled, spec_slot,
+    BuilderSlot, ExecutionInputs, ExecutionResult, PoolHandle, backfill_source_fingerprints,
+    builder_slot, execution_order, init_boundary_metrics, print_execution_metrics, require_settled,
+    spec_slot,
 };
 use super::planning::PlannedActions;
 use super::prefilter::Prefilters;
@@ -1208,6 +1209,7 @@ pub(super) fn run(
     let metrics_enabled = crate::metrics::full_enabled();
     let mut boundary_metrics = init_boundary_metrics(metrics_enabled, other_dirty);
     let mut dispatch_metrics = BTreeMap::<String, (usize, usize)>::new();
+    let expected_outputs = plan.expected_outputs();
     if !dirty.is_empty() || !pending.is_empty() {
         let mut active_pool = PoolHandle::start_deferred_or_reuse(
             pool,
@@ -1262,6 +1264,15 @@ pub(super) fn run(
                 .run(dispatch)
             },
         )?);
+        backfill_source_fingerprints(
+            options,
+            workspace,
+            state,
+            plan,
+            &transaction,
+            &expected_outputs,
+            &mut active_pool,
+        );
         pool_metrics = Some(active_pool.metrics());
     }
     // Phase caches are gone once scheduling finishes; release the
@@ -1270,7 +1281,7 @@ pub(super) fn run(
     print_execution_metrics(&boundary_metrics, &dispatch_metrics);
     Ok(ExecutionResult {
         transaction,
-        expected_outputs: plan.expected_outputs(),
+        expected_outputs,
         pool_metrics,
         scheduler_metrics,
         part_filtered_actions,

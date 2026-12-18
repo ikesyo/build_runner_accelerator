@@ -60,6 +60,14 @@ pub struct WorkerPool {
     /// when its own signature matches instead of resetting every
     /// worker a second time; any real initialize clears the mark.
     preflight_initialization: Option<PoolSignature>,
+    /// Phase count of the most recently completed workspace dispatch,
+    /// set only when that dispatch succeeded and returned live workers.
+    /// Workspace workers sit on heterogeneous packages, so they cannot
+    /// be described by `initialized`'s single-package signature; this
+    /// separately records that `workers[0]` may answer read-only
+    /// fingerprint queries at this phase count. Cleared whenever the
+    /// pool is initialized, restarted, retired, or dispatched again.
+    workspace_query_phase_count: Option<usize>,
     retained_output_guard: bool,
     native_overlay: bool,
     initialized_workers: usize,
@@ -173,6 +181,7 @@ impl WorkerPool {
             max_jobs,
             initialized: None,
             preflight_initialization: None,
+            workspace_query_phase_count: None,
             retained_output_guard: false,
             native_overlay: false,
             initialized_workers: 0,
@@ -199,15 +208,19 @@ impl WorkerPool {
         entries: &[(String, String)],
         visibility: &AssetVisibility,
     ) -> io::Result<BTreeMap<String, ApiUnitEvidence>> {
-        if self.initialized_workers == 0 {
+        let phase_count = if self.initialized_workers > 0 {
+            self.initialized
+                .as_ref()
+                .map(|signature| signature.phase_count)
+        } else if self.workers.is_empty() {
+            None
+        } else {
+            self.workspace_query_phase_count
+        };
+        let Some(phase_count) = phase_count else {
             return Ok(BTreeMap::new());
-        }
-        let phase_count = self
-            .initialized
-            .as_ref()
-            .map(|signature| signature.phase_count as u32)
-            .unwrap_or(0);
-        self.workers[0].api_fingerprint_query(workspace, entries, phase_count, visibility)
+        };
+        self.workers[0].api_fingerprint_query(workspace, entries, phase_count as u32, visibility)
     }
 
     /// Records that the pool's current initialization was performed
@@ -345,6 +358,7 @@ impl WorkerPool {
         api_cutoff: &BTreeSet<String>,
     ) -> io::Result<()> {
         self.preflight_initialization = None;
+        self.workspace_query_phase_count = None;
         let root = workspace.root();
         // Deferred filtered-watch pools materialize only when a build actually
         // reaches worker initialization. Ordinary callers retain eager start.
@@ -640,6 +654,9 @@ impl WorkerPool {
     }
 
     fn retire_workers(&mut self, keep: usize) {
+        if keep == 0 {
+            self.workspace_query_phase_count = None;
+        }
         if self.workers.len() <= keep {
             return;
         }
@@ -999,6 +1016,7 @@ impl WorkerPool {
             ResetBlobCache, WorkspaceDispatch, WorkspaceWorkerFactory, run_worker,
         };
         use std::sync::{OnceLock, mpsc};
+        self.workspace_query_phase_count = None;
         let mut seeded_worker = self.take_workspace_preflight_worker(workspace, phase_count)?;
         let seeded_package = seeded_worker.as_ref().map(|(_, package)| package.clone());
         let artifact = match self.worker_artifact.clone() {
@@ -1080,7 +1098,12 @@ impl WorkerPool {
         }
         match (result, worker_error) {
             (Err(error), _) | (_, Some(error)) => Err(error),
-            (Ok(value), None) => Ok(value),
+            (Ok(value), None) => {
+                if !self.workers.is_empty() {
+                    self.workspace_query_phase_count = Some(phase_count);
+                }
+                Ok(value)
+            }
         }
     }
 
@@ -2007,6 +2030,73 @@ done
         assert_eq!(metrics.worker_starts, 4);
         assert_eq!(metrics.worker_initializes, 4);
         assert_eq!(metrics.worker_package_switches, 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_dispatch_enables_fingerprint_query_only_on_success() -> io::Result<()> {
+        // Seed a preflight-initialized pool whose single worker is /bin/cat:
+        // dispatch without leases returns it untouched, and a fingerprint
+        // query against it fails at the protocol level, which distinguishes
+        // "query attempted" from "empty evidence".
+        let seed_pool = |workspace: &crate::test_support::TestWorkspace| -> io::Result<WorkerPool> {
+            let mut pool = WorkerPool::start_deferred(workspace, "unused", "unused", 1, false)?;
+            let worker = WorkerClient::start(
+                workspace,
+                "unused",
+                "unused",
+                &WorkerArtifact::Aot(PathBuf::from("/bin/cat")),
+            )?;
+            pool.workers.push(worker);
+            let signature = PoolSignature {
+                root: workspace.root().to_path_buf(),
+                package: "app".to_owned(),
+                config_digest: "digest".to_owned(),
+                phase_count: 2,
+                api_cutoff: BTreeSet::new(),
+                retained_output_guard: false,
+            };
+            pool.initialized = Some(signature.clone());
+            pool.preflight_initialization = Some(signature);
+            pool.initialized_workers = 1;
+            Ok(pool)
+        };
+        let entries = vec![("app|lib/a.dart".to_owned(), "digest".to_owned())];
+
+        let (_root, workspace) =
+            crate::test_support::TempDir::workspace("workspace-query-success", "app")?;
+        let mut pool = seed_pool(&workspace)?;
+        pool.with_workspace_dispatch(&workspace, 2, 1, &AssetVisibility::default(), |_| Ok(()))?;
+        assert!(pool.initialized.is_none());
+        assert_eq!(pool.initialized_workers, 0);
+        assert_eq!(pool.workspace_query_phase_count, Some(2));
+        assert!(
+            pool.api_fingerprint_query(&workspace, &entries, &AssetVisibility::default())
+                .is_err(),
+            "query must reach the returned dispatch worker"
+        );
+        // Retiring every worker clears the query capability.
+        pool.retire_workers(0);
+        assert_eq!(pool.workspace_query_phase_count, None);
+        assert!(
+            pool.api_fingerprint_query(&workspace, &entries, &AssetVisibility::default())?
+                .is_empty()
+        );
+
+        let (_root, workspace) =
+            crate::test_support::TempDir::workspace("workspace-query-failure", "app")?;
+        let mut pool = seed_pool(&workspace)?;
+        let result =
+            pool.with_workspace_dispatch(&workspace, 2, 1, &AssetVisibility::default(), |_| {
+                Err::<(), _>(io::Error::other("controller failed"))
+            });
+        assert!(result.is_err());
+        assert_eq!(pool.workspace_query_phase_count, None);
+        assert!(
+            pool.api_fingerprint_query(&workspace, &entries, &AssetVisibility::default())?
+                .is_empty()
+        );
         Ok(())
     }
 }
