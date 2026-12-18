@@ -1,0 +1,4 @@
+global_options:
+  ws_cfg_producer:label:
+    options:
+      label: root-global
