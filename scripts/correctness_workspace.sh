@@ -884,6 +884,16 @@ cp "$cfg_generated/builder-manifest.json" "$cfg_dir/prewarmed-manifest.json"
 cfg_step prewarm-background-build producer --define :label=label=background
 cfg_expect - background background
 cmp "$cfg_dir/prewarmed-manifest.json" "$cfg_generated/builder-manifest.json" || fail 'build regenerated the prewarmed manifest'
+# Through the Dart launcher, a member invocation finds the root named
+# config even when no member build.alt.yaml exists.
+rm "$cfg_native/producer/build.alt.yaml" "$cfg_native/consumer/build.alt.yaml"
+[[ -d "$workspace_root/bin" ]] || cp -R "$repo_root/bin" "$workspace_root/bin"
+verification_run_command_in_dir "$cfg_native/producer" workspace-config/launcher \
+  "$cfg_dir/launcher-config.log" 300 \
+  env PUB_CACHE="$pub_cache" BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 \
+  "$dart_bin" --suppress-analytics run build_runner_accelerator \
+  build --workspace --force-jit --jobs 1 --config alt
+[[ $(cat "$cfg_native/producer/lib/a.label.txt") == root-alt-global2 ]] || fail 'launcher member config label'
 # Filters, output policies and watch stay rejected with --workspace.
 local rejected
 for rejected in "--only-check" "--keep-modified-outputs" "--build-filter lib/root.label.txt"; do

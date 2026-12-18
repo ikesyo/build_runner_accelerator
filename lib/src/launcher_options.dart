@@ -11,6 +11,7 @@ class LauncherOptions {
     required this.dartBinary,
     required this.rustArguments,
     required this.config,
+    required this.workspace,
     required this.showHelp,
     required this.showVersion,
     required this.helpCommand,
@@ -184,6 +185,7 @@ class LauncherOptions {
     rustArguments.insert(0, command);
     rustArguments.addAll(['--root', root, '--dart', dartBinary]);
     String? config;
+    var workspace = false;
     if (!showHelp && !showVersion) {
       if (!commands.contains(command)) {
         throw FormatException(
@@ -192,6 +194,7 @@ class LauncherOptions {
       }
       final settings = BuildSettings.parse(passthrough);
       config = settings.config;
+      workspace = settings.workspace;
       if (settings.workspace &&
           (!const {'build', 'prewarm'}.contains(command) ||
               settings.onlyCheck ||
@@ -219,6 +222,7 @@ class LauncherOptions {
       dartBinary: dartBinary,
       rustArguments: List.unmodifiable(rustArguments),
       config: config,
+      workspace: workspace,
       showHelp: showHelp,
       showVersion: showVersion,
       helpCommand: helpCommand,
@@ -230,6 +234,7 @@ class LauncherOptions {
   final String dartBinary;
   final List<String> rustArguments;
   final String? config;
+  final bool workspace;
   final bool showHelp;
   final bool showVersion;
   final String? helpCommand;
