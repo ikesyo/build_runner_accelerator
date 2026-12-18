@@ -4845,6 +4845,292 @@ fn api_cutoff_same_slot_settles_after_dirty_wave_in_both_schedulers() -> io::Res
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn deferred_activation_missing_primary_and_prefilter_skip_match_in_both_schedulers()
+-> io::Result<()> {
+    use super::cutoff::{DeferredAction, DeferredActions, Obligation};
+    use super::execution::{ExecutionInputs, run};
+    use crate::builder::{BuildTo, BuilderTrigger};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SchedulerOutcome {
+        part_filtered_actions: usize,
+        trigger_filtered_actions: usize,
+        pending_actions: BTreeMap<String, ActionState>,
+        pending_stock_inputs: BTreeMap<String, Option<Vec<String>>>,
+        deleted_overlay: BTreeSet<String>,
+        pending_deletions: BTreeSet<(bool, String)>,
+    }
+
+    let mut outcomes = Vec::new();
+    for workspace in [false, true] {
+        let mut fixture = DeferredCutoffFixture::same_phase("app:summary")?;
+        let producer = fixture.specs[0].clone();
+        let dispatched_spec = fixture.specs[1].clone();
+        let prev_part_digest = fixture.state.assets[CUTOFF_PART].digest.clone();
+
+        let missing_builder = configured_builder("app:missing", "app:default", 0, 3);
+        let missing_deleted_spec =
+            build_spec(&missing_builder, CUTOFF_PART, &["app|lib/missing_del.txt"]);
+        let absent_input = "app|lib/absent.g.dart";
+        let missing_absent_spec =
+            build_spec(&missing_builder, absent_input, &["app|lib/missing_abs.txt"]);
+
+        let mut part_skip_builder = configured_builder("app:part_skip", "app:default", 0, 3);
+        part_skip_builder.part_directive_suffix = Some(".part.dart".into());
+        let mut part_skip_spec = build_spec(
+            &part_skip_builder,
+            "app|lib/part_skip.dart",
+            &["app|lib/part_skip.part.dart"],
+        );
+        Arc::get_mut(&mut Arc::get_mut(&mut part_skip_spec).unwrap().instance)
+            .unwrap()
+            .part_directive_suffix = Some(".part.dart".into());
+
+        let mut trigger_skip_builder = configured_builder("app:trigger_skip", "app:default", 0, 3);
+        Arc::make_mut(&mut trigger_skip_builder.definition).triggers = vec![BuilderTrigger {
+            kind: "annotation".into(),
+            value: "MyMarker".into(),
+        }];
+        trigger_skip_builder.options.insert(
+            "run_only_if_triggered".into(),
+            serde_json::Value::Bool(true),
+        );
+        let trigger_skip_spec = build_spec(
+            &trigger_skip_builder,
+            "app|lib/trigger_skip.dart",
+            &["app|lib/trigger_skip.out.dart"],
+        );
+
+        fixture
+            .builders
+            .extend([missing_builder, part_skip_builder, trigger_skip_builder]);
+
+        let extra_specs = [
+            missing_deleted_spec.clone(),
+            missing_absent_spec.clone(),
+            part_skip_spec.clone(),
+            trigger_skip_spec.clone(),
+        ];
+        for spec in &extra_specs {
+            if spec.input != CUTOFF_PART && spec.input != absent_input {
+                let input_path = fixture.workspace.path_for_asset(&spec.input)?;
+                fs::write(&input_path, "class Plain {}")?;
+                fixture.state.assets.insert(
+                    spec.input.clone(),
+                    crate::snapshot::AssetSnapshot {
+                        stamp: None,
+                        exists: true,
+                        digest: crate::digest::digest_bytes(b"class Plain {}"),
+                        size: b"class Plain {}".len() as u64,
+                    },
+                );
+            }
+            for output in &spec.outputs {
+                let output_path = fixture.workspace.path_for_asset(output)?;
+                fs::write(&output_path, output)?;
+                fixture.state.assets.insert(
+                    output.clone(),
+                    crate::snapshot::AssetSnapshot {
+                        stamp: None,
+                        exists: true,
+                        digest: crate::digest::digest_bytes(output.as_bytes()),
+                        size: output.len() as u64,
+                    },
+                );
+            }
+            fixture.state.actions.insert(
+                spec.action_key(),
+                ActionState {
+                    builder: spec.instance.builder.id.clone(),
+                    input: spec.input.clone(),
+                    status: "success".into(),
+                    outputs: spec.outputs.clone(),
+                    output_digests: spec
+                        .outputs
+                        .iter()
+                        .map(|asset| (asset.clone(), fixture.state.assets[asset].digest.clone()))
+                        .collect(),
+                    ..ActionState::default()
+                },
+            );
+            fixture.specs.push(spec.clone());
+        }
+
+        let obligation = Obligation {
+            asset: CUTOFF_PART.into(),
+            producer: producer.action_key(),
+            digest: prev_part_digest,
+        };
+        let mut pending = DeferredActions::new();
+        for spec in [
+            &missing_deleted_spec,
+            &missing_absent_spec,
+            &part_skip_spec,
+            &trigger_skip_spec,
+            &dispatched_spec,
+        ] {
+            pending.insert(
+                spec.action_key(),
+                DeferredAction {
+                    spec: spec.clone(),
+                    obligations: vec![obligation.clone()],
+                },
+            );
+        }
+        let dirty_plan = super::dirty::DirtyPlan {
+            dirty: vec![producer.clone()],
+            pending,
+            other_dirty: Vec::new(),
+            lazy_force_keys: BTreeSet::new(),
+            deleted_actions: Vec::new(),
+        };
+
+        let root = &fixture.temporary.0;
+        let mut mock = MockCutoffWorker::new(root, "deferred-prep.sh")?;
+        mock.control("initialized")?;
+        // Phase 2 dirty wave omits CUTOFF_PART so it enters deleted_overlay and
+        // activates every deferred consumer via RanMissingOutcome.
+        mock.simple_batch("success", None)?;
+        // Same-slot settlement wave dispatches dispatched_spec without a
+        // resolver reset; phase 3 missing-primary and prefilter-skipped
+        // deferred actions are handled locally without worker dispatch.
+        mock.simple_batch("success", Some(("app|lib/consumer0.txt", b"rebuilt")))?;
+        let expected_steps = mock.step;
+
+        let executable = mock.executable.to_str().unwrap();
+        let mut options = crate::cli::Options::parse(
+            [
+                "build", "--dart", executable, "--worker", executable, "--jobs", "1",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )?;
+        if workspace {
+            options
+                .workspace_output_packages
+                .insert("app".into(), root.clone());
+        }
+        let config = dirty_test_config(&fixture.builders);
+        let plan = super::planning::PlannedActions {
+            specs: fixture.specs.clone(),
+            shared_libraries: Default::default(),
+            generated_output_locations: BTreeMap::from([
+                (CUTOFF_PART.into(), (BuildTo::Source, false)),
+                (absent_input.into(), (BuildTo::Source, false)),
+            ]),
+            visibility: crate::visibility::AssetVisibility::from_specs(
+                &fixture.specs,
+                &fixture.state,
+                &config,
+            ),
+        };
+        let result = run(
+            None,
+            ExecutionInputs {
+                options: &options,
+                workspace: &fixture.workspace,
+                state: &mut fixture.state,
+                build_config: &config,
+                config_digest: "config",
+                plan: &plan,
+                dirty_plan,
+                retained_output_guard: false,
+                asset_digests: BTreeMap::new(),
+            },
+        )?;
+        assert!(
+            !root
+                .join(format!("request-{}.json", expected_steps + 1))
+                .exists(),
+            "unexpected extra worker request in workspace={workspace}"
+        );
+        assert_eq!(result.part_filtered_actions, 1);
+        assert_eq!(result.trigger_filtered_actions, 1);
+        assert_eq!(
+            result.transaction.pending_actions[&missing_deleted_spec.action_key()].status,
+            "skipped_missing_input"
+        );
+        assert_eq!(
+            result.transaction.pending_actions[&missing_absent_spec.action_key()].status,
+            "skipped_missing_input"
+        );
+        assert_eq!(
+            result.transaction.pending_actions[&part_skip_spec.action_key()].status,
+            "success"
+        );
+        assert!(
+            result.transaction.pending_actions[&part_skip_spec.action_key()]
+                .outputs
+                .is_empty()
+        );
+        assert_eq!(
+            result.transaction.pending_actions[&trigger_skip_spec.action_key()].status,
+            "not_triggered"
+        );
+        assert_eq!(
+            result.transaction.pending_actions[&dispatched_spec.action_key()].status,
+            "success"
+        );
+        assert_eq!(
+            result.transaction.pending_actions[&dispatched_spec.action_key()].outputs,
+            vec!["app|lib/consumer0.txt".to_owned()]
+        );
+        // Explicit recording expectations, not just scheduler parity: a
+        // shared-helper regression affecting both paths must fail here.
+        // Missing-primary and part-empty skips record no stock inputs;
+        // not-triggered records the primary.
+        for spec in [&missing_deleted_spec, &missing_absent_spec, &part_skip_spec] {
+            assert_eq!(
+                result.transaction.pending_stock_inputs[&spec.action_key()],
+                Some(Vec::new()),
+                "stock inputs for {}",
+                spec.action_key()
+            );
+        }
+        assert_eq!(
+            result.transaction.pending_stock_inputs[&trigger_skip_spec.action_key()],
+            Some(vec![trigger_skip_spec.input.clone()])
+        );
+        for stale_output in [
+            "app|lib/missing_del.txt",
+            "app|lib/missing_abs.txt",
+            "app|lib/part_skip.part.dart",
+            "app|lib/trigger_skip.out.dart",
+        ] {
+            assert!(
+                result.transaction.deleted_overlay.contains(stale_output),
+                "deleted overlay missing {stale_output} in workspace={workspace}"
+            );
+            assert!(
+                result
+                    .transaction
+                    .pending_deletions
+                    .iter()
+                    .any(|(_, asset)| asset == stale_output),
+                "pending deletions missing {stale_output} in workspace={workspace}"
+            );
+        }
+
+        outcomes.push(SchedulerOutcome {
+            part_filtered_actions: result.part_filtered_actions,
+            trigger_filtered_actions: result.trigger_filtered_actions,
+            pending_actions: result.transaction.pending_actions,
+            pending_stock_inputs: result.transaction.pending_stock_inputs,
+            deleted_overlay: result.transaction.deleted_overlay,
+            pending_deletions: result
+                .transaction
+                .pending_deletions
+                .into_iter()
+                .map(|(build_to, asset)| (build_to == BuildTo::Cache, asset))
+                .collect(),
+        });
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+    Ok(())
+}
+
 #[test]
 fn api_cutoff_boundary_requires_all_exact_producer_outputs() -> io::Result<()> {
     use super::cutoff::{BoundaryOutcome, DeferredAction, Obligation, boundary_outcome};

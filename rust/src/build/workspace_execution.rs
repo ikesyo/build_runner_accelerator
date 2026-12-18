@@ -1,18 +1,17 @@
 //! Phase barriers with a dependency-ready workspace action queue.
-use super::cutoff::{
-    BoundaryCounts, BoundaryOutcome, DeferredAction, DeferredActions, boundary_outcome,
+use super::action_prep::{
+    apply_prefilter, ensure_generated_primary_visible, settle_deferred_actions,
 };
+use super::cutoff::{BoundaryCounts, DeferredAction, DeferredActions};
 use super::dirty::DirtyPlan;
 use super::execution::{
     BuilderSlot, ExecutionInputs, ExecutionResult, builder_slot, execution_order,
     init_boundary_metrics, print_execution_metrics, require_settled, spec_slot,
 };
-use super::part_directive::empty_build_result;
 use super::planning::PlannedActions;
-use super::prefilter::{PrefilterDecision, Prefilters};
-use super::results::{record_build_result, record_missing_primary_input};
+use super::prefilter::Prefilters;
+use super::results::record_build_result;
 use super::transaction::PendingTransaction;
-use super::trigger_preskip::not_triggered_build_result;
 use super::workspace_ready::{ReadyApplications, ReadyPriority};
 use crate::builder::{BuilderKind, ConfiguredBuilder};
 use crate::frontend::worker_executable;
@@ -812,50 +811,39 @@ impl Schedule<'_> {
         dirty: &[&'b BuildSpec],
         pending: &[&'b DeferredAction],
     ) -> io::Result<PreparedApplication> {
-        let mut activated = Vec::new();
-        if !pending.is_empty() {
-            let _boundary_span = crate::wall::Span::new("cutoff_boundary_check");
-            for &proof in pending {
-                let outcome = boundary_outcome(proof, self.state, self.transaction);
-                if outcome != BoundaryOutcome::WaivedIdentical {
-                    self.transaction.activate(self.state, &proof.spec);
-                    activated.push(&proof.spec);
-                }
-                if self.metrics_enabled {
-                    self.boundary_metrics
-                        .entry(builder.definition.id.clone())
-                        .or_default()
-                        .record(outcome);
-                }
-            }
-        }
+        let activated = settle_deferred_actions(
+            pending,
+            &builder.definition.id,
+            self.state,
+            self.transaction,
+            None,
+            self.metrics_enabled.then_some(&mut *self.boundary_metrics),
+        );
         let prefilters = Prefilters::from_env();
         let mut specs = Vec::new();
         for spec in dirty.iter().copied().chain(activated) {
-            if let Some((build_to, _)) = self.plan.generated_output_locations.get(&spec.input)
-                && (self.transaction.deleted_overlay.contains(&spec.input)
-                    || (!self.transaction.overlay.contains_key(&spec.input)
-                        && !self.workspace.asset_exists_at(&spec.input, *build_to)?))
+            if let Some(&(build_to, _)) = self.plan.generated_output_locations.get(&spec.input)
+                && !ensure_generated_primary_visible(
+                    self.workspace,
+                    self.state,
+                    spec,
+                    build_to,
+                    self.transaction,
+                )?
             {
-                record_missing_primary_input(self.workspace, self.state, spec, self.transaction)?;
                 continue;
             }
-            let result = match prefilters.classify(self.workspace, &self.transaction.overlay, spec)
-            {
-                PrefilterDecision::Dispatch => {
-                    specs.push(spec.clone());
-                    continue;
-                }
-                PrefilterDecision::PartEmpty => {
-                    *self.part_filtered_actions += 1;
-                    empty_build_result(spec)
-                }
-                PrefilterDecision::NotTriggered => {
-                    *self.trigger_filtered_actions += 1;
-                    not_triggered_build_result(spec)
-                }
-            };
-            record_build_result(self.workspace, self.state, spec, result, self.transaction)?;
+            if apply_prefilter(
+                &prefilters,
+                self.workspace,
+                self.state,
+                spec,
+                self.transaction,
+                self.part_filtered_actions,
+                self.trigger_filtered_actions,
+            )? {
+                specs.push(spec.clone());
+            }
         }
         if self.metrics_enabled && !specs.is_empty() {
             self.dispatch_metrics
@@ -1304,6 +1292,8 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use crate::build::cutoff::Obligation;
+    use crate::build::part_directive::empty_build_result;
+    use crate::build::results::record_missing_primary_input;
     use crate::build::tests::configured_builder;
     use crate::plan::{BuildAction, BuilderInstance};
     use std::collections::BTreeSet;

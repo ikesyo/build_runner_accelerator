@@ -9,14 +9,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::{Deref, DerefMut};
 
-use super::cutoff::{BoundaryCounts, BoundaryOutcome, DeferredAction, boundary_outcome};
+use super::action_prep::{
+    apply_prefilter, ensure_generated_primary_visible, settle_deferred_actions,
+};
+use super::cutoff::{BoundaryCounts, BoundaryOutcome, DeferredAction};
 use super::dirty::DirtyPlan;
-use super::part_directive::empty_build_result;
 use super::planning::PlannedActions;
-use super::prefilter::{PrefilterDecision, Prefilters};
+use super::prefilter::Prefilters;
 use super::results::{record_build_result, record_missing_primary_input};
 use super::transaction::PendingTransaction;
-use super::trigger_preskip::not_triggered_build_result;
 
 /// Either a caller-supplied resident pool or a pool started for the current
 /// operation. Dereferences to [`WorkerPool`] so callers use both uniformly.
@@ -343,25 +344,17 @@ pub(super) fn run(
                 let select = crate::wall::Span::new("phase_select")
                     .phase(configured_builder.phase, &builder.id);
                 let phase_specs = if let Some(proofs) = proofs {
-                    let mut activated = Vec::new();
-                    let _boundary_span = crate::wall::Span::new("cutoff_boundary_check");
-                    for proof in proofs {
-                        let outcome = boundary_outcome(proof, state, &transaction);
-                        let key = proof.spec.action_key();
-                        if outcome == BoundaryOutcome::WaivedIdentical {
-                            boundary_waived.insert(key);
-                        } else {
-                            transaction.activate(state, &proof.spec);
-                            activated.push(proof.spec.clone());
-                        }
-                        if metrics_enabled {
-                            boundary_metrics
-                                .entry(builder.id.clone())
-                                .or_default()
-                                .record(outcome);
-                        }
-                    }
-                    activated
+                    settle_deferred_actions(
+                        &proofs,
+                        &builder.id,
+                        state,
+                        &mut transaction,
+                        Some(&mut boundary_waived),
+                        metrics_enabled.then_some(&mut boundary_metrics),
+                    )
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
                 } else {
                     specs
                         .iter()
@@ -423,16 +416,13 @@ pub(super) fn run(
                                 )?;
                             }
                         }
-                        let output_is_visible = !transaction.deleted_overlay.contains(&spec.input)
-                            && (transaction.overlay.contains_key(&spec.input)
-                                || workspace.asset_exists_at(&spec.input, *build_to)?);
-                        if !output_is_visible {
-                            record_missing_primary_input(
-                                workspace,
-                                state,
-                                &spec,
-                                &mut transaction,
-                            )?;
+                        if !ensure_generated_primary_visible(
+                            workspace,
+                            state,
+                            &spec,
+                            *build_to,
+                            &mut transaction,
+                        )? {
                             continue;
                         }
                     }
@@ -444,21 +434,17 @@ pub(super) fn run(
                 let prefilters = Prefilters::from_env();
                 let mut dispatch_specs = Vec::with_capacity(runnable_phase_specs.len());
                 for spec in runnable_phase_specs {
-                    let result = match prefilters.classify(workspace, &transaction.overlay, &spec) {
-                        PrefilterDecision::Dispatch => {
-                            dispatch_specs.push(spec);
-                            continue;
-                        }
-                        PrefilterDecision::PartEmpty => {
-                            part_filtered_actions += 1;
-                            empty_build_result(&spec)
-                        }
-                        PrefilterDecision::NotTriggered => {
-                            trigger_filtered_actions += 1;
-                            not_triggered_build_result(&spec)
-                        }
-                    };
-                    record_build_result(workspace, state, &spec, result, &mut transaction)?;
+                    if apply_prefilter(
+                        &prefilters,
+                        workspace,
+                        state,
+                        &spec,
+                        &mut transaction,
+                        &mut part_filtered_actions,
+                        &mut trigger_filtered_actions,
+                    )? {
+                        dispatch_specs.push(spec);
+                    }
                 }
                 let runnable_phase_specs = dispatch_specs;
                 drop(select);
