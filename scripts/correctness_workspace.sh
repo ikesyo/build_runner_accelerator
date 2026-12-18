@@ -853,6 +853,22 @@ cfg_expect root-alt-global2 root-alt-global2 root-alt-global2
 if cfg_run_stock config-missing . --config missing; then fail 'stock accepted missing config'; fi
 if cfg_run_native config-missing . --config missing; then fail 'native accepted missing config'; fi
 cfg_compare config-missing
+# On a fresh workspace the same failure writes no workspace-mode marker,
+# and background prewarm reports it synchronously instead of in its log.
+cfg_fresh="$workspace_root/fixtures/config-fresh"
+copy_ws_template workspace_config_app "$cfg_fresh"
+if VERIFY_COMMAND_LOG="$cfg_dir/native-config-missing-fresh.log" VERIFY_WORKSPACE="$cfg_fresh" \
+  BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \
+  build --root "$cfg_fresh" --dart "$dart_bin" --workspace --force-jit --config missing; then
+  fail 'native accepted missing config on fresh workspace'
+fi
+[[ ! -e "$cfg_fresh/.dart_tool/build_runner_accelerator/workspace-mode" ]] || fail 'missing config wrote workspace-mode marker'
+if VERIFY_COMMAND_LOG="$cfg_dir/native-prewarm-missing.log" VERIFY_WORKSPACE="$cfg_fresh/producer" \
+  worker_run_frontend \
+  prewarm --background --root "$cfg_fresh/producer" --dart "$dart_bin" --workspace --config missing; then
+  fail 'background prewarm accepted missing config'
+fi
+grep -Fq 'configuration file not found: build.missing.yaml' "$cfg_dir/native-prewarm-missing.log" || fail 'background prewarm missing-config message'
 # Prewarm accepts the same combinations and the following build reuses them.
 VERIFY_COMMAND_LOG="$cfg_dir/native-prewarm-config.log" VERIFY_WORKSPACE="$cfg_native" \
   BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \

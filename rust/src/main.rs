@@ -202,6 +202,16 @@ fn run() -> io::Result<()> {
         }
     }
     let is_workspace = discovery.as_ref().is_some_and(|info| info.build_workspace);
+    // The named config lives at the workspace root package. Reject a
+    // missing one before locks, workspace-mode preparation, or a detached
+    // prewarm spawn, so the failure changes no state and background
+    // prewarm reports it synchronously.
+    if is_workspace
+        && let Some(name) = options.settings.config_path()?
+        && !options.root.join(&name).is_file()
+    {
+        return frontend::unsupported(&format!("configuration file not found: {name}"));
+    }
     if options.command == "prewarm"
         && options.background
         && is_workspace
