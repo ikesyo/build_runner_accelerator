@@ -3,11 +3,20 @@ use crate::graph::{ActionState, GraphState};
 use crate::plan::BuildSpec;
 use crate::protocol::BuildResult;
 use crate::workspace::Workspace;
+use bra_model::validation::{
+    validate_allowed_output, validate_deleted, validate_shared_part_metadata, validate_status,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
 use super::transaction::{PendingOutput, PendingTransaction};
+
+fn format_validation_error(error: bra_model::validation::ResultValidationError) -> io::Error {
+    // Display carries the recording path's wording; demand execution formats
+    // its two differing variants itself.
+    io::Error::other(error.to_string())
+}
 
 /// Record an action skipped for a missing generated primary input, or an
 /// optional producer that normal consumers did not demand. Keeping the empty action in the
@@ -101,37 +110,15 @@ pub(super) fn record_build_result(
         pending.record_action_visibility_candidates(state, spec, &additional);
     }
     let builder = spec.instance.builder.as_ref();
-    if builder.adds_to_library && result.status == "success" && result.shared_part.is_none() {
-        return Err(io::Error::other(
-            "shared-part contribution metadata is missing",
-        ));
-    }
-    if !builder.adds_to_library && result.shared_part.is_some() {
-        return Err(io::Error::other("unexpected shared-part contribution"));
-    }
+    validate_shared_part_metadata(spec, &result).map_err(format_validation_error)?;
     // Replacement is keyed by action/asset, not inferred from source-edit state.
     pending.replace_action_outputs(spec);
-    if result.status != "success" && result.status != "not_triggered" {
-        return Err(io::Error::other(
-            result.error.unwrap_or_else(|| "Builder failed".to_owned()),
-        ));
-    }
-    if result.status == "not_triggered" && builder.kind != BuilderKind::Normal {
-        return Err(io::Error::other(format!(
-            "trigger skip is only supported for normal builders: {}",
-            spec.instance.builder.id
-        )));
-    }
+    validate_status(spec, &result).map_err(format_validation_error)?;
     for diagnostic in &result.diagnostics {
         eprintln!("{}: {}", diagnostic.level, diagnostic.message);
     }
+    validate_deleted(spec, &result).map_err(format_validation_error)?;
     if !result.deleted.is_empty() {
-        if builder.kind != BuilderKind::PostProcess {
-            return Err(io::Error::other(format!(
-                "deletePrimaryInput is only supported for post-process builders: {}",
-                result.deleted.join(", ")
-            )));
-        }
         for deleted in &result.deleted {
             if deleted != &spec.input {
                 return Err(io::Error::other(format!(
@@ -150,7 +137,11 @@ pub(super) fn record_build_result(
     }
 
     let mut output_digests = BTreeMap::new();
-    let allowed = spec.outputs.iter().cloned().collect::<BTreeSet<_>>();
+    let allowed = spec
+        .outputs
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
     for generated in &result.outputs {
         if crate::placeholders::is_placeholder_asset(&generated.asset) {
             return Err(io::Error::other(format!(
@@ -158,12 +149,8 @@ pub(super) fn record_build_result(
                 generated.asset
             )));
         }
-        if builder.kind == BuilderKind::Normal && !allowed.contains(&generated.asset) {
-            return Err(io::Error::other(format!(
-                "unexpected output from {}: {}",
-                spec.instance.builder.id, generated.asset
-            )));
-        }
+        validate_allowed_output(spec, &allowed, &generated.asset)
+            .map_err(format_validation_error)?;
         if builder.kind == BuilderKind::PostProcess {
             let (package, path) = generated.asset.split_once('|').ok_or_else(|| {
                 io::Error::other(format!(
