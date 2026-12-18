@@ -5,7 +5,7 @@ use super::action_prep::{
 use super::cutoff::{BoundaryCounts, DeferredAction, DeferredActions};
 use super::dirty::DirtyPlan;
 use super::execution::{
-    BuilderSlot, ExecutionInputs, ExecutionResult, builder_slot, execution_order,
+    BuilderSlot, ExecutionInputs, ExecutionResult, PoolHandle, builder_slot, execution_order,
     init_boundary_metrics, print_execution_metrics, require_settled, spec_slot,
 };
 use super::planning::PlannedActions;
@@ -14,7 +14,6 @@ use super::results::record_build_result;
 use super::transaction::PendingTransaction;
 use super::workspace_ready::{ReadyApplications, ReadyPriority};
 use crate::builder::{BuilderKind, ConfiguredBuilder};
-use crate::frontend::worker_executable;
 use crate::graph::GraphState;
 use crate::metrics::{SchedulerMetrics, summary_enabled};
 use crate::plan::BuildSpec;
@@ -1210,23 +1209,14 @@ pub(super) fn run(
     let mut boundary_metrics = init_boundary_metrics(metrics_enabled, other_dirty);
     let mut dispatch_metrics = BTreeMap::<String, (usize, usize)>::new();
     if !dirty.is_empty() || !pending.is_empty() {
-        let mut owned_pool = None;
-        let active_pool = match pool {
-            Some(existing) => existing,
-            None => {
-                let command = worker_executable(options, build_config)?;
-                let mut deferred = WorkerPool::start_deferred(
-                    workspace,
-                    options.dart_binary.as_deref().unwrap_or("dart"),
-                    &command,
-                    options.jobs,
-                    options.worker.is_none(),
-                )?;
-                deferred.set_retained_output_guard(retained_output_guard);
-                deferred.set_asset_digests(asset_digests);
-                owned_pool.insert(deferred)
-            }
-        };
+        let mut active_pool = PoolHandle::start_deferred_or_reuse(
+            pool,
+            options,
+            workspace,
+            build_config,
+            retained_output_guard,
+            asset_digests,
+        )?;
         let builders = {
             let active_slots: BTreeSet<BuilderSlot<'_>> = dirty
                 .iter()
