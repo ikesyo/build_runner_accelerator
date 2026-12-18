@@ -295,6 +295,51 @@ pub(super) fn require_settled<K, V>(pending: &BTreeMap<K, V>) -> io::Result<()> 
     }
 }
 
+/// Learns API fingerprints for local source units that opted-in actions
+/// reached through the resolver but no worker reported, typically because
+/// an opted-out resolver-using action had already cached the unit with
+/// learning disabled. Without this, the first body-only edit to such a
+/// unit has no baseline evidence and every opted-in consumer re-runs.
+/// Shared by ordinary and workspace execution; the pool answers the
+/// query from an initialized worker or, after a workspace dispatch, from
+/// a returned dispatch worker.
+pub(super) fn backfill_source_fingerprints(
+    options: &Options,
+    workspace: &Workspace,
+    state: &mut GraphState,
+    plan: &PlannedActions,
+    transaction: &PendingTransaction,
+    expected_outputs: &BTreeSet<String>,
+    pool: &mut WorkerPool,
+) {
+    if options.api_cutoff.is_empty() || options.settings.only_check {
+        return;
+    }
+    let Some(digests) = pool.asset_digests() else {
+        return;
+    };
+    let missing = super::cutoff::missing_source_fingerprints(
+        state,
+        &plan.specs,
+        transaction,
+        expected_outputs,
+        digests,
+        || workspace.external_packages(),
+    );
+    if missing.is_empty() {
+        return;
+    }
+    let _backfill = crate::wall::Span::new("cutoff_fingerprint_backfill");
+    // Fingerprints are optional evidence: a failed query leaves
+    // them unbound for content-based invalidation instead of
+    // failing a build whose actions already succeeded.
+    if let Ok(results) = pool.api_fingerprint_query(workspace, &missing, &plan.visibility) {
+        state.merge_api_fingerprints(super::cutoff::fingerprint_records_from_evidence(
+            &missing, &results,
+        ));
+    }
+}
+
 pub(super) fn run(
     pool: Option<&mut WorkerPool>,
     inputs: ExecutionInputs<'_>,
@@ -702,32 +747,15 @@ pub(super) fn run(
             pruned_optional = false;
             resolver_needs_reset = true;
         }
-        if !options.api_cutoff.is_empty()
-            && !options.settings.only_check
-            && let Some(digests) = active_pool.asset_digests()
-        {
-            let missing = super::cutoff::missing_source_fingerprints(
-                state,
-                specs,
-                &transaction,
-                &expected_outputs,
-                digests,
-                || workspace.external_packages(),
-            );
-            if !missing.is_empty() {
-                let _backfill = crate::wall::Span::new("cutoff_fingerprint_backfill");
-                // Fingerprints are optional evidence: a failed query leaves
-                // them unbound for content-based invalidation instead of
-                // failing a build whose actions already succeeded.
-                if let Ok(results) =
-                    active_pool.api_fingerprint_query(workspace, &missing, &plan.visibility)
-                {
-                    state.merge_api_fingerprints(super::cutoff::fingerprint_records_from_evidence(
-                        &missing, &results,
-                    ));
-                }
-            }
-        }
+        backfill_source_fingerprints(
+            options,
+            workspace,
+            state,
+            plan,
+            &transaction,
+            &expected_outputs,
+            &mut active_pool,
+        );
         pool_metrics = Some(active_pool.metrics());
     }
     if !pruned_optional {
