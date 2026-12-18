@@ -163,9 +163,11 @@ builders without shared parts, and reject overlapping
 nested source sets. Output package paths must resolve inside the workspace root
 and must be distinct. Validated fixtures cover normal and trigger-only builders and JSON Serializable with source_gen
 combining and part cleanup in two members; other configurations require their
-own stock comparison. `watch`, build
-filters, output policies, named configs and `--define` are unsupported with
-`--workspace`. These are accelerator limitations, not stock build_runner
+own stock comparison. `watch`, build filters and output policies are unsupported with
+`--workspace`. Named configs and `--define` follow stock semantics: the named
+config is the workspace root package's `build.<key>.yaml` (its
+`global_options` apply to every member), and root-relative
+`--define :builder=...` keys normalize against the invoking package. These are accelerator limitations, not stock build_runner
 limitations; remaining work is tracked in the [roadmap](roadmap.md#compatibility).
 Unavailable combinations fail before actions.
 
@@ -439,7 +441,7 @@ Background prewarm returns promptly and logs to
 `--workspace`). A worker AOT compile lock prevents duplicate worker AOT
 compiles. Prewarm runs no build actions. It fails explicitly when native
 execution is unavailable or unsupported. Filters and other build-only arguments
-are rejected, and `--workspace` also rejects named configs and `--define`. Set
+are rejected. Set
 `BUILD_RUNNER_ACCELERATOR_ANALYSIS_PREWARM=0` to disable analysis prewarm
 entirely (both source sweeps and SDK-summary warming).
 

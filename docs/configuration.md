@@ -72,7 +72,11 @@ conservative when more complex exclusions cannot prove that the subtree is exclu
 
 Configuration identity includes supported CLI settings and the relevant
 package configs, `pubspec.lock`, package `build.yaml` files, root override
-files, and the selected named config (including its absence). A settings change
+files, and the selected named config (including its absence). In a workspace
+build the selected named config is the workspace root package's
+`build.<key>.yaml`, and root-relative `--define :builder=...` keys normalize
+against the invoking package, matching stock; both are part of the identity.
+A settings change
 regenerates the manifest and invalidates the private action graph. Runtime filters and
 worker compile mode do not change configuration identity.
 

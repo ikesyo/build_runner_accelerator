@@ -196,12 +196,10 @@ class LauncherOptions {
           (!const {'build', 'prewarm'}.contains(command) ||
               settings.onlyCheck ||
               settings.keepModifiedOutputs ||
-              settings.buildFilters.isNotEmpty ||
-              settings.config != null ||
-              settings.defines.isNotEmpty)) {
+              settings.buildFilters.isNotEmpty)) {
         throw FormatException(
-          '--workspace currently supports build and prewarm without filters, '
-          'output policies, named configs or --define',
+          '--workspace currently supports build and prewarm without filters '
+          'or output policies',
         );
       }
       if (command != 'build' &&
