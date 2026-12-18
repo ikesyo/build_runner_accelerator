@@ -5239,6 +5239,20 @@ done
     }
 
     fn control(&mut self, kind: &str) -> io::Result<()> {
+        self.control_with_capabilities(
+            kind,
+            &[
+                "asset-rpc-binary-read-v1",
+                "build-result-binary-v1",
+                "api-fingerprints-v1",
+                "shared-library-parts-v1",
+                "shared-blocked-assets-v1",
+                "reset-overlay-blob-v1",
+            ],
+        )
+    }
+
+    fn control_with_capabilities(&mut self, kind: &str, capabilities: &[&str]) -> io::Result<()> {
         use crate::protocol::write_frame;
         use serde_json::json;
         self.step += 1;
@@ -5248,17 +5262,61 @@ done
             &json!({
                 "v": 1, "type": kind, "id": self.step,
                 "accelerator_version": env!("CARGO_PKG_VERSION"),
-                "capabilities": [
-                    "asset-rpc-binary-read-v1", "build-result-binary-v1",
-                    "api-fingerprints-v1", "shared-library-parts-v1",
-                    "shared-blocked-assets-v1", "reset-overlay-blob-v1",
-                ],
+                "capabilities": capabilities,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn error_control(&mut self, message: &str) -> io::Result<()> {
+        use crate::protocol::write_frame;
+        use serde_json::json;
+        self.step += 1;
+        let mut file = fs::File::create(self.root.join(format!("response-{}.bin", self.step)))?;
+        write_frame(
+            &mut file,
+            &json!({
+                "v": 1, "type": "error", "id": self.step,
+                "error": message,
             }),
         )?;
         Ok(())
     }
 
     fn batch(&mut self, results: Vec<serde_json::Value>, payload: &[u8]) -> io::Result<()> {
+        // Keep the original response shape: no api_fingerprints field.
+        self.batch_with_reports(results, serde_json::json!({}), None, payload)
+    }
+
+    fn batch_with_reports(
+        &mut self,
+        results: Vec<serde_json::Value>,
+        dep_graph: serde_json::Value,
+        api_fingerprints: Option<serde_json::Value>,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        use crate::protocol::{BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic};
+        use serde_json::json;
+        self.step += 1;
+        let mut file = fs::File::create(self.root.join(format!("response-{}.bin", self.step)))?;
+        let mut frame = json!({
+            "v": 1, "type": "build_batch_result", "id": self.step, "encoding": "raw",
+            "results": results, "dep_graph": dep_graph,
+        });
+        if let Some(api_fingerprints) = api_fingerprints {
+            frame["api_fingerprints"] = api_fingerprints;
+        }
+        write_binary_frame_with_magic(&mut file, BINARY_BUILD_RESULT_MAGIC, &frame, payload)?;
+        Ok(())
+    }
+
+    fn filtered_result(
+        &mut self,
+        output: (&str, &[u8]),
+        dep_graph: serde_json::Value,
+        api_fingerprints: serde_json::Value,
+        stock_inputs: &[&str],
+    ) -> io::Result<()> {
         use crate::protocol::{BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic};
         use serde_json::json;
         self.step += 1;
@@ -5267,10 +5325,25 @@ done
             &mut file,
             BINARY_BUILD_RESULT_MAGIC,
             &json!({
-                "v": 1, "type": "build_batch_result", "id": self.step, "encoding": "raw",
-                "results": results, "dep_graph": {},
+                "v": 1,
+                "type": "build_result",
+                "id": self.step,
+                "status": "success",
+                "encoding": "raw",
+                "outputs": [{"asset": output.0, "length": output.1.len()}],
+                "deleted": [],
+                "reads": [],
+                "stock_inputs": stock_inputs,
+                "stock_globs": {},
+                "resolver_reads": [],
+                "resolver_entrypoints": [],
+                "resolver_used": false,
+                "glob_reads": [],
+                "diagnostics": [],
+                "dep_graph": dep_graph,
+                "api_fingerprints": api_fingerprints,
             }),
-            payload,
+            output.1,
         )?;
         Ok(())
     }
@@ -5582,6 +5655,24 @@ fn read_resolved_worker_requests(root: &std::path::Path, count: usize) -> Vec<se
                             }
                         }
                     }
+                }
+                if let Some(digests) = req
+                    .get_mut("asset_digests")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    let resolved = std::mem::take(digests)
+                        .into_iter()
+                        .map(|(key, value)| {
+                            let resolved_key = key
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|idx| dict.get(idx))
+                                .cloned()
+                                .unwrap_or(key);
+                            (resolved_key, value)
+                        })
+                        .collect();
+                    *digests = resolved;
                 }
             }
             req
@@ -7208,4 +7299,573 @@ fn shared_contributions_invalidate_later_resolvers_but_not_unrelated_or_plain_re
     assert!(keys.contains(&plain.action_key()));
     assert!(keys.contains(&early.action_key()));
     assert!(keys.contains(&unrelated.action_key()));
+}
+
+#[cfg(unix)]
+#[test]
+fn filtered_pool_initialization_sequence_and_stale_report_drain() -> io::Result<()> {
+    use crate::build_filter::BuildFilter;
+    use crate::builder::{BuilderExtension, InputMatch};
+    use crate::worker::{BuildRequest, WorkerPool};
+
+    let mut copy = configured_builder("copy", "app:default", 0, 0);
+    Arc::make_mut(&mut copy.definition).extensions = vec![BuilderExtension {
+        input_suffix: ".dart".into(),
+        input_match: InputMatch::Suffix,
+        input_is_anchored: false,
+        output_suffixes: vec![".out.dart".into()],
+    }];
+    let config = dirty_test_config(&[copy.clone()]);
+    let basic_caps = [
+        "asset-rpc-binary-read-v1",
+        "build-result-binary-v1",
+        "api-fingerprints-v1",
+        "shared-blocked-assets-v1",
+        "reset-overlay-blob-v1",
+    ];
+
+    // Part A: resident pool carrying stale resolver reports and a preflight mark.
+    {
+        let temporary = TemporaryWorkspace::new()?;
+        let root = &temporary.0;
+        let workspace = Workspace::load(root.clone())?;
+        fs::write(workspace.path_for_asset("app|lib/a.dart")?, b"class A {}\n")?;
+        fs::write(
+            workspace.path_for_asset("app|lib/stale.dart")?,
+            b"class Stale {}\n",
+        )?;
+        fs::write(
+            workspace.path_for_asset("app|lib/stale_dep.dart")?,
+            b"class Dep {}\n",
+        )?;
+
+        let mut state = GraphState::default();
+        let packages = BTreeSet::from(["app".to_owned()]);
+        let config_digest = crate::builder::config_digest(&workspace, &config)?;
+        let (snapshot, _, _) =
+            super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+        let plan =
+            super::planning::create(&workspace, &state, &config, &snapshot, &BTreeSet::new())?;
+        let expected_digests = crate::snapshot::asset_digests(&snapshot, &plan.expected_outputs());
+        let stale_digest = snapshot["app|lib/stale.dart"]
+            .digest
+            .strip_prefix("b3-")
+            .unwrap()
+            .to_owned();
+        let fresh_digest = snapshot["app|lib/a.dart"]
+            .digest
+            .strip_prefix("b3-")
+            .unwrap()
+            .to_owned();
+
+        let mut mock = MockCutoffWorker::new(root, "filtered-resident.sh")?;
+        // Capabilities omit shared-library-parts-v1, pinning that filtered does
+        // not enable native_overlay.
+        mock.control_with_capabilities("initialized", &basic_caps)?;
+        mock.batch_with_reports(
+            vec![MockCutoffWorker::output_result(
+                "app|lib/a.out.dart",
+                b"old",
+            )],
+            json!({"app|lib/stale.dart": ["app|lib/stale_dep.dart"]}),
+            Some(
+                json!({"app|lib/stale.dart": {"digest": stale_digest, "fingerprint": "stale-fp"}}),
+            ),
+            b"old",
+        )?;
+        // Filtered cycle: initialize must run (reset on matching resident
+        // signature, ignoring the preflight mark), then full reset_resolver,
+        // then build.
+        mock.control("reset")?;
+        mock.control("reset_resolver")?;
+        mock.filtered_result(
+            ("app|lib/a.out.dart", b"fresh"),
+            json!({"app|lib/a.dart": ["app|lib/stale_dep.dart"]}),
+            json!({"app|lib/a.dart": {"digest": fresh_digest, "fingerprint": "fresh-fp"}}),
+            &["app|lib/a.dart"],
+        )?;
+        // Second cycle fails during initialize (reset) after stale reports are
+        // seeded again, verifying that draining happens before fallible setup.
+        mock.batch_with_reports(
+            vec![MockCutoffWorker::output_result(
+                "app|lib/a.out.dart",
+                b"old",
+            )],
+            json!({"app|lib/stale.dart": ["app|lib/stale_dep.dart"]}),
+            Some(
+                json!({"app|lib/stale.dart": {"digest": stale_digest, "fingerprint": "stale-fp"}}),
+            ),
+            b"old",
+        )?;
+        mock.error_control("injected reset failure")?;
+        let total_steps = mock.step;
+
+        let executable = mock.executable.to_str().unwrap();
+        let options = crate::cli::Options::parse(
+            [
+                "watch",
+                "--root",
+                root.to_str().unwrap(),
+                "--dart",
+                executable,
+                "--worker",
+                executable,
+                "--jobs",
+                "1",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )?;
+        let mut pool = WorkerPool::start(&workspace, executable, executable, 1, false)?;
+        pool.set_retained_output_guard(true);
+        pool.initialize(
+            &workspace,
+            "app",
+            &config_digest,
+            config.phase_count(),
+            &BTreeSet::new(),
+        )?;
+        let dummy_spec = build_spec(&copy, "app|lib/a.dart", &["app|lib/a.out.dart"]);
+        let _ = pool.build_parallel(
+            &workspace,
+            &[BuildRequest::from_spec(
+                &dummy_spec,
+                None,
+                dummy_spec.outputs.clone(),
+            )],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &plan.visibility,
+        )?;
+        // Leave the stale reports undrained and set a preflight mark.
+        pool.mark_preflight_initialization();
+
+        let state_path = super::graph_path(&workspace);
+        super::filtered::run(
+            &options,
+            Some(&mut pool),
+            &workspace,
+            &mut state,
+            &config,
+            &config_digest,
+            &state_path,
+            &packages,
+            &plan,
+            &[BuildFilter::parse("lib/a.out.dart")?],
+            false,
+            &snapshot,
+            &BTreeSet::new(),
+            true,
+            std::time::Instant::now(),
+        )?;
+
+        assert_eq!(pool.asset_digests(), Some(&expected_digests));
+        let saved = super::recovery::recover_and_load(&state_path)?;
+        assert!(
+            !saved.resolver_dep_graph.contains_key("app|lib/stale.dart"),
+            "stale dep_graph entry leaked into committed state"
+        );
+        assert!(
+            !saved.asset_fingerprints.contains_key("app|lib/stale.dart"),
+            "stale api_fingerprint leaked into committed state"
+        );
+        assert_eq!(
+            saved.resolver_dep_graph.get("app|lib/a.dart"),
+            Some(&vec!["app|lib/stale_dep.dart".to_owned()])
+        );
+        assert_eq!(
+            saved
+                .asset_fingerprints
+                .get("app|lib/a.dart")
+                .map(|record| record.fingerprint.as_str()),
+            Some("fresh-fp")
+        );
+
+        let requests = read_resolved_worker_requests(root, 5);
+        assert_eq!(requests[2]["type"], "reset");
+        assert_eq!(requests[3]["type"], "reset_resolver");
+        assert_eq!(requests[3]["incremental"], false);
+        assert_eq!(requests[4]["type"], "build");
+
+        // Seed stale reports again and force initialize to fail; the resident
+        // pool must already be drained when the error returns.
+        let _ = pool.build_parallel(
+            &workspace,
+            &[BuildRequest::from_spec(
+                &dummy_spec,
+                None,
+                dummy_spec.outputs.clone(),
+            )],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &plan.visibility,
+        )?;
+        let mut fresh_state = GraphState::default();
+        let err = super::filtered::run(
+            &options,
+            Some(&mut pool),
+            &workspace,
+            &mut fresh_state,
+            &config,
+            &config_digest,
+            &state_path,
+            &packages,
+            &plan,
+            &[BuildFilter::parse("lib/a.out.dart")?],
+            false,
+            &snapshot,
+            &BTreeSet::new(),
+            true,
+            std::time::Instant::now(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected reset failure"), "{err}");
+        assert!(pool.take_dep_graph().is_empty());
+        assert!(pool.take_api_fingerprints().is_empty());
+        assert!(
+            !root
+                .join(format!("request-{}.json", total_steps + 1))
+                .exists()
+        );
+    }
+
+    // Part B: deferred resident pool stays unstarted when no roots are dirty,
+    // then prepares -> sets guard/digests -> initializes -> resets resolver.
+    {
+        let temporary = TemporaryWorkspace::new()?;
+        let root = &temporary.0;
+        let workspace = Workspace::load(root.clone())?;
+        fs::write(workspace.path_for_asset("app|lib/a.dart")?, b"class A {}\n")?;
+
+        let mut state = GraphState::default();
+        let packages = BTreeSet::from(["app".to_owned()]);
+        let config_digest = crate::builder::config_digest(&workspace, &config)?;
+        let (snapshot, _, _) =
+            super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+        let plan =
+            super::planning::create(&workspace, &state, &config, &snapshot, &BTreeSet::new())?;
+        let mut mock = MockCutoffWorker::new(root, "filtered-deferred.sh")?;
+        mock.control_with_capabilities("initialized", &basic_caps)?;
+        mock.control("reset_resolver")?;
+        mock.filtered_result(
+            ("app|lib/a.out.dart", b"from-deferred"),
+            json!({}),
+            json!({}),
+            &["app|lib/a.dart"],
+        )?;
+        let expected_steps = mock.step;
+
+        let executable = mock.executable.to_str().unwrap();
+        let options = crate::cli::Options::parse(
+            [
+                "watch",
+                "--root",
+                root.to_str().unwrap(),
+                "--dart",
+                executable,
+                "--worker",
+                executable,
+                "--jobs",
+                "1",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )?;
+        let mut pool = WorkerPool::start_deferred(&workspace, executable, executable, 1, false)?;
+        let state_path = super::graph_path(&workspace);
+
+        // No matched roots: pool remains unstarted.
+        super::filtered::run(
+            &options,
+            Some(&mut pool),
+            &workspace,
+            &mut state,
+            &config,
+            &config_digest,
+            &state_path,
+            &packages,
+            &plan,
+            &[BuildFilter::parse("lib/unrelated.out.dart")?],
+            false,
+            &snapshot,
+            &BTreeSet::new(),
+            true,
+            std::time::Instant::now(),
+        )?;
+        assert_eq!(pool.metrics().worker_starts, 0);
+        assert!(!root.join("request-1.json").exists());
+
+        // Dirty root: starts worker, applies guard before initialize, then full reset.
+        super::filtered::run(
+            &options,
+            Some(&mut pool),
+            &workspace,
+            &mut state,
+            &config,
+            &config_digest,
+            &state_path,
+            &packages,
+            &plan,
+            &[BuildFilter::parse("lib/a.out.dart")?],
+            false,
+            &snapshot,
+            &BTreeSet::new(),
+            true,
+            std::time::Instant::now(),
+        )?;
+        assert_eq!(pool.metrics().worker_starts, 1);
+        let requests = read_resolved_worker_requests(root, expected_steps);
+        assert_eq!(requests[0]["type"], "initialize");
+        assert_eq!(requests[0]["retained_output_guard"], true);
+        assert_eq!(requests[1]["type"], "reset_resolver");
+        assert_eq!(requests[1]["incremental"], false);
+        assert_eq!(requests[2]["type"], "build");
+        assert!(
+            !root
+                .join(format!("request-{}.json", expected_steps + 1))
+                .exists()
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_execution_configures_new_deferred_pool_but_preserves_borrowed_pool() -> io::Result<()>
+{
+    use super::execution::{ExecutionInputs, run};
+    use crate::visibility::AssetVisibility;
+    use crate::worker::WorkerPool;
+
+    let make_workspace = |builder: ConfiguredBuilder,
+                          input_bytes: &[u8],
+                          output: &str|
+     -> io::Result<(
+        TemporaryWorkspace,
+        Workspace,
+        RustBuildConfig,
+        super::planning::PlannedActions,
+        BuildSpec,
+    )> {
+        let temporary = TemporaryWorkspace::new()?;
+        let workspace = Workspace::load(temporary.0.clone())?;
+        fs::write(workspace.path_for_asset("app|lib/a.dart")?, input_bytes)?;
+        let spec = Arc::new(BuildAction {
+            instance: Arc::new(BuilderInstance {
+                builder: builder.definition.clone(),
+                target: builder.target.clone(),
+                package: builder.package.clone(),
+                is_root: builder.is_root,
+                phase: builder.phase,
+                instance_key: format!(
+                    "{}|{}|{}|{}",
+                    builder.target, builder.definition.id, builder.phase, builder.package
+                ),
+                options: builder.options.clone(),
+                part_directive_suffix: builder.part_directive_suffix.clone(),
+                api_cutoff: false,
+            }),
+            input: "app|lib/a.dart".to_owned(),
+            outputs: vec![output.to_owned()],
+        });
+        let config = dirty_test_config(&[builder]);
+        let state = GraphState::default();
+        let plan = super::planning::PlannedActions {
+            specs: vec![spec.clone()],
+            shared_libraries: Default::default(),
+            generated_output_locations: BTreeMap::new(),
+            visibility: AssetVisibility::from_specs(std::slice::from_ref(&spec), &state, &config),
+        };
+        Ok((temporary, workspace, config, plan, spec))
+    };
+
+    // Case 1: Newly created deferred pool stays unstarted when all dirty actions
+    // are skipped locally by prefilter.
+    {
+        let mut builder = configured_builder("part_only", "app:default", 0, 0);
+        builder.part_directive_suffix = Some(".part.dart".into());
+        let (temporary, workspace, config, plan, spec) =
+            make_workspace(builder, b"class NoPart {}\n", "app|lib/a.part.dart")?;
+        let root = &temporary.0;
+        let mock = MockCutoffWorker::new(root, "ws-lazy.sh")?;
+        let executable = mock.executable.to_str().unwrap();
+        let mut options = crate::cli::Options::parse(
+            [
+                "build", "--dart", executable, "--worker", executable, "--jobs", "1",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )?;
+        options
+            .workspace_output_packages
+            .insert("app".into(), root.clone());
+        let mut state = GraphState::default();
+        let dirty_plan = super::dirty::DirtyPlan {
+            dirty: vec![spec],
+            pending: Default::default(),
+            other_dirty: Vec::new(),
+            lazy_force_keys: BTreeSet::new(),
+            deleted_actions: Vec::new(),
+        };
+        let result = run(
+            None,
+            ExecutionInputs {
+                options: &options,
+                workspace: &workspace,
+                state: &mut state,
+                build_config: &config,
+                config_digest: "config",
+                plan: &plan,
+                dirty_plan,
+                retained_output_guard: true,
+                asset_digests: BTreeMap::from([("app|lib/a.dart".into(), "b3-unused".into())]),
+            },
+        )?;
+        assert_eq!(result.part_filtered_actions, 1);
+        assert_eq!(result.pool_metrics.unwrap().worker_starts, 0);
+        assert!(!root.join("request-1.json").exists());
+    }
+
+    // Case 2: Newly created deferred pool applies retained_output_guard and asset_digests.
+    {
+        let builder = configured_builder("copy", "app:default", 0, 0);
+        let (temporary, workspace, config, plan, spec) =
+            make_workspace(builder, b"class A {}\n", "app|lib/a.out.dart")?;
+        let root = &temporary.0;
+        let mut mock = MockCutoffWorker::new(root, "ws-owned.sh")?;
+        mock.control("initialized")?;
+        mock.simple_batch("success", Some(("app|lib/a.out.dart", b"owned")))?;
+        let expected_steps = mock.step;
+
+        let executable = mock.executable.to_str().unwrap();
+        let mut options = crate::cli::Options::parse(
+            [
+                "build", "--dart", executable, "--worker", executable, "--jobs", "1",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )?;
+        options
+            .workspace_output_packages
+            .insert("app".into(), root.clone());
+        let mut state = GraphState::default();
+        let dirty_plan = super::dirty::DirtyPlan {
+            dirty: vec![spec],
+            pending: Default::default(),
+            other_dirty: Vec::new(),
+            lazy_force_keys: BTreeSet::new(),
+            deleted_actions: Vec::new(),
+        };
+        let result = run(
+            None,
+            ExecutionInputs {
+                options: &options,
+                workspace: &workspace,
+                state: &mut state,
+                build_config: &config,
+                config_digest: "config",
+                plan: &plan,
+                dirty_plan,
+                retained_output_guard: true,
+                asset_digests: BTreeMap::from([("app|lib/a.dart".into(), "b3-owned".into())]),
+            },
+        )?;
+        assert_eq!(result.pool_metrics.unwrap().worker_starts, 1);
+        let requests = read_resolved_worker_requests(root, expected_steps);
+        assert_eq!(requests[0]["type"], "initialize");
+        assert_eq!(requests[0]["retained_output_guard"], true);
+        assert_eq!(requests[1]["type"], "build_batch");
+        assert_eq!(
+            requests[1]["asset_digests"],
+            json!({"app|lib/a.dart": "b3-owned"})
+        );
+        assert!(
+            !root
+                .join(format!("request-{}.json", expected_steps + 1))
+                .exists()
+        );
+    }
+
+    // Case 3: Borrowed preflight pool keeps its existing retained_output_guard
+    // and asset_digests without running setters.
+    {
+        let builder = configured_builder("copy", "app:default", 0, 0);
+        let (temporary, workspace, config, plan, spec) =
+            make_workspace(builder, b"class A {}\n", "app|lib/a.out.dart")?;
+        let root = &temporary.0;
+        let mut mock = MockCutoffWorker::new(root, "ws-borrowed.sh")?;
+        mock.control("initialized")?;
+        mock.simple_batch("success", Some(("app|lib/a.out.dart", b"borrowed")))?;
+        let expected_steps = mock.step;
+
+        let executable = mock.executable.to_str().unwrap();
+        let mut options = crate::cli::Options::parse(
+            [
+                "build", "--dart", executable, "--worker", executable, "--jobs", "1",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )?;
+        options
+            .workspace_output_packages
+            .insert("app".into(), root.clone());
+
+        let preflight_digests = BTreeMap::from([("app|lib/a.dart".into(), "b3-preflight".into())]);
+        let mut preflight_pool = WorkerPool::start(&workspace, executable, executable, 1, false)?;
+        preflight_pool.set_retained_output_guard(false);
+        preflight_pool.set_asset_digests(preflight_digests.clone());
+        preflight_pool.initialize(
+            &workspace,
+            "app",
+            "config",
+            config.phase_count(),
+            &BTreeSet::new(),
+        )?;
+        preflight_pool.mark_preflight_initialization();
+        // Borrowed acquisition must not resolve a worker command: with no
+        // override and no manifest entrypoint, resolution would fail.
+        options.worker = None;
+
+        let mut state = GraphState::default();
+        let dirty_plan = super::dirty::DirtyPlan {
+            dirty: vec![spec],
+            pending: Default::default(),
+            other_dirty: Vec::new(),
+            lazy_force_keys: BTreeSet::new(),
+            deleted_actions: Vec::new(),
+        };
+        let result = run(
+            Some(&mut preflight_pool),
+            ExecutionInputs {
+                options: &options,
+                workspace: &workspace,
+                state: &mut state,
+                build_config: &config,
+                config_digest: "config",
+                plan: &plan,
+                dirty_plan,
+                // Differing values must not be applied to the borrowed preflight pool.
+                retained_output_guard: true,
+                asset_digests: BTreeMap::from([("app|lib/a.dart".into(), "b3-overwritten".into())]),
+            },
+        )?;
+        assert_eq!(result.pool_metrics.unwrap().worker_starts, 1);
+        assert_eq!(preflight_pool.asset_digests(), Some(&preflight_digests));
+        let requests = read_resolved_worker_requests(root, expected_steps);
+        assert_eq!(requests[0]["type"], "initialize");
+        assert_eq!(requests[0]["retained_output_guard"], false);
+        assert_eq!(requests[1]["type"], "build_batch");
+        assert_eq!(
+            requests[1]["asset_digests"],
+            json!({"app|lib/a.dart": "b3-preflight"})
+        );
+        assert!(
+            !root
+                .join(format!("request-{}.json", expected_steps + 1))
+                .exists()
+        );
+    }
+
+    Ok(())
 }
