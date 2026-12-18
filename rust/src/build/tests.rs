@@ -1352,6 +1352,133 @@ fn virtual_primary_outputs_cannot_enter_a_normal_or_post_process_transaction() -
     Ok(())
 }
 
+#[test]
+fn record_build_result_validation_boundaries() -> io::Result<()> {
+    use super::results::record_build_result;
+    use super::transaction::PendingTransaction;
+    use crate::protocol::{BuildOutput, BuildResult, SharedPart};
+
+    let temporary = TemporaryWorkspace::new()?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+    let state = GraphState::default();
+
+    let normal_builder = configured_builder("app:normal", "app:default", 0, 0);
+    let normal_spec = build_spec(&normal_builder, "app|lib/input.txt", &["app|lib/input.out"]);
+
+    // Invalid status without worker error uses the default message.
+    {
+        let mut result = BuildResult::empty(&normal_spec);
+        result.status = "failed".to_owned();
+        result.error = None;
+        let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
+            .expect_err("invalid status without error must fail");
+        assert_eq!(error.to_string(), "Builder failed");
+    }
+
+    // Invalid status with worker error surfaces the worker error verbatim.
+    {
+        let mut result = BuildResult::empty(&normal_spec);
+        result.status = "failed".to_owned();
+        result.error = Some("worker exploded".to_owned());
+        let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
+            .expect_err("invalid status with error must fail");
+        assert_eq!(error.to_string(), "worker exploded");
+    }
+
+    // `not_triggered` is rejected for PostProcess builders.
+    {
+        let mut post_builder = configured_builder("app:post", "app:default", 0, 0);
+        Arc::make_mut(&mut post_builder.definition).kind = BuilderKind::PostProcess;
+        let post_spec = build_spec(&post_builder, "app|lib/input.txt", &[]);
+        let mut result = BuildResult::empty(&post_spec);
+        result.status = "not_triggered".to_owned();
+        let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+        let error = record_build_result(&workspace, &state, &post_spec, result, &mut pending)
+            .expect_err("post-process not_triggered must fail");
+        assert_eq!(
+            error.to_string(),
+            "trigger skip is only supported for normal builders: app:post"
+        );
+    }
+
+    // Non-empty `deleted` is rejected for Normal builders.
+    {
+        let mut result = BuildResult::empty(&normal_spec);
+        result.deleted = vec!["app|lib/a.txt".to_owned(), "app|lib/b.txt".to_owned()];
+        let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
+            .expect_err("normal builder deletions must fail");
+        assert_eq!(
+            error.to_string(),
+            "deletePrimaryInput is only supported for post-process builders: app|lib/a.txt, app|lib/b.txt"
+        );
+    }
+
+    // Undeclared Normal output is rejected with exact wording.
+    {
+        let mut result = BuildResult::empty(&normal_spec);
+        result.outputs = vec![BuildOutput {
+            asset: "app|lib/other.out".to_owned(),
+            bytes: Arc::from(&b"unexpected"[..]),
+        }];
+        let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
+            .expect_err("undeclared normal output must fail");
+        assert_eq!(
+            error.to_string(),
+            "unexpected output from app:normal: app|lib/other.out"
+        );
+        assert!(pending.overlay.is_empty());
+        assert!(pending.pending_outputs.is_empty());
+    }
+
+    // Shared-part metadata missing when `adds_to_library` succeeds.
+    {
+        let mut lib_builder = configured_builder("app:shared", "app:default", 0, 0);
+        Arc::make_mut(&mut lib_builder.definition).adds_to_library = true;
+        let lib_spec = build_spec(
+            &lib_builder,
+            "app|lib/input.dart",
+            &["app|lib/input.g.dart"],
+        );
+        let result = BuildResult::empty(&lib_spec);
+        let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+        let error = record_build_result(&workspace, &state, &lib_spec, result, &mut pending)
+            .expect_err("missing shared-part metadata must fail");
+        assert_eq!(
+            error.to_string(),
+            "shared-part contribution metadata is missing"
+        );
+
+        // `not_triggered` without `shared_part` is accepted even when `adds_to_library` is true.
+        let not_triggered = BuildResult::not_triggered(&lib_spec);
+        let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+        record_build_result(&workspace, &state, &lib_spec, not_triggered, &mut pending)?;
+    }
+
+    // Unexpected shared-part metadata when `adds_to_library` is false (checked before status).
+    {
+        let mut result = BuildResult::empty(&normal_spec);
+        result.status = "failed".to_owned();
+        result.shared_part = Some(SharedPart {
+            header: String::new(),
+            imports: String::new(),
+            source: "// part".to_owned(),
+            original: String::new(),
+            with_part: None,
+            without_part: None,
+        });
+        let mut pending = PendingTransaction::new(&[], &state, Vec::new());
+        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
+            .expect_err("unexpected shared-part metadata must fail");
+        assert_eq!(error.to_string(), "unexpected shared-part contribution");
+    }
+
+    Ok(())
+}
+
 fn dirty_test_config(builders: &[ConfiguredBuilder]) -> RustBuildConfig {
     RustBuildConfig {
         asset_sources: None,

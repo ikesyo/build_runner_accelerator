@@ -12,6 +12,9 @@ use bra_core::glob::{asset_matches_glob, glob_candidates};
 use bra_model::builder::{BuildTo, BuilderKind};
 use bra_model::plan::BuildSpec;
 use bra_model::protocol::{BuildResult, decode_build_result_frame};
+use bra_model::validation::{
+    ResultValidationError, validate_allowed_output, validate_deleted, validate_status,
+};
 use bra_model::visibility::AssetVisibility;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -785,49 +788,71 @@ impl FilteredExecution<'_> {
             Self::Worker(worker) => worker.build_lazy(ctx, &request)?,
             Self::Probe => return Err(io::Error::other("filtered probe cannot execute a builder")),
         };
-        if result.status != "success" && result.status != "not_triggered" {
-            return Err(io::Error::other(
-                result
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "Optional builder failed".to_owned()),
-            ));
-        }
-        if !result.deleted.is_empty() {
-            return Err(io::Error::other(format!(
-                "deletePrimaryInput is only supported for post-process builders: {}",
-                result.deleted.join(", ")
-            )));
-        }
-        let allowed = spec.outputs.iter().cloned().collect::<BTreeSet<_>>();
-        for generated in &result.outputs {
-            if !allowed.contains(&generated.asset) {
-                return Err(io::Error::other(format!(
-                    "unexpected output from optional builder {}: {}",
-                    spec.instance.builder.id, generated.asset
-                )));
-            }
-            ctx.overlay
-                .insert(generated.asset.clone(), Arc::clone(&generated.bytes));
-            ctx.deleted_overlay.remove(&generated.asset);
-        }
-        let actual_outputs = result
-            .outputs
-            .iter()
-            .map(|output| output.asset.as_str())
-            .collect::<BTreeSet<_>>();
-        for expected in &spec.outputs {
-            if !actual_outputs.contains(expected.as_str()) {
-                ctx.deleted_overlay.insert(expected.clone());
-                ctx.overlay.remove(expected);
-            }
-        }
-        ctx.lazy.built_keys.insert(key);
-        ctx.lazy
-            .update_outputs(&spec, ctx.overlay, ctx.deleted_overlay);
-        ctx.lazy.results.push(LazyBuildResult { spec, result });
-        Ok(())
+        record_lazy_build_result(
+            ctx.overlay,
+            ctx.deleted_overlay,
+            ctx.lazy,
+            spec,
+            key,
+            result,
+        )
     }
+}
+
+fn format_demand_validation_error(error: ResultValidationError) -> io::Error {
+    // Demand wording differs from the recording path only for the default
+    // failure message and the unexpected-output prefix.
+    let message = match error {
+        ResultValidationError::FailedStatus { worker_error: None } => {
+            "Optional builder failed".to_owned()
+        }
+        ResultValidationError::UnexpectedOutput { builder_id, asset } => {
+            format!("unexpected output from optional builder {builder_id}: {asset}")
+        }
+        other => other.to_string(),
+    };
+    io::Error::other(message)
+}
+
+fn record_lazy_build_result(
+    overlay: &mut BTreeMap<String, Arc<[u8]>>,
+    deleted_overlay: &mut BTreeSet<String>,
+    lazy: &mut LazyBuildState,
+    spec: BuildSpec,
+    key: String,
+    result: BuildResult,
+) -> io::Result<()> {
+    // Demand targets are Normal-only (resolve_demand_target filters by kind);
+    // the shared predicates' non-Normal branches rely on that.
+    debug_assert_eq!(spec.instance.builder.kind, BuilderKind::Normal);
+    validate_status(&spec, &result).map_err(format_demand_validation_error)?;
+    validate_deleted(&spec, &result).map_err(format_demand_validation_error)?;
+    let allowed = spec
+        .outputs
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    for generated in &result.outputs {
+        validate_allowed_output(&spec, &allowed, &generated.asset)
+            .map_err(format_demand_validation_error)?;
+        overlay.insert(generated.asset.clone(), Arc::clone(&generated.bytes));
+        deleted_overlay.remove(&generated.asset);
+    }
+    let actual_outputs = result
+        .outputs
+        .iter()
+        .map(|output| output.asset.as_str())
+        .collect::<BTreeSet<_>>();
+    for expected in &spec.outputs {
+        if !actual_outputs.contains(expected.as_str()) {
+            deleted_overlay.insert(expected.clone());
+            overlay.remove(expected);
+        }
+    }
+    lazy.built_keys.insert(key);
+    lazy.update_outputs(&spec, overlay, deleted_overlay);
+    lazy.results.push(LazyBuildResult { spec, result });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -971,5 +996,137 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn record_lazy_build_result_validation_boundaries() -> io::Result<()> {
+        use bra_model::protocol::BuildOutput;
+
+        let asset = "app|lib/input.out";
+        let spec = test_spec("app:gen", BuilderKind::Normal, 0, asset);
+        let key = spec.action_key();
+
+        // Invalid status without worker error uses the optional-builder default message.
+        {
+            let mut result = BuildResult::empty(&spec);
+            result.status = "failed".to_owned();
+            result.error = None;
+            let mut overlay = BTreeMap::new();
+            let mut deleted_overlay = BTreeSet::new();
+            let mut lazy = LazyBuildState::new(BTreeSet::new());
+            let error = record_lazy_build_result(
+                &mut overlay,
+                &mut deleted_overlay,
+                &mut lazy,
+                spec.clone(),
+                key.clone(),
+                result,
+            )
+            .expect_err("invalid status without error must fail");
+            assert_eq!(error.to_string(), "Optional builder failed");
+            assert!(lazy.results.is_empty());
+        }
+
+        // Invalid status with worker error surfaces the worker error verbatim.
+        {
+            let mut result = BuildResult::empty(&spec);
+            result.status = "failed".to_owned();
+            result.error = Some("optional boom".to_owned());
+            let mut overlay = BTreeMap::new();
+            let mut deleted_overlay = BTreeSet::new();
+            let mut lazy = LazyBuildState::new(BTreeSet::new());
+            let error = record_lazy_build_result(
+                &mut overlay,
+                &mut deleted_overlay,
+                &mut lazy,
+                spec.clone(),
+                key.clone(),
+                result,
+            )
+            .expect_err("invalid status with error must fail");
+            assert_eq!(error.to_string(), "optional boom");
+        }
+
+        // Non-empty `deleted` is rejected with the shared message.
+        {
+            let mut result = BuildResult::empty(&spec);
+            result.deleted = vec!["app|lib/a.txt".to_owned(), "app|lib/b.txt".to_owned()];
+            let mut overlay = BTreeMap::new();
+            let mut deleted_overlay = BTreeSet::new();
+            let mut lazy = LazyBuildState::new(BTreeSet::new());
+            let error = record_lazy_build_result(
+                &mut overlay,
+                &mut deleted_overlay,
+                &mut lazy,
+                spec.clone(),
+                key.clone(),
+                result,
+            )
+            .expect_err("deleted assets must fail for normal demand target");
+            assert_eq!(
+                error.to_string(),
+                "deletePrimaryInput is only supported for post-process builders: app|lib/a.txt, app|lib/b.txt"
+            );
+        }
+
+        // Undeclared output uses the optional-builder wording and preserves interleaved
+        // overlay insertion for earlier declared outputs.
+        {
+            let mut result = BuildResult::empty(&spec);
+            result.outputs = vec![
+                BuildOutput {
+                    asset: asset.to_owned(),
+                    bytes: Arc::from(&b"declared"[..]),
+                },
+                BuildOutput {
+                    asset: "app|lib/other.out".to_owned(),
+                    bytes: Arc::from(&b"unexpected"[..]),
+                },
+            ];
+            let mut overlay = BTreeMap::new();
+            let mut deleted_overlay = BTreeSet::from([asset.to_owned()]);
+            let mut lazy = LazyBuildState::new(BTreeSet::new());
+            let error = record_lazy_build_result(
+                &mut overlay,
+                &mut deleted_overlay,
+                &mut lazy,
+                spec.clone(),
+                key.clone(),
+                result,
+            )
+            .expect_err("undeclared output must fail");
+            assert_eq!(
+                error.to_string(),
+                "unexpected output from optional builder app:gen: app|lib/other.out"
+            );
+            assert_eq!(
+                overlay.get(asset).map(|bytes| bytes.as_ref()),
+                Some(&b"declared"[..])
+            );
+            assert!(!deleted_overlay.contains(asset));
+            assert!(lazy.results.is_empty());
+        }
+
+        // `not_triggered` succeeds for Normal demand targets and marks declared outputs deleted.
+        {
+            let result = BuildResult::not_triggered(&spec);
+            let mut overlay = BTreeMap::from([(asset.to_owned(), Arc::from(&b"stale"[..]))]);
+            let mut deleted_overlay = BTreeSet::new();
+            let mut lazy = LazyBuildState::new(BTreeSet::new());
+            record_lazy_build_result(
+                &mut overlay,
+                &mut deleted_overlay,
+                &mut lazy,
+                spec.clone(),
+                key.clone(),
+                result,
+            )?;
+            assert!(!overlay.contains_key(asset));
+            assert!(deleted_overlay.contains(asset));
+            assert!(lazy.built_keys.contains(&key));
+            assert_eq!(lazy.results.len(), 1);
+        }
+
+        Ok(())
     }
 }
