@@ -50,6 +50,7 @@ import 'api_fingerprint.dart';
 import 'asset_deps_cache.dart';
 import 'blake3.dart';
 import 'current_build_runtime.dart';
+import 'resolver_directives.dart';
 import 'resolver_metrics.dart';
 
 typedef ApiFingerprintLedgerSnapshot = ({
@@ -1104,23 +1105,23 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
     return deps;
   }
 
-  // Same directive scan as `AssetDepsLoader._parse`. The parse result
-  // rides along so the API fingerprint (ADR 0056) reuses this parse
-  // instead of parsing the unit a second time. The parse uses the
-  // package's language version feature set when it is recorded, so
-  // the fingerprint is computed from the grammar the resolver itself
-  // parses with; without a recorded version the parse falls back to
-  // the latest grammar for the directive scan and no fingerprint is
-  // learned from it.
-  (AssetDeps, ParseStringResult) _parseWithResult(AssetId id, String content) {
+  // The API fingerprint needs declarations, so share a full parse with
+  // the ledger when learning. Otherwise, only the directive AST is needed.
+  // Both paths use the package's language version when known.
+  (AssetDeps, ParseStringResult?) _parseWithResult(AssetId id, String content) {
+    final features = apiFingerprintFeatureSet(id.package);
+    final result = _fingerprintLedger.learningEnabled
+        ? parseString(
+            content: content,
+            featureSet: features,
+            throwIfDiagnostics: false,
+          )
+        : null;
+    final directives =
+        result?.unit.directives ??
+        parseResolverDirectives(content, featureSet: features);
     final depsNodeBuilder = AssetDepsBuilder();
-    final result = parseString(
-      content: content,
-      featureSet: apiFingerprintFeatureSet(id.package),
-      throwIfDiagnostics: false,
-    );
-    final parsed = result.unit;
-    for (final directive in parsed.directives) {
+    for (final directive in directives) {
       if (directive is! UriBasedDirective) continue;
       final uri = directive.uri.stringValue;
       if (uri == null) continue;
