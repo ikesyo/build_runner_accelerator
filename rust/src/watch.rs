@@ -37,13 +37,16 @@ struct WatchEvents {
 }
 
 impl WatchEvents {
-    fn new(workspace: &Workspace) -> io::Result<Self> {
+    fn new(workspace: &Workspace, options: &Options) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel();
         Ok(Self {
             _watcher: Self::subscribe(workspace, sender.clone())?,
             sender,
             receiver,
-            paths: WatchPaths::new(workspace),
+            paths: WatchPaths::new(
+                workspace,
+                options.workspace_output_packages.keys().cloned().collect(),
+            ),
         })
     }
 
@@ -55,7 +58,7 @@ impl WatchEvents {
         // Both use the same queue, including events received during builds.
         self._watcher = Self::subscribe(workspace, self.sender.clone())
             .map_err(|error| contextual_error("cannot refresh watch subscriptions", error))?;
-        let mut paths = WatchPaths::new(workspace);
+        let mut paths = WatchPaths::new(workspace, self.paths.output_packages.clone());
         paths.sources = self.paths.sources.clone();
         self.paths = paths;
         Ok(true)
@@ -94,6 +97,7 @@ impl WatchEvents {
 struct WatchPaths {
     root: PathBuf,
     root_package: String,
+    output_packages: BTreeSet<String>,
     pub_root: PathBuf,
     graph_path: PathBuf,
     packages: Vec<(String, PathBuf)>,
@@ -101,8 +105,9 @@ struct WatchPaths {
 }
 
 impl WatchPaths {
-    fn new(workspace: &Workspace) -> Self {
+    fn new(workspace: &Workspace, output_packages: BTreeSet<String>) -> Self {
         Self {
+            output_packages,
             root: workspace.root.clone(),
             root_package: workspace.root_package.clone(),
             pub_root: workspace.pub_resolution_root().to_path_buf(),
@@ -204,17 +209,19 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
     // selection reaches the early subscription point.
     if watch_state.events.is_none() {
         let workspace = Workspace::load(options.root.clone())?;
-        watch_state.events = Some(WatchEvents::new(&workspace)?);
+        watch_state.events = Some(WatchEvents::new(&workspace, options)?);
     }
     let root = watch_state.events.as_ref().unwrap().paths.root.clone();
-    let mut generated_outputs = GeneratedOutputs::load(
-        &root,
-        watch_state.cached_configuration.as_ref(),
-        native_build_succeeded
-            .then(|| watch_state.graph.committed())
-            .flatten(),
-        native_build_succeeded,
-    );
+    let mut generated_outputs = if settings.workspace {
+        GeneratedOutputs::default()
+    } else {
+        GeneratedOutputs::load(
+            &root,
+            watch_state.cached_configuration.as_ref(),
+            watch_state.graph.committed(),
+            native_build_succeeded,
+        )
+    };
     println!("Watching {} (native filesystem events)", root.display());
 
     loop {
@@ -227,9 +234,9 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
                 configuration_package_root(paths, &root.join(path))
                     .is_some_and(|config_root| config_root != root)
             });
-        // This flag records whether any build has succeeded. Later builder
-        // failures retain event classification from the committed disk graph.
-        let previous_state = if native_build_succeeded {
+        // Workspace ownership can come from an earlier session even if the
+        // initial build failed. for_events recovers before loading the graph.
+        let previous_state = if native_build_succeeded || settings.workspace {
             Some(watch_state.graph.for_events(&paths.graph_path)?)
         } else {
             // Even an initial publication failure must roll back before waiting
@@ -261,12 +268,14 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
             Ok(()) => {
                 native_build_succeeded = true;
                 last_build_succeeded = true;
-                generated_outputs = GeneratedOutputs::load(
-                    &root,
-                    watch_state.cached_configuration.as_ref(),
-                    watch_state.graph.committed(),
-                    true,
-                );
+                if !settings.workspace {
+                    generated_outputs = GeneratedOutputs::load(
+                        &root,
+                        watch_state.cached_configuration.as_ref(),
+                        watch_state.graph.committed(),
+                        true,
+                    );
+                }
             }
             Err(error) if crate::frontend::is_terminal_frontend_error(&error) => return Err(error),
             Err(error) => {
@@ -350,6 +359,12 @@ fn run_watch_build_inner(
         started: crate::metrics::summary_enabled().then(Instant::now),
         success: false,
     };
+    if options.settings.workspace {
+        crate::workspace_discovery::check_watch_scope(
+            &options.root,
+            &options.workspace_output_packages,
+        )?;
+    }
     let workspace = Workspace::load(options.root.clone())?;
     // Subscribe to new dependency paths before reading their build configuration.
     // Edits during preparation then remain queued for the next watch cycle.
@@ -432,14 +447,15 @@ fn run_watch_build_inner(
             .is_some_and(|previous| previous.asset_sources != build_config.asset_sources)
     {
         pool.take();
-        let reason = "watch configuration changed builder applications or output topology";
+        let reason =
+            "watch configuration changed builder applications or output topology; restart watch";
         return unsupported(reason);
     }
     // Start the first subscription only after native-plan validation and
     // before any worker or build can observe source files.
     match &mut watch_state.events {
         Some(events) => events.paths.sources = workspace.asset_sources().cloned(),
-        None => watch_state.events = Some(WatchEvents::new(&workspace)?),
+        None => watch_state.events = Some(WatchEvents::new(&workspace, options)?),
     }
     *pool_shape = Some(shape);
     watch_state.cached_configuration = Some(build_config.clone());
@@ -451,7 +467,7 @@ fn run_watch_build_inner(
     if pool.is_none() {
         let dart_binary = options.dart_binary.as_deref().unwrap_or("dart");
         let worker_command = worker_executable(options, build_config)?;
-        let mut worker_pool = if filtered {
+        let mut worker_pool = if filtered || options.settings.workspace {
             WorkerPool::start_deferred(
                 &workspace,
                 dart_binary,
@@ -612,6 +628,47 @@ fn is_pub_configuration_path(workspace: &WatchPaths, path: &Path) -> bool {
         })
 }
 
+// Some(false) excludes unselected configuration files even when the
+// package source globs would otherwise admit them as ordinary inputs.
+fn configuration_file(
+    workspace: &WatchPaths,
+    root: &Path,
+    relative: &str,
+    selected: Option<&str>,
+) -> Option<bool> {
+    let is_root = root == workspace.root;
+    if is_root && selected == Some(relative) {
+        return Some(true);
+    }
+    let single = workspace.output_packages.is_empty();
+    match relative {
+        // The catalog loads default builder definitions even with --config.
+        "pubspec.yaml" | "build.yaml" => Some(true),
+        _ if relative.ends_with(".build.yaml") => {
+            // loadBuildConfigs keys root overrides by the first filename segment.
+            // Only workspace-root files can be overrides; nested files with
+            // this suffix are ordinary source assets.
+            if single {
+                return Some(true);
+            }
+            if !is_root || relative.contains('/') {
+                return None;
+            }
+            let package = relative.split('.').next()?;
+            Some(workspace.packages.iter().any(|(name, _)| name == package))
+        }
+        _ if !single
+            && is_root
+            && !relative.contains('/')
+            && relative.starts_with("build.")
+            && relative.ends_with(".yaml") =>
+        {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 fn is_configuration_event(workspace: &WatchPaths, event: &Event, selected: Option<&str>) -> bool {
     event.paths.iter().any(|path| {
         let path = normalized_watch_path(path);
@@ -625,10 +682,7 @@ fn is_configuration_event(workspace: &WatchPaths, event: &Event, selected: Optio
             return false;
         };
         let relative = relative.to_string_lossy().replace('\\', "/");
-        relative == "build.yaml"
-            || relative == "pubspec.yaml"
-            || relative.ends_with(".build.yaml")
-            || (root == workspace.root && selected == Some(relative.as_str()))
+        configuration_file(workspace, &root, &relative, selected) == Some(true)
     })
 }
 
@@ -819,10 +873,8 @@ fn is_relevant_event(
         {
             return false;
         }
-        if matches!(relative.as_str(), "build.yaml" | "pubspec.yaml")
-            || relative.ends_with(".build.yaml")
-        {
-            return true;
+        if let Some(relevant) = configuration_file(workspace, &package_root, &relative, selected) {
+            return relevant;
         }
         let asset = format!("{package}|{relative}");
         if !matches_asset_sources(workspace.sources.as_deref(), package, &relative)
@@ -832,9 +884,17 @@ fn is_relevant_event(
         {
             return false;
         }
-        if is_root_package
-            && generated_outputs.matches(&workspace.root, &path, &workspace.root_package)
-        {
+        // A workspace builder's suffix can also match ordinary sources in
+        // another package or outside generate_for. Only committed source
+        // outputs (including post-process outputs) establish ownership.
+        let generated = if workspace.output_packages.is_empty() {
+            is_root_package && generated_outputs.matches(&package_root, &path, package)
+        } else {
+            workspace.output_packages.contains(package)
+                && previous_state
+                    .is_some_and(|state| state.output_locations.get(&asset) == Some(&false))
+        };
+        if generated {
             if filtered && let Some(state) = previous_state {
                 // Filtered state omits undemanded outputs. Their external
                 // writes must reach conflict classification, even when the
@@ -856,7 +916,9 @@ fn is_relevant_event(
             // generated files already dropped by the last successful build,
             // while rebuilding when a live generated source output (or a
             // conflicting file after a failed build) is removed.
-            return matches!(event.kind, EventKind::Remove(_))
+            let removed = matches!(event.kind, EventKind::Remove(_))
+                || (matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))) && !path.exists());
+            return removed
                 && (!last_build_succeeded
                     || previous_state.is_none_or(|state| {
                         state.output_locations.get(&asset) == Some(&false)
@@ -971,7 +1033,7 @@ mod manifest_tests {
             "dep": {"targets": [{"include": ["lib/**"], "exclude": []}], "public_assets": ["lib/**"]},
         })).unwrap());
         workspace.configure_sources(Some(&sources));
-        let workspace = WatchPaths::new(&workspace);
+        let workspace = WatchPaths::new(&workspace, BTreeSet::new());
         let mut state = GraphState::default();
         state.assets.insert(
             "app|generated/out.final".into(),
@@ -1056,7 +1118,7 @@ mod manifest_tests {
         let output = root.join("lib/a.final");
         fs::write(&output, "generated").unwrap();
         let workspace = Workspace::load(root.clone()).unwrap();
-        let workspace = WatchPaths::new(&workspace);
+        let workspace = WatchPaths::new(&workspace, BTreeSet::new());
         let generated = GeneratedOutputs::load(&root, None, None, false);
         let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(output.clone());
         let remove =
@@ -1148,6 +1210,103 @@ mod manifest_tests {
     }
 
     #[test]
+    fn workspace_events_use_the_owning_package_and_selected_config() {
+        let dir = crate::test_support::TempDir::new("watch-event-scope");
+        let root = dir.path().to_path_buf();
+        let paths = WatchPaths {
+            root: root.clone(),
+            root_package: "app".into(),
+            output_packages: ["app".into(), "member".into()].into(),
+            pub_root: root.clone(),
+            graph_path: root.join("graph"),
+            packages: vec![
+                ("app".into(), root.clone()),
+                ("member".into(), root.join("member")),
+                ("builder".into(), root.join("builder")),
+            ],
+            sources: None,
+        };
+        let generated = GeneratedOutputs {
+            source_patterns: vec![".gen".into()],
+            ..Default::default()
+        };
+        let mut state = GraphState::default();
+        for asset in ["app|lib/a.gen", "member|lib/b.gen", "member|lib/a.final"] {
+            state.output_locations.insert(asset.into(), false);
+        }
+        state
+            .output_locations
+            .insert("member|lib/cache.gen".into(), true);
+        let classify = |path: &str, selected, kind| {
+            let event = Event::new(kind).add_path(root.join(path));
+            (
+                is_configuration_event(&paths, &event, selected),
+                is_relevant_event(
+                    &paths,
+                    &event,
+                    &generated,
+                    selected,
+                    Some(&state),
+                    true,
+                    false,
+                ),
+            )
+        };
+        let modify = EventKind::Modify(ModifyKind::Any);
+        let selected = Some("build.alt.yaml");
+        for path in [
+            "build.alt.yaml",
+            "build.yaml",
+            "member.build.yaml",
+            "builder.build.yaml",
+            "member/build.yaml",
+            "builder/build.yaml",
+            "pubspec.yaml",
+            "member/pubspec.yaml",
+            "builder/pubspec.yaml",
+        ] {
+            assert_eq!(classify(path, selected, modify), (true, true), "{path}");
+        }
+        assert_eq!(classify("build.yaml", None, modify), (true, true));
+        assert_eq!(classify("build.alt.yaml", None, modify), (false, false));
+        for path in ["build.other.yaml", "unknown.build.yaml"] {
+            assert_eq!(classify(path, selected, modify), (false, false), "{path}");
+        }
+        // Nested files that merely resemble configuration are ordinary sources.
+        for path in [
+            "member/build.alt.yaml",
+            "member/builder.build.yaml",
+            "member/lib/schema.build.yaml",
+            "lib/member.build.yaml",
+        ] {
+            assert_eq!(classify(path, selected, modify), (false, true), "{path}");
+        }
+        for path in [
+            "member/lib/a.gen",
+            "member/lib/cache.gen",
+            "lib/outside-scope.gen",
+            "builder/lib/a.gen",
+            "member/lib/a.dart",
+        ] {
+            assert_eq!(classify(path, selected, modify), (false, true), "{path}");
+        }
+        // The post-process output has no matching suffix or pattern.
+        for path in ["lib/a.gen", "member/lib/b.gen", "member/lib/a.final"] {
+            assert_eq!(classify(path, selected, modify), (false, false), "{path}");
+            for kind in [
+                EventKind::Remove(notify::event::RemoveKind::File),
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+            ] {
+                assert_eq!(classify(path, selected, kind), (false, true), "{path}");
+            }
+        }
+        let edit = Event::new(modify).add_path(root.join("member/lib/b.gen"));
+        assert!(is_relevant_event(
+            &paths, &edit, &generated, selected, None, false, false
+        ));
+    }
+
+    #[test]
     fn selected_config_uses_deepest_package_with_parent_and_child_dependencies() {
         let parent =
             std::env::temp_dir().join(format!("accelerator-watch-packages-{}", std::process::id()));
@@ -1160,7 +1319,7 @@ mod manifest_tests {
         )
         .unwrap();
         let workspace = Workspace::load(root).unwrap();
-        let workspace = WatchPaths::new(&workspace);
+        let workspace = WatchPaths::new(&workspace, BTreeSet::new());
         let root_config = workspace.root.join("build.named.yaml");
         assert_eq!(
             configuration_package_root(&workspace, &root_config),

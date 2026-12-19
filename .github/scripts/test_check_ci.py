@@ -122,7 +122,7 @@ COVERAGE_SUITES = {
         "  analyzer-rename-delete\n  analyzer-failure\n  not-shared\n"
         "  watch-analyzer\n  watch-not-shared\n)\n"),
     'correctness_workspace.sh': (
-        "known_groups=(option json scheduler scheduler-reuse config)\n"),
+        "known_groups=(option json scheduler scheduler-reuse config watch)\n"),
 }
 
 COVERAGE_LANES = [
@@ -167,7 +167,7 @@ COVERAGE_LANES = [
     'WORKSPACE_CASE_GROUP=scheduler bash scripts/correctness_workspace.sh',
     'WORKSPACE_CASE_GROUP=scheduler-reuse '
     'bash scripts/correctness_workspace.sh',
-    'WORKSPACE_CASE_GROUP=config bash scripts/correctness_workspace.sh',
+    'WORKSPACE_CASE_GROUP=config,watch bash scripts/correctness_workspace.sh',
 ]
 
 

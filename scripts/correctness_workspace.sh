@@ -12,12 +12,12 @@ workspace_root="$temporary_dir/workspace"
 current_label=workspace
 scheduler_results_dir=
 opt_holder_pid=
-opt_watch_pid=
+watch_pid=
 worker_prepared=0
 declare -A ws_templates=()
 cleanup() {
   local status=$?
-  worker_stop_process_group "$opt_watch_pid"
+  worker_stop_process_group "$watch_pid"
   if [[ -n "$opt_holder_pid" ]]; then
     kill "$opt_holder_pid" 2>/dev/null || true
     wait "$opt_holder_pid" 2>/dev/null || true
@@ -61,6 +61,17 @@ copy_ws_template() {
   ensure_ws_template "$fixture"
   rm -rf -- "$destination"
   cp -R "${ws_templates[$fixture]}" "$destination"
+}
+
+wait_for_watch_text() {
+  local file=$1 expected=$2
+  for _ in $(seq 1 "$(verification_watch_poll_iterations 250)"); do
+    [[ -f "$file" ]] && grep -Fq -- "$expected" "$file" && return 0
+    kill -0 "$watch_pid" 2>/dev/null || break
+    sleep 0.25
+  done
+  tail -n 80 "$log_path" >&2
+  fail "watch did not write '$expected' to $file"
 }
 
 run_option_group() {
@@ -392,24 +403,13 @@ worker_pub_get "$member_native" "${pub_get_args[@]}"
 shared_config="$member_native/.dart_tool/package_config.json"
 cp "$shared_config" "$opt_dir/before-watch-config.json"
 
-watch_log="$opt_dir/member-watch.log"
-VERIFY_WORKSPACE="$member_native/a" worker_start_frontend_process_group "$watch_log" \
+log_path="$opt_dir/member-watch.log"
+VERIFY_WORKSPACE="$member_native/a" worker_start_frontend_process_group "$log_path" \
   BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 -- \
   watch --root "$member_native/a" --dart "$dart_bin" --force-jit --jobs 1
-opt_watch_pid=$worker_last_pid
+watch_pid=$worker_last_pid
 
-wait_for_watch_text() {
-  local file=$1 expected=$2
-  for _ in $(seq 1 "$(verification_watch_poll_iterations 250)"); do
-    [[ -f "$file" ]] && grep -Fq -- "$expected" "$file" && return 0
-    kill -0 "$opt_watch_pid" 2>/dev/null || break
-    sleep 0.25
-  done
-  tail -n 80 "$watch_log" >&2
-  fail "member watch did not write '$expected' to $file"
-}
-
-wait_for_watch_text "$watch_log" '(native filesystem events)'
+wait_for_watch_text "$log_path" '(native filesystem events)'
 grep -Fq 'copied: ' "$member_native/a/lib/input.gen" || fail 'initial watch used the wrong builder'
 cat >"$member_native/pubspec_overrides.yaml" <<'YAML'
 dependency_overrides:
@@ -426,6 +426,8 @@ mv "$opt_dir/updated-build.yaml" "$replacement/build.yaml"
 wait_for_watch_text "$member_native/a/lib/input.gen" 'updated: '
 wait_for_watch_text "$member_native/a/lib/second.gen" 'updated: '
 diff -r "$repo_root/fixtures/workspace_option_app/b/lib" "$member_native/b/lib" || fail 'member watch changed sibling output'
+worker_stop_process_group "$watch_pid"
+watch_pid=
 printf 'workspace: PASS stock/native=yes member-only=yes member-watch=yes aot=yes jobs=2 noop=yes edit=yes delete=yes rename=yes failure-recovery=yes triggers=yes state-transition=yes topology-rejection=yes\n'
 }
 
@@ -910,25 +912,72 @@ verification_run_command_in_dir "$cfg_native/producer" workspace-config/launcher
   "$dart_bin" --suppress-analytics run build_runner_accelerator \
   build --workspace --force-jit --jobs 1 --config alt
 [[ $(cat "$cfg_native/producer/lib/a.label.txt") == root-alt-global2 ]] || fail 'launcher member config label'
-# Filters, output policies and watch stay rejected with --workspace.
+# Filters and output policies stay rejected with --workspace.
 local rejected
 for rejected in "--only-check" "--keep-modified-outputs" "--build-filter lib/root.label.txt"; do
   # shellcheck disable=SC2086
   if cfg_run_native "reject-$rejected" . $rejected; then fail "accepted $rejected"; fi
-  grep -Fq -- '--workspace currently supports build and prewarm without filters or output policies' \
+  grep -Fq -- '--workspace currently supports build, watch and prewarm without filters or output policies' \
     "$cfg_dir/native-reject-$rejected.log" || fail "wrong rejection for $rejected"
 done
-if VERIFY_COMMAND_LOG="$cfg_dir/native-reject-watch.log" VERIFY_WORKSPACE="$cfg_native" \
-  BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 worker_run_frontend \
-  watch --root "$cfg_native" --dart "$dart_bin" --workspace --force-jit --config alt; then
-  fail 'accepted workspace watch'
-fi
-grep -Fq -- '--workspace currently supports build and prewarm without filters or output policies' \
-  "$cfg_dir/native-reject-watch.log" || fail 'wrong watch rejection'
 printf 'config: PASS named-config=yes define=yes invoking-package=yes prewarm=yes\n'
 }
 
-known_groups=(option json scheduler scheduler-reuse config)
+run_watch_group() {
+  current_label=watch
+  ensure_worker_prepared
+  local app="$workspace_root/fixtures/watch" log_path="$temporary_dir/watch.log"
+  local producer="$app/producer/lib/a.label.txt" consumer="$app/consumer/lib/b.label.txt"
+  local graph="$app/.dart_tool/build_runner_accelerator/graph-v3.bin"
+  copy_ws_template workspace_config_app "$app"
+  local note="$app/producer/lib/note.label.txt"
+  echo 'original' >"$note"
+  worker_start_frontend_process_group "$log_path" BUILD_RUNNER_ACCELERATOR_WORKER_AOT=0 -- \
+    watch --root "$app/producer" --dart "$dart_bin" --workspace --force-jit --jobs 1 \
+    --config alt --define :label=track_source=true
+  watch_pid=$worker_last_pid
+  wait_for_watch_text "$log_path" '(native filesystem events)'
+  wait_for_watch_text "$app/lib/root.label.txt" 'root-alt-global:'
+  wait_for_watch_text "$producer" 'root-alt-global: class A'
+  wait_for_watch_text "$consumer" 'class B {} / class A {} / original'
+
+  # This tracked source shares the output suffix but has no producing action.
+  echo 'revised' >"$note"
+  wait_for_watch_text "$consumer" 'class B {} / class A {} / revised'
+
+  echo 'class Edited {}' >"$app/producer/lib/a.dart"
+  wait_for_watch_text "$producer" 'class Edited'
+  wait_for_watch_text "$consumer" 'class B {} / class Edited {}'
+  rm "$consumer"
+  wait_for_watch_text "$consumer" 'class B {} / class Edited {}'
+  wait_for_rebuild 3
+
+  cp "$graph" "$temporary_dir/before-failure.graph"
+  echo '// FAIL' >"$app/consumer/lib/b.dart"
+  wait_for_watch_text "$log_path" 'watch build failed:'
+  grep -Fq 'workspace fixture failure' "$log_path" || fail 'unexpected failure'
+  grep -Fq 'class B {} / class Edited {}' "$consumer" || fail 'failure changed output'
+  cmp "$graph" "$temporary_dir/before-failure.graph" || fail 'failure changed graph'
+  echo 'class Recovered {}' >"$app/consumer/lib/b.dart"
+  wait_for_watch_text "$consumer" 'class Recovered {} / class Edited {}'
+  wait_for_rebuild 4
+
+  cp "$graph" "$temporary_dir/before-shape.graph"
+  cp -R "$app/consumer/lib" "$temporary_dir/before-shape"
+  sed -i 's/enabled: true/enabled: false/' "$app/consumer/build.yaml"
+  wait_for_watch_text "$log_path" 'builder applications or output topology; restart watch'
+  for _ in $(seq 1 100); do
+    kill -0 "$watch_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$watch_pid" 2>/dev/null; then fail 'watch did not exit'; fi
+  if wait "$watch_pid"; then fail 'shape change exited successfully'; fi
+  watch_pid=
+  diff -r "$temporary_dir/before-shape" "$app/consumer/lib" || fail 'shape change modified outputs'
+  cmp "$graph" "$temporary_dir/before-shape.graph" || fail 'shape change modified graph'
+}
+
+known_groups=(option json scheduler scheduler-reuse config watch)
 selection=${WORKSPACE_CASE_GROUP:-}
 if [[ -z "$selection" || "$selection" == all ]]; then
   selection=$(IFS=','; printf '%s' "${known_groups[*]}")
@@ -978,6 +1027,7 @@ for group in "${selected_groups[@]}"; do
     scheduler) run_scheduler_group ;;
     scheduler-reuse) run_scheduler_reuse_group ;;
     config) run_config_group ;;
+    watch) run_watch_group ;;
   esac
   printf 'workspace: PASS group=%s elapsed=%ss\n' "$group" "$(( $(date +%s) - group_started ))"
 done

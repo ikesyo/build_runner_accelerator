@@ -6,11 +6,12 @@
 
 ## Decision
 
-Support `build --workspace` for non-optional normal (including trigger-only) and post-process builders without shared
-parts. Reject workspace watch, output policies,
-filters, named configurations and `--define`, as well as overlapping nested
-source sets and unsupported builder shapes. Outside a Pub workspace the option
-uses the ordinary single-package build. The validated two-member fixture is a
+Support `build --workspace` and [workspace watch](0076-workspace-watch.md) for
+non-optional normal (including trigger-only) and post-process builders without
+shared parts. Resolve named configurations at the workspace root and relative
+`--define` keys against the invoking package. Reject output policies,
+filters, overlapping nested source sets and unsupported builder shapes.
+Outside a Pub workspace the option uses ordinary single-package execution. The validated two-member fixture is a
 bounded compatibility claim, not a claim for every builder configuration.
 
 Use Pub/build_runner workspace paths and package graph roots to identify output
@@ -21,7 +22,7 @@ locks. Use the same lock files as individual native builds; failure to acquire
 any lock releases all acquired locks. Stock processes still require external
 serialization as in ADR 0040.
 
-Workspace execution (`build --workspace` and `prewarm --workspace`) holds an
+Workspace execution (build, watch and prewarm) holds an
 exclusive coordination lock and acquires all output-package locks. Individual
 prewarm still takes a shared coordination lock and can overlap ordinary
 individual-package builds. `prewarm --workspace` prepares the workspace
@@ -62,5 +63,5 @@ rename, failure and recovery, trigger-only execution via root `global_options`
 and aggregated `triggers`, AOT with two workers, lock conflicts,
 individual-scope rejection and topology change rejection. Rust tests cover lock-group release and marker transitions; Dart
 manifest tests check root/member discovery, dev dependencies, selection and
-worker catalog generation. This does not validate workspace watch, filtered
-builds, shared parts, optional producers or every supported third-party builder.
+worker catalog generation. The watch group checks the native lifecycle. Coverage
+excludes filters, shared parts and optional producers.

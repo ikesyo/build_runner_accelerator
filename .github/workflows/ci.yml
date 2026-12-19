@@ -459,7 +459,7 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_trigger_builder bash scripts/correctness_trigger_builder.sh
               run_timed correctness_workspace@json env WORKSPACE_CASE_GROUP=json bash scripts/correctness_workspace.sh
-              run_timed correctness_workspace@config env WORKSPACE_CASE_GROUP=config bash scripts/correctness_workspace.sh
+              run_timed correctness_workspace@config,watch env WORKSPACE_CASE_GROUP=config,watch bash scripts/correctness_workspace.sh
           - name: Filtered source output policies
             shell: bash
             env:

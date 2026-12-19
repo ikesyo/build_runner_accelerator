@@ -127,7 +127,7 @@ The launcher recognizes these options:
 | `--only-check`, `--keep-modified-outputs` | Build-only output policies for the normal-builder demand subset; see [output policies](#output-policies). |
 | `--build-filter PATTERN` | Select build/watch outputs; syntax and manifest limits are in [ADR 0032](adr/0032-native-build-filter-demand-and-output-state.md). |
 | `--api-cutoff BUILDER` | Opt a builder into the API-signature early cutoff; repeatable. See [API-signature early cutoff](#api-signature-early-cutoff). |
-| `--workspace` | Build or prewarm all packages in a Pub workspace within the subset below. |
+| `--workspace` | Build, watch or prewarm all packages in a Pub workspace within the subset below. |
 | `--define`, `--release`, `--no-release`, `--config` | Resolve `build_runner` settings; see [configuration](configuration.md). |
 | `--enable-experiment NAME` | Enable Dart language experiments in generated workers; repeat or comma-separate. Shared-part imports require `enhanced-parts`. |
 | `--delete-conflicting-outputs`, `-d` | Accepted retired flags throughout the supported runner window; they have no effect and are never added automatically. |
@@ -156,20 +156,33 @@ a direct stock invocation, including ordinary builds and watches; native fails b
 
 ### Workspace builds
 
-`build --workspace` resolves the Pub workspace from the current package and
-writes source outputs in all output packages. Outside a Pub workspace it builds
-the current package. Workspace builds currently accept non-optional normal (including trigger-only) and post-process
+`build --workspace` and `watch --workspace` resolve the Pub workspace from the
+current package and write source outputs in all output packages. Outside a Pub
+workspace both commands operate on the current package. Workspace builds currently accept non-optional normal (including trigger-only) and post-process
 builders without shared parts, and reject overlapping
 nested source sets. Output package paths must resolve inside the workspace root
 and must be distinct. Validated fixtures cover normal and trigger-only builders and JSON Serializable with source_gen
 combining and part cleanup in two members; other configurations require their
-own stock comparison. `watch`, build filters and output policies are unsupported with
+own stock comparison. Build filters and output policies are unsupported with
 `--workspace`. Named configs and `--define` follow stock semantics: the named
 config is the workspace root package's `build.<key>.yaml` (its
 `global_options` apply to every member), and root-relative
-`--define :builder=...` keys normalize against the invoking package. These are accelerator limitations, not stock build_runner
-limitations; remaining work is tracked in the [roadmap](roadmap.md#compatibility).
-Unavailable combinations fail before actions.
+`--define :builder=...` keys normalize against the invoking package. Unsupported combinations fail before actions.
+
+Workspace watch reads builder definitions from the default configuration, so
+root `build.yaml` changes trigger a cycle even with `--config`. Watch also
+tracks the selected root `build.<key>.yaml`, member and builder package
+`build.yaml` files, and root-level `<package>.build.yaml` overrides for known
+packages. Each override replaces the package's entire configuration.
+Unselected named configs and overrides inside members do not trigger a cycle.
+
+Restart watch if builder applications, output topology or workspace membership
+change. Native watch differs from stock build_runner 2.16.2 in two ways.
+On builder failure it keeps the previous outputs and graph and waits for
+another edit. It leaves hand edits to generated source outputs in place
+until a later build. The committed graph identifies those outputs. Editing an
+ordinary source with the same suffix, deleting a live output or renaming it
+away triggers a rebuild. See [ADR 0076](adr/0076-workspace-watch.md).
 
 Native locks every output package and keeps one graph at the workspace root.
 Independent packages can execute concurrently within a generated phase;

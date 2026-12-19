@@ -29,8 +29,11 @@ shared-part builders are unsupported in workspaces.
     case 'watch':
       buffer.write(
         '''  --interval-ms N        Debounce interval (positive integer)
+  --workspace            Watch all Pub workspace packages (supported subset)
 
-Topology changes and watch after retained output history are unsupported.
+Workspace watch excludes filters, optional builders and shared parts.
+Restart watch after builder application, topology or membership changes.
+Watch after retained output history is unsupported.
 ''',
       );
     case 'prewarm':

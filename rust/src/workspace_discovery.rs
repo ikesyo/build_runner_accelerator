@@ -101,6 +101,15 @@ pub(crate) fn discover(current: &Path) -> io::Result<WorkspaceDiscovery> {
     )
 }
 
+/// Dependencies can move on pub get. Only the output roots must stay locked.
+pub(crate) fn check_watch_scope(root: &Path, locked: &BTreeMap<String, PathBuf>) -> io::Result<()> {
+    let current = discover(root)?;
+    if !current.build_workspace || current.root != root || &current.output_packages != locked {
+        return crate::frontend::unsupported("workspace membership changed; restart watch");
+    }
+    Ok(())
+}
+
 /// Resolve Pub metadata independently of which package will produce outputs.
 pub(crate) fn pub_resolution_root(current: &Path) -> io::Result<PathBuf> {
     Ok(pub_workspace_root(current)?.unwrap_or_else(|| current.to_path_buf()))
@@ -292,6 +301,32 @@ mod tests {
         assert_eq!(from_root.root, root);
         assert_eq!(from_root.current_package, "ws_root");
         assert_eq!(from_root.output_packages.len(), 3);
+    }
+
+    #[test]
+    fn watch_allows_dependency_changes_but_rejects_new_output_scope() {
+        let fixture = Fixture::new("watch-scope");
+        let root = fixture.canonical_root();
+        let locked = discover(&root).unwrap().output_packages;
+        let config = root.join(".dart_tool/package_config.json");
+        let updated = fs::read_to_string(&config)
+            .unwrap()
+            .replace("nonexistent/dep", "other/dep");
+        fs::write(config, updated).unwrap();
+        check_watch_scope(&root, &locked).unwrap();
+
+        fs::write(
+            root.join(".dart_tool/package_graph.json"),
+            r#"{"roots":["ws_root","ws_a"]}"#,
+        )
+        .unwrap();
+        let error = check_watch_scope(&root, &locked).unwrap_err();
+        assert!(crate::frontend::is_terminal_frontend_error(&error));
+        assert!(
+            error
+                .to_string()
+                .contains("workspace membership changed; restart watch")
+        );
     }
 
     #[test]

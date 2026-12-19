@@ -99,14 +99,20 @@ dart run build_runner_accelerator build --keep-modified-outputs
 
 # Build packages in the current Pub workspace (supported subset).
 dart run build_runner_accelerator build --workspace
+dart run build_runner_accelerator watch --workspace
 ```
 
 Output policies are build-only and mutually exclusive. Filters and policies
 have compatibility limits; see the [CLI reference](https://github.com/ikesyo/build_runner_accelerator/blob/main/docs/launcher-and-release.md).
 Workspace builds currently support non-optional normal (including trigger-only) and post-process
-builders without shared parts. Watch, filters and output policies are not
-supported with `--workspace`; switching between workspace
-and individual-package builds requires a state reset.
+builders without shared parts or overlapping nested source sets. Workspace
+watch supports named configs and `--define`. Filters and output policies are
+unavailable with `--workspace`. Watch keeps the last successful outputs on
+failure and ignores hand edits to generated files until a later build.
+Deleting or renaming away a live output triggers a rebuild. Restart watch
+after builder application, output topology or membership changes. Changing
+membership or switching between workspace and individual builds also requires
+a state reset.
 For `build.yaml`, named configs and `--define`, see [configuration](https://github.com/ikesyo/build_runner_accelerator/blob/main/docs/configuration.md).
 Upgrading from an older version? See the [migration guide](https://github.com/ikesyo/build_runner_accelerator/blob/main/docs/compatibility-cleanup.md).
 
