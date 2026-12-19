@@ -322,13 +322,14 @@ pub(super) fn aot_cache_key_with_worker_digest(
     // those identities again. The changed key shape invalidates old AOT slots.
     let manifest = workspace.builder_manifest_fingerprint()?;
     Ok(format!(
-        "build-runner-accelerator-aot-{AOT_CACHE_KEY_VERSION}-{}-{}-sdk{}-allowed{}-manifest{}-worker{}",
+        "build-runner-accelerator-aot-{AOT_CACHE_KEY_VERSION}-{}-{}-sdk{}-allowed{}-manifest{}-worker{}-options{}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         sdk_version,
         allowed_experiments,
         manifest,
         worker_digest,
+        super::compile::AOT_INLINING,
     ))
 }
 
