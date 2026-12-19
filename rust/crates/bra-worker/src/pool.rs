@@ -4,7 +4,7 @@ use super::client::{WorkerClient, WorkerClientMetrics};
 use super::demand::{FilteredDemandCoordinator, LazyBuildState};
 use super::request::BuildRequest;
 use super::wire::ApiUnitEvidence;
-use super::workspace::WorkspaceResetMetrics;
+use super::workspace::{ParkedWorkspaceWorker, WorkspaceResetMetrics};
 use crate::{WorkerRuntime, WorkerWorkspace};
 use bra_model::plan::BuildSpec;
 use bra_model::protocol::BuildResult;
@@ -33,6 +33,7 @@ struct PoolSignature {
     phase_count: usize,
     api_cutoff: BTreeSet<String>,
     retained_output_guard: bool,
+    input_restrictions: BTreeMap<String, Vec<String>>,
 }
 
 impl PoolSignature {
@@ -43,14 +44,67 @@ impl PoolSignature {
             && self.phase_count == other.phase_count
             && self.api_cutoff == other.api_cutoff
             && self.retained_output_guard == other.retained_output_guard
+            && self.input_restrictions == other.input_restrictions
     }
+}
+
+/// Dispatch identity shared by a set of parked workspace workers.
+///
+/// A later `with_workspace_dispatch` call reuses parked workers only when
+/// every component matches; any mismatch retires the parked set rather than
+/// reseeding workers against an incompatible workspace, config, or artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceDispatchIdentity {
+    root: PathBuf,
+    config_digest: String,
+    phase_count: usize,
+    retained_output_guard: bool,
+    input_restrictions: BTreeMap<String, Vec<String>>,
+    worker_artifact: Option<WorkerArtifact>,
+}
+
+struct ParkedWorkspacePool {
+    identity: WorkspaceDispatchIdentity,
+    workers: Vec<ParkedWorkspaceWorker>,
+}
+
+/// Workspace/configuration context the selected worker artifact belongs to.
+/// Tracked independently of live workers so retiring the last parked or
+/// ordinary worker does not leave a stale automatically selected artifact
+/// for a later root/config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkerContextIdentity {
+    root: PathBuf,
+    config_digest: String,
+    phase_count: usize,
+    retained_output_guard: bool,
+    input_restrictions: BTreeMap<String, Vec<String>>,
 }
 
 pub struct WorkerPool {
     workers: Vec<WorkerClient>,
+    /// Resident workspace dispatch workers parked between consecutive
+    /// `with_workspace_dispatch` calls, paired with their dispatch identity.
+    /// Strictly mutually exclusive with ordinary single-package `workers`:
+    /// `initialize()` and `prepare_for_requests()` explicitly retire any
+    /// parked workspace workers before initializing homogeneous workers.
+    parked_workspace: Option<ParkedWorkspacePool>,
     dart_binary: String,
     worker_executable: String,
     worker_artifact: Option<WorkerArtifact>,
+    artifact_context: Option<WorkerContextIdentity>,
+    /// Root the selected worker artifact was resolved for. Tracked
+    /// separately from the initialization context because request
+    /// preparation can resolve an artifact for a root before any
+    /// initialization context exists for it; without this, preparing for
+    /// one root and then initializing another would reuse the first
+    /// root's builder catalog.
+    worker_artifact_root: Option<PathBuf>,
+    /// Root the current ordinary/parked processes were launched in. A
+    /// process rejects initialization for another root, so preparation for
+    /// one root must not leave an uninitialized process that a later
+    /// initialize for a different root would try to reuse.
+    worker_launch_root: Option<PathBuf>,
     auto_worker_artifact: bool,
     allow_worker_artifact_upgrade: bool,
     max_jobs: usize,
@@ -61,12 +115,13 @@ pub struct WorkerPool {
     /// worker a second time; any real initialize clears the mark.
     preflight_initialization: Option<PoolSignature>,
     /// Phase count of the most recently completed workspace dispatch,
-    /// set only when that dispatch succeeded and returned live workers.
-    /// Workspace workers sit on heterogeneous packages, so they cannot
-    /// be described by `initialized`'s single-package signature; this
-    /// separately records that `workers[0]` may answer read-only
-    /// fingerprint queries at this phase count. Cleared whenever the
-    /// pool is initialized, restarted, retired, or dispatched again.
+    /// set only when that dispatch succeeded and parked at least one
+    /// initialized worker. Workspace workers sit on heterogeneous
+    /// packages, so they cannot be described by `initialized`'s
+    /// single-package signature; this separately records that a parked
+    /// worker may answer read-only fingerprint queries at this phase
+    /// count. Cleared whenever the pool is initialized, restarted,
+    /// retired, dispatched again, or a query fails.
     workspace_query_phase_count: Option<usize>,
     retained_output_guard: bool,
     native_overlay: bool,
@@ -173,9 +228,13 @@ impl WorkerPool {
         let worker_starts = workers.len() as u64;
         Ok(Self {
             workers,
+            parked_workspace: None,
             dart_binary,
             worker_executable,
             worker_artifact,
+            artifact_context: None,
+            worker_artifact_root: start_worker.then(|| workspace.root().to_path_buf()),
+            worker_launch_root: start_worker.then(|| workspace.root().to_path_buf()),
             auto_worker_artifact,
             allow_worker_artifact_upgrade: true,
             max_jobs,
@@ -200,27 +259,55 @@ impl WorkerPool {
 
     /// Resolver dependency edges reported by every worker in the pool.
     /// ADR 0056 preflight query, answered by the first initialized
-    /// worker. A pool without an initialized, capable worker answers
-    /// with no evidence, which the caller treats as content-keyed.
+    /// worker (or, after a successful workspace dispatch, the first
+    /// initialized parked workspace worker). A pool without an
+    /// initialized, capable worker answers with no evidence, which the
+    /// caller treats as content-keyed.
     pub fn api_fingerprint_query(
         &mut self,
         workspace: &dyn WorkerWorkspace,
         entries: &[(String, String)],
         visibility: &AssetVisibility,
     ) -> io::Result<BTreeMap<String, ApiUnitEvidence>> {
-        let phase_count = if self.initialized_workers > 0 {
-            self.initialized
+        if self.initialized_workers > 0
+            && let Some(phase_count) = self
+                .initialized
                 .as_ref()
                 .map(|signature| signature.phase_count)
-        } else if self.workers.is_empty() {
-            None
-        } else {
-            self.workspace_query_phase_count
-        };
-        let Some(phase_count) = phase_count else {
-            return Ok(BTreeMap::new());
-        };
-        self.workers[0].api_fingerprint_query(workspace, entries, phase_count as u32, visibility)
+        {
+            return self.workers[0].api_fingerprint_query(
+                workspace,
+                entries,
+                phase_count as u32,
+                visibility,
+            );
+        }
+        if let Some(phase_count) = self.workspace_query_phase_count
+            && let Some(parked) = self.parked_workspace.as_mut()
+            && let Some(index) = parked
+                .workers
+                .iter()
+                .position(|entry| entry.package.is_some())
+        {
+            let result = parked.workers[index].worker.api_fingerprint_query(
+                workspace,
+                entries,
+                phase_count as u32,
+                visibility,
+            );
+            if result.is_err() {
+                // A failed query may leave the IPC stream desynchronized;
+                // retire the affected parked worker and clear query capability.
+                let retired = parked.workers.remove(index);
+                self.retired_metrics.add(retired.worker.metrics());
+                self.workspace_query_phase_count = None;
+                if parked.workers.is_empty() {
+                    self.parked_workspace = None;
+                }
+            }
+            return result;
+        }
+        Ok(BTreeMap::new())
     }
 
     /// Records that the pool's current initialization was performed
@@ -228,6 +315,40 @@ impl WorkerPool {
     /// reuse it when its signature matches.
     pub fn mark_preflight_initialization(&mut self) {
         self.preflight_initialization = self.initialized.clone();
+    }
+
+    /// Reports whether the pool currently holds an unconsumed read-only
+    /// preflight initialization.
+    pub fn has_preflight_initialization(&self) -> bool {
+        self.preflight_initialization.is_some()
+    }
+
+    /// Drops a preflight handoff mark without touching the workers. The
+    /// build session calls this on entry so a mark left by an earlier
+    /// build (for example cutoff preflight followed by no work) cannot
+    /// leak that build's guard/digests into a later build; only a mark
+    /// set by the current build's preflight may be consumed.
+    pub fn clear_preflight_initialization(&mut self) {
+        self.preflight_initialization = None;
+    }
+
+    /// Retires homogeneous single-package workers so workspace dispatch
+    /// can start from a deferred/parked state. Used when a resident pool
+    /// carries ordinary initialized workers without a current-build
+    /// preflight handoff (stale preflight, failed preflight query, or a
+    /// mode transition); their client metrics are preserved.
+    pub fn discard_homogeneous_workers(&mut self) {
+        self.preflight_initialization = None;
+        self.initialized = None;
+        self.initialized_workers = 0;
+        self.resolver_usage.clear();
+        self.workspace_query_phase_count = None;
+        for worker in self.workers.drain(..) {
+            self.retired_metrics.add(worker.metrics());
+        }
+        if self.parked_workspace.is_none() {
+            self.worker_launch_root = None;
+        }
     }
 
     fn signature(
@@ -245,6 +366,7 @@ impl WorkerPool {
             phase_count,
             api_cutoff: api_cutoff.to_owned(),
             retained_output_guard: self.retained_output_guard,
+            input_restrictions: workspace.input_restrictions(),
         }
     }
 
@@ -259,6 +381,97 @@ impl WorkerPool {
             return Err(io::Error::other("worker lacks shared-library-parts-v1"));
         }
         Ok(())
+    }
+
+    fn context_identity(
+        &self,
+        workspace: &dyn WorkerWorkspace,
+        config_digest: &str,
+        phase_count: usize,
+        input_restrictions: BTreeMap<String, Vec<String>>,
+    ) -> WorkerContextIdentity {
+        WorkerContextIdentity {
+            root: workspace.root().to_path_buf(),
+            config_digest: config_digest.to_owned(),
+            phase_count,
+            retained_output_guard: self.retained_output_guard,
+            input_restrictions,
+        }
+    }
+
+    /// Invalidates an automatically selected artifact whose context changed.
+    /// Returns true when the artifact was dropped. A pinned artifact is kept
+    /// only while the workspace still validates it as current; an explicitly
+    /// configured (non-auto) artifact is never invalidated here.
+    fn invalidate_auto_worker_artifact(&mut self, workspace: &dyn WorkerRuntime) -> bool {
+        if !self.auto_worker_artifact || self.worker_artifact.is_none() {
+            return false;
+        }
+        if self.allow_worker_artifact_upgrade {
+            self.worker_artifact = None;
+            self.worker_artifact_root = None;
+            return true;
+        }
+        let current = self
+            .worker_artifact
+            .as_ref()
+            .is_some_and(|artifact| {
+                workspace
+                    .pinned_worker_artifact_is_current(
+                        &self.dart_binary,
+                        &self.worker_executable,
+                        artifact,
+                    )
+                    .unwrap_or_else(|error| {
+                        eprintln!(
+                            "Rust pinned worker artifact could not be validated; resolving it again ({error})"
+                        );
+                        false
+                    })
+            });
+        if !current {
+            self.worker_artifact = None;
+            self.worker_artifact_root = None;
+            return true;
+        }
+        false
+    }
+
+    /// Invalidates an automatically selected artifact resolved for a
+    /// different root. Returns true when the artifact was dropped. A
+    /// pinned artifact that still validates, or an explicitly configured
+    /// artifact, is accepted for the new root.
+    fn invalidate_artifact_from_other_root(&mut self, workspace: &dyn WorkerRuntime) -> bool {
+        if self.worker_artifact.is_none()
+            || self
+                .worker_artifact_root
+                .as_deref()
+                .is_none_or(|root| root == workspace.root())
+        {
+            return false;
+        }
+        if self.invalidate_auto_worker_artifact(workspace) {
+            return true;
+        }
+        self.worker_artifact_root = Some(workspace.root().to_path_buf());
+        false
+    }
+
+    /// Adopts `context` as the artifact's context, invalidating a stale
+    /// automatically selected artifact from a different context first.
+    /// Returns true when the artifact was invalidated.
+    fn adopt_artifact_context(
+        &mut self,
+        workspace: &dyn WorkerRuntime,
+        context: WorkerContextIdentity,
+    ) -> bool {
+        let invalidated = self
+            .artifact_context
+            .as_ref()
+            .is_some_and(|previous| previous != &context)
+            && self.invalidate_auto_worker_artifact(workspace);
+        self.artifact_context = Some(context);
+        invalidated
     }
 
     fn initialized_context(&self) -> io::Result<(PathBuf, String, usize)> {
@@ -298,6 +511,11 @@ impl WorkerPool {
         for worker in &mut self.workers {
             dep_graph.append(&mut worker.dep_graph);
         }
+        if let Some(parked) = self.parked_workspace.as_mut() {
+            for entry in &mut parked.workers {
+                dep_graph.append(&mut entry.worker.dep_graph);
+            }
+        }
         dep_graph
     }
 
@@ -312,6 +530,14 @@ impl WorkerPool {
                 &mut api_fingerprints,
                 std::mem::take(&mut worker.api_fingerprints),
             );
+        }
+        if let Some(parked) = self.parked_workspace.as_mut() {
+            for entry in &mut parked.workers {
+                bra_model::protocol::merge_fingerprint_reports(
+                    &mut api_fingerprints,
+                    std::mem::take(&mut entry.worker.api_fingerprints),
+                );
+            }
         }
         api_fingerprints
     }
@@ -331,13 +557,19 @@ impl WorkerPool {
         self.native_overlay = enabled;
     }
 
-    /// Stages a build's digest map (ADR 0054) into every current worker;
-    /// workers started later are staged by `prepare_for_requests`.
+    /// Stages a build's digest map (ADR 0054) into every current worker,
+    /// including parked workspace workers; workers started later are staged
+    /// by `prepare_for_requests` or `with_workspace_dispatch`.
     pub fn set_asset_digests(&mut self, digests: BTreeMap<String, String>) {
         let digests = Arc::new(digests);
         self.asset_digests = Some(digests.clone());
         for worker in &mut self.workers {
             worker.stage_asset_digests(Some(digests.clone()));
+        }
+        if let Some(parked) = self.parked_workspace.as_mut() {
+            for entry in &mut parked.workers {
+                entry.worker.stage_asset_digests(Some(digests.clone()));
+            }
         }
     }
 
@@ -349,6 +581,12 @@ impl WorkerPool {
     /// Reuses workers only for an identical workspace/configuration signature.
     /// A changed signature clears resolver-use hints and restarts the resident
     /// processes; each newly admitted process must pass worker IPC checks.
+    ///
+    /// Parked workspace dispatch workers are heterogeneous by package and
+    /// resolver baseline, so ordinary single-package `initialize()` explicitly
+    /// retires them (preserving their client metrics) before starting a clean
+    /// homogeneous worker set. This keeps cutoff preflight and single-package
+    /// callers from mixing heterogeneous workspace state into `self.workers`.
     pub fn initialize(
         &mut self,
         workspace: &dyn WorkerRuntime,
@@ -358,8 +596,40 @@ impl WorkerPool {
         api_cutoff: &BTreeSet<String>,
     ) -> io::Result<()> {
         self.preflight_initialization = None;
-        self.workspace_query_phase_count = None;
+        let context = self.context_identity(
+            workspace,
+            config_digest,
+            phase_count,
+            workspace.input_restrictions(),
+        );
+        if self.initialized.is_none() {
+            // No homogeneous signature owns artifact selection (for example
+            // after parked workspace workers were retired), so a context
+            // change must not reuse the previous automatically selected
+            // artifact or processes started from it.
+            if self.adopt_artifact_context(workspace, context.clone()) {
+                self.retire_workers(0);
+                self.initialized_workers = 0;
+            }
+        }
+        // When a homogeneous signature exists, the context is recorded only
+        // after the transition below succeeds. Recording it before artifact
+        // resolution would pair the new context with the previous artifact
+        // if resolution failed.
+        self.retire_parked_workspace_workers();
         let root = workspace.root();
+        if !self.workers.is_empty()
+            && self
+                .worker_launch_root
+                .as_deref()
+                .is_some_and(|launch_root| launch_root != root)
+        {
+            self.retire_workers(0);
+            self.initialized = None;
+            self.initialized_workers = 0;
+            self.resolver_usage.clear();
+            self.worker_launch_root = None;
+        }
         // Deferred filtered-watch pools materialize only when a build actually
         // reaches worker initialization. Ordinary callers retain eager start.
         if self.workers.is_empty() {
@@ -377,6 +647,7 @@ impl WorkerPool {
                         if self.worker_artifact.as_ref() != Some(&artifact) {
                             self.restart_workers(workspace, artifact)?;
                             self.initialize_pending_workers(root, package, phase_count)?;
+                            self.artifact_context = Some(context);
                             return Ok(());
                         }
                     }
@@ -392,6 +663,7 @@ impl WorkerPool {
             }
             self.worker_resets += reset_count as u64;
             self.initialize_pending_workers(root, package, phase_count)?;
+            self.artifact_context = Some(context);
             return Ok(());
         }
 
@@ -417,6 +689,7 @@ impl WorkerPool {
                     return Err(error);
                 }
                 self.initialized = Some(signature);
+                self.artifact_context = Some(context);
                 return Ok(());
             }
             let worker_artifact = if self.allow_worker_artifact_upgrade {
@@ -457,6 +730,7 @@ impl WorkerPool {
         self.input_restrictions = workspace.input_restrictions();
         self.initialize_pending_workers(root, package, phase_count)?;
         self.initialized = Some(signature);
+        self.artifact_context = Some(context);
         Ok(())
     }
 
@@ -484,6 +758,8 @@ impl WorkerPool {
         }
         self.worker_starts += worker_count as u64;
         self.worker_artifact = Some(worker_artifact);
+        self.worker_artifact_root = Some(workspace.root().to_path_buf());
+        self.worker_launch_root = Some(workspace.root().to_path_buf());
         self.initialized_workers = 0;
         Ok(())
     }
@@ -496,6 +772,32 @@ impl WorkerPool {
         request_count: usize,
     ) -> io::Result<()> {
         let _wall = bra_telemetry::wall::Span::new("pool_expand");
+        let artifact_from_other_root = self.invalidate_artifact_from_other_root(workspace);
+        if artifact_from_other_root
+            || (self.artifact_context.as_ref().is_some_and(|context| {
+                context.root != workspace.root()
+                    || context.input_restrictions != workspace.input_restrictions()
+            }) && self.invalidate_auto_worker_artifact(workspace))
+        {
+            self.artifact_context = None;
+            self.retire_workers(0);
+            self.initialized = None;
+            self.initialized_workers = 0;
+            self.resolver_usage.clear();
+        }
+        self.retire_parked_workspace_workers();
+        if !self.workers.is_empty()
+            && self
+                .worker_launch_root
+                .as_deref()
+                .is_some_and(|launch_root| launch_root != workspace.root())
+        {
+            self.retire_workers(0);
+            self.initialized = None;
+            self.initialized_workers = 0;
+            self.resolver_usage.clear();
+            self.worker_launch_root = None;
+        }
         let target = target_worker_count(self.max_jobs, request_count);
         if target > self.workers.len() && self.worker_artifact.is_none() {
             self.worker_artifact = Some(workspace.resolve_worker_artifact(
@@ -503,6 +805,7 @@ impl WorkerPool {
                 &self.worker_executable,
                 self.auto_worker_artifact,
             )?);
+            self.worker_artifact_root = Some(workspace.root().to_path_buf());
         }
         let Some(worker_artifact) = self.worker_artifact.as_ref() else {
             return Ok(());
@@ -521,6 +824,7 @@ impl WorkerPool {
             worker.stage_asset_digests(self.asset_digests.clone());
             self.workers.push(worker);
             self.worker_starts += 1;
+            self.worker_launch_root = Some(workspace.root().to_path_buf());
         }
         Ok(())
     }
@@ -653,9 +957,25 @@ impl WorkerPool {
         Ok(values)
     }
 
+    fn retire_parked_workspace_workers(&mut self) {
+        self.workspace_query_phase_count = None;
+        let Some(parked) = self.parked_workspace.take() else {
+            return;
+        };
+        for entry in parked.workers {
+            self.retired_metrics.add(entry.worker.metrics());
+        }
+    }
+
+    fn parked_workspace_len(&self) -> usize {
+        self.parked_workspace
+            .as_ref()
+            .map_or(0, |parked| parked.workers.len())
+    }
+
     fn retire_workers(&mut self, keep: usize) {
         if keep == 0 {
-            self.workspace_query_phase_count = None;
+            self.retire_parked_workspace_workers();
         }
         if self.workers.len() <= keep {
             return;
@@ -670,8 +990,13 @@ impl WorkerPool {
         for worker in &self.workers {
             client.add(worker.metrics());
         }
+        if let Some(parked) = self.parked_workspace.as_ref() {
+            for entry in &parked.workers {
+                client.add(entry.worker.metrics());
+            }
+        }
         PoolMetrics {
-            active_workers: self.workers.len(),
+            active_workers: self.workers.len() + self.parked_workspace_len(),
             worker_starts: self.worker_starts,
             worker_initializes: self.worker_initializes,
             worker_package_switches: self.worker_package_switches,
@@ -972,17 +1297,21 @@ impl WorkerPool {
     fn take_workspace_preflight_worker(
         &mut self,
         workspace: &dyn WorkerWorkspace,
+        config_digest: &str,
         phase_count: usize,
-    ) -> io::Result<Option<(WorkerClient, String)>> {
+        restrictions: &BTreeMap<String, Vec<String>>,
+    ) -> io::Result<Option<ParkedWorkspaceWorker>> {
         if self.initialized.is_none() && self.workers.is_empty() {
             self.preflight_initialization = None;
             return Ok(None);
         }
         let matches = self.workers.len() == 1
             && self.initialized_workers == 1
+            && self.input_restrictions == *restrictions
             && self.initialized.as_ref().is_some_and(|signature| {
                 self.preflight_initialization.as_ref() == Some(signature)
                     && signature.root == workspace.root()
+                    && signature.config_digest == config_digest
                     && signature.phase_count == phase_count
                     && signature.retained_output_guard == self.retained_output_guard
             });
@@ -998,15 +1327,21 @@ impl WorkerPool {
             .expect("matching preflight signature");
         self.initialized_workers = 0;
         let worker = self.workers.pop().expect("single preflight worker");
-        Ok(Some((worker, signature.package)))
+        Ok(Some(ParkedWorkspaceWorker::from_preflight(
+            worker,
+            signature.package,
+        )))
     }
 
-    /// Runs a bounded set of lease consumers. Dropping the controller closes
-    /// all input queues, then every running worker is joined before returning,
-    /// including on a failed build or a controller panic.
+    /// Runs a bounded set of lease consumers, reusing parked workspace workers
+    /// whose dispatch identity matches and parking known-good workers on
+    /// return. Dropping the controller closes all input queues, then every
+    /// running worker is joined before returning, including on a failed build
+    /// or a controller panic.
     pub fn with_workspace_dispatch<R>(
         &mut self,
         workspace: &dyn WorkerRuntime,
+        config_digest: &str,
         phase_count: usize,
         width: usize,
         visibility: &AssetVisibility,
@@ -1017,8 +1352,92 @@ impl WorkerPool {
         };
         use std::sync::{OnceLock, mpsc};
         self.workspace_query_phase_count = None;
-        let mut seeded_worker = self.take_workspace_preflight_worker(workspace, phase_count)?;
-        let seeded_package = seeded_worker.as_ref().map(|(_, package)| package.clone());
+        if self.invalidate_artifact_from_other_root(workspace) {
+            // A preflight seed started from the dropped artifact must not
+            // be consumed for this root; parked workers are retired by the
+            // identity comparison below.
+            self.discard_homogeneous_workers();
+        }
+        let restrictions = workspace.input_restrictions();
+        let preflight_seed = self.take_workspace_preflight_worker(
+            workspace,
+            config_digest,
+            phase_count,
+            &restrictions,
+        )?;
+        let context =
+            self.context_identity(workspace, config_digest, phase_count, restrictions.clone());
+        self.adopt_artifact_context(workspace, context);
+        // A preflight seed already started under the selected artifact;
+        // promoting now would park it under an artifact identity it did
+        // not start from. Promotion waits for a later dispatch.
+        if preflight_seed.is_none()
+            && (self.parked_workspace.is_some()
+                || !matches!(self.worker_artifact, Some(WorkerArtifact::Aot(_))))
+            && self.auto_worker_artifact
+            && self.allow_worker_artifact_upgrade
+        {
+            match workspace
+                .background_worker_aot_if_ready(&self.dart_binary, &self.worker_executable)
+            {
+                Ok(Some(aot)) => {
+                    let artifact = WorkerArtifact::Aot(aot);
+                    if self.worker_artifact.as_ref() != Some(&artifact) {
+                        self.worker_artifact = Some(artifact);
+                        self.worker_artifact_root = Some(workspace.root().to_path_buf());
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "Rust worker background AOT is not ready; keeping the current worker ({error})"
+                ),
+            }
+        }
+        let expected_identity = WorkspaceDispatchIdentity {
+            root: workspace.root().to_path_buf(),
+            config_digest: config_digest.to_owned(),
+            phase_count,
+            retained_output_guard: self.retained_output_guard,
+            input_restrictions: restrictions.clone(),
+            worker_artifact: self.worker_artifact.clone(),
+        };
+        let parked_workers = match self.parked_workspace.take() {
+            Some(parked) if parked.identity == expected_identity => parked.workers,
+            Some(parked) => {
+                // Context/artifact invalidation was handled by
+                // adopt_artifact_context and the background-AOT check above;
+                // mismatched parked workers are simply retired.
+                for entry in parked.workers {
+                    self.retired_metrics.add(entry.worker.metrics());
+                }
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        let slot_count = width.max(1).min(self.max_jobs);
+        let mut available_seeds =
+            Vec::with_capacity(usize::from(preflight_seed.is_some()) + parked_workers.len());
+        if let Some(seed) = preflight_seed {
+            available_seeds.push(seed);
+        }
+        available_seeds.extend(parked_workers);
+        if available_seeds.len() > self.max_jobs {
+            for overflow in available_seeds.drain(self.max_jobs..) {
+                self.retired_metrics.add(overflow.worker.metrics());
+            }
+        }
+        let unused_parked = if available_seeds.len() > slot_count {
+            available_seeds.split_off(slot_count)
+        } else {
+            Vec::new()
+        };
+        let mut slot_seeds: Vec<Option<ParkedWorkspaceWorker>> =
+            available_seeds.into_iter().map(Some).collect();
+        slot_seeds.resize_with(slot_count, || None);
+        let initial_packages = slot_seeds
+            .iter()
+            .map(|seed| seed.as_ref().and_then(|parked| parked.package.clone()))
+            .collect::<Vec<_>>();
         let artifact = match self.worker_artifact.clone() {
             Some(artifact) => OnceLock::from(Ok(artifact)),
             None => OnceLock::new(),
@@ -1031,25 +1450,20 @@ impl WorkerPool {
             auto_worker_artifact: self.auto_worker_artifact,
             artifact,
             phase_count,
-            restrictions: workspace.input_restrictions(),
+            restrictions: restrictions.clone(),
             retained_output_guard: self.retained_output_guard,
             asset_digests: self.asset_digests.clone(),
             visibility,
         };
         let (result, outcomes) = thread::scope(|scope| {
             let (completed, completions) = mpsc::channel();
-            let mut senders = Vec::new();
-            let mut handles = Vec::new();
-            for index in 0..width.max(1).min(self.max_jobs) {
+            let mut senders = Vec::with_capacity(slot_count);
+            let mut handles = Vec::with_capacity(slot_count);
+            for (index, seed) in slot_seeds.into_iter().enumerate() {
                 let (sender, receiver) = mpsc::sync_channel(1);
                 senders.push(sender);
                 let completed = completed.clone();
                 let factory = &factory;
-                let seed = if index == 0 {
-                    seeded_worker.take()
-                } else {
-                    None
-                };
                 let context = bra_telemetry::capture();
                 handles.push(scope.spawn(move || {
                     let _context = bra_telemetry::attach(context);
@@ -1060,7 +1474,7 @@ impl WorkerPool {
             let dispatch = WorkspaceDispatch {
                 leases: senders,
                 completions,
-                seeded_package,
+                initial_packages,
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&dispatch)))
                 .unwrap_or_else(|_| Err(io::Error::other("workspace controller panicked")));
@@ -1075,8 +1489,10 @@ impl WorkerPool {
         });
         if let Some(Ok(artifact)) = factory.artifact.get() {
             self.worker_artifact = Some(artifact.clone());
+            self.worker_artifact_root = Some(workspace.root().to_path_buf());
         }
         let mut worker_error = None;
+        let mut returned_parked = Vec::new();
         for outcome in outcomes {
             match outcome {
                 Ok(outcome) => {
@@ -1085,8 +1501,9 @@ impl WorkerPool {
                     self.worker_package_switches += outcome.package_switches;
                     self.resolver_resets += outcome.resets;
                     self.workspace_reset_metrics.add(outcome.reset_metrics);
-                    if let Some(worker) = outcome.worker {
-                        self.workers.push(worker);
+                    self.retired_metrics.add(outcome.retired_metrics);
+                    if let Some(parked) = outcome.parked {
+                        returned_parked.push(parked);
                     }
                 }
                 Err(_) => {
@@ -1096,10 +1513,37 @@ impl WorkerPool {
                 }
             }
         }
+        returned_parked.extend(unused_parked);
+        self.worker_launch_root = if returned_parked.is_empty() && self.workers.is_empty() {
+            None
+        } else {
+            Some(workspace.root().to_path_buf())
+        };
+        if returned_parked.len() > self.max_jobs {
+            for overflow in returned_parked.drain(self.max_jobs..) {
+                self.retired_metrics.add(overflow.worker.metrics());
+            }
+        }
+        if !returned_parked.is_empty() {
+            let parked_identity = WorkspaceDispatchIdentity {
+                root: workspace.root().to_path_buf(),
+                config_digest: config_digest.to_owned(),
+                phase_count,
+                retained_output_guard: self.retained_output_guard,
+                input_restrictions: restrictions,
+                worker_artifact: self.worker_artifact.clone(),
+            };
+            self.parked_workspace = Some(ParkedWorkspacePool {
+                identity: parked_identity,
+                workers: returned_parked,
+            });
+        }
         match (result, worker_error) {
             (Err(error), _) | (_, Some(error)) => Err(error),
             (Ok(value), None) => {
-                if !self.workers.is_empty() {
+                if self.parked_workspace.as_ref().is_some_and(|parked| {
+                    parked.workers.iter().any(|entry| entry.package.is_some())
+                }) {
                     self.workspace_query_phase_count = Some(phase_count);
                 }
                 Ok(value)
@@ -1668,6 +2112,7 @@ pub(super) fn target_worker_count(max_jobs: usize, request_count: usize) -> usiz
 impl Drop for WorkerPool {
     fn drop(&mut self) {
         self.workers.clear();
+        self.parked_workspace = None;
     }
 }
 
@@ -1741,6 +2186,7 @@ mod tests {
             phase_count: 2,
             api_cutoff: BTreeSet::from(["builder_a".to_owned()]),
             retained_output_guard: false,
+            input_restrictions: BTreeMap::new(),
         }
     }
 
@@ -1770,6 +2216,12 @@ mod tests {
         let mut other_guard = sample_signature("app_b");
         other_guard.retained_output_guard = true;
         assert!(!base.differs_only_in_package(&other_guard));
+
+        let mut other_restrictions = sample_signature("app_b");
+        other_restrictions
+            .input_restrictions
+            .insert("app_b".to_owned(), vec!["lib/**".to_owned()]);
+        assert!(!base.differs_only_in_package(&other_restrictions));
     }
 
     #[cfg(unix)]
@@ -2056,6 +2508,7 @@ done
                 phase_count: 2,
                 api_cutoff: BTreeSet::new(),
                 retained_output_guard: false,
+                input_restrictions: BTreeMap::new(),
             };
             pool.initialized = Some(signature.clone());
             pool.preflight_initialization = Some(signature);
@@ -2067,7 +2520,14 @@ done
         let (_root, workspace) =
             crate::test_support::TempDir::workspace("workspace-query-success", "app")?;
         let mut pool = seed_pool(&workspace)?;
-        pool.with_workspace_dispatch(&workspace, 2, 1, &AssetVisibility::default(), |_| Ok(()))?;
+        pool.with_workspace_dispatch(
+            &workspace,
+            "digest",
+            2,
+            1,
+            &AssetVisibility::default(),
+            |_| Ok(()),
+        )?;
         assert!(pool.initialized.is_none());
         assert_eq!(pool.initialized_workers, 0);
         assert_eq!(pool.workspace_query_phase_count, Some(2));
@@ -2076,9 +2536,30 @@ done
                 .is_err(),
             "query must reach the returned dispatch worker"
         );
+        // A failed query retires the broken parked worker and clears capability.
+        assert_eq!(pool.workspace_query_phase_count, None);
+        assert_eq!(pool.metrics().active_workers, 0);
+        assert!(
+            pool.api_fingerprint_query(&workspace, &entries, &AssetVisibility::default())?
+                .is_empty()
+        );
+
+        let (_root, workspace) =
+            crate::test_support::TempDir::workspace("workspace-query-retire", "app")?;
+        let mut pool = seed_pool(&workspace)?;
+        pool.with_workspace_dispatch(
+            &workspace,
+            "digest",
+            2,
+            1,
+            &AssetVisibility::default(),
+            |_| Ok(()),
+        )?;
+        assert_eq!(pool.workspace_query_phase_count, Some(2));
         // Retiring every worker clears the query capability.
         pool.retire_workers(0);
         assert_eq!(pool.workspace_query_phase_count, None);
+        assert_eq!(pool.metrics().active_workers, 0);
         assert!(
             pool.api_fingerprint_query(&workspace, &entries, &AssetVisibility::default())?
                 .is_empty()
@@ -2087,10 +2568,14 @@ done
         let (_root, workspace) =
             crate::test_support::TempDir::workspace("workspace-query-failure", "app")?;
         let mut pool = seed_pool(&workspace)?;
-        let result =
-            pool.with_workspace_dispatch(&workspace, 2, 1, &AssetVisibility::default(), |_| {
-                Err::<(), _>(io::Error::other("controller failed"))
-            });
+        let result = pool.with_workspace_dispatch(
+            &workspace,
+            "digest",
+            2,
+            1,
+            &AssetVisibility::default(),
+            |_| Err::<(), _>(io::Error::other("controller failed")),
+        );
         assert!(result.is_err());
         assert_eq!(pool.workspace_query_phase_count, None);
         assert!(
@@ -2098,5 +2583,1800 @@ done
                 .is_empty()
         );
         Ok(())
+    }
+
+    #[cfg(unix)]
+    mod workspace_residency_tests {
+        use super::*;
+        use crate::workspace::{WorkspaceBaseline, WorkspaceDispatch, WorkspaceLease};
+        use bra_model::protocol::{
+            BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic, write_frame,
+        };
+        use serde_json::Value;
+        use std::os::unix::fs::PermissionsExt;
+
+        enum MockReply {
+            Init,
+            PackageSet {
+                package: &'static str,
+                preserve_state: bool,
+            },
+            Reset {
+                epoch: u64,
+                target: u64,
+            },
+            Batch {
+                dep_graph: Value,
+                api_fingerprints: Value,
+            },
+            Fingerprints(Value),
+            Error(&'static str),
+        }
+
+        impl MockReply {
+            fn empty_batch() -> Self {
+                Self::Batch {
+                    dep_graph: json!({}),
+                    api_fingerprints: json!({}),
+                }
+            }
+
+            fn boundary(package: &'static str) -> Self {
+                Self::PackageSet {
+                    package,
+                    preserve_state: false,
+                }
+            }
+        }
+
+        fn write_mock_worker_script(path: &Path) -> io::Result<()> {
+            std::fs::write(
+                path,
+                r#"#!/bin/sh
+set -eu
+spawn=1
+while ! mkdir "spawn-$spawn" 2>/dev/null; do
+    if [ ! -d "spawn-$spawn" ]; then
+        echo "mock worker cannot create spawn marker spawn-$spawn" >&2
+        exit 1
+    fi
+    spawn=$((spawn + 1))
+done
+step=0
+while :; do
+    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    [ -n "$header" ] || exit 0
+    step=$((step + 1))
+    set -- $header
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of="request-$spawn-$step.json" 2>/dev/null
+    cat "response-$spawn-$step.bin"
+done
+"#,
+            )?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+
+        fn write_spawn_replies(root: &Path, spawn: usize, replies: &[MockReply]) -> io::Result<()> {
+            for (index, reply) in replies.iter().enumerate() {
+                let step = index + 1;
+                let id = step as u64;
+                let path = root.join(format!("response-{spawn}-{step}.bin"));
+                match reply {
+                    MockReply::Init => write_frame(
+                        &mut std::fs::File::create(&path)?,
+                        &json!({
+                            "v": 1,
+                            "type": "initialized",
+                            "id": id,
+                            "accelerator_version": crate::ACCELERATOR_VERSION,
+                            "capabilities": [
+                                "asset-rpc-binary-read-v1",
+                                "build-result-binary-v1",
+                                "shared-blocked-assets-v1",
+                                "reset-overlay-blob-v1",
+                                "asset-digests-v1",
+                                "set-package-v1",
+                                "package-switch-preserve-state-v1",
+                            ],
+                        }),
+                    )?,
+                    MockReply::PackageSet {
+                        package,
+                        preserve_state,
+                    } => write_frame(
+                        &mut std::fs::File::create(&path)?,
+                        &json!({
+                            "v": 1,
+                            "type": "package_set",
+                            "id": id,
+                            "package": package,
+                            "preserve_state": preserve_state,
+                        }),
+                    )?,
+                    MockReply::Reset { epoch, target } => write_frame(
+                        &mut std::fs::File::create(&path)?,
+                        &json!({
+                            "v": 1,
+                            "type": "reset_resolver",
+                            "id": id,
+                            "epoch": epoch,
+                            "target": target,
+                        }),
+                    )?,
+                    MockReply::Batch {
+                        dep_graph,
+                        api_fingerprints,
+                    } => write_binary_frame_with_magic(
+                        &mut std::fs::File::create(&path)?,
+                        BINARY_BUILD_RESULT_MAGIC,
+                        &json!({
+                            "v": 1,
+                            "type": "build_batch_result",
+                            "id": id,
+                            "encoding": "raw",
+                            "results": [{
+                                "v": 1,
+                                "type": "build_result",
+                                "id": 0,
+                                "status": "success",
+                                "encoding": "raw",
+                                "outputs": [],
+                                "deleted": [],
+                                "reads": [],
+                                "resolver_reads": [],
+                                "resolver_entrypoints": [],
+                                "resolver_used": false,
+                                "glob_reads": [],
+                                "diagnostics": []
+                            }],
+                            "dep_graph": dep_graph,
+                            "api_fingerprints": api_fingerprints,
+                        }),
+                        &[],
+                    )?,
+                    MockReply::Fingerprints(results) => write_frame(
+                        &mut std::fs::File::create(&path)?,
+                        &json!({
+                            "v": 1,
+                            "type": "api_fingerprints",
+                            "id": id,
+                            "results": results,
+                        }),
+                    )?,
+                    MockReply::Error(message) => write_frame(
+                        &mut std::fs::File::create(&path)?,
+                        &json!({
+                            "v": 1,
+                            "type": "error",
+                            "id": id,
+                            "error": message,
+                        }),
+                    )?,
+                };
+            }
+            Ok(())
+        }
+
+        fn read_request(root: &Path, spawn: usize, step: usize) -> io::Result<Value> {
+            serde_json::from_reader(std::fs::File::open(
+                root.join(format!("request-{spawn}-{step}.json")),
+            )?)
+            .map_err(io::Error::other)
+        }
+
+        fn resolve_interned_list(
+            root: &Path,
+            spawn: usize,
+            step: usize,
+            field: &str,
+        ) -> io::Result<Vec<String>> {
+            let mut dict = Vec::new();
+            for current in 1..=step {
+                let req = read_request(root, spawn, current)?;
+                if req["type"] == "initialize" {
+                    dict.clear();
+                }
+                if let Some(added) = req.get("asset_dict_add").and_then(Value::as_array) {
+                    for entry in added {
+                        dict.push(entry.as_str().expect("string asset").to_owned());
+                    }
+                }
+                if current == step {
+                    let values = req[field]
+                        .as_array()
+                        .expect("array field")
+                        .iter()
+                        .map(|index| dict[index.as_u64().expect("u64 index") as usize].clone())
+                        .collect();
+                    return Ok(values);
+                }
+            }
+            unreachable!()
+        }
+
+        fn source_baseline(entries: &[(&str, &[u8])]) -> Arc<WorkspaceBaseline> {
+            let overlay = entries
+                .iter()
+                .map(|(asset, bytes)| ((*asset).to_owned(), Arc::from(*bytes)))
+                .collect();
+            let empty = BTreeSet::new();
+            WorkspaceBaseline::new(&overlay, &empty, &empty, &AssetVisibility::default(), &[])
+        }
+
+        fn single_request(package: &str, phase: u32) -> Arc<Vec<BuildRequest>> {
+            Arc::new(vec![BuildRequest {
+                part_phase_index: None,
+                builder: format!("{package}:builder"),
+                input: format!("{package}|lib/input.dart"),
+                outputs: Vec::new(),
+                options: serde_json::Map::new(),
+                phase,
+                instance_key: format!("{package}:default"),
+                is_root: true,
+                api_cutoff: false,
+                post_process: false,
+                triggers: Vec::new(),
+            }])
+        }
+
+        fn run_lease(
+            dispatch: &WorkspaceDispatch,
+            worker: usize,
+            package: &str,
+            baseline: &Arc<WorkspaceBaseline>,
+        ) -> io::Result<crate::workspace::WorkspaceCompletion> {
+            dispatch.send(
+                worker,
+                WorkspaceLease {
+                    trace_context: None,
+                    queued: None,
+                    application: worker,
+                    package: package.to_owned(),
+                    requests: single_request(package, 0),
+                    range: 0..1,
+                    baseline: Arc::clone(baseline),
+                },
+            )?;
+            dispatch.receive()
+        }
+
+        #[test]
+        fn workspace_dispatch_reuses_parked_workers_preserves_affinity_digests_and_reports()
+        -> io::Result<()> {
+            let (root, workspace) =
+                crate::test_support::TempDir::workspace("ws-reuse-affinity", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            // Spawn 1 serves slot 0 (pkg_a) across both dispatches; spawn 2 serves slot 1 (pkg_b).
+            write_spawn_replies(
+                &root.0,
+                1,
+                &[
+                    MockReply::Init,
+                    MockReply::Batch {
+                        dep_graph: json!({"pkg_a|lib/a.dart": ["pkg_a|lib/dep1.dart"]}),
+                        api_fingerprints: json!({"pkg_a|lib/a.dart": {"digest": "d1", "fingerprint": "fp1"}}),
+                    },
+                    MockReply::boundary("pkg_a"),
+                    MockReply::Batch {
+                        dep_graph: json!({"pkg_a|lib/a.dart": ["pkg_a|lib/dep2.dart"]}),
+                        api_fingerprints: json!({"pkg_a|lib/a.dart": {"digest": "d2", "fingerprint": "fp2"}}),
+                    },
+                ],
+            )?;
+            write_spawn_replies(
+                &root.0,
+                2,
+                &[
+                    MockReply::Init,
+                    MockReply::Batch {
+                        dep_graph: json!({"pkg_b|lib/b.dart": ["pkg_b|lib/dep1.dart"]}),
+                        api_fingerprints: json!({"pkg_b|lib/b.dart": {"digest": "db1", "fingerprint": "fpb1"}}),
+                    },
+                    MockReply::boundary("pkg_b"),
+                    MockReply::Batch {
+                        dep_graph: json!({"pkg_b|lib/b.dart": ["pkg_b|lib/dep2.dart"]}),
+                        api_fingerprints: json!({"pkg_b|lib/b.dart": {"digest": "db2", "fingerprint": "fpb2"}}),
+                    },
+                ],
+            )?;
+
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+            pool.set_asset_digests(BTreeMap::from([(
+                "pkg_a|lib/a.dart".to_owned(),
+                "d1".to_owned(),
+            )]));
+            let empty_baseline = source_baseline(&[]);
+
+            let (d1_c0, d1_c1) = pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                2,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(dispatch.initial_packages(), vec![None, None]);
+                    let c0 = run_lease(dispatch, 0, "pkg_a", &empty_baseline)?;
+                    let c1 = run_lease(dispatch, 1, "pkg_b", &empty_baseline)?;
+                    Ok((c0, c1))
+                },
+            )?;
+            assert_eq!(d1_c0.results?.len(), 1);
+            assert_eq!(d1_c1.results?.len(), 1);
+            assert_eq!(
+                d1_c0.dep_graph.get("pkg_a|lib/a.dart"),
+                Some(&vec!["pkg_a|lib/dep1.dart".to_owned()])
+            );
+            assert_eq!(
+                d1_c1.dep_graph.get("pkg_b|lib/b.dart"),
+                Some(&vec!["pkg_b|lib/dep1.dart".to_owned()])
+            );
+            assert!(pool.take_dep_graph().is_empty());
+            assert!(pool.take_api_fingerprints().is_empty());
+            let m1 = pool.metrics();
+            assert_eq!(m1.active_workers, 2);
+            assert_eq!(m1.worker_starts, 2);
+            assert_eq!(m1.worker_initializes, 2);
+            assert_eq!(m1.worker_package_switches, 0);
+
+            // Stage updated digests for the second build; both parked workers must receive them.
+            pool.set_asset_digests(BTreeMap::from([
+                ("pkg_a|lib/a.dart".to_owned(), "d2".to_owned()),
+                ("pkg_b|lib/b.dart".to_owned(), "db2".to_owned()),
+            ]));
+
+            let (d2_c0, d2_c1) = pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                2,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(
+                        dispatch.initial_packages(),
+                        vec![Some("pkg_a".to_owned()), Some("pkg_b".to_owned())]
+                    );
+                    let c0 = run_lease(dispatch, 0, "pkg_a", &empty_baseline)?;
+                    let c1 = run_lease(dispatch, 1, "pkg_b", &empty_baseline)?;
+                    Ok((c0, c1))
+                },
+            )?;
+            assert_eq!(d2_c0.results?.len(), 1);
+            assert_eq!(d2_c1.results?.len(), 1);
+            assert_eq!(
+                d2_c0.dep_graph.get("pkg_a|lib/a.dart"),
+                Some(&vec!["pkg_a|lib/dep2.dart".to_owned()])
+            );
+            assert_eq!(
+                d2_c1.dep_graph.get("pkg_b|lib/b.dart"),
+                Some(&vec!["pkg_b|lib/dep2.dart".to_owned()])
+            );
+            assert_eq!(
+                d2_c0
+                    .api_fingerprints
+                    .get("pkg_a|lib/a.dart")
+                    .and_then(|v| v.as_ref())
+                    .map(|record| record.fingerprint.as_str()),
+                Some("fp2")
+            );
+            assert!(pool.take_dep_graph().is_empty());
+            assert!(pool.take_api_fingerprints().is_empty());
+
+            let m2 = pool.metrics();
+            assert_eq!(m2.active_workers, 2);
+            assert_eq!(m2.worker_starts, 2);
+            assert_eq!(m2.worker_initializes, 2);
+            assert_eq!(m2.worker_package_switches, 2);
+            assert_eq!(m2.resolver_resets, 0);
+            assert!(m2.client.ipc_frames_sent > m1.client.ipc_frames_sent);
+
+            // Both parked workers start dispatch 2 with a non-preserving
+            // build-boundary switch carrying the updated digest delta, then
+            // send the batch.
+            for (spawn, package) in [(1, "pkg_a"), (2, "pkg_b")] {
+                let req = read_request(&root.0, spawn, 3)?;
+                assert_eq!(req["type"], "set_package");
+                assert_eq!(req["package"], package);
+                assert_eq!(req["preserve_state"], false);
+                assert_eq!(
+                    req["asset_digests"],
+                    json!({"pkg_a|lib/a.dart": "d2", "pkg_b|lib/b.dart": "db2"})
+                );
+                assert_eq!(read_request(&root.0, spawn, 4)?["type"], "build_batch");
+            }
+            assert!(!root.0.join("spawn-3").exists());
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_resets_acked_baseline_at_build_boundary() -> io::Result<()> {
+            let (root, workspace) =
+                crate::test_support::TempDir::workspace("ws-baseline-carry", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+
+            let shared = "pkg_a|lib/shared.dart";
+            let only_b1 = "pkg_a|lib/only_b1.dart";
+            let only_b2 = "pkg_a|lib/only_b2.dart";
+            let b1 = source_baseline(&[(shared, b"same"), (only_b1, b"old")]);
+            let b2 = source_baseline(&[(shared, b"same"), (only_b2, b"new")]);
+
+            write_spawn_replies(
+                &root.0,
+                1,
+                &[
+                    MockReply::Init,
+                    MockReply::Reset {
+                        epoch: 1,
+                        target: b1.id(),
+                    },
+                    MockReply::empty_batch(),
+                    // Dispatch 2: build-boundary switch clears per-build Dart
+                    // state, so even the same Arc(b1) is resent from empty.
+                    MockReply::boundary("pkg_a"),
+                    MockReply::Reset {
+                        epoch: 2,
+                        target: b1.id(),
+                    },
+                    MockReply::empty_batch(),
+                    // Dispatch 3 likewise diffs from empty, not from b1.
+                    MockReply::boundary("pkg_a"),
+                    MockReply::Reset {
+                        epoch: 3,
+                        target: b2.id(),
+                    },
+                    MockReply::empty_batch(),
+                ],
+            )?;
+
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, false)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+
+            // Dispatch 1: empty -> b1
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                1,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert!(run_lease(dispatch, 0, "pkg_a", &b1)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            // Dispatch 2: same Arc(b1), resent from empty after the boundary
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                1,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(dispatch.initial_packages(), vec![Some("pkg_a".to_owned())]);
+                    assert!(run_lease(dispatch, 0, "pkg_a", &b1)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            assert_eq!(pool.metrics().resolver_resets, 2);
+
+            // Dispatch 3: empty -> b2 after the boundary
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                1,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert!(run_lease(dispatch, 0, "pkg_a", &b2)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            let metrics = pool.metrics();
+            assert_eq!(metrics.worker_starts, 1);
+            assert_eq!(metrics.worker_initializes, 1);
+            assert_eq!(metrics.resolver_resets, 3);
+            assert_eq!(metrics.worker_package_switches, 2);
+            assert_eq!(metrics.active_workers, 1);
+
+            let boundary = read_request(&root.0, 1, 7)?;
+            assert_eq!(boundary["type"], "set_package");
+            assert_eq!(boundary["preserve_state"], false);
+            let reset2 = read_request(&root.0, 1, 8)?;
+            assert_eq!(reset2["type"], "reset_resolver");
+            assert_eq!(reset2["epoch"], 3);
+            assert_eq!(reset2["base"], 0);
+            assert_eq!(reset2["target"], b2.id());
+            assert_eq!(
+                resolve_interned_list(&root.0, 1, 8, "updated_sources")?,
+                vec![only_b2.to_owned(), shared.to_owned()]
+            );
+            assert!(resolve_interned_list(&root.0, 1, 8, "released_sources")?.is_empty());
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_boundary_restores_fresh_empty_and_preflight_stays_fresh()
+        -> io::Result<()> {
+            // Case A: each build boundary restores a proven fresh-empty
+            // context, so distinct empty baselines need no resolver reset.
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-sync-empty", "pkg_a")?;
+                let executable = root.0.join("worker.sh");
+                write_mock_worker_script(&executable)?;
+                let empty1 = source_baseline(&[]);
+                let empty2 = source_baseline(&[]);
+                assert_ne!(empty1.id(), empty2.id());
+
+                write_spawn_replies(
+                    &root.0,
+                    1,
+                    &[
+                        MockReply::Init,
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_a"),
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_a"),
+                        MockReply::empty_batch(),
+                    ],
+                )?;
+
+                let mut pool =
+                    WorkerPool::start_deferred(&workspace, "unused", "unused", 1, false)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+
+                // Dispatch 1: fresh_empty_context absorbs empty1 -> Reuse (0 resets).
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty1)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.metrics().resolver_resets, 0);
+
+                // Dispatch 2: boundary switch, then fresh-empty reuse (0 resets).
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty1)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.metrics().resolver_resets, 0);
+
+                // Dispatch 3: distinct empty2 is also absorbed after the boundary.
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty2)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.metrics().resolver_resets, 0);
+                assert_eq!(pool.metrics().worker_package_switches, 2);
+                for step in [3, 5] {
+                    let boundary = read_request(&root.0, 1, step)?;
+                    assert_eq!(boundary["type"], "set_package");
+                    assert_eq!(boundary["preserve_state"], false);
+                }
+            }
+
+            // Case B: preflight seed with 0 leases in dispatch 1 preserves fresh_empty_context
+            // into dispatch 2, allowing an empty baseline lease to reuse with 0 resets.
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-fresh-empty", "pkg_a")?;
+                let executable = root.0.join("worker.sh");
+                write_mock_worker_script(&executable)?;
+                write_spawn_replies(&root.0, 1, &[MockReply::Init, MockReply::empty_batch()])?;
+
+                let mut pool =
+                    WorkerPool::start_deferred(&workspace, "unused", "unused", 1, false)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+                pool.initialize(&workspace, "pkg_a", "cfg-1", 2, &BTreeSet::new())?;
+                pool.mark_preflight_initialization();
+
+                // Dispatch 1: 0 leases sent; preflight worker stays parked with fresh_empty_context.
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.initial_packages(), vec![Some("pkg_a".to_owned())]);
+                        Ok(())
+                    },
+                )?;
+
+                // Dispatch 2: empty baseline lease reuses fresh_empty_context without reset.
+                let empty = source_baseline(&[]);
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.initial_packages(), vec![Some("pkg_a".to_owned())]);
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                let metrics = pool.metrics();
+                assert_eq!(metrics.worker_starts, 1);
+                assert_eq!(metrics.worker_initializes, 1);
+                assert_eq!(metrics.resolver_resets, 0);
+                assert_eq!(read_request(&root.0, 1, 2)?["type"], "build_batch");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_retires_parked_workers_on_every_identity_mismatch() -> io::Result<()>
+        {
+            #[derive(Clone, Copy)]
+            enum Mismatch {
+                ConfigDigest,
+                PhaseCount,
+                RetainedOutputGuard,
+                InputRestrictions,
+                WorkerArtifact,
+                WorkspaceRoot,
+            }
+
+            for axis in [
+                Mismatch::ConfigDigest,
+                Mismatch::PhaseCount,
+                Mismatch::RetainedOutputGuard,
+                Mismatch::InputRestrictions,
+                Mismatch::WorkerArtifact,
+                Mismatch::WorkspaceRoot,
+            ] {
+                let (root_a, mut workspace_a) =
+                    crate::test_support::TempDir::workspace("ws-mismatch-a", "pkg_a")?;
+                let (root_b, workspace_b) =
+                    crate::test_support::TempDir::workspace("ws-mismatch-b", "pkg_a")?;
+                let worker_a = root_a.0.join("worker-a.sh");
+                let worker_b = root_a.0.join("worker-b.sh");
+                write_mock_worker_script(&worker_a)?;
+                write_mock_worker_script(&worker_b)?;
+
+                let b1 = source_baseline(&[("pkg_a|lib/a.dart", b"v1")]);
+                let b2 = source_baseline(&[("pkg_a|lib/b.dart", b"v2")]);
+                write_spawn_replies(
+                    &root_a.0,
+                    1,
+                    &[
+                        MockReply::Init,
+                        MockReply::Reset {
+                            epoch: 1,
+                            target: b1.id(),
+                        },
+                        MockReply::empty_batch(),
+                    ],
+                )?;
+                let second_root = if matches!(axis, Mismatch::WorkspaceRoot) {
+                    &root_b.0
+                } else {
+                    &root_a.0
+                };
+                let second_spawn = if matches!(axis, Mismatch::WorkspaceRoot) {
+                    1
+                } else {
+                    2
+                };
+                write_spawn_replies(
+                    second_root,
+                    second_spawn,
+                    &[
+                        MockReply::Init,
+                        MockReply::Reset {
+                            epoch: 1,
+                            target: b2.id(),
+                        },
+                        MockReply::empty_batch(),
+                    ],
+                )?;
+
+                let mut pool =
+                    WorkerPool::start_deferred(&workspace_a, "unused", "unused", 1, false)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(worker_a));
+
+                pool.with_workspace_dispatch(
+                    &workspace_a,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &b1)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                let before = pool.metrics();
+                assert_eq!(before.worker_starts, 1);
+                assert_eq!(before.active_workers, 1);
+
+                let mut next_config = "cfg-1";
+                let mut next_phases = 2;
+                match axis {
+                    Mismatch::ConfigDigest => next_config = "cfg-2",
+                    Mismatch::PhaseCount => next_phases = 3,
+                    Mismatch::RetainedOutputGuard => pool.set_retained_output_guard(true),
+                    Mismatch::InputRestrictions => {
+                        workspace_a
+                            .input_restrictions
+                            .insert("pkg_a".to_owned(), vec!["lib/**".to_owned()]);
+                    }
+                    Mismatch::WorkerArtifact => {
+                        pool.worker_artifact = Some(WorkerArtifact::Aot(worker_b));
+                    }
+                    Mismatch::WorkspaceRoot => {}
+                }
+                let next_workspace = if matches!(axis, Mismatch::WorkspaceRoot) {
+                    &workspace_b
+                } else {
+                    &workspace_a
+                };
+
+                pool.with_workspace_dispatch(
+                    next_workspace,
+                    next_config,
+                    next_phases,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.initial_packages(), vec![None]);
+                        assert!(run_lease(dispatch, 0, "pkg_a", &b2)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                let after = pool.metrics();
+                assert_eq!(after.worker_starts, 2);
+                assert_eq!(after.worker_initializes, 2);
+                assert_eq!(after.active_workers, 1);
+                assert!(after.client.ipc_frames_sent > before.client.ipc_frames_sent);
+                // The replacement worker started fresh: initialize, then reset from base 0.
+                assert_eq!(
+                    read_request(second_root, second_spawn, 1)?["type"],
+                    "initialize"
+                );
+                let reset = read_request(second_root, second_spawn, 2)?;
+                assert_eq!(reset["type"], "reset_resolver");
+                assert_eq!(reset["base"], 0);
+                assert_eq!(reset["target"], b2.id());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_handles_controller_failure_panic_and_worker_retirement()
+        -> io::Result<()> {
+            // Case A & B: controller Err and panic preserve healthy worker state and never
+            // poison the next dispatch, while clearing fingerprint query capability.
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-controller-fail", "pkg_a")?;
+                let executable = root.0.join("worker.sh");
+                write_mock_worker_script(&executable)?;
+                let b1 = source_baseline(&[("pkg_a|lib/a.dart", b"v1")]);
+                let b2 =
+                    source_baseline(&[("pkg_a|lib/a.dart", b"v1"), ("pkg_a|lib/b.dart", b"v2")]);
+                write_spawn_replies(
+                    &root.0,
+                    1,
+                    &[
+                        MockReply::Init,
+                        MockReply::Reset {
+                            epoch: 1,
+                            target: b1.id(),
+                        },
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_a"),
+                        MockReply::Reset {
+                            epoch: 2,
+                            target: b2.id(),
+                        },
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_a"),
+                        MockReply::Reset {
+                            epoch: 3,
+                            target: b2.id(),
+                        },
+                        MockReply::empty_batch(),
+                    ],
+                )?;
+
+                let mut pool =
+                    WorkerPool::start_deferred(&workspace, "unused", "unused", 1, false)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+
+                let err = pool
+                    .with_workspace_dispatch(
+                        &workspace,
+                        "cfg-1",
+                        2,
+                        1,
+                        &AssetVisibility::default(),
+                        |dispatch| {
+                            assert!(run_lease(dispatch, 0, "pkg_a", &b1)?.results.is_ok());
+                            Err::<(), _>(io::Error::other("builder failed"))
+                        },
+                    )
+                    .unwrap_err();
+                assert!(err.to_string().contains("builder failed"));
+                assert_eq!(pool.workspace_query_phase_count, None);
+                assert_eq!(pool.metrics().active_workers, 1);
+
+                // Dispatch 2: controller panics after completing a healthy lease on b2.
+                let panic_err = pool
+                    .with_workspace_dispatch(
+                        &workspace,
+                        "cfg-1",
+                        2,
+                        1,
+                        &AssetVisibility::default(),
+                        |dispatch| -> io::Result<()> {
+                            assert_eq!(dispatch.initial_packages(), vec![Some("pkg_a".to_owned())]);
+                            assert!(run_lease(dispatch, 0, "pkg_a", &b2)?.results.is_ok());
+                            panic!("controller boom");
+                        },
+                    )
+                    .unwrap_err();
+                assert!(
+                    panic_err
+                        .to_string()
+                        .contains("workspace controller panicked")
+                );
+                assert_eq!(pool.workspace_query_phase_count, None);
+
+                // Dispatch 3 succeeds on the same worker without extra starts; the
+                // boundary switch clears report ledgers from failed dispatches.
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.initial_packages(), vec![Some("pkg_a".to_owned())]);
+                        assert!(run_lease(dispatch, 0, "pkg_a", &b2)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.workspace_query_phase_count, Some(2));
+                assert_eq!(pool.metrics().worker_starts, 1);
+                let reset2 = read_request(&root.0, 1, 5)?;
+                assert_eq!(reset2["epoch"], 2);
+                assert_eq!(reset2["base"], 0);
+                assert_eq!(reset2["target"], b2.id());
+                let reset3 = read_request(&root.0, 1, 8)?;
+                assert_eq!(reset3["epoch"], 3);
+                assert_eq!(reset3["base"], 0);
+                assert_eq!(reset3["target"], b2.id());
+            }
+
+            // Case C: worker protocol error retires ONLY the failed worker; its healthy peer
+            // remains parked and the next dispatch spawns a clean replacement.
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-worker-retire", "pkg_a")?;
+                let executable = root.0.join("worker.sh");
+                write_mock_worker_script(&executable)?;
+                let empty = source_baseline(&[]);
+                let b1 = source_baseline(&[("pkg_b|lib/b.dart", b"b1")]);
+                let b2 =
+                    source_baseline(&[("pkg_b|lib/b.dart", b"b1"), ("pkg_b|lib/c.dart", b"c")]);
+
+                // Spawn 1 (slot 0, pkg_a): succeeds dispatch 1, fails reset in dispatch 2 -> retired.
+                write_spawn_replies(
+                    &root.0,
+                    1,
+                    &[
+                        MockReply::Init,
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_a"),
+                        MockReply::Error("reset rejected"),
+                    ],
+                )?;
+                // Spawn 2 (slot 1, pkg_b): succeeds dispatch 1, succeeds dispatch 2 (at b1),
+                // reused in slot 0 of dispatch 3 (boundary, then empty -> b2).
+                write_spawn_replies(
+                    &root.0,
+                    2,
+                    &[
+                        MockReply::Init,
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_b"),
+                        MockReply::Reset {
+                            epoch: 2,
+                            target: b1.id(),
+                        },
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_b"),
+                        MockReply::Reset {
+                            epoch: 3,
+                            target: b2.id(),
+                        },
+                        MockReply::empty_batch(),
+                    ],
+                )?;
+                // Spawn 3: fresh replacement for slot 1 in dispatch 3.
+                write_spawn_replies(&root.0, 3, &[MockReply::Init, MockReply::empty_batch()])?;
+
+                let mut pool =
+                    WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        assert!(run_lease(dispatch, 1, "pkg_b", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                let frames_after_d1 = pool.metrics().client.ipc_frames_sent;
+
+                let err = pool
+                    .with_workspace_dispatch(
+                        &workspace,
+                        "cfg-1",
+                        2,
+                        2,
+                        &AssetVisibility::default(),
+                        |dispatch| {
+                            assert!(run_lease(dispatch, 1, "pkg_b", &b1)?.results.is_ok());
+                            let failed = run_lease(dispatch, 0, "pkg_a", &b1)?;
+                            failed.results?;
+                            Ok(())
+                        },
+                    )
+                    .unwrap_err();
+                assert!(err.to_string().contains("worker resolver reset failed"));
+                assert_eq!(pool.workspace_query_phase_count, None);
+                let after_fail = pool.metrics();
+                assert_eq!(after_fail.active_workers, 1);
+                assert_eq!(after_fail.worker_starts, 2);
+                assert!(after_fail.client.ipc_frames_sent > frames_after_d1);
+
+                // Dispatch 3: surviving pkg_b worker is in slot 0, fresh worker starts in slot 1.
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(
+                            dispatch.initial_packages(),
+                            vec![Some("pkg_b".to_owned()), None]
+                        );
+                        assert!(run_lease(dispatch, 0, "pkg_b", &b2)?.results.is_ok());
+                        assert!(run_lease(dispatch, 1, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                let final_metrics = pool.metrics();
+                assert_eq!(final_metrics.active_workers, 2);
+                assert_eq!(final_metrics.worker_starts, 3);
+                assert_eq!(final_metrics.worker_initializes, 3);
+                assert_eq!(pool.workspace_query_phase_count, Some(2));
+                // Surviving spawn 2 crossed the boundary and resent from
+                // empty, never re-initialized.
+                let survivor_reset = read_request(&root.0, 2, 7)?;
+                assert_eq!(survivor_reset["type"], "reset_resolver");
+                assert_eq!(survivor_reset["epoch"], 3);
+                assert_eq!(survivor_reset["base"], 0);
+                assert_eq!(survivor_reset["target"], b2.id());
+                // Replacement spawn 3 started with initialize.
+                assert_eq!(read_request(&root.0, 3, 1)?["type"], "initialize");
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_width_shrink_grow_and_max_jobs_bound() -> io::Result<()> {
+            // jobs = 1: width > 1 is clamped to 1 and consecutive dispatches reuse the worker.
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-jobs-1", "pkg_a")?;
+                let executable = root.0.join("worker.sh");
+                write_mock_worker_script(&executable)?;
+                write_spawn_replies(
+                    &root.0,
+                    1,
+                    &[
+                        MockReply::Init,
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_a"),
+                        MockReply::empty_batch(),
+                    ],
+                )?;
+                let mut pool =
+                    WorkerPool::start_deferred(&workspace, "unused", "unused", 1, false)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+                let empty = source_baseline(&[]);
+
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    3,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.worker_count(), 1);
+                        assert_eq!(dispatch.initial_packages(), vec![None]);
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.worker_count(), 1);
+                        assert_eq!(dispatch.initial_packages(), vec![Some("pkg_a".to_owned())]);
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.metrics().worker_starts, 1);
+                assert_eq!(pool.metrics().active_workers, 1);
+            }
+
+            // jobs = 3: width 2 -> shrink to 1 (keeps unused worker resident) -> grow to 3
+            // -> clamped width 5 (bounded by max_jobs = 3).
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-width-changes", "pkg_a")?;
+                let executable = root.0.join("worker.sh");
+                write_mock_worker_script(&executable)?;
+                write_spawn_replies(
+                    &root.0,
+                    1,
+                    &[
+                        MockReply::Init,
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_a"),
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_a"),
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_a"),
+                        MockReply::empty_batch(),
+                    ],
+                )?;
+                write_spawn_replies(
+                    &root.0,
+                    2,
+                    &[
+                        MockReply::Init,
+                        MockReply::empty_batch(),
+                        MockReply::boundary("pkg_b"),
+                        MockReply::empty_batch(),
+                    ],
+                )?;
+                write_spawn_replies(&root.0, 3, &[MockReply::Init, MockReply::empty_batch()])?;
+
+                let mut pool =
+                    WorkerPool::start_deferred(&workspace, "unused", "unused", 3, false)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+                let empty = source_baseline(&[]);
+
+                // Dispatch 1 (width 2): start pkg_a, pkg_b.
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.worker_count(), 2);
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        assert!(run_lease(dispatch, 1, "pkg_b", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.metrics().active_workers, 2);
+                assert_eq!(pool.metrics().worker_starts, 2);
+
+                // Dispatch 2 (shrink to width 1): reuses pkg_a, keeps pkg_b parked unused.
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.worker_count(), 1);
+                        assert_eq!(dispatch.initial_packages(), vec![Some("pkg_a".to_owned())]);
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.metrics().active_workers, 2);
+                assert_eq!(pool.metrics().worker_starts, 2);
+
+                // Dispatch 3 (grow to width 3): reuses pkg_a & pkg_b, starts pkg_c lazily.
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    3,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.worker_count(), 3);
+                        assert_eq!(
+                            dispatch.initial_packages(),
+                            vec![Some("pkg_a".to_owned()), Some("pkg_b".to_owned()), None]
+                        );
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        assert!(run_lease(dispatch, 1, "pkg_b", &empty)?.results.is_ok());
+                        assert!(run_lease(dispatch, 2, "pkg_c", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.metrics().active_workers, 3);
+                assert_eq!(pool.metrics().worker_starts, 3);
+                assert_eq!(pool.metrics().worker_package_switches, 3);
+
+                // Dispatch 4 (width 5 clamped to max_jobs = 3): all 3 parked workers exposed.
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    5,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.worker_count(), 3);
+                        assert_eq!(
+                            dispatch.initial_packages(),
+                            vec![
+                                Some("pkg_a".to_owned()),
+                                Some("pkg_b".to_owned()),
+                                Some("pkg_c".to_owned()),
+                            ]
+                        );
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.metrics().active_workers, 3);
+                assert_eq!(pool.metrics().worker_starts, 3);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_preflight_seed_and_ordinary_initialize_retire_boundary()
+        -> io::Result<()> {
+            let (root, workspace) =
+                crate::test_support::TempDir::workspace("ws-preflight-boundary", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            let empty = source_baseline(&[]);
+
+            // Spawns 1 & 2: parked in dispatch 1 (pkg_a, pkg_b).
+            write_spawn_replies(&root.0, 1, &[MockReply::Init, MockReply::empty_batch()])?;
+            write_spawn_replies(&root.0, 2, &[MockReply::Init, MockReply::empty_batch()])?;
+            // Spawn 3: created by ordinary initialize() (e.g. cutoff preflight), then reused
+            // as preflight seed in dispatch 2.
+            write_spawn_replies(
+                &root.0,
+                3,
+                &[
+                    MockReply::Init,
+                    MockReply::Fingerprints(json!({
+                        "pkg_a|lib/a.dart": {"fingerprint": "fp-preflight", "deps": []}
+                    })),
+                    MockReply::empty_batch(),
+                ],
+            )?;
+            // Spawn 4: lazily started in slot 1 of dispatch 2.
+            write_spawn_replies(&root.0, 4, &[MockReply::Init, MockReply::empty_batch()])?;
+
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+
+            // Dispatch 1 parks 2 heterogeneous workspace workers.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                2,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                    assert!(run_lease(dispatch, 1, "pkg_b", &empty)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            let m_after_d1 = pool.metrics();
+            assert_eq!(m_after_d1.active_workers, 2);
+            assert_eq!(pool.workspace_query_phase_count, Some(2));
+
+            // Ordinary initialize() explicitly retires parked workspace workers rather than
+            // leaving heterogeneous workspace state in self.workers, while preserving metrics.
+            pool.initialize(&workspace, "pkg_c", "cfg-1", 2, &BTreeSet::new())?;
+            assert!(pool.parked_workspace.is_none());
+            assert_eq!(pool.workspace_query_phase_count, None);
+            assert_eq!(pool.metrics().active_workers, 1);
+            assert_eq!(pool.metrics().worker_starts, 3);
+            assert!(pool.metrics().client.ipc_frames_sent > m_after_d1.client.ipc_frames_sent);
+
+            let evidence = pool.api_fingerprint_query(
+                &workspace,
+                &[("pkg_a|lib/a.dart".to_owned(), "d1".to_owned())],
+                &AssetVisibility::default(),
+            )?;
+            assert_eq!(
+                evidence["pkg_a|lib/a.dart"].fingerprint.as_deref(),
+                Some("fp-preflight")
+            );
+            pool.mark_preflight_initialization();
+
+            // Dispatch 2 consumes the preflight seed in slot 0 and starts slot 1 lazily.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                2,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(
+                        dispatch.initial_packages(),
+                        vec![Some("pkg_c".to_owned()), None]
+                    );
+                    assert!(run_lease(dispatch, 0, "pkg_c", &empty)?.results.is_ok());
+                    assert!(run_lease(dispatch, 1, "pkg_b", &empty)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            let m_after_d2 = pool.metrics();
+            assert_eq!(m_after_d2.active_workers, 2);
+            assert_eq!(m_after_d2.worker_starts, 4);
+            assert_eq!(m_after_d2.worker_initializes, 4);
+            assert_eq!(m_after_d2.worker_package_switches, 0);
+            assert_eq!(pool.workspace_query_phase_count, Some(2));
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_artifact_context_survives_worker_retirement() -> io::Result<()> {
+            // Last parked worker fails: the next config must resolve a fresh
+            // automatically selected artifact instead of reusing the stale one.
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-artifact-tombstone", "pkg_a")?;
+                let worker_a = root.0.join("worker-a.sh");
+                let worker_b = root.0.join("worker-b.sh");
+                write_mock_worker_script(&worker_a)?;
+                write_mock_worker_script(&worker_b)?;
+                write_spawn_replies(
+                    &root.0,
+                    1,
+                    &[MockReply::Init, MockReply::Error("batch failed")],
+                )?;
+                write_spawn_replies(&root.0, 2, &[MockReply::Init, MockReply::empty_batch()])?;
+                workspace
+                    .resolved_artifacts
+                    .lock()
+                    .unwrap()
+                    .push_back(WorkerArtifact::Aot(worker_b.clone()));
+                let empty = source_baseline(&[]);
+                let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, true)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(worker_a));
+                assert!(
+                    pool.with_workspace_dispatch(
+                        &workspace,
+                        "cfg-1",
+                        2,
+                        1,
+                        &AssetVisibility::default(),
+                        |dispatch| {
+                            run_lease(dispatch, 0, "pkg_a", &empty)?.results?;
+                            Ok(())
+                        },
+                    )
+                    .is_err()
+                );
+                assert_eq!(pool.metrics().active_workers, 0);
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-2",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.worker_artifact, Some(WorkerArtifact::Aot(worker_b)));
+                assert_eq!(pool.metrics().worker_starts, 2);
+            }
+
+            // Ordinary initialize() for a different config after retiring
+            // parked workers likewise resolves a fresh artifact.
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-artifact-initialize", "pkg_a")?;
+                let worker_a = root.0.join("worker-a.sh");
+                let worker_b = root.0.join("worker-b.sh");
+                write_mock_worker_script(&worker_a)?;
+                write_mock_worker_script(&worker_b)?;
+                write_spawn_replies(&root.0, 1, &[MockReply::Init, MockReply::empty_batch()])?;
+                write_spawn_replies(&root.0, 2, &[MockReply::Init])?;
+                workspace
+                    .resolved_artifacts
+                    .lock()
+                    .unwrap()
+                    .push_back(WorkerArtifact::Aot(worker_b.clone()));
+                let empty = source_baseline(&[]);
+                let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, true)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(worker_a));
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                pool.initialize(&workspace, "pkg_c", "cfg-2", 2, &BTreeSet::new())?;
+                assert_eq!(pool.worker_artifact, Some(WorkerArtifact::Aot(worker_b)));
+                assert_eq!(pool.metrics().worker_starts, 2);
+                assert!(pool.parked_workspace.is_none());
+            }
+
+            // Background AOT becoming ready retires parked workers and the
+            // replacement starts from the AOT artifact.
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-artifact-aot", "pkg_a")?;
+                let worker_a = root.0.join("worker-a.sh");
+                let worker_b = root.0.join("worker-b.sh");
+                write_mock_worker_script(&worker_a)?;
+                write_mock_worker_script(&worker_b)?;
+                write_spawn_replies(&root.0, 1, &[MockReply::Init, MockReply::empty_batch()])?;
+                write_spawn_replies(&root.0, 2, &[MockReply::Init, MockReply::empty_batch()])?;
+                let empty = source_baseline(&[]);
+                let mut pool = WorkerPool::start_deferred(
+                    &workspace,
+                    worker_a.to_str().unwrap(),
+                    "unused",
+                    1,
+                    true,
+                )?;
+                pool.worker_artifact = Some(WorkerArtifact::Script);
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                *workspace.background_aot.lock().unwrap() = Some(worker_b.clone());
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.initial_packages(), vec![None]);
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.worker_artifact, Some(WorkerArtifact::Aot(worker_b)));
+                assert_eq!(pool.metrics().worker_starts, 2);
+            }
+
+            // A pinned artifact that still validates is kept across a config
+            // change; once it no longer validates, a fresh one is resolved.
+            {
+                let (root, workspace) =
+                    crate::test_support::TempDir::workspace("ws-artifact-pinned", "pkg_a")?;
+                let worker_a = root.0.join("worker-a.sh");
+                let worker_b = root.0.join("worker-b.sh");
+                write_mock_worker_script(&worker_a)?;
+                write_mock_worker_script(&worker_b)?;
+                write_spawn_replies(&root.0, 1, &[MockReply::Init, MockReply::empty_batch()])?;
+                write_spawn_replies(&root.0, 2, &[MockReply::Init, MockReply::empty_batch()])?;
+                write_spawn_replies(&root.0, 3, &[MockReply::Init, MockReply::empty_batch()])?;
+                let empty = source_baseline(&[]);
+                let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, true)?;
+                pool.worker_artifact = Some(WorkerArtifact::Aot(worker_a.clone()));
+                pool.pin_worker_artifact();
+                for config in ["cfg-1", "cfg-2"] {
+                    pool.with_workspace_dispatch(
+                        &workspace,
+                        config,
+                        2,
+                        1,
+                        &AssetVisibility::default(),
+                        |dispatch| {
+                            assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                            Ok(())
+                        },
+                    )?;
+                }
+                assert_eq!(
+                    pool.worker_artifact,
+                    Some(WorkerArtifact::Aot(worker_a.clone()))
+                );
+                workspace
+                    .pinned_current
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                workspace
+                    .resolved_artifacts
+                    .lock()
+                    .unwrap()
+                    .push_back(WorkerArtifact::Aot(worker_b.clone()));
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-3",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(pool.worker_artifact, Some(WorkerArtifact::Aot(worker_b)));
+                assert_eq!(pool.metrics().worker_starts, 3);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_preflight_seed_defers_background_aot_promotion() -> io::Result<()> {
+            let (root, workspace) =
+                crate::test_support::TempDir::workspace("ws-preflight-aot", "pkg_a")?;
+            let worker_a = root.0.join("worker-a.sh");
+            let worker_b = root.0.join("worker-b.sh");
+            write_mock_worker_script(&worker_a)?;
+            write_mock_worker_script(&worker_b)?;
+            write_spawn_replies(&root.0, 1, &[MockReply::Init, MockReply::empty_batch()])?;
+            write_spawn_replies(&root.0, 2, &[MockReply::Init, MockReply::empty_batch()])?;
+            *workspace.background_aot.lock().unwrap() = Some(worker_b.clone());
+            let empty = source_baseline(&[]);
+            let mut pool = WorkerPool::start_deferred(
+                &workspace,
+                worker_a.to_str().unwrap(),
+                "unused",
+                1,
+                true,
+            )?;
+            pool.worker_artifact = Some(WorkerArtifact::Script);
+            pool.initialize(&workspace, "pkg_a", "cfg-1", 2, &BTreeSet::new())?;
+            pool.mark_preflight_initialization();
+
+            // Dispatch consuming the preflight seed must not promote the
+            // artifact underneath it; the parked identity stays Script.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                1,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            assert_eq!(pool.worker_artifact, Some(WorkerArtifact::Script));
+            assert_eq!(
+                pool.parked_workspace
+                    .as_ref()
+                    .map(|parked| parked.identity.worker_artifact.clone()),
+                Some(Some(WorkerArtifact::Script))
+            );
+            assert_eq!(pool.metrics().worker_starts, 1);
+
+            // The next dispatch promotes to AOT and replaces the parked worker.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                1,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(dispatch.initial_packages(), vec![None]);
+                    assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            assert_eq!(pool.worker_artifact, Some(WorkerArtifact::Aot(worker_b)));
+            assert_eq!(pool.metrics().worker_starts, 2);
+            Ok(())
+        }
+
+        #[test]
+        fn pool_initialize_restarts_when_input_restrictions_change() -> io::Result<()> {
+            let (root, mut workspace) =
+                crate::test_support::TempDir::workspace("ws-restrictions", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            write_spawn_replies(&root.0, 1, &[MockReply::Init])?;
+            write_spawn_replies(&root.0, 2, &[MockReply::Init])?;
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, true)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+            pool.pin_worker_artifact();
+            pool.initialize(&workspace, "pkg_a", "cfg-1", 2, &BTreeSet::new())?;
+            workspace.input_restrictions =
+                BTreeMap::from([("pkg_a".to_owned(), vec!["lib/**".to_owned()])]);
+            pool.initialize(&workspace, "pkg_a", "cfg-1", 2, &BTreeSet::new())?;
+            assert_eq!(pool.metrics().worker_starts, 2);
+            assert_eq!(read_request(&root.0, 2, 1)?["type"], "initialize");
+            assert_eq!(
+                read_request(&root.0, 2, 1)?["input_restrictions"],
+                json!({"pkg_a": ["lib/**"]})
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_fingerprint_query_succeeds_across_consecutive_dispatches()
+        -> io::Result<()> {
+            let (root, workspace) =
+                crate::test_support::TempDir::workspace("ws-query-consecutive", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            write_spawn_replies(
+                &root.0,
+                1,
+                &[
+                    MockReply::Init,
+                    MockReply::empty_batch(),
+                    MockReply::Fingerprints(json!({
+                        "pkg_a|lib/a.dart": {"fingerprint": "fp-1", "deps": ["pkg_a|lib/b.dart"]}
+                    })),
+                    MockReply::boundary("pkg_a"),
+                    MockReply::empty_batch(),
+                    MockReply::Fingerprints(json!({
+                        "pkg_a|lib/a.dart": {"fingerprint": "fp-2", "deps": []}
+                    })),
+                ],
+            )?;
+
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, false)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+            let empty = source_baseline(&[]);
+            let entries = vec![("pkg_a|lib/a.dart".to_owned(), "d1".to_owned())];
+
+            // Dispatch 1 succeeds -> fingerprint query returns fp-1.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                1,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            let q1 =
+                pool.api_fingerprint_query(&workspace, &entries, &AssetVisibility::default())?;
+            assert_eq!(q1["pkg_a|lib/a.dart"].fingerprint.as_deref(), Some("fp-1"));
+            assert_eq!(
+                q1["pkg_a|lib/a.dart"].deps,
+                Some(vec!["pkg_a|lib/b.dart".to_owned()])
+            );
+
+            // Dispatch 2 reuses the same parked worker -> fingerprint query returns fp-2.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                2,
+                1,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(dispatch.initial_packages(), vec![Some("pkg_a".to_owned())]);
+                    assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            assert_eq!(pool.metrics().worker_starts, 1);
+            let q2 =
+                pool.api_fingerprint_query(&workspace, &entries, &AssetVisibility::default())?;
+            assert_eq!(q2["pkg_a|lib/a.dart"].fingerprint.as_deref(), Some("fp-2"));
+
+            // Dispatch 3 fails -> fingerprint query returns empty (no IPC sent).
+            assert!(
+                pool.with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    2,
+                    1,
+                    &AssetVisibility::default(),
+                    |_| Err::<(), _>(io::Error::other("controller failed")),
+                )
+                .is_err()
+            );
+            assert!(
+                pool.api_fingerprint_query(&workspace, &entries, &AssetVisibility::default())?
+                    .is_empty()
+            );
+            assert_eq!(pool.metrics().active_workers, 1);
+            Ok(())
+        }
+
+        #[test]
+        fn pool_prepare_launch_root_is_not_reused_for_another_root() -> io::Result<()> {
+            let (root, mut workspace) =
+                crate::test_support::TempDir::workspace("pool-launch-root", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            let executable_b = root.0.join("worker-b.sh");
+            write_mock_worker_script(&executable_b)?;
+            let executable_c = root.0.join("worker-c.sh");
+            write_mock_worker_script(&executable_c)?;
+            let root_a = root.0.join("a");
+            let root_b = root.0.join("b");
+            let root_c = root.0.join("c");
+            for dir in [&root_a, &root_b, &root_c] {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_spawn_replies(&root_a, 1, &[MockReply::Init])?;
+            write_spawn_replies(&root_b, 1, &[MockReply::Init])?;
+            write_spawn_replies(&root_c, 1, &[MockReply::Init])?;
+
+            workspace.root = root_a.clone();
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, true)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable.clone()));
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+            pool.resolver_usage.insert(
+                ("pkg_a:builder".to_owned(), "pkg_a:default".to_owned()),
+                true,
+            );
+
+            // Preparing another root invalidates the automatic artifact and
+            // starts an uninitialized process in that root.
+            workspace.root = root_b.clone();
+            workspace.input_restrictions =
+                BTreeMap::from([("pkg_a".to_owned(), vec!["lib/**".to_owned()])]);
+            workspace
+                .resolved_artifacts
+                .lock()
+                .unwrap()
+                .push_back(WorkerArtifact::Aot(executable_b.clone()));
+            pool.prepare_for_requests(&workspace, 1)?;
+            assert_eq!(pool.worker_launch_root.as_deref(), Some(root_b.as_path()));
+            assert_eq!(
+                pool.worker_artifact,
+                Some(WorkerArtifact::Aot(executable_b.clone()))
+            );
+            assert_eq!(pool.worker_artifact_root.as_deref(), Some(root_b.as_path()));
+            assert!(pool.resolver_usage.is_empty());
+            // Initializing the prepared root preserves its process and artifact.
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+            assert_eq!(pool.metrics().worker_starts, 2);
+            pool.resolver_usage.insert(
+                ("pkg_a:builder".to_owned(), "pkg_a:default".to_owned()),
+                true,
+            );
+
+            // Initializing a third root must restart in that root instead of
+            // sending its handshake to the process prepared in root B.
+            workspace.root = root_c.clone();
+            workspace
+                .resolved_artifacts
+                .lock()
+                .unwrap()
+                .push_back(WorkerArtifact::Aot(executable_c.clone()));
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+            assert_eq!(pool.metrics().worker_starts, 3);
+            assert_eq!(pool.worker_launch_root.as_deref(), Some(root_c.as_path()));
+            // The artifact resolved for root B must not be reused for root C.
+            assert_eq!(
+                pool.worker_artifact,
+                Some(WorkerArtifact::Aot(executable_c.clone()))
+            );
+            assert_eq!(pool.worker_artifact_root.as_deref(), Some(root_c.as_path()));
+            assert!(pool.resolver_usage.is_empty());
+            let request = read_request(&root_c, 1, 1)?;
+            assert_eq!(request["type"], "initialize");
+            assert_eq!(request["root"], root_c.to_string_lossy().as_ref());
+            Ok(())
+        }
+
+        #[test]
+        fn pool_prepare_artifact_is_not_reused_for_another_root() -> io::Result<()> {
+            let (root, mut workspace) =
+                crate::test_support::TempDir::workspace("pool-artifact-root", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            let executable_b = root.0.join("worker-b.sh");
+            write_mock_worker_script(&executable_b)?;
+            let executable_c = root.0.join("worker-c.sh");
+            write_mock_worker_script(&executable_c)?;
+            let root_a = root.0.join("a");
+            let root_b = root.0.join("b");
+            let root_c = root.0.join("c");
+            for dir in [&root_a, &root_b, &root_c] {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_spawn_replies(&root_a, 1, &[MockReply::Init])?;
+            write_spawn_replies(&root_c, 1, &[MockReply::Init])?;
+
+            workspace.root = root_a.clone();
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, true)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable.clone()));
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+
+            // Prepare root B without initializing it: preparation resolves
+            // B's artifact and starts an uninitialized B process, leaving no
+            // initialization context for B.
+            workspace.root = root_b.clone();
+            workspace.input_restrictions =
+                BTreeMap::from([("pkg_a".to_owned(), vec!["lib/**".to_owned()])]);
+            workspace
+                .resolved_artifacts
+                .lock()
+                .unwrap()
+                .push_back(WorkerArtifact::Aot(executable_b.clone()));
+            pool.prepare_for_requests(&workspace, 1)?;
+            assert_eq!(
+                pool.worker_artifact,
+                Some(WorkerArtifact::Aot(executable_b.clone()))
+            );
+            assert!(pool.artifact_context.is_none());
+
+            // Initializing root C must resolve C's artifact instead of
+            // reusing the catalog resolved for root B.
+            workspace.root = root_c.clone();
+            workspace
+                .resolved_artifacts
+                .lock()
+                .unwrap()
+                .push_back(WorkerArtifact::Aot(executable_c.clone()));
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+            assert_eq!(pool.metrics().worker_starts, 3);
+            assert_eq!(
+                pool.worker_artifact,
+                Some(WorkerArtifact::Aot(executable_c.clone()))
+            );
+            assert_eq!(pool.worker_artifact_root.as_deref(), Some(root_c.as_path()));
+            assert_eq!(pool.worker_launch_root.as_deref(), Some(root_c.as_path()));
+            let request = read_request(&root_c, 1, 1)?;
+            assert_eq!(request["type"], "initialize");
+            assert_eq!(request["root"], root_c.to_string_lossy().as_ref());
+            Ok(())
+        }
     }
 }
