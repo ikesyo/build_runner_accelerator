@@ -93,6 +93,11 @@ pub struct WorkerPool {
     worker_executable: String,
     worker_artifact: Option<WorkerArtifact>,
     artifact_context: Option<WorkerContextIdentity>,
+    /// Root the current ordinary/parked processes were launched in. A
+    /// process rejects initialization for another root, so preparation for
+    /// one root must not leave an uninitialized process that a later
+    /// initialize for a different root would try to reuse.
+    worker_launch_root: Option<PathBuf>,
     auto_worker_artifact: bool,
     allow_worker_artifact_upgrade: bool,
     max_jobs: usize,
@@ -221,6 +226,7 @@ impl WorkerPool {
             worker_executable,
             worker_artifact,
             artifact_context: None,
+            worker_launch_root: start_worker.then(|| workspace.root().to_path_buf()),
             auto_worker_artifact,
             allow_worker_artifact_upgrade: true,
             max_jobs,
@@ -330,6 +336,9 @@ impl WorkerPool {
         self.workspace_query_phase_count = None;
         for worker in self.workers.drain(..) {
             self.retired_metrics.add(worker.metrics());
+        }
+        if self.parked_workspace.is_none() {
+            self.worker_launch_root = None;
         }
     }
 
@@ -567,17 +576,28 @@ impl WorkerPool {
             // after parked workspace workers were retired), so a context
             // change must not reuse the previous automatically selected
             // artifact or processes started from it.
-            if self.adopt_artifact_context(workspace, context) {
+            if self.adopt_artifact_context(workspace, context.clone()) {
                 self.retire_workers(0);
                 self.initialized_workers = 0;
             }
-        } else {
-            // The signature-change logic below owns artifact resolution;
-            // record the context so it survives worker retirement.
-            self.artifact_context = Some(context);
         }
+        // When a homogeneous signature exists, the context is recorded only
+        // after the transition below succeeds. Recording it before artifact
+        // resolution would pair the new context with the previous artifact
+        // if resolution failed.
         self.retire_parked_workspace_workers();
         let root = workspace.root();
+        if !self.workers.is_empty()
+            && self
+                .worker_launch_root
+                .as_deref()
+                .is_some_and(|launch_root| launch_root != root)
+        {
+            self.retire_workers(0);
+            self.initialized = None;
+            self.initialized_workers = 0;
+            self.worker_launch_root = None;
+        }
         // Deferred filtered-watch pools materialize only when a build actually
         // reaches worker initialization. Ordinary callers retain eager start.
         if self.workers.is_empty() {
@@ -595,6 +615,7 @@ impl WorkerPool {
                         if self.worker_artifact.as_ref() != Some(&artifact) {
                             self.restart_workers(workspace, artifact)?;
                             self.initialize_pending_workers(root, package, phase_count)?;
+                            self.artifact_context = Some(context);
                             return Ok(());
                         }
                     }
@@ -610,6 +631,7 @@ impl WorkerPool {
             }
             self.worker_resets += reset_count as u64;
             self.initialize_pending_workers(root, package, phase_count)?;
+            self.artifact_context = Some(context);
             return Ok(());
         }
 
@@ -635,6 +657,7 @@ impl WorkerPool {
                     return Err(error);
                 }
                 self.initialized = Some(signature);
+                self.artifact_context = Some(context);
                 return Ok(());
             }
             let worker_artifact = if self.allow_worker_artifact_upgrade {
@@ -675,6 +698,7 @@ impl WorkerPool {
         self.input_restrictions = workspace.input_restrictions();
         self.initialize_pending_workers(root, package, phase_count)?;
         self.initialized = Some(signature);
+        self.artifact_context = Some(context);
         Ok(())
     }
 
@@ -702,6 +726,7 @@ impl WorkerPool {
         }
         self.worker_starts += worker_count as u64;
         self.worker_artifact = Some(worker_artifact);
+        self.worker_launch_root = Some(workspace.root().to_path_buf());
         self.initialized_workers = 0;
         Ok(())
     }
@@ -725,6 +750,17 @@ impl WorkerPool {
             self.initialized_workers = 0;
         }
         self.retire_parked_workspace_workers();
+        if !self.workers.is_empty()
+            && self
+                .worker_launch_root
+                .as_deref()
+                .is_some_and(|launch_root| launch_root != workspace.root())
+        {
+            self.retire_workers(0);
+            self.initialized = None;
+            self.initialized_workers = 0;
+            self.worker_launch_root = None;
+        }
         let target = target_worker_count(self.max_jobs, request_count);
         if target > self.workers.len() && self.worker_artifact.is_none() {
             self.worker_artifact = Some(workspace.resolve_worker_artifact(
@@ -750,6 +786,7 @@ impl WorkerPool {
             worker.stage_asset_digests(self.asset_digests.clone());
             self.workers.push(worker);
             self.worker_starts += 1;
+            self.worker_launch_root = Some(workspace.root().to_path_buf());
         }
         Ok(())
     }
@@ -1431,6 +1468,11 @@ impl WorkerPool {
             }
         }
         returned_parked.extend(unused_parked);
+        self.worker_launch_root = if returned_parked.is_empty() && self.workers.is_empty() {
+            None
+        } else {
+            Some(workspace.root().to_path_buf())
+        };
         if returned_parked.len() > self.max_jobs {
             for overflow in returned_parked.drain(self.max_jobs..) {
                 self.retired_metrics.add(overflow.worker.metrics());
@@ -2548,6 +2590,10 @@ done
 set -eu
 spawn=1
 while ! mkdir "spawn-$spawn" 2>/dev/null; do
+    if [ ! -d "spawn-$spawn" ]; then
+        echo "mock worker cannot create spawn marker spawn-$spawn" >&2
+        exit 1
+    fi
     spawn=$((spawn + 1))
 done
 step=0
@@ -4141,6 +4187,56 @@ done
                     .is_empty()
             );
             assert_eq!(pool.metrics().active_workers, 1);
+            Ok(())
+        }
+
+        #[test]
+        fn pool_prepare_launch_root_is_not_reused_for_another_root() -> io::Result<()> {
+            let (root, mut workspace) =
+                crate::test_support::TempDir::workspace("pool-launch-root", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            let root_a = root.0.join("a");
+            let root_b = root.0.join("b");
+            let root_c = root.0.join("c");
+            for dir in [&root_a, &root_b, &root_c] {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_spawn_replies(&root_a, 1, &[MockReply::Init])?;
+            write_spawn_replies(&root_c, 1, &[MockReply::Init])?;
+
+            workspace.root = root_a.clone();
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, true)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable.clone()));
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+
+            // Preparing another root invalidates the automatic artifact and
+            // starts an uninitialized process in that root.
+            workspace.root = root_b.clone();
+            workspace.input_restrictions =
+                BTreeMap::from([("pkg_a".to_owned(), vec!["lib/**".to_owned()])]);
+            workspace
+                .resolved_artifacts
+                .lock()
+                .unwrap()
+                .push_back(WorkerArtifact::Aot(executable.clone()));
+            pool.prepare_for_requests(&workspace, 1)?;
+            assert_eq!(pool.worker_launch_root.as_deref(), Some(root_b.as_path()));
+
+            // Initializing a third root must restart in that root instead of
+            // sending its handshake to the process prepared in root B.
+            workspace.root = root_c.clone();
+            workspace
+                .resolved_artifacts
+                .lock()
+                .unwrap()
+                .push_back(WorkerArtifact::Aot(executable));
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+            assert_eq!(pool.metrics().worker_starts, 3);
+            assert_eq!(pool.worker_launch_root.as_deref(), Some(root_c.as_path()));
+            let request = read_request(&root_c, 1, 1)?;
+            assert_eq!(request["type"], "initialize");
+            assert_eq!(request["root"], root_c.to_string_lossy().as_ref());
             Ok(())
         }
     }
