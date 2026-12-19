@@ -114,3 +114,12 @@ Two facts make most of it redundant:
   partial response. Even optional runtime-type probes must complete before
   publishing a manifest, so cold and warm generation cannot silently differ
   in runtime mapping or part-directive metadata because a probe failed.
+
+## Walking mutable sources for the probe key
+
+The one-shot manifest generator visits each mutable package's Dart sources
+synchronously. Compute each relative path once before sorting, then read
+the files in that order. Keep the existing UTF-8 path, NUL, file bytes,
+NUL framing and SHA-256 digest. An unreadable source still disables caching
+for this probe. This trades event-loop responsiveness during a local walk
+for fewer path conversions and asynchronous file operations.

@@ -114,7 +114,7 @@ Future<String?> _implementationScopedCacheKey(
       // directory name, and their contents are immutable for that identity.
       identities.add('$name@${p.basename(rootDir)}');
     } else {
-      final digest = await _libSourcesDigest(rootDir);
+      final digest = _libSourcesDigest(rootDir);
       if (digest == null) return null;
       identities.add('$name@$digest');
     }
@@ -205,24 +205,21 @@ String? _resolveRootUri(String rootUri, String configDir) {
 
 /// Digest of every Dart source under the package's `lib/` — the identity of
 /// a mutable (path/local) package for cache purposes.
-Future<String?> _libSourcesDigest(String packageRoot) async {
+String? _libSourcesDigest(String packageRoot) {
   try {
     final lib = Directory(p.join(packageRoot, 'lib'));
     if (!lib.existsSync()) return null;
-    final files = await lib
-        .list(recursive: true)
-        .where((entity) => entity is File && entity.path.endsWith('.dart'))
-        .cast<File>()
-        .toList();
-    files.sort(
-      (a, b) => p
-          .relative(a.path, from: lib.path)
-          .compareTo(p.relative(b.path, from: lib.path)),
-    );
+    // This pass runs in the one-shot generator. Compute the relative
+    // names once, and keep the exact order and framing of the probe key.
+    final files = [
+      for (final entity in lib.listSync(recursive: true))
+        if (entity is File && entity.path.endsWith('.dart'))
+          (name: p.relative(entity.path, from: lib.path), file: entity),
+    ]..sort((a, b) => a.name.compareTo(b.name));
     final buffer = BytesBuilder(copy: false);
-    for (final file in files) {
-      buffer.add(utf8.encode('${p.relative(file.path, from: lib.path)}\x00'));
-      buffer.add(await file.readAsBytes());
+    for (final entry in files) {
+      buffer.add(utf8.encode('${entry.name}\x00'));
+      buffer.add(entry.file.readAsBytesSync());
       buffer.addByte(0);
     }
     return sha256.convert(buffer.toBytes()).toString();
