@@ -182,6 +182,13 @@ pub(crate) fn run_with_config_session(
     let _wall = crate::wall::Session::new();
     let _build = crate::wall::Span::new("build_with_config");
     let _reads = crate::telemetry::WorkspaceReads::new(&workspace);
+    // A preflight mark is scoped to the build that performed it. Clear
+    // any mark a previous build left unconsumed (cutoff preflight
+    // followed by no work or a failure) so it cannot leak that build's
+    // guard/digests into this one.
+    if let Some(pool) = pool.as_deref_mut() {
+        pool.clear_preflight_initialization();
+    }
     let NativeFrontend {
         config: build_config,
         preflight,

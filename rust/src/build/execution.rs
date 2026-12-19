@@ -77,9 +77,10 @@ impl<'a> PoolHandle<'a> {
         }
     }
 
-    /// Borrows a preflight pool unchanged, or creates a deferred pool configured
-    /// with `retained_output_guard` and `asset_digests`. Borrowed pools keep
-    /// their existing configuration so workspace preflight handoff still matches.
+    /// Borrows a preflight pool unchanged, updates `retained_output_guard` and
+    /// `asset_digests` on a borrowed deferred/parked workspace pool, or creates
+    /// a deferred pool configured with both. Preflight pools keep their
+    /// existing configuration so workspace preflight handoff still matches.
     pub(super) fn start_deferred_or_reuse(
         pool: Option<&'a mut WorkerPool>,
         options: &Options,
@@ -89,7 +90,19 @@ impl<'a> PoolHandle<'a> {
         asset_digests: BTreeMap<String, String>,
     ) -> io::Result<Self> {
         match pool {
-            Some(existing) => Ok(Self::Borrowed(existing)),
+            Some(existing) => {
+                if !existing.has_preflight_initialization() {
+                    // No current-build preflight handoff: ordinary
+                    // initialized workers (stale preflight or failed
+                    // preflight query) cannot seed workspace dispatch,
+                    // so retire them and stage this build's guard and
+                    // digests on the deferred/parked pool.
+                    existing.discard_homogeneous_workers();
+                    existing.set_retained_output_guard(retained_output_guard);
+                    existing.set_asset_digests(asset_digests);
+                }
+                Ok(Self::Borrowed(existing))
+            }
             None => {
                 let (dart_binary, worker_command) = resolve_worker_launch(options, build_config)?;
                 let mut deferred = WorkerPool::start_deferred(
