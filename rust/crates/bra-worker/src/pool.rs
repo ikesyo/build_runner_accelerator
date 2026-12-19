@@ -93,6 +93,13 @@ pub struct WorkerPool {
     worker_executable: String,
     worker_artifact: Option<WorkerArtifact>,
     artifact_context: Option<WorkerContextIdentity>,
+    /// Root the selected worker artifact was resolved for. Tracked
+    /// separately from the initialization context because request
+    /// preparation can resolve an artifact for a root before any
+    /// initialization context exists for it; without this, preparing for
+    /// one root and then initializing another would reuse the first
+    /// root's builder catalog.
+    worker_artifact_root: Option<PathBuf>,
     /// Root the current ordinary/parked processes were launched in. A
     /// process rejects initialization for another root, so preparation for
     /// one root must not leave an uninitialized process that a later
@@ -226,6 +233,7 @@ impl WorkerPool {
             worker_executable,
             worker_artifact,
             artifact_context: None,
+            worker_artifact_root: start_worker.then(|| workspace.root().to_path_buf()),
             worker_launch_root: start_worker.then(|| workspace.root().to_path_buf()),
             auto_worker_artifact,
             allow_worker_artifact_upgrade: true,
@@ -401,6 +409,7 @@ impl WorkerPool {
         }
         if self.allow_worker_artifact_upgrade {
             self.worker_artifact = None;
+            self.worker_artifact_root = None;
             return true;
         }
         let current = self
@@ -422,8 +431,29 @@ impl WorkerPool {
             });
         if !current {
             self.worker_artifact = None;
+            self.worker_artifact_root = None;
             return true;
         }
+        false
+    }
+
+    /// Invalidates an automatically selected artifact resolved for a
+    /// different root. Returns true when the artifact was dropped. A
+    /// pinned artifact that still validates, or an explicitly configured
+    /// artifact, is accepted for the new root.
+    fn invalidate_artifact_from_other_root(&mut self, workspace: &dyn WorkerRuntime) -> bool {
+        if self.worker_artifact.is_none()
+            || self
+                .worker_artifact_root
+                .as_deref()
+                .is_none_or(|root| root == workspace.root())
+        {
+            return false;
+        }
+        if self.invalidate_auto_worker_artifact(workspace) {
+            return true;
+        }
+        self.worker_artifact_root = Some(workspace.root().to_path_buf());
         false
     }
 
@@ -728,6 +758,7 @@ impl WorkerPool {
         }
         self.worker_starts += worker_count as u64;
         self.worker_artifact = Some(worker_artifact);
+        self.worker_artifact_root = Some(workspace.root().to_path_buf());
         self.worker_launch_root = Some(workspace.root().to_path_buf());
         self.initialized_workers = 0;
         Ok(())
@@ -741,10 +772,12 @@ impl WorkerPool {
         request_count: usize,
     ) -> io::Result<()> {
         let _wall = bra_telemetry::wall::Span::new("pool_expand");
-        if self.artifact_context.as_ref().is_some_and(|context| {
-            context.root != workspace.root()
-                || context.input_restrictions != workspace.input_restrictions()
-        }) && self.invalidate_auto_worker_artifact(workspace)
+        let artifact_from_other_root = self.invalidate_artifact_from_other_root(workspace);
+        if artifact_from_other_root
+            || (self.artifact_context.as_ref().is_some_and(|context| {
+                context.root != workspace.root()
+                    || context.input_restrictions != workspace.input_restrictions()
+            }) && self.invalidate_auto_worker_artifact(workspace))
         {
             self.artifact_context = None;
             self.retire_workers(0);
@@ -772,6 +805,7 @@ impl WorkerPool {
                 &self.worker_executable,
                 self.auto_worker_artifact,
             )?);
+            self.worker_artifact_root = Some(workspace.root().to_path_buf());
         }
         let Some(worker_artifact) = self.worker_artifact.as_ref() else {
             return Ok(());
@@ -1318,6 +1352,12 @@ impl WorkerPool {
         };
         use std::sync::{OnceLock, mpsc};
         self.workspace_query_phase_count = None;
+        if self.invalidate_artifact_from_other_root(workspace) {
+            // A preflight seed started from the dropped artifact must not
+            // be consumed for this root; parked workers are retired by the
+            // identity comparison below.
+            self.discard_homogeneous_workers();
+        }
         let restrictions = workspace.input_restrictions();
         let preflight_seed = self.take_workspace_preflight_worker(
             workspace,
@@ -1344,6 +1384,7 @@ impl WorkerPool {
                     let artifact = WorkerArtifact::Aot(aot);
                     if self.worker_artifact.as_ref() != Some(&artifact) {
                         self.worker_artifact = Some(artifact);
+                        self.worker_artifact_root = Some(workspace.root().to_path_buf());
                     }
                 }
                 Ok(None) => {}
@@ -1448,6 +1489,7 @@ impl WorkerPool {
         });
         if let Some(Ok(artifact)) = factory.artifact.get() {
             self.worker_artifact = Some(artifact.clone());
+            self.worker_artifact_root = Some(workspace.root().to_path_buf());
         }
         let mut worker_error = None;
         let mut returned_parked = Vec::new();
@@ -4200,6 +4242,10 @@ done
                 crate::test_support::TempDir::workspace("pool-launch-root", "pkg_a")?;
             let executable = root.0.join("worker.sh");
             write_mock_worker_script(&executable)?;
+            let executable_b = root.0.join("worker-b.sh");
+            write_mock_worker_script(&executable_b)?;
+            let executable_c = root.0.join("worker-c.sh");
+            write_mock_worker_script(&executable_c)?;
             let root_a = root.0.join("a");
             let root_b = root.0.join("b");
             let root_c = root.0.join("c");
@@ -4207,6 +4253,7 @@ done
                 std::fs::create_dir_all(dir)?;
             }
             write_spawn_replies(&root_a, 1, &[MockReply::Init])?;
+            write_spawn_replies(&root_b, 1, &[MockReply::Init])?;
             write_spawn_replies(&root_c, 1, &[MockReply::Init])?;
 
             workspace.root = root_a.clone();
@@ -4227,10 +4274,18 @@ done
                 .resolved_artifacts
                 .lock()
                 .unwrap()
-                .push_back(WorkerArtifact::Aot(executable.clone()));
+                .push_back(WorkerArtifact::Aot(executable_b.clone()));
             pool.prepare_for_requests(&workspace, 1)?;
             assert_eq!(pool.worker_launch_root.as_deref(), Some(root_b.as_path()));
+            assert_eq!(
+                pool.worker_artifact,
+                Some(WorkerArtifact::Aot(executable_b.clone()))
+            );
+            assert_eq!(pool.worker_artifact_root.as_deref(), Some(root_b.as_path()));
             assert!(pool.resolver_usage.is_empty());
+            // Initializing the prepared root preserves its process and artifact.
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+            assert_eq!(pool.metrics().worker_starts, 2);
             pool.resolver_usage.insert(
                 ("pkg_a:builder".to_owned(), "pkg_a:default".to_owned()),
                 true,
@@ -4243,11 +4298,81 @@ done
                 .resolved_artifacts
                 .lock()
                 .unwrap()
-                .push_back(WorkerArtifact::Aot(executable));
+                .push_back(WorkerArtifact::Aot(executable_c.clone()));
             pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
             assert_eq!(pool.metrics().worker_starts, 3);
             assert_eq!(pool.worker_launch_root.as_deref(), Some(root_c.as_path()));
+            // The artifact resolved for root B must not be reused for root C.
+            assert_eq!(
+                pool.worker_artifact,
+                Some(WorkerArtifact::Aot(executable_c.clone()))
+            );
+            assert_eq!(pool.worker_artifact_root.as_deref(), Some(root_c.as_path()));
             assert!(pool.resolver_usage.is_empty());
+            let request = read_request(&root_c, 1, 1)?;
+            assert_eq!(request["type"], "initialize");
+            assert_eq!(request["root"], root_c.to_string_lossy().as_ref());
+            Ok(())
+        }
+
+        #[test]
+        fn pool_prepare_artifact_is_not_reused_for_another_root() -> io::Result<()> {
+            let (root, mut workspace) =
+                crate::test_support::TempDir::workspace("pool-artifact-root", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            let executable_b = root.0.join("worker-b.sh");
+            write_mock_worker_script(&executable_b)?;
+            let executable_c = root.0.join("worker-c.sh");
+            write_mock_worker_script(&executable_c)?;
+            let root_a = root.0.join("a");
+            let root_b = root.0.join("b");
+            let root_c = root.0.join("c");
+            for dir in [&root_a, &root_b, &root_c] {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_spawn_replies(&root_a, 1, &[MockReply::Init])?;
+            write_spawn_replies(&root_c, 1, &[MockReply::Init])?;
+
+            workspace.root = root_a.clone();
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, true)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable.clone()));
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+
+            // Prepare root B without initializing it: preparation resolves
+            // B's artifact and starts an uninitialized B process, leaving no
+            // initialization context for B.
+            workspace.root = root_b.clone();
+            workspace.input_restrictions =
+                BTreeMap::from([("pkg_a".to_owned(), vec!["lib/**".to_owned()])]);
+            workspace
+                .resolved_artifacts
+                .lock()
+                .unwrap()
+                .push_back(WorkerArtifact::Aot(executable_b.clone()));
+            pool.prepare_for_requests(&workspace, 1)?;
+            assert_eq!(
+                pool.worker_artifact,
+                Some(WorkerArtifact::Aot(executable_b.clone()))
+            );
+            assert!(pool.artifact_context.is_none());
+
+            // Initializing root C must resolve C's artifact instead of
+            // reusing the catalog resolved for root B.
+            workspace.root = root_c.clone();
+            workspace
+                .resolved_artifacts
+                .lock()
+                .unwrap()
+                .push_back(WorkerArtifact::Aot(executable_c.clone()));
+            pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+            assert_eq!(pool.metrics().worker_starts, 3);
+            assert_eq!(
+                pool.worker_artifact,
+                Some(WorkerArtifact::Aot(executable_c.clone()))
+            );
+            assert_eq!(pool.worker_artifact_root.as_deref(), Some(root_c.as_path()));
+            assert_eq!(pool.worker_launch_root.as_deref(), Some(root_c.as_path()));
             let request = read_request(&root_c, 1, 1)?;
             assert_eq!(request["type"], "initialize");
             assert_eq!(request["root"], root_c.to_string_lossy().as_ref());
