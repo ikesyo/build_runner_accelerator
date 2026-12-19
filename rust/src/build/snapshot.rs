@@ -100,6 +100,7 @@ pub(super) fn scan_initial_with(
         state,
         &mut current_snapshot,
         parallelism,
+        None,
     )?;
     drop(timer);
     filesystem_metrics.initial_dependencies_us = stage_started.elapsed().as_micros();
@@ -130,28 +131,31 @@ pub(super) fn scan_committed(
     let physical = PhysicalScan::new(workspace, None);
     let parallelism = scan_parallelism();
     let globs = tracked_globs(state);
-    let mut post_snapshot = if let Some(reuse_source) = reuse_source {
-        // The glob node is computed from post-publication bytes, even when
-        // reconciliation keeps build-start evidence for the asset itself.
-        let mut glob_members = BTreeSet::new();
+    // Glob digests need post-publication bytes even for dependencies outside
+    // the scanned packages. Apply the same exclusions to both readers.
+    let mut glob_members = BTreeSet::new();
+    if reuse_source.is_some() {
         for glob in &globs {
             glob_members.extend(glob_matches(workspace, glob)?);
         }
-        scan_packages_with_parallelism(
-            workspace,
-            scanned_packages,
-            parallelism,
-            &physical,
-            Some(&|asset| {
-                if glob_members.contains(asset) {
-                    return None;
-                }
-                reuse_source(asset)
-            }),
-        )?
-    } else {
-        scan_packages_with_parallelism(workspace, scanned_packages, parallelism, &physical, None)?
-    };
+    }
+    let reuse = reuse_source.map(|lookup| {
+        move |asset: &str| {
+            if glob_members.contains(asset) {
+                None
+            } else {
+                lookup(asset)
+            }
+        }
+    });
+    let lookup = reuse.as_ref().map(|f| f as SnapshotLookup<'_>);
+    let mut post_snapshot = scan_packages_with_parallelism(
+        workspace,
+        scanned_packages,
+        parallelism,
+        &physical,
+        lookup,
+    )?;
     let post_scan_us = post_scan_started.elapsed().as_micros();
 
     drop(scan);
@@ -165,7 +169,14 @@ pub(super) fn scan_committed(
         build_config,
         parallelism,
     )?;
-    add_tracked_dependency_assets(workspace, &physical, state, &mut post_snapshot, parallelism)?;
+    add_tracked_dependency_assets(
+        workspace,
+        &physical,
+        state,
+        &mut post_snapshot,
+        parallelism,
+        lookup,
+    )?;
     add_tracked_glob_assets(workspace, &physical, globs, &mut post_snapshot)?;
     let post_assets_us = post_assets_started.elapsed().as_micros();
 
@@ -220,6 +231,7 @@ fn add_tracked_dependency_assets(
     state: &GraphState,
     snapshot: &mut Snapshot,
     parallelism: usize,
+    reuse: Option<SnapshotLookup<'_>>,
 ) -> io::Result<()> {
     let mut seen = HashSet::new();
     let dependencies = state
@@ -230,7 +242,18 @@ fn add_tracked_dependency_assets(
                 .chain(action.reads.iter())
                 .chain(action.resolver_reads.iter())
         })
-        .filter(|&asset| seen.insert(asset) && !snapshot.contains_key(asset))
+        .filter(|&asset| {
+            if !seen.insert(asset) || snapshot.contains_key(asset) {
+                return false;
+            }
+            // Reconciliation retains these build-start bytes. First-time
+            // reads, edited sources and generated assets still go to disk.
+            if let Some(entry) = reuse.and_then(|lookup| lookup(asset)) {
+                snapshot.insert(asset.clone(), entry.clone());
+                return false;
+            }
+            true
+        })
         .collect();
     drop(seen);
     let missing = std::sync::LazyLock::new(|| digest_bytes(b"<missing>"));

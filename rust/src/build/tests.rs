@@ -797,6 +797,66 @@ fn check_post_process_deletion(retain: bool) -> io::Result<()> {
 }
 
 #[test]
+fn committed_dependencies_reuse_only_known_sources_outside_globs() -> io::Result<()> {
+    use crate::digest::digest_bytes;
+    use crate::protocol::GlobRead;
+    use crate::snapshot::{glob_asset_key, scan_packages};
+
+    let (_temp, workspace) = crate::test_support::TempDir::workspace("tracked-sources", "app")?;
+    let known = "app|lib/known.dart";
+    let member = "app|lib/member.dart";
+    let new = "app|lib/new.dart";
+    let removed = "app|lib/member_removed.dart";
+    for asset in [known, member, removed] {
+        fs::write(workspace.path_for_asset(asset)?, b"before")?;
+    }
+    let initial = scan_packages(&workspace, &BTreeSet::from(["app".into()]))?;
+    for asset in [known, member, new] {
+        fs::write(workspace.path_for_asset(asset)?, b"after")?;
+    }
+    fs::remove_file(workspace.path_for_asset(removed)?)?;
+    workspace.clear_asset_caches()?;
+    let glob = GlobRead {
+        package: "app".into(),
+        pattern: "lib/member*.dart".into(),
+    };
+    let action = ActionState {
+        input: known.into(),
+        reads: vec![removed.into()],
+        resolver_reads: vec![member.into(), new.into()],
+        glob_reads: vec![glob.clone()],
+        ..Default::default()
+    };
+    let state = GraphState {
+        actions: [("key".into(), action)].into(),
+        ..Default::default()
+    };
+    // Empty package set forces all four assets through tracked dependency reads.
+    let config = dirty_test_config(&[]);
+    let packages = BTreeSet::new();
+    let (post, _, _) = super::snapshot::scan_committed(
+        &workspace,
+        &state,
+        &config,
+        &packages,
+        Some(&|asset| initial.get(asset)),
+    )?;
+    let (fresh, _, _) =
+        super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+    assert_eq!(post[known].digest, digest_bytes(b"before"));
+    assert_eq!(fresh[known].digest, digest_bytes(b"after"));
+    for asset in [member, new] {
+        assert_eq!(post[asset].digest, digest_bytes(b"after"));
+    }
+    // A vanished glob member is still a tracked read. Preserve the old
+    // file evidence for the next edit, but exclude it from the new glob.
+    assert_eq!(post[removed], initial[removed]);
+    assert!(!fresh[removed].exists);
+    assert_eq!(post[&glob_asset_key(&glob)], fresh[&glob_asset_key(&glob)]);
+    Ok(())
+}
+
+#[test]
 fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::Result<()> {
     use super::commit::{CommitInputs, commit};
     use super::transaction::{PendingOutput, PendingTransaction, SourceEdit};
