@@ -333,6 +333,7 @@ impl WorkerPool {
         self.preflight_initialization = None;
         self.initialized = None;
         self.initialized_workers = 0;
+        self.resolver_usage.clear();
         self.workspace_query_phase_count = None;
         for worker in self.workers.drain(..) {
             self.retired_metrics.add(worker.metrics());
