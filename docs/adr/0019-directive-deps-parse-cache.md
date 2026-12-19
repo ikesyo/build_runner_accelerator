@@ -156,3 +156,16 @@ phase expiries, including unavailable loads. These diagnostics are separate
 from performance timing. See [the cycle-read benchmark report](../benchmarks/cycle-dependency-reads-2026-10/README.md)
 for evidence and limits; a repeated unavailable load is not a cache miss that can safely be
 eliminated.
+
+## Reusing decoded entries within a worker
+
+A resident worker keeps the immutable `AssetDeps` from successful packed
+reads and writes under the same asset and content key. Each lookup still
+follows the normal phased read and visibility rules. Eviction or a failed
+write falls back to the existing packed lookup and parser.
+
+One generation holds at most 8,192 records and 65,536 dependency edges.
+Clear it before either limit is exceeded and bypass it for larger records.
+These limits bound entry counts. Long asset paths can still increase memory
+use, and a working set larger than a generation can churn the cache.
+The persisted format and `BUILD_RUNNER_ACCELERATOR_DEP_CACHE=0` stay unchanged.

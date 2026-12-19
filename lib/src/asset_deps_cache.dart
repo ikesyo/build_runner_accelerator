@@ -72,9 +72,28 @@ final class AssetDepsCache {
     return '$id\n$contentDigest';
   }
 
+  // AssetDeps owns an immutable BuiltSet. Keep one bounded generation per
+  // worker across resolver resets. The loader still reads the current phase.
+  final _resident = <String, AssetDeps>{};
+  int _edges = 0;
+
+  void _remember(String key, AssetDeps deps) {
+    if (deps.deps.length > 65536) return;
+    if (_resident.length >= 8192 || _edges + deps.deps.length > 65536) {
+      _resident.clear();
+      _edges = 0;
+    }
+    _resident[key] = deps;
+    _edges += deps.deps.length;
+  }
+
   AssetDeps? lookup(String key) {
     final timer = workerSummaryMetrics.startTimer();
-    final deps = _lookup(key);
+    var deps = _resident[key];
+    if (deps == null) {
+      deps = _lookup(key);
+      if (deps != null) _remember(key, deps);
+    }
     if (timer != null) {
       workerSummaryMetrics.recordDepParseCacheLookup(
         timer.elapsedMicroseconds,
@@ -98,6 +117,7 @@ final class AssetDepsCache {
 
   void store(String key, AssetDeps deps) {
     final ids = deps.deps.map((id) => id.toString()).join('\n');
-    _packed.put(key, utf8.encode(ids));
+    _edges -= _resident.remove(key)?.deps.length ?? 0;
+    if (_packed.put(key, utf8.encode(ids))) _remember(key, deps);
   }
 }
