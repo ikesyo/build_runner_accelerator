@@ -148,12 +148,12 @@ delta keyed by interned asset ids.
 ## First discovery of a dependency
 
 A newly discovered dependency has no frontend digest yet. When a complete
-phased read returns the identical nonempty UTF-8 string decoded from the
+phased read returns the same nonempty UTF-8 text decoded from the
 worker's immutable source snapshot, use that snapshot's content digest for
 the directive cache. The resolver read collector can share the same digest.
 This lets the next build use its frontend key immediately.
 
 Reject byte order marks because decoding strips them. Missing snapshots,
-decoding failures, different string instances and incomplete reads retain
+decoding failures, unequal text and incomplete reads retain
 the old key selection. The decoded text lives only as long as its read
 cache entry. Builder byte reads still receive copies.

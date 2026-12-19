@@ -8,11 +8,14 @@ import 'package:crypto/crypto.dart';
 import 'package:test/test.dart';
 
 void main() {
-  test('only identical lossless Analyzer text shares the source digest', () {
+  test('only matching lossless Analyzer text shares the source digest', () {
     final source = AssetReadContent(utf8.encode('class Café {}'));
     expect(source.digestOfAnalyzerText('class Café {}'), isNull);
     final text = source.analyzerContent.stringValue();
-    expect(source.digestOfAnalyzerText('different'), isNull);
+    final decodedAgain = utf8.decode(source.bytes);
+    expect(identical(decodedAgain, text), isFalse);
+    expect(source.digestOfAnalyzerText(decodedAgain), blake3Hex(source.bytes));
+    expect(source.digestOfAnalyzerText('class Cafe {}'), isNull);
     expect(source.digestOfAnalyzerText(text), blake3Hex(utf8.encode(text)));
     expect(source.cachedContentDigest, isNotNull);
     final bom = AssetReadContent([0xef, 0xbb, 0xbf, ...source.bytes]);

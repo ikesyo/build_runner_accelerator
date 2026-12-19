@@ -39,7 +39,9 @@ final class AssetReadContent {
       return null;
     }
     try {
-      return identical(content.stringValue(), text) ? contentDigest : null;
+      // build_runner 2.15 can decode a fresh String on every call.
+      // Compare the full value even when the decoder does not memoize it.
+      return content.stringValue() == text ? contentDigest : null;
     } on FormatException {
       return null;
     }
