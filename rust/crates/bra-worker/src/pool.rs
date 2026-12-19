@@ -596,6 +596,7 @@ impl WorkerPool {
             self.retire_workers(0);
             self.initialized = None;
             self.initialized_workers = 0;
+            self.resolver_usage.clear();
             self.worker_launch_root = None;
         }
         // Deferred filtered-watch pools materialize only when a build actually
@@ -748,6 +749,7 @@ impl WorkerPool {
             self.retire_workers(0);
             self.initialized = None;
             self.initialized_workers = 0;
+            self.resolver_usage.clear();
         }
         self.retire_parked_workspace_workers();
         if !self.workers.is_empty()
@@ -759,6 +761,7 @@ impl WorkerPool {
             self.retire_workers(0);
             self.initialized = None;
             self.initialized_workers = 0;
+            self.resolver_usage.clear();
             self.worker_launch_root = None;
         }
         let target = target_worker_count(self.max_jobs, request_count);
@@ -4209,6 +4212,10 @@ done
             let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 1, true)?;
             pool.worker_artifact = Some(WorkerArtifact::Aot(executable.clone()));
             pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
+            pool.resolver_usage.insert(
+                ("pkg_a:builder".to_owned(), "pkg_a:default".to_owned()),
+                true,
+            );
 
             // Preparing another root invalidates the automatic artifact and
             // starts an uninitialized process in that root.
@@ -4222,6 +4229,11 @@ done
                 .push_back(WorkerArtifact::Aot(executable.clone()));
             pool.prepare_for_requests(&workspace, 1)?;
             assert_eq!(pool.worker_launch_root.as_deref(), Some(root_b.as_path()));
+            assert!(pool.resolver_usage.is_empty());
+            pool.resolver_usage.insert(
+                ("pkg_a:builder".to_owned(), "pkg_a:default".to_owned()),
+                true,
+            );
 
             // Initializing a third root must restart in that root instead of
             // sending its handshake to the process prepared in root B.
@@ -4234,6 +4246,7 @@ done
             pool.initialize(&workspace, "pkg_a", "cfg", 1, &BTreeSet::new())?;
             assert_eq!(pool.metrics().worker_starts, 3);
             assert_eq!(pool.worker_launch_root.as_deref(), Some(root_c.as_path()));
+            assert!(pool.resolver_usage.is_empty());
             let request = read_request(&root_c, 1, 1)?;
             assert_eq!(request["type"], "initialize");
             assert_eq!(request["root"], root_c.to_string_lossy().as_ref());
