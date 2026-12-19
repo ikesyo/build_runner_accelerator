@@ -495,7 +495,7 @@ class RemoteBuilderFilesystem implements BuilderFilesystem {
           snapshot.bytes.length,
         );
       }
-      content = AssetContent.bytes(snapshot.bytes);
+      content = snapshot.analyzerContent;
     } on AssetNotFoundException {
       await ChildProcess.exitDueToAssetDeleted(id);
     }

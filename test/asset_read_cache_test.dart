@@ -8,6 +8,20 @@ import 'package:crypto/crypto.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('only identical lossless Analyzer text shares the source digest', () {
+    final source = AssetReadContent(utf8.encode('class Café {}'));
+    expect(source.digestOfAnalyzerText('class Café {}'), isNull);
+    final text = source.analyzerContent.stringValue();
+    expect(source.digestOfAnalyzerText('different'), isNull);
+    expect(source.digestOfAnalyzerText(text), blake3Hex(utf8.encode(text)));
+    expect(source.cachedContentDigest, isNotNull);
+    final bom = AssetReadContent([0xef, 0xbb, 0xbf, ...source.bytes]);
+    expect(bom.digestOfAnalyzerText(bom.analyzerContent.stringValue()), isNull);
+    final invalid = AssetReadContent([0xff]);
+    invalid.analyzerContent;
+    expect(invalid.digestOfAnalyzerText('invalid'), isNull);
+  });
+
   test('asset MD5 matches concatenation across block boundaries and IDs', () {
     for (final path in ['lib/a.dart', 'lib/café.dart', 'lib/日本😀.dart']) {
       final id = AssetId('app', path);
