@@ -299,6 +299,9 @@ class RemoteAssetReaderWriter extends ReaderWriter {
 
   void endAction() => _state.endAction();
 
+  String? digestOfAnalyzerText(AssetId id, String text) =>
+      _state.readCache.contentFor(id)?.digestOfAnalyzerText(text);
+
   /// Batch-resolves [ids] through the `resolve_assets` RPC and warms the
   /// shared read/readable caches with the results, so the dep-walk's
   /// subsequent [canRead]/[readAsBytes] calls hit cache instead of paying a
