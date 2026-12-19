@@ -489,12 +489,21 @@ fn run_watch_build_inner(
     Ok(())
 }
 
+fn quiet_window(interval_ms: Option<u64>, paths: &BTreeSet<PathBuf>) -> Duration {
+    let single_dart = paths.len() == 1
+        && paths
+            .first()
+            .and_then(|path| path.extension())
+            .is_some_and(|ext| ext == "dart");
+    Duration::from_millis(interval_ms.unwrap_or(if single_dart { 15 } else { 200 }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wait_for_relevant_event(
     receiver: &Receiver<notify::Result<Event>>,
     workspace: &WatchPaths,
     generated_outputs: &GeneratedOutputs,
-    debounce_ms: u64,
+    debounce_ms: Option<u64>,
     stock_config_path: Option<&str>,
     previous_state: Option<&GraphState>,
     last_build_succeeded: bool,
@@ -528,7 +537,8 @@ fn wait_for_relevant_event(
         // deadline caps the total wait, so sustained unrelated writes (for
         // example a background AOT compile under .dart_tool) cannot starve
         // the rebuild.
-        let debounce = Duration::from_millis(debounce_ms);
+        // A second path in the same burst restores the longer window.
+        let debounce = quiet_window(debounce_ms, &changed_paths);
         let deadline = Instant::now() + debounce.saturating_mul(8).max(Duration::from_secs(2));
         let mut quiet_until = Instant::now() + debounce;
         loop {
@@ -555,7 +565,7 @@ fn wait_for_relevant_event(
                         changed_paths
                             .extend(event.paths.iter().map(|path| normalized_watch_path(path)));
                         added_paths.extend(added_event_paths(&event));
-                        quiet_until = Instant::now() + debounce;
+                        quiet_until = Instant::now() + quiet_window(debounce_ms, &changed_paths);
                     }
                 }
                 Ok(Err(_)) => {}
@@ -860,6 +870,28 @@ fn is_relevant_event(
 #[cfg(test)]
 mod manifest_tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_dart_path_shortens_the_default_quiet_window() {
+        let mut paths = BTreeSet::from([PathBuf::from("lib/model.dart")]);
+        let parse = |args: &[&str]| {
+            Options::parse(args.iter().map(|arg| arg.to_string()))
+                .unwrap()
+                .interval_ms
+        };
+        assert_eq!(quiet_window(parse(&["watch"]), &paths).as_millis(), 15);
+        assert_eq!(
+            quiet_window(parse(&["watch", "--interval-ms=200"]), &paths).as_millis(),
+            200
+        );
+        paths.insert(PathBuf::from("lib/other.dart"));
+        assert_eq!(quiet_window(None, &paths).as_millis(), 200);
+        assert_eq!(quiet_window(Some(30), &paths).as_millis(), 30);
+        assert_eq!(
+            quiet_window(None, &BTreeSet::from([PathBuf::from("build.yaml")])).as_millis(),
+            200
+        );
+    }
 
     #[test]
     fn rename_event_paths_preserve_modes_and_filter_any_to_existing_files() {
