@@ -806,13 +806,15 @@ fn committed_dependencies_reuse_only_known_sources_outside_globs() -> io::Result
     let known = "app|lib/known.dart";
     let member = "app|lib/member.dart";
     let new = "app|lib/new.dart";
-    for asset in [known, member] {
+    let removed = "app|lib/member_removed.dart";
+    for asset in [known, member, removed] {
         fs::write(workspace.path_for_asset(asset)?, b"before")?;
     }
     let initial = scan_packages(&workspace, &BTreeSet::from(["app".into()]))?;
     for asset in [known, member, new] {
         fs::write(workspace.path_for_asset(asset)?, b"after")?;
     }
+    fs::remove_file(workspace.path_for_asset(removed)?)?;
     workspace.clear_asset_caches()?;
     let glob = GlobRead {
         package: "app".into(),
@@ -820,6 +822,7 @@ fn committed_dependencies_reuse_only_known_sources_outside_globs() -> io::Result
     };
     let action = ActionState {
         input: known.into(),
+        reads: vec![removed.into()],
         resolver_reads: vec![member.into(), new.into()],
         glob_reads: vec![glob.clone()],
         ..Default::default()
@@ -828,7 +831,7 @@ fn committed_dependencies_reuse_only_known_sources_outside_globs() -> io::Result
         actions: [("key".into(), action)].into(),
         ..Default::default()
     };
-    // Empty package set forces all three assets through tracked dependency reads.
+    // Empty package set forces all four assets through tracked dependency reads.
     let config = dirty_test_config(&[]);
     let packages = BTreeSet::new();
     let (post, _, _) = super::snapshot::scan_committed(
@@ -845,6 +848,10 @@ fn committed_dependencies_reuse_only_known_sources_outside_globs() -> io::Result
     for asset in [member, new] {
         assert_eq!(post[asset].digest, digest_bytes(b"after"));
     }
+    // A vanished glob member is still a tracked read. Preserve the old
+    // file evidence for the next edit, but exclude it from the new glob.
+    assert_eq!(post[removed], initial[removed]);
+    assert!(!fresh[removed].exists);
     assert_eq!(post[&glob_asset_key(&glob)], fresh[&glob_asset_key(&glob)]);
     Ok(())
 }
