@@ -247,7 +247,7 @@ mod batch_transport {
         if switch_fails {
             assert_eq!(run.outcome.initializes, 1);
             assert_eq!(run.outcome.package_switches, 0);
-            assert!(run.outcome.worker.is_none());
+            assert!(run.outcome.parked.is_none());
             return Ok(());
         }
         assert_eq!(run.raw_request(4)?["type"], "build_batch");
@@ -854,7 +854,7 @@ fi
         assert_eq!(run.outcome.initializes, 1);
         assert_eq!(run.outcome.package_switches, 3);
         assert_eq!(run.outcome.resets, 3);
-        assert!(run.outcome.worker.is_some());
+        assert!(run.outcome.parked.is_some());
 
         for (id, package) in [(4, "other"), (6, "example"), (9, "other")] {
             let switch_req = run.request(id)?;
@@ -934,7 +934,7 @@ fi
         assert_eq!(run.outcome.initializes, 1);
         assert_eq!(run.outcome.package_switches, 1);
         assert_eq!(run.outcome.resets, 2);
-        assert!(run.outcome.worker.is_some());
+        assert!(run.outcome.parked.is_some());
 
         let switch_req = run.request(4)?;
         assert_eq!(switch_req["type"], "set_package");
@@ -991,7 +991,7 @@ fi
             assert_eq!(run.outcome.initializes, 1);
             assert_eq!(run.outcome.package_switches, 0);
             assert_eq!(run.outcome.resets, 1);
-            assert!(run.outcome.worker.is_none());
+            assert!(run.outcome.parked.is_none());
 
             let switch_req = run.request(4)?;
             assert_eq!(switch_req["type"], "set_package");
@@ -1106,7 +1106,7 @@ fi
             assert_eq!(run.completions[0].results.as_ref().unwrap().len(), 1);
             assert!(run.completions[1].results.is_err());
             assert_eq!(run.outcome.resets, 1);
-            assert!(run.outcome.worker.is_none());
+            assert!(run.outcome.parked.is_none());
             let failed_req = run.raw_request(4)?;
             assert!(
                 !std::path::Path::new(failed_req["overlay_blob"]["path"].as_str().unwrap())
@@ -1575,8 +1575,8 @@ exit 0
                 Case::Valid => {
                     assert_eq!(completion.results?.len(), 1);
                     assert_eq!(outcome.resets, 1);
-                    let worker = outcome.worker.as_ref().expect("worker stays alive");
-                    assert_eq!(worker.metrics().batch_pre_encoded, 1);
+                    let parked = outcome.parked.as_ref().expect("worker stays alive");
+                    assert_eq!(parked.worker.metrics().batch_pre_encoded, 1);
                     let req3: Value = serde_json::from_reader(fs::File::open(
                         root.path().join("request-3.json"),
                     )?)?;
@@ -1590,7 +1590,7 @@ exit 0
                         "expected reset ACK protocol error, got: {err}"
                     );
                     assert_eq!(outcome.resets, 0);
-                    assert!(outcome.worker.is_none());
+                    assert!(outcome.parked.is_none());
                     let probe_status: i32 = fs::read_to_string(root.path().join("probe_status"))?
                         .trim()
                         .parse()
