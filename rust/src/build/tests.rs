@@ -872,6 +872,7 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
     let member = "app|lib/glob.txt";
     let edit = "app|lib/edit.dart";
     let write = "app|lib/output.dart";
+    let primary = "app|lib/primary.dart";
     let delete = "app|lib/obsolete.dart";
     let cached = "app|lib/cache.out";
     let new_source = "app|lib/new.txt";
@@ -885,7 +886,7 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
         pattern: "lib/glob*.txt".into(),
     };
 
-    for asset in [source, member, edit, write, delete] {
+    for asset in [source, member, edit, write, delete, primary] {
         fs::write(workspace.path_for_asset(asset)?, b"before")?;
     }
     let initial = crate::snapshot::scan_packages(&workspace, &packages)?;
@@ -933,6 +934,21 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
     transaction
         .pending_deletions
         .push((builder.definition.build_to, delete.into()));
+    // A post-process action deletes a tracked source, not a generated output.
+    transaction.pending_actions.insert(
+        "post-process".into(),
+        ActionState {
+            input: primary.into(),
+            ..ActionState::default()
+        },
+    );
+    transaction.merge_dep_graph(
+        &mut state,
+        BTreeMap::from([(primary.into(), vec![source.into()])]),
+    );
+    transaction
+        .pending_deletions
+        .push((BuildTo::Source, primary.into()));
     transaction.source_edits.insert(
         edit.into(),
         SourceEdit {
@@ -969,11 +985,13 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
     assert!(recomputed[new_source].exists);
     assert!(recomputed[cached].exists);
     assert!(!recomputed.contains_key(delete));
+    assert!(!recomputed[primary].exists);
+    assert!(!state.resolver_dep_graph.contains_key(primary));
     assert!(!state.has_resolver_cycle());
     assert!(!state.resolver_dep_graph.contains_key(delete));
     assert!(!state.resolver_dep_graph.contains_key(write));
     assert_eq!(state.resolver_dep_graph[edit], [write]);
-    for asset in [source, member] {
+    for asset in [source, member, primary] {
         recomputed.insert(asset.into(), initial[asset].clone());
     }
     assert_eq!(state.assets, recomputed);
