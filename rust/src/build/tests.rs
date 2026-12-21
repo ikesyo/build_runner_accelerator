@@ -797,6 +797,66 @@ fn check_post_process_deletion(retain: bool) -> io::Result<()> {
 }
 
 #[test]
+fn committed_dependencies_reuse_only_known_sources_outside_globs() -> io::Result<()> {
+    use crate::digest::digest_bytes;
+    use crate::protocol::GlobRead;
+    use crate::snapshot::{glob_asset_key, scan_packages};
+
+    let (_temp, workspace) = crate::test_support::TempDir::workspace("tracked-sources", "app")?;
+    let known = "app|lib/known.dart";
+    let member = "app|lib/member.dart";
+    let new = "app|lib/new.dart";
+    let removed = "app|lib/member_removed.dart";
+    for asset in [known, member, removed] {
+        fs::write(workspace.path_for_asset(asset)?, b"before")?;
+    }
+    let initial = scan_packages(&workspace, &BTreeSet::from(["app".into()]))?;
+    for asset in [known, member, new] {
+        fs::write(workspace.path_for_asset(asset)?, b"after")?;
+    }
+    fs::remove_file(workspace.path_for_asset(removed)?)?;
+    workspace.clear_asset_caches()?;
+    let glob = GlobRead {
+        package: "app".into(),
+        pattern: "lib/member*.dart".into(),
+    };
+    let action = ActionState {
+        input: known.into(),
+        reads: vec![removed.into()],
+        resolver_reads: vec![member.into(), new.into()],
+        glob_reads: vec![glob.clone()],
+        ..Default::default()
+    };
+    let state = GraphState {
+        actions: [("key".into(), action)].into(),
+        ..Default::default()
+    };
+    // Empty package set forces all four assets through tracked dependency reads.
+    let config = dirty_test_config(&[]);
+    let packages = BTreeSet::new();
+    let (post, _, _) = super::snapshot::scan_committed(
+        &workspace,
+        &state,
+        &config,
+        &packages,
+        Some(&|asset| initial.get(asset)),
+    )?;
+    let (fresh, _, _) =
+        super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+    assert_eq!(post[known].digest, digest_bytes(b"before"));
+    assert_eq!(fresh[known].digest, digest_bytes(b"after"));
+    for asset in [member, new] {
+        assert_eq!(post[asset].digest, digest_bytes(b"after"));
+    }
+    // A vanished glob member is still a tracked read. Preserve the old
+    // file evidence for the next edit, but exclude it from the new glob.
+    assert_eq!(post[removed], initial[removed]);
+    assert!(!fresh[removed].exists);
+    assert_eq!(post[&glob_asset_key(&glob)], fresh[&glob_asset_key(&glob)]);
+    Ok(())
+}
+
+#[test]
 fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::Result<()> {
     use super::commit::{CommitInputs, commit};
     use super::transaction::{PendingOutput, PendingTransaction, SourceEdit};
@@ -812,6 +872,7 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
     let member = "app|lib/glob.txt";
     let edit = "app|lib/edit.dart";
     let write = "app|lib/output.dart";
+    let primary = "app|lib/primary.dart";
     let delete = "app|lib/obsolete.dart";
     let cached = "app|lib/cache.out";
     let new_source = "app|lib/new.txt";
@@ -825,7 +886,7 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
         pattern: "lib/glob*.txt".into(),
     };
 
-    for asset in [source, member, edit, write, delete] {
+    for asset in [source, member, edit, write, delete, primary] {
         fs::write(workspace.path_for_asset(asset)?, b"before")?;
     }
     let initial = crate::snapshot::scan_packages(&workspace, &packages)?;
@@ -873,6 +934,21 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
     transaction
         .pending_deletions
         .push((builder.definition.build_to, delete.into()));
+    // A post-process action deletes a tracked source, not a generated output.
+    transaction.pending_actions.insert(
+        "post-process".into(),
+        ActionState {
+            input: primary.into(),
+            ..ActionState::default()
+        },
+    );
+    transaction.merge_dep_graph(
+        &mut state,
+        BTreeMap::from([(primary.into(), vec![source.into()])]),
+    );
+    transaction
+        .pending_deletions
+        .push((BuildTo::Source, primary.into()));
     transaction.source_edits.insert(
         edit.into(),
         SourceEdit {
@@ -909,11 +985,13 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
     assert!(recomputed[new_source].exists);
     assert!(recomputed[cached].exists);
     assert!(!recomputed.contains_key(delete));
+    assert!(!recomputed[primary].exists);
+    assert!(!state.resolver_dep_graph.contains_key(primary));
     assert!(!state.has_resolver_cycle());
     assert!(!state.resolver_dep_graph.contains_key(delete));
     assert!(!state.resolver_dep_graph.contains_key(write));
     assert_eq!(state.resolver_dep_graph[edit], [write]);
-    for asset in [source, member] {
+    for asset in [source, member, primary] {
         recomputed.insert(asset.into(), initial[asset].clone());
     }
     assert_eq!(state.assets, recomputed);
@@ -7991,6 +8069,122 @@ fn workspace_execution_configures_new_deferred_pool_but_preserves_borrowed_pool(
             !root
                 .join(format!("request-{}.json", expected_steps + 1))
                 .exists()
+        );
+    }
+
+    // Case 4: A preflight mark left by an earlier build is cleared at
+    // session entry; the borrowed pool must discard the stale homogeneous
+    // worker and stage this build's guard and digests instead of leaking
+    // the earlier build's configuration.
+    {
+        let builder = configured_builder("copy", "app:default", 0, 0);
+        let (temporary, workspace, config, plan, spec) =
+            make_workspace(builder, b"class A {}\n", "app|lib/a.out.dart")?;
+        let root = &temporary.0;
+        let mut mock = MockCutoffWorker::new(root, "ws-stale-preflight.sh")?;
+        mock.control("initialized")?;
+        mock.simple_batch("success", Some(("app|lib/a.out.dart", b"fresh")))?;
+        // The replacement worker is a second process, so replies are chosen
+        // by request type (initialize id 1, batch id 2 in each process) and
+        // every request is appended to requests.jsonl for assertions.
+        fs::write(
+            &mock.executable,
+            r#"#!/bin/sh
+set -eu
+while :; do
+    header=$(dd bs=1 count=4 2>/dev/null | od -An -tu1)
+    [ -n "$header" ] || exit 0
+    set -- $header
+    length=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+    dd bs=1 count="$length" of=request-current.json 2>/dev/null
+    cat request-current.json >> requests.jsonl
+    printf '\n' >> requests.jsonl
+    if grep -q '"type":"initialize"' request-current.json; then
+        cat response-1.bin
+    else
+        cat response-2.bin
+    fi
+done
+"#,
+        )?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mock.executable, fs::Permissions::from_mode(0o700))?;
+        }
+
+        let executable = mock.executable.to_str().unwrap();
+        let mut options = crate::cli::Options::parse(
+            [
+                "build", "--dart", executable, "--worker", executable, "--jobs", "1",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )?;
+        options
+            .workspace_output_packages
+            .insert("app".into(), root.clone());
+
+        let mut pool = WorkerPool::start(&workspace, executable, executable, 1, false)?;
+        pool.set_retained_output_guard(false);
+        pool.set_asset_digests(BTreeMap::from([(
+            "app|lib/a.dart".into(),
+            "b3-stale".into(),
+        )]));
+        pool.initialize(
+            &workspace,
+            "app",
+            "config",
+            config.phase_count(),
+            &BTreeSet::new(),
+        )?;
+        pool.mark_preflight_initialization();
+        // Session entry for the next build clears the unconsumed mark.
+        pool.clear_preflight_initialization();
+        options.worker = None;
+
+        let mut state = GraphState::default();
+        let dirty_plan = super::dirty::DirtyPlan {
+            dirty: vec![spec],
+            pending: Default::default(),
+            other_dirty: Vec::new(),
+            lazy_force_keys: BTreeSet::new(),
+            deleted_actions: Vec::new(),
+        };
+        let fresh_digests = BTreeMap::from([("app|lib/a.dart".into(), "b3-fresh".into())]);
+        let result = run(
+            Some(&mut pool),
+            ExecutionInputs {
+                options: &options,
+                workspace: &workspace,
+                state: &mut state,
+                build_config: &config,
+                config_digest: "config",
+                plan: &plan,
+                dirty_plan,
+                retained_output_guard: true,
+                asset_digests: fresh_digests.clone(),
+            },
+        )?;
+        assert_eq!(result.pool_metrics.unwrap().worker_starts, 2);
+        assert_eq!(pool.asset_digests(), Some(&fresh_digests));
+        let requests = fs::read_to_string(root.join("requests.jsonl"))?
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["type"], "initialize");
+        assert_eq!(requests[0]["retained_output_guard"], false);
+        assert_eq!(requests[1]["type"], "initialize");
+        assert_eq!(requests[1]["retained_output_guard"], true);
+        assert_eq!(requests[2]["type"], "build_batch");
+        // Digest keys are interned indexes on the wire; the staged value
+        // must be this build's, not the stale preflight build's.
+        assert!(
+            requests[2]["asset_digests"]
+                .as_object()
+                .is_some_and(|digests| digests.values().any(|value| value == "b3-fresh")),
+            "batch digests: {}",
+            requests[2]["asset_digests"]
         );
     }
 

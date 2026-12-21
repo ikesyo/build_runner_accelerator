@@ -1,5 +1,5 @@
 //! Bounded workspace leases with one package context per resident process.
-use super::client::{WorkerClient, WorkspaceResetDeltaRequest};
+use super::client::{WorkerClient, WorkerClientMetrics, WorkspaceResetDeltaRequest};
 use super::overlay_blob::{OverlayBlob, empty_overlay_blob_metadata};
 use super::request::BuildRequest;
 use crate::WorkerRuntime;
@@ -525,7 +525,7 @@ pub struct WorkspaceCompletion {
 pub struct WorkspaceDispatch {
     pub(super) leases: Vec<mpsc::SyncSender<WorkspaceLease>>,
     pub(super) completions: mpsc::Receiver<WorkspaceCompletion>,
-    pub(super) seeded_package: Option<String>,
+    pub(super) initial_packages: Vec<Option<String>>,
 }
 
 impl WorkspaceDispatch {
@@ -534,11 +534,7 @@ impl WorkspaceDispatch {
     }
 
     pub fn initial_packages(&self) -> Vec<Option<String>> {
-        let mut packages = vec![None; self.leases.len()];
-        if let (Some(slot), Some(package)) = (packages.first_mut(), &self.seeded_package) {
-            *slot = Some(package.clone());
-        }
-        packages
+        self.initial_packages.clone()
     }
 
     pub fn send(&self, worker: usize, mut lease: WorkspaceLease) -> io::Result<()> {
@@ -610,14 +606,49 @@ pub(super) struct WorkspaceWorkerFactory<'a> {
     pub(super) visibility: &'a AssetVisibility,
 }
 
+/// Resident state of a workspace dispatch worker parked between dispatches.
+///
+/// Only workers whose active package and delta-reset baseline state are
+/// provably known are parked; workers that fail initialization, package
+/// switch, reset, batch RPC, or panic are retired instead. A worker that ran
+/// a lease carries per-build Dart state (read caches, produced outputs, and
+/// sent-report ledgers) that the overlay baseline does not describe, so its
+/// first lease in a later dispatch starts with a non-preserving package
+/// switch that clears that state and advances the reset epoch before any
+/// baseline delta is sent.
+pub(super) struct ParkedWorkspaceWorker {
+    pub(super) worker: WorkerClient,
+    pub(super) package: Option<String>,
+    pub(super) acked_baseline: Arc<WorkspaceBaseline>,
+    pub(super) synchronized_empty: Option<Arc<WorkspaceBaseline>>,
+    pub(super) fresh_empty_context: bool,
+    pub(super) needs_build_boundary: bool,
+}
+
+impl ParkedWorkspaceWorker {
+    /// Wraps a read-only preflight-initialized worker whose resolver context
+    /// is proven fresh and empty at the epoch's initial baseline.
+    pub(super) fn from_preflight(worker: WorkerClient, package: String) -> Self {
+        Self {
+            worker,
+            package: Some(package),
+            acked_baseline: WorkspaceBaseline::empty(),
+            synchronized_empty: None,
+            fresh_empty_context: true,
+            needs_build_boundary: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct WorkspaceWorkerOutcome {
-    pub(super) worker: Option<WorkerClient>,
+    pub(super) parked: Option<ParkedWorkspaceWorker>,
     pub(super) starts: u64,
     pub(super) initializes: u64,
     pub(super) package_switches: u64,
     pub(super) resets: u64,
     pub(super) reset_metrics: WorkspaceResetMetrics,
+    pub(super) retired_metrics: WorkerClientMetrics,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -649,20 +680,30 @@ pub(super) fn run_worker(
     factory: &WorkspaceWorkerFactory<'_>,
     leases: mpsc::Receiver<WorkspaceLease>,
     completions: mpsc::Sender<WorkspaceCompletion>,
-    seed: Option<(WorkerClient, String)>,
+    seed: Option<ParkedWorkspaceWorker>,
 ) -> WorkspaceWorkerOutcome {
     let mut outcome = WorkspaceWorkerOutcome::default();
-    let mut package = None;
-    let mut fresh_empty_context = false;
-    if let Some((worker, seeded_package)) = seed {
-        outcome.worker = Some(worker);
-        package = Some(seeded_package);
-        fresh_empty_context = true;
-    }
     let empty_baseline = WorkspaceBaseline::empty();
-    let mut acked_baseline = Arc::clone(&empty_baseline);
-    let mut synchronized_empty: Option<Arc<WorkspaceBaseline>> = None;
+    let (
+        mut worker,
+        mut package,
+        mut acked_baseline,
+        mut synchronized_empty,
+        mut fresh_empty_context,
+        mut needs_build_boundary,
+    ) = match seed {
+        Some(parked) => (
+            Some(parked.worker),
+            parked.package,
+            parked.acked_baseline,
+            parked.synchronized_empty,
+            parked.fresh_empty_context,
+            parked.needs_build_boundary,
+        ),
+        None => (None, None, Arc::clone(&empty_baseline), None, false, false),
+    };
     let mut retire_worker = false;
+    let mut ran_lease = false;
     while let Ok(lease) = leases.recv() {
         let _context = bra_telemetry::attach(lease.trace_context.clone());
         let interval = super::request::annotate_batch(
@@ -675,7 +716,7 @@ pub(super) fn run_worker(
         }
         let mut elapsed = Duration::ZERO;
         let result = catch_unwind(AssertUnwindSafe(|| {
-            if outcome.worker.is_none() {
+            if worker.is_none() {
                 let artifact = factory
                     .artifact
                     .get_or_init(|| {
@@ -687,22 +728,28 @@ pub(super) fn run_worker(
                     })
                     .as_ref()
                     .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
-                let mut worker = WorkerClient::start(
+                let mut client = WorkerClient::start(
                     factory.workspace,
                     factory.dart_binary,
                     factory.worker_executable,
                     artifact,
                 )?;
-                worker.stage_asset_digests(factory.asset_digests.clone());
-                outcome.worker = Some(worker);
+                client.stage_asset_digests(factory.asset_digests.clone());
+                worker = Some(client);
                 outcome.starts += 1;
             }
-            let worker = outcome.worker.as_mut().expect("started worker");
+            let client = worker.as_mut().expect("started worker");
+            ran_lease = true;
             let package_changed = package.as_ref() != Some(&lease.package);
-            let mut reset_to_empty_context = false;
-            if package_changed {
+            if package_changed || needs_build_boundary {
                 let preserved = if package.is_some() {
-                    let preserved = match worker.set_package(&lease.package, true) {
+                    // Cross-build boundary: ordinary source edits and Dart-side
+                    // per-build caches/report ledgers are not described by the
+                    // parked overlay baseline. A non-preserving switch (even
+                    // to the same package) clears that state and advances the
+                    // epoch; the lease baseline is then sent from empty.
+                    let preserved = match client.set_package(&lease.package, !needs_build_boundary)
+                    {
                         Ok(preserved) => preserved,
                         Err(error) => {
                             // A failed switch leaves the worker's package state
@@ -714,7 +761,7 @@ pub(super) fn run_worker(
                     outcome.package_switches += 1;
                     preserved
                 } else {
-                    if let Err(error) = worker.initialize(
+                    if let Err(error) = client.initialize(
                         factory.workspace.root(),
                         &lease.package,
                         factory.phase_count,
@@ -731,23 +778,22 @@ pub(super) fn run_worker(
                 if !preserved {
                     acked_baseline = Arc::clone(&empty_baseline);
                     synchronized_empty = None;
-                    reset_to_empty_context = true;
-                    fresh_empty_context = false;
+                    fresh_empty_context = true;
                 }
+                needs_build_boundary = false;
             }
             let unchanged = Arc::ptr_eq(&acked_baseline, &lease.baseline)
                 || synchronized_empty
                     .as_ref()
                     .is_some_and(|empty| Arc::ptr_eq(empty, &lease.baseline));
-            let empty_context = reset_to_empty_context || fresh_empty_context;
             let requests = &lease.requests[lease.range.clone()];
             let prepared_batch = match resolver_baseline_action(
                 requests,
                 unchanged,
-                empty_context && lease.baseline.is_empty(),
+                fresh_empty_context && lease.baseline.is_empty(),
             ) {
                 ResolverBaselineAction::Reuse => {
-                    if empty_context && lease.baseline.is_empty() {
+                    if fresh_empty_context && lease.baseline.is_empty() {
                         synchronized_empty = Some(Arc::clone(&lease.baseline));
                         fresh_empty_context = false;
                     }
@@ -787,9 +833,9 @@ pub(super) fn run_worker(
                             &empty_blob_metadata
                         }
                     };
-                    let reset_result = worker
+                    let reset_result = client
                         .send_reset_resolver_delta(&WorkspaceResetDeltaRequest {
-                            epoch: worker.reset_epoch,
+                            epoch: client.reset_epoch,
                             base: diff.base_id,
                             target: diff.target_id,
                             updated_sources: &diff.put_sources,
@@ -802,13 +848,13 @@ pub(super) fn run_worker(
                             overlay_blob,
                         })
                         .and_then(|pending| {
-                            let prepared = worker.prepare_batch_frame(
+                            let prepared = client.prepare_batch_frame(
                                 requests,
                                 factory.visibility,
                                 &lease.baseline.deleted,
                             )?;
-                            if let Err(error) = worker.receive_reset_resolver_delta(pending) {
-                                worker.discard_prepared_batch_frame(prepared);
+                            if let Err(error) = client.receive_reset_resolver_delta(pending) {
+                                client.discard_prepared_batch_frame(prepared);
                                 return Err(error);
                             }
                             Ok(prepared)
@@ -836,12 +882,13 @@ pub(super) fn run_worker(
                 // lease sends diff(acked, lease) directly across skipped ones.
                 ResolverBaselineAction::Skip => {
                     synchronized_empty = None;
+                    fresh_empty_context = false;
                     None
                 }
             };
             let started = Instant::now();
             let result = match prepared_batch {
-                Some(prepared) => worker.build_batch_prepared(
+                Some(prepared) => client.build_batch_prepared(
                     factory.workspace,
                     requests,
                     &lease.baseline.overlay,
@@ -849,7 +896,7 @@ pub(super) fn run_worker(
                     factory.visibility,
                     prepared,
                 ),
-                None => worker.build_batch(
+                None => client.build_batch(
                     factory.workspace,
                     requests,
                     &lease.baseline.overlay,
@@ -860,20 +907,27 @@ pub(super) fn run_worker(
             elapsed = started.elapsed();
             result
         }))
-        .unwrap_or_else(|_| Err(io::Error::other("workspace worker thread panicked")));
-        if retire_worker {
-            outcome.worker = None;
-        }
+        .unwrap_or_else(|_| {
+            retire_worker = true;
+            Err(io::Error::other("workspace worker thread panicked"))
+        });
         let failed = result.is_err();
-        let dep_graph = outcome
-            .worker
+        if failed {
+            // Any worker-side error (init, switch, reset, blob, batch RPC, or
+            // panic) leaves the worker's stream or baseline state unknown;
+            // retire it instead of parking it for a later dispatch.
+            retire_worker = true;
+        }
+        if retire_worker && let Some(retired) = worker.take() {
+            outcome.retired_metrics.add(retired.metrics());
+        }
+        let dep_graph = worker
             .as_mut()
-            .map(|worker| std::mem::take(&mut worker.dep_graph))
+            .map(|client| std::mem::take(&mut client.dep_graph))
             .unwrap_or_default();
-        let api_fingerprints = outcome
-            .worker
+        let api_fingerprints = worker
             .as_mut()
-            .map(|worker| std::mem::take(&mut worker.api_fingerprints))
+            .map(|client| std::mem::take(&mut client.api_fingerprints))
             .unwrap_or_default();
         if completions
             .send(WorkspaceCompletion {
@@ -890,6 +944,16 @@ pub(super) fn run_worker(
         {
             break;
         }
+    }
+    if !retire_worker && let Some(client) = worker {
+        outcome.parked = Some(ParkedWorkspaceWorker {
+            worker: client,
+            package,
+            acked_baseline,
+            synchronized_empty,
+            fresh_empty_context,
+            needs_build_boundary: needs_build_boundary || ran_lease,
+        });
     }
     outcome
 }

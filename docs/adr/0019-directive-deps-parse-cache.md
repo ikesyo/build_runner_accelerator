@@ -157,6 +157,19 @@ from performance timing. See [the cycle-read benchmark report](../benchmarks/cyc
 for evidence and limits; a repeated unavailable load is not a cache miss that can safely be
 eliminated.
 
+## Cold dependency walks (2026-12-18)
+
+On an ordinary cache miss the library cycle loader now uses the same analyzer
+directive parser as conditional URI discovery. Pass the importing package's
+feature set to the scanner and to full-unit recovery. Check tokens after the
+directive block for misplaced parts as well as imports and exports. Scanner
+or parser diagnostics still trigger full recovery. When learning API
+fingerprints, keep a single full parse so the ledger sees every declaration.
+
+This avoids constructing declaration and body trees solely to collect URIs.
+There is no change to content reads, phase visibility, URI resolution, cache
+keys or conditional dependency tracking.
+
 ## Reusing decoded entries within a worker
 
 A resident worker keeps the immutable `AssetDeps` from successful packed
