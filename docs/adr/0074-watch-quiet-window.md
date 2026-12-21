@@ -1,6 +1,6 @@
 # ADR 0074 — Shorten the default wait after a single Dart edit
 
-- Status: Proposed
+- Status: Accepted
 - Extends [ADR 0037](0037-resident-watch-graph.md)
 
 ## Decision
