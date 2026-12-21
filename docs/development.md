@@ -303,6 +303,15 @@ consolidates reproducible launcher-inclusive measurements and a separate
 section of user-reported examples with their conditions and evidence limits.
 The current mixed-application results were measured in PR #138.
 
+In wall traces, `worker_aot_compile` times the `dart compile exe` invocation.
+`worker_aot_restore_publish` times installation of a staged shared worker
+after validation. A workspace-local hit needs neither step.
+
+Each span records the duration of an attempt. A successful build does
+not prove that the attempt succeeded. If installation fails, the frontend
+can compile the worker instead. If compilation fails, the frontend can
+fall back to the Dart script worker when the AOT policy allows it.
+
 ## Build telemetry
 
 Set `BUILD_RUNNER_ACCELERATOR_OTEL_FILE` to a new file outside the watched

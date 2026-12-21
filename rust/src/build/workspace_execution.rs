@@ -6,8 +6,8 @@ use super::cutoff::{BoundaryCounts, DeferredAction, DeferredActions};
 use super::dirty::DirtyPlan;
 use super::execution::{
     BuilderSlot, ExecutionInputs, ExecutionResult, PoolHandle, backfill_source_fingerprints,
-    builder_slot, execution_order, init_boundary_metrics, print_execution_metrics, require_settled,
-    spec_slot,
+    builder_slot, drain_stale_reports, execution_order, init_boundary_metrics,
+    print_execution_metrics, require_settled, spec_slot,
 };
 use super::planning::PlannedActions;
 use super::prefilter::Prefilters;
@@ -1175,7 +1175,7 @@ pub(super) fn run(
         workspace,
         state,
         build_config,
-        config_digest: _,
+        config_digest,
         plan,
         dirty_plan,
         retained_output_guard,
@@ -1219,6 +1219,7 @@ pub(super) fn run(
             retained_output_guard,
             asset_digests,
         )?;
+        drain_stale_reports(&mut active_pool);
         let builders = {
             let active_slots: BTreeSet<BuilderSlot<'_>> = dirty
                 .iter()
@@ -1243,6 +1244,7 @@ pub(super) fn run(
         };
         scheduler_metrics = Some(active_pool.with_workspace_dispatch(
             workspace,
+            config_digest,
             build_config.phase_count(),
             width,
             &plan.visibility,

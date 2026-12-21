@@ -462,6 +462,7 @@ pub(super) fn prepare_worker_aot_with_mode(
     let compile_started = std::time::SystemTime::now();
     let compile_start = Instant::now();
     let run_compiler = |option: Option<&str>| {
+        let _compile = crate::wall::Span::new("worker_aot_compile");
         Command::new(dart_binary)
             .args(["--suppress-analytics", "compile", "exe"])
             .args(option)

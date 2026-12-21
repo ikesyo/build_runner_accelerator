@@ -267,6 +267,7 @@ pub(super) fn restore_shared_aot(context: &AotContext) -> io::Result<Option<Path
         }
         return Ok(None);
     }
+    let _publish = crate::wall::Span::new("worker_aot_restore_publish");
     for (temp, destination) in staged {
         replace_file(&temp, &destination)?;
     }

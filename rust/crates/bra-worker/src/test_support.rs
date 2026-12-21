@@ -2,11 +2,12 @@ use crate::{WorkerRuntime, WorkerWorkspace};
 use bra_core::glob::{is_discoverable_file, matches_glob};
 use bra_model::builder::BuildTo;
 use bra_model::worker_artifact::WorkerArtifact;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -59,6 +60,10 @@ impl Drop for TempDir {
 pub(crate) struct TestWorkspace {
     pub(crate) root: PathBuf,
     pub(crate) root_package: String,
+    pub(crate) input_restrictions: BTreeMap<String, Vec<String>>,
+    pub(crate) resolved_artifacts: Mutex<VecDeque<WorkerArtifact>>,
+    pub(crate) background_aot: Mutex<Option<PathBuf>>,
+    pub(crate) pinned_current: AtomicBool,
 }
 
 impl TestWorkspace {
@@ -66,6 +71,10 @@ impl TestWorkspace {
         Self {
             root,
             root_package: root_package.into(),
+            input_restrictions: BTreeMap::new(),
+            resolved_artifacts: Mutex::new(VecDeque::new()),
+            background_aot: Mutex::new(None),
+            pinned_current: AtomicBool::new(true),
         }
     }
 }
@@ -132,7 +141,7 @@ impl WorkerWorkspace for TestWorkspace {
     }
 
     fn input_restrictions(&self) -> BTreeMap<String, Vec<String>> {
-        BTreeMap::new()
+        self.input_restrictions.clone()
     }
 
     fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Vec<String>> {
@@ -196,9 +205,11 @@ impl WorkerRuntime for TestWorkspace {
         _worker_executable: &str,
         _auto: bool,
     ) -> io::Result<WorkerArtifact> {
-        Err(io::Error::other(
-            "resolve_worker_artifact not supported in tests",
-        ))
+        self.resolved_artifacts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| io::Error::other("no resolved artifact queued in test workspace"))
     }
 
     fn pinned_worker_artifact_is_current(
@@ -207,9 +218,7 @@ impl WorkerRuntime for TestWorkspace {
         _worker_executable: &str,
         _artifact: &WorkerArtifact,
     ) -> io::Result<bool> {
-        Err(io::Error::other(
-            "pinned_worker_artifact_is_current not supported in tests",
-        ))
+        Ok(self.pinned_current.load(Ordering::Relaxed))
     }
 
     fn background_worker_aot_if_ready(
@@ -217,9 +226,7 @@ impl WorkerRuntime for TestWorkspace {
         _dart_binary: &str,
         _worker_executable: &str,
     ) -> io::Result<Option<PathBuf>> {
-        Err(io::Error::other(
-            "background_worker_aot_if_ready not supported in tests",
-        ))
+        Ok(self.background_aot.lock().unwrap().clone())
     }
 
     fn package_config(&self) -> io::Result<PathBuf> {
