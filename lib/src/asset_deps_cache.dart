@@ -13,15 +13,15 @@ import 'resolver_metrics.dart';
 
 /// Content-keyed cache of parsed import/export/part dependencies.
 ///
-/// Every worker's `LibraryCycleGraphLoader` walk parses each transitively
-/// imported file with `parseString` to recover its directive dependencies.
-/// That parse is the dominant per-worker startup cost and is identical across
-/// workers and builds: the result depends only on the file content and the
-/// importing asset's id (needed for relative URI resolution). This cache keys
-/// `AssetDeps` by `blake3(assetId + content)` so later workers and later
-/// builds reuse it instead of re-parsing. The key digest is BLAKE3, the
-/// same function the frontend uses, so a frontend-supplied content digest
-/// can address an entry directly (ADR 0054).
+/// The cycle graph loader reads the current phase even on a cache hit.
+/// A worker can reuse decoded [AssetDeps] across resolver resets. On a
+/// miss in memory it checks the shared pack before parsing directives.
+/// When learning API fingerprints, the loader can extract dependencies
+/// from the full parse it needs for declarations.
+///
+/// Both layers key entries by importing asset and content. The asset ID
+/// determines how relative URIs resolve. The loader can reuse a digest
+/// from the frontend (ADR 0054) or the analyzer's file content cache.
 ///
 /// Entries live in bounded pack generations per SDK under the shared
 /// accelerator cache directory (`v5-<sdk>/store.bin.generations`), read through
@@ -38,7 +38,8 @@ final class AssetDepsCache {
 
   static const _packedVersion = 'v5';
 
-  /// The shared process-wide cache, or `null` when disabled.
+  /// Opens the shared pack with a fresh in-memory cache, or returns `null`
+  /// when disabled.
   static AssetDepsCache? shared() {
     final env = Platform.environment['BUILD_RUNNER_ACCELERATOR_DEP_CACHE'];
     if (env == '0') return null;
@@ -63,18 +64,34 @@ final class AssetDepsCache {
   String keyFor(AssetId id, String content) =>
       blake3Hex(utf8.encode('$id\n$content'));
 
-  /// Cache key reusing an already-computed content digest — the analyzer's
-  /// own md5 `contentHash` — so the lookup path skips hashing ~8KB of source
-  /// per dep file. Callers must only pass a digest that provably covers the
-  /// same content; the returned key binds [id] exactly like [keyFor] and
-  /// shares the same key space.
+  /// Reuses a digest of the exact source content to avoid hashing it again.
+  /// The digest key and [keyFor] use different encodings.
   String keyForDigest(AssetId id, String contentDigest) {
     return '$id\n$contentDigest';
   }
 
+  // AssetDeps owns an immutable BuiltSet. Keep one bounded generation per
+  // worker across resolver resets. The loader still reads the current phase.
+  final _resident = <String, AssetDeps>{};
+  int _edges = 0;
+
+  void _remember(String key, AssetDeps deps) {
+    if (deps.deps.length > 65536) return;
+    if (_resident.length >= 8192 || _edges + deps.deps.length > 65536) {
+      _resident.clear();
+      _edges = 0;
+    }
+    _resident[key] = deps;
+    _edges += deps.deps.length;
+  }
+
   AssetDeps? lookup(String key) {
     final timer = workerSummaryMetrics.startTimer();
-    final deps = _lookup(key);
+    var deps = _resident[key];
+    if (deps == null) {
+      deps = _lookup(key);
+      if (deps != null) _remember(key, deps);
+    }
     if (timer != null) {
       workerSummaryMetrics.recordDepParseCacheLookup(
         timer.elapsedMicroseconds,
@@ -98,6 +115,7 @@ final class AssetDepsCache {
 
   void store(String key, AssetDeps deps) {
     final ids = deps.deps.map((id) => id.toString()).join('\n');
-    _packed.put(key, utf8.encode(ids));
+    _edges -= _resident.remove(key)?.deps.length ?? 0;
+    if (_packed.put(key, utf8.encode(ids))) _remember(key, deps);
   }
 }
