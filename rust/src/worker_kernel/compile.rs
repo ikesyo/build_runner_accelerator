@@ -451,6 +451,7 @@ pub(super) fn prepare_worker_aot_with_mode(
         .map_or(&context.worker_path, |snapshot| &snapshot.path);
     let compile_started = std::time::SystemTime::now();
     let compile_start = Instant::now();
+    let compile = crate::wall::Span::new("worker_aot_compile");
     let output = Command::new(dart_binary)
         .args(["--suppress-analytics", "compile", "exe"])
         .arg(format!("--packages={}", package_config.path.display()))
@@ -461,6 +462,7 @@ pub(super) fn prepare_worker_aot_with_mode(
         .current_dir(&context.workspace.root)
         .output()
         .map_err(|error| aot_compile_error(&context.worker_path, error))?;
+    drop(compile);
     relay_compiler_stderr(&output.stderr);
     drop(analysis_prewarm);
     if crate::metrics::full_enabled() {

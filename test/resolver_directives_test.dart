@@ -1,9 +1,45 @@
+import 'package:analyzer/dart/analysis/features.dart';
 import 'package:analyzer/dart/analysis/utilities.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 import 'package:build_runner_accelerator/src/resolver_directives.dart';
+import 'package:pub_semver/pub_semver.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test(
+    'matches full dependency parsing including late and malformed parts',
+    () {
+      final features = FeatureSet.fromEnableFlags2(
+        sdkLanguageVersion: Version(3, 10, 0),
+        flags: const [],
+      );
+      for (final source in [
+        "library; import 'x.dart'; export 'y.dart'; part 'z.dart'; class C {}",
+        "class A {} part 'late.dart';",
+        "part of 'a.dart'; class A {}",
+        "@deprecated part 'a;b.dart'; /* part 'unused.dart'; */",
+        "import 'broken.dart' part 'b.dart';",
+        "export 'x.dart' if (dart.library.io) 'io.dart'; part 'z.dart';",
+        "part 'unfinished.dart'",
+        "class C { String get title => \"part 'noise.dart';\"; }",
+      ]) {
+        final full = parseString(
+          content: source,
+          featureSet: features,
+          throwIfDiagnostics: false,
+        );
+        expect(
+          parseResolverDirectives(
+            source,
+            featureSet: features,
+          ).map((d) => d.toSource()),
+          full.unit.directives.map((d) => d.toSource()),
+          reason: source,
+        );
+      }
+    },
+  );
+
   test('directive-only parsing preserves full-unit conditional URI recovery', () {
     final sources = <String>[
       "import 'base.dart' if /* comment */ (dart.library.io) 'io.dart' "

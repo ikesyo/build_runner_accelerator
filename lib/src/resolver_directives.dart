@@ -19,10 +19,13 @@ import 'package:analyzer/src/string_source.dart';
 /// Uses parseString's scanner/features, but avoids building declaration ASTs.
 ///
 /// The worker supports Analyzer >=13.3.0 <15.0.0, whose directive parser has
-/// this interface. On malformed directives or possible late import/exports,
-/// retain parseString's full-unit recovery rather than losing dependency URIs.
-List<Directive> parseResolverDirectives(String content) {
-  final features = FeatureSet.latestLanguageVersion();
+/// this interface. Malformed directives and possible late imports, exports
+/// or parts require parseString's full-unit recovery.
+List<Directive> parseResolverDirectives(
+  String content, {
+  FeatureSet? featureSet,
+}) {
+  final features = featureSet ?? FeatureSet.latestLanguageVersion();
   final diagnostics = RecordingDiagnosticListener();
   final reporter = DiagnosticReporter(diagnostics, StringSource(content, ''));
   final scanner = Scanner(
@@ -50,12 +53,17 @@ List<Directive> parseResolverDirectives(String content) {
   ) {
     if (remaining.type == TokenType.BAD_INPUT ||
         remaining.keyword == Keyword.IMPORT ||
-        remaining.keyword == Keyword.EXPORT) {
+        remaining.keyword == Keyword.EXPORT ||
+        remaining.keyword == Keyword.PART) {
       needsRecovery = true;
     }
   }
   return (needsRecovery
-          ? parseString(content: content, throwIfDiagnostics: false).unit
+          ? parseString(
+              content: content,
+              featureSet: features,
+              throwIfDiagnostics: false,
+            ).unit
           : unit)
       .directives;
 }
