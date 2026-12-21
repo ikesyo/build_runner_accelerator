@@ -236,11 +236,12 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
     let source_evidence = source_snapshot_evidence
         .or_else(|| filtered_snapshot_evidence.map(|(initial, generated, _)| (initial, generated)));
     // Reconciliation replaces ordinary sources with build-start evidence
-    // anyway. Only reuse listed files so the committed scan still discovers
-    // membership changes, and read source edits back from their final paths.
+    // anyway. Read transaction changes from disk first so a deleted primary
+    // input loses its resolver edges before reconciliation restores its digest.
     let reuse_source = source_evidence.map(|(initial, generated)| {
+        let changed = &transaction_changed;
         move |asset: &str| {
-            if generated.contains(asset) || source_edits.contains_key(asset) {
+            if generated.contains(asset) || changed.contains(asset) {
                 return None;
             }
             initial.get(asset).filter(|entry| entry.exists)
