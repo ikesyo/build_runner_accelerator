@@ -305,8 +305,12 @@ The current mixed-application results were measured in PR #138.
 
 In wall traces, `worker_aot_compile` times the `dart compile exe` invocation.
 `worker_aot_restore_publish` times installation of a staged shared worker
-after validation. A workspace-local hit needs neither step. These spans record
-attempts, so check the build result before interpreting them as successes.
+after validation. A workspace-local hit needs neither step.
+
+Each span records the duration of an attempt. A successful build does
+not prove that the attempt succeeded. If installation fails, the frontend
+can compile the worker instead. If compilation fails, the frontend can
+fall back to the Dart script worker when the AOT policy allows it.
 
 ## Build telemetry
 
