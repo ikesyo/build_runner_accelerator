@@ -144,3 +144,16 @@ content feed. Additional workers stop re-paying the removed parts.
 The frontend pays nothing new: the digests are the ones its snapshot
 already computes, and the per-build transport cost is one digest
 delta keyed by interned asset ids.
+
+## First discovery of a dependency
+
+A newly discovered dependency has no frontend digest yet. When a complete
+phased read returns the same nonempty UTF-8 text decoded from the
+worker's immutable source snapshot, use that snapshot's content digest for
+the directive cache. The resolver read collector can share the same digest.
+This lets the next build use its frontend key immediately.
+
+Reject byte order marks because decoding strips them. Missing snapshots,
+decoding failures, unequal text and incomplete reads retain
+the old key selection. The decoded text lives only as long as its read
+cache entry. Builder byte reads still receive copies.

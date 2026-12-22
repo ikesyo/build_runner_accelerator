@@ -968,16 +968,21 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       }
       return PhasedValue.fixed(digestHit);
     }
-    // The warm-up check below hashes the last value's content either
-    // way, so compute that digest once here and share it with the
-    // `_depsFor` call for that same value (its cache key and its
-    // fingerprint learning) instead of letting each consumer
-    // re-encode and re-hash the full content. Without a frontend
-    // digest nothing here needs the BLAKE3, so it stays uncomputed
-    // and `_depsFor` keeps its cheaper key paths.
-    final lastDigest = frontendDigest != null && content.isComplete
-        ? blake3Hex(utf8.encode(content.values.last.value))
+    // On the first build the frontend has no digest for newly discovered
+    // dependencies. Use the same immutable bytes as collectResolverReads so
+    // the next build can hit the BLAKE3 key without a second parse.
+    final text = content.values.last.value;
+    final snapshotDigest =
+        content.isComplete &&
+            filesystem is RemoteBuilderFilesystem &&
+            (cache != null || frontendDigest != null)
+        ? filesystem.readerWriter.digestOfAnalyzerText(id, text)
         : null;
+    final lastDigest =
+        snapshotDigest ??
+        (frontendDigest != null && content.isComplete
+            ? blake3Hex(utf8.encode(text))
+            : null);
     final result = PhasedValue<AssetDeps>((b) {
       for (final expiring in content.values) {
         b.values.add(
