@@ -174,7 +174,7 @@ root `build.yaml` changes trigger a cycle even with `--config`. Watch also
 tracks the selected root `build.<key>.yaml`, member and builder package
 `build.yaml` files, and root-level `<package>.build.yaml` overrides for known
 packages. Each override replaces the package's entire configuration.
-Unselected named configs and overrides inside members do not trigger a cycle.
+Unselected named configs do not trigger a cycle. Overrides inside members are not configuration inputs, but can still trigger a cycle as ordinary sources when a target includes them.
 
 Restart watch if builder applications, output topology or workspace membership
 change. Native watch differs from stock build_runner 2.16.2 in two ways.

@@ -563,7 +563,7 @@ Options: --root PATH --dart PATH --jobs N --interval-ms N --worker PACKAGE:EXECU
 --define BUILDER=OPTION=VALUE --release | --no-release | -r --config NAME | -c NAME
 --enable-experiment NAME (repeat or comma-separate)
 --build-filter PATH (build/watch), --only-check | --keep-modified-outputs (build only)
---workspace (build/prewarm; non-optional builders, no filters/policies)
+--workspace (build/watch/prewarm; non-optional builders, no filters/policies)
 --delete-conflicting-outputs | -d (retired; no effect), --help | -h, --version
 Output policies and filters support the validated normal-builder demand subset.
 Unsupported manifest/state/API transitions fail before output/graph publication.

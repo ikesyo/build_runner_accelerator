@@ -26,8 +26,9 @@ config and the default root `build.yaml` because the catalog loads default
 builder definitions separately. Also watch member and builder package
 `build.yaml` files, package pubspecs and Pub resolution metadata. A root-level
 `<package>.build.yaml` override replaces the entire config for a known package.
-Ignore unknown-package overrides, overrides inside members and unselected
-`build.<key>.yaml` files.
+Unknown-package overrides and unselected `build.<key>.yaml` files are not
+configuration events. Overrides inside members are not configuration inputs
+either, but can still trigger a cycle as ordinary sources.
 
 Use the committed graph to identify source outputs in each output package,
 including post-process outputs. An ordinary source can share a generated
