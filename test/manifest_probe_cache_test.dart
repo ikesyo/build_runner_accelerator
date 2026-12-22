@@ -31,6 +31,9 @@ void main() {
       final packageConfig = File('$root/.dart_tool/package_config.json')
         ..writeAsStringSync(jsonEncode(config));
       File('$root/lib/schema.txt').writeAsStringSync('package resource');
+      final nested = File('$root/lib/nested ü/other.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('const value = 1;');
       final builder = File('$root/lib/builder.dart');
       final count = File('$root/count');
       final fail = File('$root/fail')..writeAsStringSync('');
@@ -100,6 +103,8 @@ Future<void> main(List<String> args) async {
       expect(cold.stderr, contains('phase=factory'));
       expect(responses(), hasLength(1));
       expect(count.readAsLinesSync(), hasLength(2));
+      // A non-Dart file in the same directory leaves the source key unchanged.
+      File('$root/lib/nested ü/notes.txt').writeAsStringSync('ignored');
       final warm = await run();
       expect(warm.exitCode, 0, reason: '${warm.stderr}');
       expect(
@@ -120,6 +125,13 @@ Future<void> main(List<String> args) async {
       expect(changed.stderr, isNot(contains('cache=hit')));
       expect(responses(), hasLength(2));
       expect(count.readAsLinesSync(), hasLength(4));
+
+      // The digest includes relative names, even when the bytes are identical.
+      nested.renameSync('$root/lib/nested ü/renamed.dart');
+      final renamed = await run();
+      expect(renamed.exitCode, 0, reason: '${renamed.stderr}');
+      expect(responses(), hasLength(3));
+      expect(count.readAsLinesSync(), hasLength(5));
     },
     timeout: const Timeout(Duration(minutes: 2)),
   );

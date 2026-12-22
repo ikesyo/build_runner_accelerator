@@ -213,16 +213,16 @@ Future<String?> _libSourcesDigest(String packageRoot) async {
         .list(recursive: true)
         .where((entity) => entity is File && entity.path.endsWith('.dart'))
         .cast<File>()
+        .map(
+          (file) => (name: p.relative(file.path, from: lib.path), file: file),
+        )
         .toList();
-    files.sort(
-      (a, b) => p
-          .relative(a.path, from: lib.path)
-          .compareTo(p.relative(b.path, from: lib.path)),
-    );
+    files.sort((a, b) => a.name.compareTo(b.name));
+    // The one-shot generator avoids an async round trip per source file.
     final buffer = BytesBuilder(copy: false);
-    for (final file in files) {
-      buffer.add(utf8.encode('${p.relative(file.path, from: lib.path)}\x00'));
-      buffer.add(await file.readAsBytes());
+    for (final entry in files) {
+      buffer.add(utf8.encode('${entry.name}\x00'));
+      buffer.add(entry.file.readAsBytesSync());
       buffer.addByte(0);
     }
     return sha256.convert(buffer.toBytes()).toString();
