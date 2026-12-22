@@ -1,13 +1,13 @@
 # ADR 0075 — Limit inlining for compiled workers
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-19
 - Extends [ADR 0012](0012-machine-wide-cache.md)
 
 ## Decision
 
-Pass `--extra-gen-snapshot-options=--inlining_depth_threshold=2` to
-`dart compile exe` for newly compiled workers. Include the option in the
+By default, pass `--extra-gen-snapshot-options=--inlining_depth_threshold=2`
+to `dart compile exe` for newly compiled workers. Include the option in the
 AOT cache key so old local and shared executables are revalidated under
 the new policy. The kernel, manifest and explicit worker paths are unchanged.
 
