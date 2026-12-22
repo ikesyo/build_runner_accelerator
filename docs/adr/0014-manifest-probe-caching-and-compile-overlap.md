@@ -117,9 +117,10 @@ Two facts make most of it redundant:
 
 ## Walking mutable sources for the probe key
 
-The one-shot manifest generator visits each mutable package's Dart sources
-synchronously. Compute each relative path once before sorting, then read
-the files in that order. Keep the existing UTF-8 path, NUL, file bytes,
+Stream the directory listing and filter out non-Dart entries before
+collecting the files. Compute each relative path once, sort by that path,
+then read the files synchronously. In the one-shot manifest generator,
+this avoids an asynchronous read per file at the cost of blocking its
+event loop during the reads. Keep the existing UTF-8 path, NUL, file bytes,
 NUL framing and SHA-256 digest. An unreadable source still disables caching
-for this probe. This trades event-loop responsiveness during a local walk
-for fewer path conversions and asynchronous file operations.
+for this probe.

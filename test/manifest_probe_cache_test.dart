@@ -103,6 +103,8 @@ Future<void> main(List<String> args) async {
       expect(cold.stderr, contains('phase=factory'));
       expect(responses(), hasLength(1));
       expect(count.readAsLinesSync(), hasLength(2));
+      // A non-Dart file in the same directory leaves the source key unchanged.
+      File('$root/lib/nested ü/notes.txt').writeAsStringSync('ignored');
       final warm = await run();
       expect(warm.exitCode, 0, reason: '${warm.stderr}');
       expect(

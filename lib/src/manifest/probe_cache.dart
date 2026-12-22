@@ -114,7 +114,7 @@ Future<String?> _implementationScopedCacheKey(
       // directory name, and their contents are immutable for that identity.
       identities.add('$name@${p.basename(rootDir)}');
     } else {
-      final digest = _libSourcesDigest(rootDir);
+      final digest = await _libSourcesDigest(rootDir);
       if (digest == null) return null;
       identities.add('$name@$digest');
     }
@@ -205,17 +205,20 @@ String? _resolveRootUri(String rootUri, String configDir) {
 
 /// Digest of every Dart source under the package's `lib/` — the identity of
 /// a mutable (path/local) package for cache purposes.
-String? _libSourcesDigest(String packageRoot) {
+Future<String?> _libSourcesDigest(String packageRoot) async {
   try {
     final lib = Directory(p.join(packageRoot, 'lib'));
     if (!lib.existsSync()) return null;
-    // This pass runs in the one-shot generator. Compute the relative
-    // names once, and keep the exact order and framing of the probe key.
-    final files = [
-      for (final entity in lib.listSync(recursive: true))
-        if (entity is File && entity.path.endsWith('.dart'))
-          (name: p.relative(entity.path, from: lib.path), file: entity),
-    ]..sort((a, b) => a.name.compareTo(b.name));
+    final files = await lib
+        .list(recursive: true)
+        .where((entity) => entity is File && entity.path.endsWith('.dart'))
+        .cast<File>()
+        .map(
+          (file) => (name: p.relative(file.path, from: lib.path), file: file),
+        )
+        .toList();
+    files.sort((a, b) => a.name.compareTo(b.name));
+    // The one-shot generator avoids an async round trip per source file.
     final buffer = BytesBuilder(copy: false);
     for (final entry in files) {
       buffer.add(utf8.encode('${entry.name}\x00'));
