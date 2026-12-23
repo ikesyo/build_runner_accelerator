@@ -13,7 +13,7 @@ concurrency:
 jobs:
   benchmark:
     name: Benchmark ${{ matrix.id }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -181,7 +181,7 @@ jobs:
     name: Aggregate benchmark report
     needs: [benchmark]
     if: ${{ needs.benchmark.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/download-artifact@v8.0.2
         with:
