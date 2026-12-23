@@ -98,10 +98,7 @@ pub(super) fn trigger_preskip_proves_untriggered(
             }
         }
     }
-    if has_import && may_match_import_trigger(source, triggers) {
-        return false;
-    }
-    true
+    !(has_import && may_match_import_trigger(source, triggers))
 }
 
 fn may_match_import_trigger(source: &str, triggers: &[BuilderTrigger]) -> bool {
