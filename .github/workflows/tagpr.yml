@@ -14,7 +14,7 @@ permissions:
 jobs:
   tagpr:
     name: Prepare or tag release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       tag: ${{ steps.tagpr.outputs.tag }}
@@ -52,7 +52,7 @@ jobs:
     name: Dispatch tagged release
     needs: tagpr
     if: needs.tagpr.outputs.tag != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       actions: write
       contents: read

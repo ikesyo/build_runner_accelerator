@@ -22,7 +22,7 @@ jobs:
   changes:
     name: Classify changed paths
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     permissions:
       contents: read
@@ -57,7 +57,7 @@ jobs:
 
   dart-package:
     name: Dart ${{ matrix.sdk }} (${{ matrix.resolution }})
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 25
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -179,7 +179,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-selection,')) }}
     name: 'Integration: filter selection and graph'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -234,7 +234,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-filter-graph,')) }}
     name: 'Integration: filter resolver, state, and unsupported builders'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -288,7 +288,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-boundaries,')) }}
     name: 'Integration: filter watch and boundaries'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -350,7 +350,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-settings,')) }}
     name: 'Integration: build configuration'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -411,7 +411,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-settings-watch,')) }}
     name: 'Integration: configuration watch and AOT'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -472,7 +472,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-output-policies,')) }}
     name: 'Integration: output policies'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -526,7 +526,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-core,')) }}
     name: 'Integration: baseline, CLI, and workspace scheduler'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -585,7 +585,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-codegen,')) }}
     name: 'Integration: code generators'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -647,7 +647,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-lifecycle,')) }}
     name: 'Integration: lifecycle, publication, and workspace'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -705,7 +705,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-compilers,')) }}
     name: 'Integration: published web compilers'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
@@ -755,7 +755,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.jobs == '' || contains(needs.changes.outputs.jobs, ',integration-builders,')) }}
     name: 'Integration: Drift, registry, and recovery'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     env:
       PUB_CACHE: ${{ github.workspace }}/.pub-cache
