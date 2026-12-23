@@ -136,6 +136,30 @@ void main() {
   });
 
   test(
+    'only the current resolver snapshot supplies a directive digest',
+    () async {
+      final id = AssetId('app', 'lib/main.dart');
+      final cache = AssetReadCache({id: utf8.encode('class A {}')});
+      final io = RemoteAssetReaderWriter(readCache: cache, readableCache: {});
+      final original = await io.readContent(id);
+      final text = original.analyzerContent.stringValue();
+      expect(io.digestOfAnalyzerText(id, text), original.contentDigest);
+      expect(
+        io.digestOfAnalyzerText(AssetId('app', 'lib/b.dart'), text),
+        isNull,
+      );
+
+      cache[id] = utf8.encode('class B {}');
+      final changed = await io.readContent(id);
+      final updated = changed.analyzerContent.stringValue();
+      expect(io.digestOfAnalyzerText(id, text), isNull);
+      expect(io.digestOfAnalyzerText(id, updated), changed.contentDigest);
+      cache.clear();
+      expect(io.digestOfAnalyzerText(id, updated), isNull);
+    },
+  );
+
+  test(
     'builder mutation cannot change a collector snapshot or digest',
     () async {
       final id = AssetId('app', 'lib/main.dart');

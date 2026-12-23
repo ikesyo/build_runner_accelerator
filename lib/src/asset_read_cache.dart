@@ -2,6 +2,8 @@ import 'dart:collection';
 import 'dart:typed_data';
 
 import 'package:build/build.dart';
+// ignore: implementation_imports
+import 'package:build_runner/src/build/asset_content.dart' show AssetContent;
 import 'package:crypto/crypto.dart';
 
 import 'blake3.dart';
@@ -20,6 +22,31 @@ final class AssetReadContent {
   AssetReadContent.owned(Uint8List bytes) : bytes = bytes.asUnmodifiableView();
 
   final Uint8List bytes;
+  // Private to resolver loads. Builder-facing byte reads still receive copies.
+  AssetContent? _analyzerContent;
+  AssetContent get analyzerContent =>
+      _analyzerContent ??= AssetContent.bytes(bytes);
+  // Only a successful lossless UTF-8 round trip can supply the digest
+  // of the decoded string. A leading BOM disappears during decoding.
+  String? digestOfAnalyzerText(String text) {
+    final content = _analyzerContent;
+    if (content == null ||
+        text.isEmpty ||
+        (bytes.length >= 3 &&
+            bytes[0] == 0xef &&
+            bytes[1] == 0xbb &&
+            bytes[2] == 0xbf)) {
+      return null;
+    }
+    try {
+      // build_runner 2.15 can decode a fresh String on every call.
+      // Compare the full value even when the decoder does not memoize it.
+      return content.stringValue() == text ? contentDigest : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
   String? _digest;
 
   String? get cachedContentDigest => _digest;

@@ -43,10 +43,33 @@ void main(List<String> args) {
   if (cache.lookup(key) != null) {
     throw StateError('A retired per-key entry was selected');
   }
-  cache.store(key, AssetDeps([dep]));
+  final original = AssetDeps([dep]);
+  cache.store(key, original);
+  if (!identical(cache.lookup(key), original)) {
+    throw StateError('A successful store did not retain the parsed directives');
+  }
+  if (cache.lookup(cache.keyForDigest(id, 'changed')) != null ||
+      cache.lookup(cache.keyForDigest(dep, '0123456789abcdef')) != null) {
+    throw StateError('Dependencies crossed an asset or digest boundary');
+  }
   final reopened = AssetDepsCache.shared()!;
-  if (reopened.lookup(key)?.deps.single != dep) {
+  final loaded = reopened.lookup(key);
+  if (loaded?.deps.single != dep || !identical(loaded, reopened.lookup(key))) {
     throw StateError('Digest-keyed dependency cache did not persist');
+  }
+  // Fill the edge budget without opening thousands of records. A rollover
+  // must still find the original via the pack and admit it again.
+  final wide = AssetDeps([
+    for (var i = 0; i < 1024; i++) AssetId('app', 'lib/d$i.dart'),
+  ]);
+  for (var i = 0; i < 64; i++) {
+    reopened.store(reopened.keyForDigest(id, 'v$i'), wide);
+  }
+  final reloaded = reopened.lookup(key);
+  if (reloaded?.deps.single != dep ||
+      identical(loaded, reloaded) ||
+      !identical(reloaded, reopened.lookup(key))) {
+    throw StateError('Rollover lost the original dependency record');
   }
   if (oldFiles.any((file) => file.readAsStringSync() != oldPayload)) {
     throw StateError('A retired cache entry was changed or removed');

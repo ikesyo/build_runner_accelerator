@@ -86,6 +86,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0072](0072-workspace-kernel-first-and-helper-lock-boundary.md) | Workspace kernel-first startup and background helper lock boundary |
 | [0073](0073-process-pool-expansion.md) | Demand-based streaming expansion for process workers |
 | [0074](0074-watch-quiet-window.md) | Default wait for single Dart edits |
+| [0075](0075-worker-aot-inlining.md) | Bound AOT worker inlining |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in

@@ -182,6 +182,7 @@ fn aot_key_tracks_lock_contents_through_manifest_and_rejects_read_errors() {
     let key = || super::aot_cache_key(&workspace, &worker, &root.join("sdk"));
     let lock = root.join("pubspec.lock");
     let missing = key().unwrap();
+    assert!(missing.ends_with(super::compile::AOT_INLINING));
     fs::write(&lock, "").unwrap();
     assert_ne!(missing, key().unwrap());
     fs::write(&lock, "packages:\n  first: 1\n").unwrap();
@@ -1999,12 +2000,17 @@ out=""
 src=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --extra-gen-snapshot-options=--inlining_depth_threshold=2)
+      echo tuned >> compile-attempts
+      echo 'Could not find an option named "--extra-gen-snapshot-options".' >&2
+      exit 64 ;;
     --depfile=*) depfile="${1#--depfile=}" ;;
     -o) shift; out="$1" ;;
     *.dart) src="$1" ;;
   esac
   shift
 done
+echo default >> compile-attempts
 printf '#!/bin/sh\nprintf "bg-shared-aot\\n"\n' > "$out"
 chmod +x "$out"
 esc() {
@@ -2024,6 +2030,10 @@ printf '%s: %s\n' "$(esc "$out")" "$(esc "$src")" > "$depfile"
         let published = super::prewarm_worker_aot(&workspace, &dart_str, &worker_str, true, None)
             .unwrap()
             .expect("helper should publish to shared cache");
+        assert_eq!(
+            fs::read_to_string(root.join("compile-attempts")).unwrap(),
+            "tuned\ndefault\n"
+        );
         assert!(published.starts_with(&shared_cache));
         let aot_sdk = root.join(".dart_tool/build_runner_accelerator/aot-sdk");
         assert!(!aot_sdk.exists());
@@ -2280,4 +2290,19 @@ printf '%s: %s\n' "$(esc "$out")" "$(esc "$src")" > "$depfile"
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);
     }
+}
+
+#[test]
+fn retry_only_unsupported_worker_inlining_flags() {
+    use super::compile::rejected_inlining_option;
+    assert!(rejected_inlining_option(
+        b"Setting VM flags failed: Unrecognized flags: inlining_depth_threshold\nError: AOT compilation failed"
+    ));
+    assert!(rejected_inlining_option(
+        br#"Could not find an option named "--extra-gen-snapshot-options"."#
+    ));
+    assert!(!rejected_inlining_option(
+        b"Unrecognized flags: some_other_flag"
+    ));
+    assert!(!rejected_inlining_option(b"Error: AOT compilation failed"));
 }
