@@ -10,7 +10,7 @@ pub(crate) struct Options {
     /// normalized builder keys. Validated against the configured builders
     /// at plan time; an empty set keeps every builder content-keyed.
     pub(crate) api_cutoff: std::collections::BTreeSet<String>,
-    pub(crate) interval_ms: u64,
+    pub(crate) interval_ms: Option<u64>,
     pub(crate) jobs: usize,
     pub(crate) background: bool,
     pub(crate) show_help: bool,
@@ -38,7 +38,7 @@ impl Options {
         let mut dart_binary = None;
         let mut worker = None;
         let mut api_cutoff = std::collections::BTreeSet::new();
-        let mut interval_ms = 200;
+        let mut interval_ms = None;
         // Use a conservative placeholder until the command and filter options
         // are known. Unfiltered work gets the machine-based default below.
         let mut jobs = 1;
@@ -92,14 +92,15 @@ impl Options {
                         jobs_explicit = true;
                     }
                     "--interval-ms" => {
-                        interval_ms = value.parse().map_err(|_| {
+                        let interval = value.parse().map_err(|_| {
                             io::Error::other("--interval-ms must be a positive integer")
                         })?;
-                        if interval_ms == 0 {
+                        if interval == 0 {
                             return Err(io::Error::other(
                                 "--interval-ms must be greater than zero",
                             ));
                         }
+                        interval_ms = Some(interval);
                     }
                     _ => unreachable!(),
                 }

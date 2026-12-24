@@ -115,32 +115,17 @@ impl ResidentGraph {
 mod tests {
     use super::*;
     use crate::graph::GRAPH_SCHEMA_VERSION;
+    use crate::test_support::TempDir;
     use std::path::PathBuf;
-    use std::time::UNIX_EPOCH;
 
     struct Fixture {
-        root: PathBuf,
+        _root: TempDir,
         workspace: Workspace,
     }
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "resident-graph-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            fs::create_dir_all(root.join(".dart_tool")).unwrap();
-            fs::write(
-                root.join("pubspec.yaml"),
-                "name: app\nenvironment:\n  sdk: '>=3.11.0 <4.0.0'\n",
-            )
-            .unwrap();
-            fs::write(root.join(".dart_tool/package_config.json"), r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../","packageUri":"lib/","languageVersion":"3.11"}]}"#).unwrap();
-            let workspace = Workspace::load(root.clone()).unwrap();
-            Self { root, workspace }
+            let (_root, workspace) = TempDir::workspace("resident-graph", "app").unwrap();
+            Self { _root, workspace }
         }
         fn path(&self) -> PathBuf {
             crate::build::graph_path(&self.workspace)
@@ -153,11 +138,6 @@ mod tests {
             };
             state.save(&self.path()).unwrap();
             state
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
