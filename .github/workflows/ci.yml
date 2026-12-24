@@ -903,7 +903,7 @@ jobs:
           "$binary" --help
       - uses: dart-lang/setup-dart@v1.9.0
         with:
-          sdk: 3.13.3
+          sdk: 3.14.5
       - name: Resolve package dependencies before parallel checks
         shell: bash
         run: |
