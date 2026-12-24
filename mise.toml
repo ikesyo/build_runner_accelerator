@@ -6,7 +6,7 @@
 [tools]
 dart = "3.13.3"
 rust = "1.100.1"
-node = "24.24.0"
+node = "26.15.1"
 "npm:@informalsystems/quint" = "0.35.1"
 
 # Check all Quint specs' invariants by simulation.
