@@ -283,6 +283,11 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_upgrade bash scripts/correctness_upgrade.sh
               run_timed package_smoke env PUB_GET_OFFLINE=1 bash scripts/package_smoke.sh
+          - name: Conditional dependency lifecycle
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_json_serializable@conditional-dependency env PUB_GET_OFFLINE=1 CASE_FILTER=conditional-dependency bash scripts/correctness_json_serializable.sh
 
   integration-boundaries:
     needs: changes
@@ -524,6 +529,11 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_api_cutoff@conditional-closure,same-phase env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=conditional-closure,same-phase bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
+          - name: Runner 2.15.3 / Analyzer 14.5
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_dependency_window@2.15.3-14.5.0 python3 scripts/correctness_dependency_window.py --runner 2.15.3 --analyzer 14.5.0
 
   integration-core:
     needs: changes
@@ -951,20 +961,14 @@ jobs:
               python3 scripts/distribution_e2e.py --dart "$(command -v dart)" --target '${{ matrix.target_id }}' \
                 --archive "dist/build_runner_accelerator-${{ matrix.target_id }}.$extension" \
                 --results 'distribution-results/${{ matrix.target_id }}'
-          - name: Normal-builder AOT lifecycle or runner 2.15.3 / Analyzer 14.5
-            if: matrix.target_id == 'macos-arm64' || matrix.target_id == 'linux-x64'
+          - name: Normal-builder AOT lifecycle
+            if: matrix.target_id == 'macos-arm64'
             shell: bash
             run: |
-              if [[ '${{ matrix.target_id }}' == macos-arm64 ]]; then
-                BUILD_RUNNER_ACCELERATOR_BIN="$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
-                  DART_BIN="$(command -v dart)" \
-                  python3 scripts/correctness_sdk.py --resolution upgrade --runner 2.17.2 --worker-mode aot \
-                  --results "$RUNNER_TEMP/runner-2.17.2-aot"
-              else
-                python3 scripts/correctness_dependency_window.py \
-                  --frontend "$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
-                  --runner 2.15.3 --analyzer 14.5.0
-              fi
+              BUILD_RUNNER_ACCELERATOR_BIN="$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
+                DART_BIN="$(command -v dart)" \
+                python3 scripts/correctness_sdk.py --resolution upgrade --runner 2.17.2 --worker-mode aot \
+                --results "$RUNNER_TEMP/runner-2.17.2-aot"
           - name: Shared-part AOT lifecycle
             if: matrix.target_id == 'linux-x64'
             shell: bash
@@ -973,12 +977,6 @@ jobs:
                 DART_BIN="$(command -v dart)" \
                 python3 scripts/correctness_shared_parts.py --resolution upgrade --worker-mode aot --jobs 2 \
                 --results "$RUNNER_TEMP/shared-parts-aot"
-          - name: Conditional dependency lifecycle
-            if: matrix.target_id == 'linux-x64'
-            shell: bash
-            run: |
-              BUILD_RUNNER_ACCELERATOR_BIN="$PWD/rust/target/${{ matrix.rust_target }}/release/build_runner_accelerator" \
-                CASE_FILTER=conditional-dependency bash scripts/correctness_json_serializable.sh
       - uses: actions/upload-artifact@v7.0.2
         if: failure() && (matrix.target_id == 'linux-x64' || matrix.target_id == 'macos-arm64')
         with:
