@@ -41,6 +41,9 @@ Two differences from stock build_runner 2.16.2 are intentional. Builder failure
 leaves the entire previous publication intact and watch continues. Hand edits
 to generated outputs in any output package wait for a later build to reconcile
 them. Deleting or renaming away a live generated output triggers a rebuild.
+When a cycle itself removes a generated output, the queued deletion event can
+start one extra no-op cycle, because the committed ownership entry is already
+gone; suffix-based filtering would suppress legitimate sources instead.
 
 Run `WORKSPACE_CASE_GROUP=watch bash scripts/correctness_workspace.sh` for the
 native lifecycle with a named config and an invoking-package define.
