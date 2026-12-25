@@ -47,6 +47,7 @@ void main() {
       expect(settings.deletionFlag, expected['deletion']);
       if (const {
         'build --workspace',
+        'watch --workspace',
         'prewarm --workspace',
         'prewarm --background --workspace',
       }.contains(c['name'])) {

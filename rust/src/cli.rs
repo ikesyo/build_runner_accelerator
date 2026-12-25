@@ -162,13 +162,13 @@ impl Options {
             ));
         }
         if settings.workspace
-            && (!matches!(command.as_str(), "build" | "prewarm")
+            && (!matches!(command.as_str(), "build" | "watch" | "prewarm")
                 || settings.only_check
                 || settings.keep_modified_outputs
                 || !settings.build_filters.is_empty())
         {
             return Err(io::Error::other(
-                "--workspace currently supports build and prewarm without filters or output policies",
+                "--workspace currently supports build, watch and prewarm without filters or output policies",
             ));
         }
         let filtered_command =
@@ -717,7 +717,10 @@ mod tests {
             let settings = options.settings;
             if matches!(
                 name,
-                "build --workspace" | "prewarm --workspace" | "prewarm --background --workspace"
+                "build --workspace"
+                    | "watch --workspace"
+                    | "prewarm --workspace"
+                    | "prewarm --background --workspace"
             ) {
                 assert!(settings.workspace);
             }

@@ -34,9 +34,8 @@ not OS signing or Gatekeeper/SmartScreen approval. See
   script-worker watch and multi-package workspaces. Existing dart2js/DDC
   fixtures cover only their documented configurations; retained compiler
   archives are not raw-byte identical.
-- [ ] Close accelerator's remaining Pub workspace compatibility gaps with
-  stock build_runner: workspace watch, build filters and output policies. These are accelerator limitations, not stock
-  runner limitations. Validate cross-package invalidation, output selection,
+- [ ] Support build filters and output policies in Pub workspaces.
+  Validate cross-package invalidation, output selection,
   no-op reuse and failure/recovery against stock before enabling each combination.
 - [ ] Expand workspace builder coverage to optional producers and shared-library
   parts, and support overlapping nested source sets

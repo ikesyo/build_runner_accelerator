@@ -87,10 +87,7 @@ void main() {
           result.stdout.toString().contains('--background'),
           command == 'prewarm',
         );
-        expect(
-          result.stdout.toString().contains('--workspace'),
-          command == 'build' || command == 'prewarm',
-        );
+        expect(result.stdout.toString(), contains('--workspace'));
         expect(
           result.stdout.toString().contains('--interval-ms'),
           command == 'watch',
