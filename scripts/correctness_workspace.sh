@@ -969,7 +969,7 @@ run_watch_group() {
   # The frontend itself must exit nonzero; the wrapper shell around it can
   # linger in CI after the frontend has finished, so assert on the recorded
   # command end and then stop the process group.
-  wait_for_watch_text "$log_path" 'verification: command-end label=rust-frontend status=1'
+  wait_for_watch_text "$log_path" 'verification: command-end label=rust-frontend status=1 '
   worker_stop_process_group "$watch_pid"
   watch_pid=
   diff -r "$temporary_dir/before-shape" "$app/consumer/lib" || fail 'shape change modified outputs'
