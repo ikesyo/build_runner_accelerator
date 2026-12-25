@@ -1,5 +1,37 @@
 # Changelog
 
+## [v0.24.0](https://github.com/ikesyo/build_runner_accelerator/compare/v0.23.0...v0.24.0) - 2026-12-25
+
+### Features
+- feat: support named configs and --define in workspace builds by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/366
+- feat: support watch in Pub workspaces by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/378
+### Bug Fixes
+- fix(cutoff): backfill missing source fingerprints in workspace builds by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/365
+- fix: isolate recovery fixtures across concurrent tests by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/367
+### Performance
+- perf: avoid parsing declarations on cold dependency walks by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/370
+- perf: distinguish worker AOT compilation and cache installation in wall traces by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/368
+- perf: reuse known source digests for tracked dependencies at commit by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/371
+- perf: retain decoded dependency records within a worker by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/374
+- perf: seed directive cache keys from verified resolver snapshots by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/375
+- perf: compute relative probe source paths once per file by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/376
+- perf: bound worker AOT inlining to reduce compilation time by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/373
+- perf: shorten the default watch wait for a single Dart edit by @justin-jobvalley in https://github.com/ikesyo/build_runner_accelerator/pull/372
+### Dependency Updates
+- chore(deps): update rust crate libc to v0.2.192 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/377
+- chore(deps): update dart-lang/setup-dart action to v1.9.0 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/385
+- chore(deps): update songmu/tagpr action to v1.22.1 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/384
+- chore(deps): update rust to v1.100.1 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/181
+- chore(deps): update dependency ubuntu to v26 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/386
+- chore(deps): update dependency npm:@informalsystems/quint to v0.35.1 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/387
+- chore(deps): update node.js to v26 by @renovate[bot] in https://github.com/ikesyo/build_runner_accelerator/pull/306
+### Other Changes
+- refactor: share action preparation between schedulers by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/361
+- refactor: share pool acquisition and setup by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/363
+- refactor: share result validation predicates by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/364
+- refactor: park workspace dispatch workers for reuse by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/369
+- chore(ci): move GitHub Actions updates from Dependabot to Renovate by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/383
+
 ## [v0.23.0](https://github.com/ikesyo/build_runner_accelerator/compare/v0.22.0...v0.23.0) - 2026-12-17
 
 ### Features
