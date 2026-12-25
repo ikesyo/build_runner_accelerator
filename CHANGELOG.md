@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.24.1](https://github.com/ikesyo/build_runner_accelerator/compare/v0.24.0...v0.24.1) - 2026-12-25
+
+### Performance
+- perf: rebalance CI lanes and split background prewarm by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/389
+
 ## [v0.24.0](https://github.com/ikesyo/build_runner_accelerator/compare/v0.23.0...v0.24.0) - 2026-12-25
 
 ### Features
