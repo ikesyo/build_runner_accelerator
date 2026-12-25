@@ -123,6 +123,8 @@ COVERAGE_SUITES = {
         "  watch-analyzer\n  watch-not-shared\n)\n"),
     'correctness_workspace.sh': (
         "known_groups=(option json scheduler scheduler-reuse config watch)\n"),
+    'correctness_prewarm_background.sh': (
+        "known_groups=(single-package workspace)\n"),
 }
 
 COVERAGE_LANES = [
@@ -168,6 +170,10 @@ COVERAGE_LANES = [
     'WORKSPACE_CASE_GROUP=scheduler-reuse '
     'bash scripts/correctness_workspace.sh',
     'WORKSPACE_CASE_GROUP=config,watch bash scripts/correctness_workspace.sh',
+    'PREWARM_BACKGROUND_CASE_GROUP=single-package '
+    'bash scripts/correctness_prewarm_background.sh',
+    'PREWARM_BACKGROUND_CASE_GROUP=workspace '
+    'bash scripts/correctness_prewarm_background.sh',
 ]
 
 

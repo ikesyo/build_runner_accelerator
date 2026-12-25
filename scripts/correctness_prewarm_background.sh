@@ -20,7 +20,10 @@ temporary_dir=$(cd -P -- "$temporary_dir" && pwd -P)
 # on whether a workspace compiles or reuses its AOT worker.
 export BUILD_RUNNER_ACCELERATOR_CACHE="$temporary_dir/shared-cache"
 workspace_parent="$temporary_dir/workspaces"
-workspace="$workspace_parent/b"
+workspace=
+ws_bg=
+wait_marker=skipped
+ws_kf_status=skipped
 
 cleanup() {
   remove_tree "$temporary_dir"
@@ -29,7 +32,7 @@ trap cleanup EXIT INT TERM
 
 fail() {
   local log_root
-  for log_root in "$workspace" "${ws_bg:-}"; do
+  for log_root in "${workspace:-}" "${ws_bg:-}"; do
     [[ -n "$log_root" ]] || continue
     local prewarm_log="$log_root/.dart_tool/build_runner_accelerator/prewarm.log"
     if [[ -f "$prewarm_log" ]]; then
@@ -99,6 +102,8 @@ wait_for_background() {
   done
 }
 
+run_single_package_group() {
+workspace="$workspace_parent/b"
 setup_workspace "$workspace"
 
 # --- --background detaches, idempotent, and logs to prewarm.log -----------
@@ -174,7 +179,9 @@ grep -Fq 'AOT prewarm ready:' "$temporary_dir/launcher.log" ||
 if grep -Fq 'Rust worker AOT compile: elapsed_us=' "$temporary_dir/launcher.log"; then
   fail 'dart launcher prewarm recompiled a warm worker'
 fi
+}
 
+run_workspace_group() {
 # --- Pub workspace detached prewarm -----------------------------------------
 ws_bg_fixture_dir="$repo_root/fixtures/workspace_json_app"
 ws_bg="$workspace_parent/ws-bg"
@@ -396,6 +403,42 @@ case "$(uname -s)" in
     ws_kf_status=yes
     ;;
 esac
+}
 
-printf 'prewarm-background: background=yes idempotent=yes single-flight=yes waited=%s launcher=yes workspace=yes workspace_kernel_first=%s\n' \
-  "$wait_marker" "$ws_kf_status"
+known_groups=(single-package workspace)
+selection=${PREWARM_BACKGROUND_CASE_GROUP:-}
+if [[ -z "$selection" || "$selection" == all ]]; then
+  selection=$(IFS=','; printf '%s' "${known_groups[*]}")
+fi
+case "$selection" in
+  ,*|*,|*,,*) printf 'prewarm-background: empty PREWARM_BACKGROUND_CASE_GROUP entry in: %s\n' "$selection" >&2; exit 2 ;;
+  *$'\n'*) printf 'prewarm-background: PREWARM_BACKGROUND_CASE_GROUP must be a single line: %s\n' "$selection" >&2; exit 2 ;;
+esac
+IFS=',' read -r -a selected_groups <<< "$selection"
+if (( ${#selected_groups[@]} == 0 )); then
+  printf 'prewarm-background: no groups selected\n' >&2; exit 2
+fi
+declare -A seen_groups=()
+for group in "${selected_groups[@]}"; do
+  known=0
+  for candidate in "${known_groups[@]}"; do
+    if [[ "$group" == "$candidate" ]]; then known=1; break; fi
+  done
+  if (( known == 0 )); then
+    printf 'prewarm-background: unknown PREWARM_BACKGROUND_CASE_GROUP entry: %s\n' "$group" >&2; exit 2
+  fi
+  if [[ -n "${seen_groups[$group]:-}" ]]; then
+    printf 'prewarm-background: duplicate PREWARM_BACKGROUND_CASE_GROUP entry: %s\n' "$group" >&2; exit 2
+  fi
+  seen_groups[$group]=1
+done
+
+for group in "${selected_groups[@]}"; do
+  case "$group" in
+    single-package) run_single_package_group ;;
+    workspace) run_workspace_group ;;
+  esac
+done
+
+printf 'prewarm-background: groups=%s waited=%s workspace_kernel_first=%s\n' \
+  "$selection" "$wait_marker" "$ws_kf_status"

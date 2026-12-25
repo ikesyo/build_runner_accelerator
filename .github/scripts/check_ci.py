@@ -150,6 +150,8 @@ SHELL_GROUP_SUITES = (
     ('arbitrary', 'scripts/correctness_arbitrary.sh', 'ARBITRARY_CASE_GROUP'),
     ('drift', 'scripts/correctness_drift.sh', 'DRIFT_CASE_GROUP'),
     ('workspace', 'scripts/correctness_workspace.sh', 'WORKSPACE_CASE_GROUP'),
+    ('prewarm-background', 'scripts/correctness_prewarm_background.sh',
+     'PREWARM_BACKGROUND_CASE_GROUP'),
 )
 
 

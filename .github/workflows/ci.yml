@@ -382,12 +382,11 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_manifest_snapshot bash scripts/correctness_manifest_snapshot.sh
-          - name: Values, default watch, and arbitrary builders
+          - name: Values and default watch
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_settings@values,watch-default env SETTINGS_CASE_GROUP=values,watch-default bash scripts/correctness_settings.sh
-              run_timed correctness_arbitrary@builder env PUB_GET_OFFLINE=1 ARBITRARY_CASE_GROUP=builder bash scripts/correctness_arbitrary.sh
           - name: Config files, nested watch, and compact flags
             shell: bash
             run: |
@@ -459,7 +458,6 @@ jobs:
               source scripts/ci_timing.sh
               run_timed correctness_trigger_builder bash scripts/correctness_trigger_builder.sh
               run_timed correctness_workspace@json env WORKSPACE_CASE_GROUP=json bash scripts/correctness_workspace.sh
-              run_timed correctness_workspace@config,watch env WORKSPACE_CASE_GROUP=config,watch bash scripts/correctness_workspace.sh
           - name: Filtered source output policies
             shell: bash
             env:
@@ -467,6 +465,11 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_output_policies@source-filtered env OUTPUT_POLICY_CASE_GROUP=source-filtered bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
+          - name: Workspace config and watch
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_workspace@config,watch env WORKSPACE_CASE_GROUP=config,watch bash scripts/correctness_workspace.sh
 
   integration-output-policies:
     needs: changes
@@ -570,13 +573,12 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_single_package_scheduler bash scripts/correctness_single_package_scheduler.sh
-          # Keep the two cold worker compiles from competing for the runner.
-          - name: Setup and background prewarm
+          # Keep only one cold prewarm group per runner so cold AOT compiles do not compete.
+          - name: Background prewarm (single-package)
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed correctness_prewarm bash scripts/correctness_prewarm.sh
-              run_timed correctness_prewarm_background bash scripts/correctness_prewarm_background.sh
+              run_timed correctness_prewarm_background@single-package env PREWARM_BACKGROUND_CASE_GROUP=single-package bash scripts/correctness_prewarm_background.sh
 
   integration-codegen:
     needs: changes
@@ -609,16 +611,14 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_freezed bash scripts/correctness_freezed.sh
-              run_timed watch_smoke_empty_input_mapping bash scripts/watch_smoke_empty_input_mapping.sh
             env:
               PUB_GET_OFFLINE: '1'
-          - name: Riverpod lifecycle, watch, and multiple mappings
+          - name: Riverpod lifecycle and watch
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_riverpod bash scripts/correctness_riverpod.sh
               run_timed watch_smoke_riverpod bash scripts/watch_smoke_riverpod.sh
-              run_timed correctness_multi_mapping_builder bash scripts/correctness_multi_mapping_builder.sh
             env:
               PUB_GET_OFFLINE: '1'
           - name: JSON Serializable shared baseline
@@ -628,17 +628,25 @@ jobs:
               run_timed correctness_json_serializable env CASE_FILTER=shared-baseline bash scripts/correctness_json_serializable.sh
             env:
               PUB_GET_OFFLINE: '1'
-          - name: Freezed watch and generic mappings
+          - name: Empty input mapping lifecycle
             shell: bash
             run: |
               source scripts/ci_timing.sh
-              run_timed watch_smoke_freezed bash scripts/watch_smoke_freezed.sh
               run_timed correctness_empty_input_mapping env PUB_GET_OFFLINE=1 bash scripts/correctness_empty_input_mapping.sh
           - name: Compile isolation
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_compile_isolation env PUB_GET_OFFLINE=1 python3 scripts/correctness_compile_isolation.py
+          - name: Freezed/empty watch and multiple mappings
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed watch_smoke_freezed bash scripts/watch_smoke_freezed.sh
+              run_timed watch_smoke_empty_input_mapping bash scripts/watch_smoke_empty_input_mapping.sh
+              run_timed correctness_multi_mapping_builder bash scripts/correctness_multi_mapping_builder.sh
+            env:
+              PUB_GET_OFFLINE: '1'
 
   integration-lifecycle:
     needs: changes
@@ -665,28 +673,24 @@ jobs:
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
-          - name: Optional lifecycle and lifetime
+          - name: Optional builder lifecycle and watch
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_optional@builder env OPTIONAL_CASE_GROUP=builder bash scripts/correctness_optional.sh
-              run_timed correctness_lifetime_compatibility bash scripts/correctness_lifetime_compatibility.sh
               run_timed correctness_optional@builder-watch env OPTIONAL_CASE_GROUP=builder-watch bash scripts/correctness_optional.sh
-              run_timed watch_smoke_trigger_builder bash scripts/watch_smoke_trigger_builder.sh
           - name: Optional cleanup lifecycle
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_optional@cleanup env OPTIONAL_CASE_GROUP=cleanup bash scripts/correctness_optional.sh
-          - name: Post-process watch and graph
+          - name: Post-process and cleanup watch
             shell: bash
             run: |
               source scripts/ci_timing.sh
               run_timed watch_smoke_post_process_builder bash scripts/watch_smoke_post_process_builder.sh
               run_timed correctness_optional@cleanup-watch env OPTIONAL_CASE_GROUP=cleanup-watch bash scripts/correctness_optional.sh
-              run_timed correctness_target_cycle bash scripts/correctness_target_cycle.sh
               run_timed correctness_arbitrary@dependency-target env ARBITRARY_CASE_GROUP=dependency-target bash scripts/correctness_arbitrary.sh
-              run_timed correctness_applies_builder bash scripts/correctness_applies_builder.sh
           - name: Pub workspace
             shell: bash
             run: |
@@ -697,6 +701,14 @@ jobs:
             run: |
               source scripts/ci_timing.sh
               run_timed correctness_api_cutoff@generated-part env PUB_GET_OFFLINE=1 API_CUTOFF_CASE_GROUP=generated-part bash scripts/run_python_correctness.sh scripts/correctness_api_cutoff.py
+          - name: Lifetime, trigger watch, and graph contracts
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_lifetime_compatibility bash scripts/correctness_lifetime_compatibility.sh
+              run_timed watch_smoke_trigger_builder bash scripts/watch_smoke_trigger_builder.sh
+              run_timed correctness_target_cycle bash scripts/correctness_target_cycle.sh
+              run_timed correctness_applies_builder bash scripts/correctness_applies_builder.sh
 
   integration-compilers:
     needs: changes
@@ -719,7 +731,7 @@ jobs:
       - name: Resolve shared output-policy and built_value dependencies
         shell: bash
         run: |
-          for fixture in build_filter_app built_value_app api_cutoff_app; do
+          for fixture in build_filter_app built_value_app api_cutoff_app current_json_app workspace_json_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -747,6 +759,11 @@ jobs:
               source scripts/ci_timing.sh
               run_timed watch_smoke_web_compilers_ddc env WEB_COMPILERS_FIXTURE=build_web_compilers_ddc_app WEB_COMPILERS_MODE=ddc bash scripts/watch_smoke_web_compilers.sh
               run_timed correctness_output_policies@modes env OUTPUT_POLICY_CASE_GROUP=modes bash scripts/run_python_correctness.sh scripts/correctness_output_policies.py
+          - name: Setup prewarm
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_prewarm bash scripts/correctness_prewarm.sh
 
   integration-builders:
     needs: changes
@@ -769,7 +786,7 @@ jobs:
       - name: Resolve fixture dependencies once before parallel checks
         shell: bash
         run: |
-          for fixture in drift_analyzer_app post_process_builder_app; do
+          for fixture in drift_analyzer_app post_process_builder_app workspace_json_app arbitrary_builder_app; do
             (cd "fixtures/$fixture" && dart --suppress-analytics pub get)
           done
       - parallel:
@@ -795,6 +812,16 @@ jobs:
               run_timed correctness_registry_override bash scripts/correctness_registry_override.sh
               run_timed correctness_registry_builder bash scripts/correctness_registry_builder.sh
               run_timed watch_smoke_registry_override bash scripts/watch_smoke_registry_override.sh
+          - name: Background prewarm (workspace)
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_prewarm_background@workspace env PREWARM_BACKGROUND_CASE_GROUP=workspace bash scripts/correctness_prewarm_background.sh
+          - name: Arbitrary builders
+            shell: bash
+            run: |
+              source scripts/ci_timing.sh
+              run_timed correctness_arbitrary@builder env PUB_GET_OFFLINE=1 ARBITRARY_CASE_GROUP=builder bash scripts/correctness_arbitrary.sh
 
   native-build:
     needs: changes
