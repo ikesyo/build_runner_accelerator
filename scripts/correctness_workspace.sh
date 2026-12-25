@@ -966,12 +966,11 @@ run_watch_group() {
   cp -R "$app/consumer/lib" "$temporary_dir/before-shape"
   sed -i 's/enabled: true/enabled: false/' "$app/consumer/build.yaml"
   wait_for_watch_text "$log_path" 'builder applications or output topology; restart watch'
-  for _ in $(seq 1 100); do
-    kill -0 "$watch_pid" 2>/dev/null || break
-    sleep 0.1
-  done
-  if kill -0 "$watch_pid" 2>/dev/null; then fail 'watch did not exit'; fi
-  if wait "$watch_pid"; then fail 'shape change exited successfully'; fi
+  # The frontend itself must exit nonzero; the wrapper shell around it can
+  # linger in CI after the frontend has finished, so assert on the recorded
+  # command end and then stop the process group.
+  wait_for_watch_text "$log_path" 'verification: command-end label=rust-frontend status=1'
+  worker_stop_process_group "$watch_pid"
   watch_pid=
   diff -r "$temporary_dir/before-shape" "$app/consumer/lib" || fail 'shape change modified outputs'
   cmp "$graph" "$temporary_dir/before-shape.graph" || fail 'shape change modified graph'
