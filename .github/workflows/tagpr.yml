@@ -36,7 +36,7 @@ jobs:
             tagpr-pub-${{ runner.os }}-
       - uses: dart-lang/setup-dart@v1.9.0
         with:
-          sdk: '3.13.3'
+          sdk: '3.14.5'
       - name: Run tagpr
         id: tagpr
         uses: Songmu/tagpr@v1.22.1
