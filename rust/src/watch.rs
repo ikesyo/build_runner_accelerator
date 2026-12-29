@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct WatchChanges {
     pub(crate) paths: BTreeSet<PathBuf>,
     pub(crate) added_paths: BTreeSet<PathBuf>,
@@ -244,16 +244,15 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
             crate::build::recovery::recover(&paths.graph_path)?;
             None
         };
-        let (configuration_changed, changed_paths) = wait_for_relevant_event(
-            &events.receiver,
-            paths,
-            &generated_outputs,
-            options.interval_ms,
-            stock_config_path.as_deref(),
+        let event_context = EventContext {
+            workspace: paths,
+            generated_outputs: &generated_outputs,
+            selected_config: stock_config_path.as_deref(),
             previous_state,
             last_build_succeeded,
-            !settings.build_filters.is_empty(),
-        )?;
+            filtered: !settings.build_filters.is_empty(),
+        };
+        let batch = wait_for_relevant_event(&events.receiver, &event_context, options.interval_ms)?;
 
         eprintln!("Change detected; rebuilding");
         match run_watch_build(
@@ -262,8 +261,8 @@ pub(crate) fn run(options: &Options) -> io::Result<()> {
             &mut pool_signature,
             &mut pool_shape,
             &mut watch_state,
-            retain_configuration && !configuration_changed,
-            &changed_paths,
+            retain_configuration && !batch.configuration_changed,
+            &batch.changes,
         ) {
             Ok(()) => {
                 native_build_succeeded = true;
@@ -514,87 +513,99 @@ fn quiet_window(interval_ms: Option<u64>, paths: &BTreeSet<PathBuf>) -> Duration
     Duration::from_millis(interval_ms.unwrap_or(if single_dart { 15 } else { 200 }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn wait_for_relevant_event(
-    receiver: &Receiver<notify::Result<Event>>,
-    workspace: &WatchPaths,
-    generated_outputs: &GeneratedOutputs,
-    debounce_ms: Option<u64>,
-    stock_config_path: Option<&str>,
-    previous_state: Option<&GraphState>,
+#[derive(Clone, Copy)]
+struct EventContext<'a> {
+    workspace: &'a WatchPaths,
+    generated_outputs: &'a GeneratedOutputs,
+    selected_config: Option<&'a str>,
+    previous_state: Option<&'a GraphState>,
     last_build_succeeded: bool,
     filtered: bool,
-) -> io::Result<(bool, WatchChanges)> {
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct WatchBatch {
+    configuration_changed: bool,
+    changes: WatchChanges,
+}
+
+impl WatchBatch {
+    fn record(&mut self, context: &EventContext<'_>, event: &Event) -> bool {
+        if !context.is_relevant(event) {
+            return false;
+        }
+        self.configuration_changed |= context.is_configuration(event);
+        self.changes
+            .paths
+            .extend(event.paths.iter().map(|path| normalized_watch_path(path)));
+        self.changes.added_paths.extend(added_event_paths(event));
+        true
+    }
+}
+
+fn wait_for_relevant_event(
+    receiver: &Receiver<notify::Result<Event>>,
+    context: &EventContext<'_>,
+    debounce_ms: Option<u64>,
+) -> io::Result<WatchBatch> {
+    wait_for_relevant_event_with(
+        context,
+        debounce_ms,
+        Instant::now,
+        || receiver.recv(),
+        |timeout| receiver.recv_timeout(timeout),
+    )
+}
+
+fn wait_for_relevant_event_with<N, R, T>(
+    context: &EventContext<'_>,
+    debounce_ms: Option<u64>,
+    mut now: N,
+    mut recv: R,
+    mut recv_timeout: T,
+) -> io::Result<WatchBatch>
+where
+    N: FnMut() -> Instant,
+    R: FnMut() -> Result<notify::Result<Event>, mpsc::RecvError>,
+    T: FnMut(Duration) -> Result<notify::Result<Event>, mpsc::RecvTimeoutError>,
+{
     loop {
-        let event = receiver.recv().map_err(io::Error::other)?;
+        let event = recv().map_err(io::Error::other)?;
         let event = event.map_err(io::Error::other)?;
-        if !is_relevant_event(
-            workspace,
-            &event,
-            generated_outputs,
-            stock_config_path,
-            previous_state,
-            last_build_succeeded,
-            filtered,
-        ) {
+        let mut batch = WatchBatch::default();
+        if !batch.record(context, &event) {
             continue;
         }
 
-        let mut configuration_changed =
-            is_configuration_event(workspace, &event, stock_config_path);
-        let mut changed_paths: BTreeSet<_> = event
-            .paths
-            .iter()
-            .map(|path| normalized_watch_path(path))
-            .collect();
-        let mut added_paths: BTreeSet<_> = added_event_paths(&event).into_iter().collect();
         // Coalesce the burst from one save/atomic rename into one build.
         // Only relevant events extend the quiet window, and an absolute
         // deadline caps the total wait, so sustained unrelated writes (for
         // example a background AOT compile under .dart_tool) cannot starve
         // the rebuild.
         // A second path in the same burst restores the longer window.
-        let debounce = quiet_window(debounce_ms, &changed_paths);
-        let deadline = Instant::now() + debounce.saturating_mul(8).max(Duration::from_secs(2));
-        let mut quiet_until = Instant::now() + debounce;
+        let debounce = quiet_window(debounce_ms, &batch.changes.paths);
+        let started = now();
+        let deadline = started + debounce.saturating_mul(8).max(Duration::from_secs(2));
+        let mut quiet_until = started + debounce;
         loop {
-            let now = Instant::now();
+            let current = now();
             let remaining = deadline
-                .saturating_duration_since(now)
-                .min(quiet_until.saturating_duration_since(now));
+                .saturating_duration_since(current)
+                .min(quiet_until.saturating_duration_since(current));
             if remaining.is_zero() {
                 break;
             }
-            match receiver.recv_timeout(remaining) {
+            match recv_timeout(remaining) {
                 Ok(Ok(event)) => {
-                    if is_relevant_event(
-                        workspace,
-                        &event,
-                        generated_outputs,
-                        stock_config_path,
-                        previous_state,
-                        last_build_succeeded,
-                        filtered,
-                    ) {
-                        configuration_changed |=
-                            is_configuration_event(workspace, &event, stock_config_path);
-                        changed_paths
-                            .extend(event.paths.iter().map(|path| normalized_watch_path(path)));
-                        added_paths.extend(added_event_paths(&event));
-                        quiet_until = Instant::now() + quiet_window(debounce_ms, &changed_paths);
+                    if batch.record(context, &event) {
+                        quiet_until = now() + quiet_window(debounce_ms, &batch.changes.paths);
                     }
                 }
                 Ok(Err(_)) => {}
                 Err(_) => break,
             }
         }
-        return Ok((
-            configuration_changed,
-            WatchChanges {
-                paths: changed_paths,
-                added_paths,
-            },
-        ));
+        return Ok(batch);
     }
 }
 
@@ -825,108 +836,118 @@ fn output_pattern_matches(relative: &str, name: &str, pattern: &str) -> bool {
     relative == pattern || relative.ends_with(pattern) || name.ends_with(pattern)
 }
 
-fn is_relevant_event(
-    workspace: &WatchPaths,
-    event: &Event,
-    generated_outputs: &GeneratedOutputs,
-    selected: Option<&str>,
-    previous_state: Option<&GraphState>,
-    last_build_succeeded: bool,
-    filtered: bool,
-) -> bool {
-    if !matches!(
-        event.kind,
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-    ) {
-        return false;
+impl EventContext<'_> {
+    fn is_configuration(&self, event: &Event) -> bool {
+        is_configuration_event(self.workspace, event, self.selected_config)
     }
-    event.paths.iter().any(|path| {
-        let path = normalized_watch_path(path);
-        if path.is_dir() {
+
+    fn is_relevant(&self, event: &Event) -> bool {
+        if !matches!(
+            event.kind,
+            EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+        ) {
             return false;
         }
-        if is_pub_configuration_path(workspace, &path) {
-            return true;
-        }
-        let Some((package, package_root)) = workspace.package_for_path(&path) else {
-            return false;
-        };
-        let is_root_package = package == workspace.root_package;
-        let relative = path
-            .strip_prefix(&package_root)
-            .ok()
-            .and_then(Path::to_str)
-            .unwrap_or_default()
-            .replace('\\', "/");
-        // An explicitly selected config takes precedence over generic native
-        // artifact/generated-output filters, like stock's config predicate.
-        if is_root_package && selected == Some(relative.as_str()) {
-            return true;
-        }
-        let components = Path::new(&relative).components().collect::<Vec<_>>();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            return false;
-        };
-        if components
-            .first()
-            .is_some_and(|component| component.as_os_str().to_str() == Some(".dart_tool"))
-        {
-            return false;
-        }
-        if let Some(relevant) = configuration_file(workspace, &package_root, &relative, selected) {
-            return relevant;
-        }
-        let asset = format!("{package}|{relative}");
-        if !matches_asset_sources(workspace.sources.as_deref(), package, &relative)
-            && !previous_state.is_some_and(|state| {
-                state.assets.contains_key(&asset) || state.output_locations.contains_key(&asset)
-            })
-        {
-            return false;
-        }
-        // A workspace builder's suffix can also match ordinary sources in
-        // another package or outside generate_for. Only committed source
-        // outputs (including post-process outputs) establish ownership.
-        let generated = if workspace.output_packages.is_empty() {
-            is_root_package && generated_outputs.matches(&package_root, &path, package)
-        } else {
-            workspace.output_packages.contains(package)
-                && previous_state
-                    .is_some_and(|state| state.output_locations.get(&asset) == Some(&false))
-        };
-        if generated {
-            if filtered && let Some(state) = previous_state {
-                // Filtered state omits undemanded outputs. Their external
-                // writes must reach conflict classification, even when the
-                // filename also matches a generated-output suffix. Only
-                // suppress source writes whose bytes match a committed result.
-                if state.output_locations.get(&asset) == Some(&false)
-                    && let Some(expected) = state
-                        .actions
-                        .values()
-                        .find_map(|action| action.output_digests.get(&asset))
-                    && let Ok(bytes) = fs::read(path)
-                    && crate::digest::digest_bytes(&bytes) == *expected
-                {
-                    return false;
-                }
+        event.paths.iter().any(|path| {
+            let path = normalized_watch_path(path);
+            if path.is_dir() {
+                return false;
+            }
+            if is_pub_configuration_path(self.workspace, &path) {
                 return true;
             }
-            // Ignore our own generated writes, and ignore removals of stale
-            // generated files already dropped by the last successful build,
-            // while rebuilding when a live generated source output (or a
-            // conflicting file after a failed build) is removed.
-            let removed = matches!(event.kind, EventKind::Remove(_))
-                || (matches!(event.kind, EventKind::Modify(ModifyKind::Name(_))) && !path.exists());
-            return removed
-                && (!last_build_succeeded
-                    || previous_state.is_none_or(|state| {
-                        state.output_locations.get(&asset) == Some(&false)
-                            || state.assets.contains_key(&asset)
-                    }));
-        }
-        !name.contains(".build-runner-accelerator-")
-    })
+            let Some((package, package_root)) = self.workspace.package_for_path(&path) else {
+                return false;
+            };
+            let is_root_package = package == self.workspace.root_package;
+            let relative = path
+                .strip_prefix(&package_root)
+                .ok()
+                .and_then(Path::to_str)
+                .unwrap_or_default()
+                .replace('\\', "/");
+            // An explicitly selected config takes precedence over generic native
+            // artifact/generated-output filters, like stock's config predicate.
+            if is_root_package && self.selected_config == Some(relative.as_str()) {
+                return true;
+            }
+            let components = Path::new(&relative).components().collect::<Vec<_>>();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            if components
+                .first()
+                .is_some_and(|component| component.as_os_str().to_str() == Some(".dart_tool"))
+            {
+                return false;
+            }
+            if let Some(relevant) = configuration_file(
+                self.workspace,
+                &package_root,
+                &relative,
+                self.selected_config,
+            ) {
+                return relevant;
+            }
+            let asset = format!("{package}|{relative}");
+            if !matches_asset_sources(self.workspace.sources.as_deref(), package, &relative)
+                && !self.previous_state.is_some_and(|state| {
+                    state.assets.contains_key(&asset) || state.output_locations.contains_key(&asset)
+                })
+            {
+                return false;
+            }
+            // A workspace builder's suffix can also match ordinary sources in
+            // another package or outside generate_for. Only committed source
+            // outputs (including post-process outputs) establish ownership.
+            let generated = if self.workspace.output_packages.is_empty() {
+                is_root_package
+                    && self
+                        .generated_outputs
+                        .matches(&package_root, &path, package)
+            } else {
+                self.workspace.output_packages.contains(package)
+                    && self
+                        .previous_state
+                        .is_some_and(|state| state.output_locations.get(&asset) == Some(&false))
+            };
+            if generated {
+                if self.filtered
+                    && let Some(state) = self.previous_state
+                {
+                    // Filtered state omits undemanded outputs. Their external
+                    // writes must reach conflict classification, even when the
+                    // filename also matches a generated-output suffix. Only
+                    // suppress source writes whose bytes match a committed result.
+                    if state.output_locations.get(&asset) == Some(&false)
+                        && let Some(expected) = state
+                            .actions
+                            .values()
+                            .find_map(|action| action.output_digests.get(&asset))
+                        && let Ok(bytes) = fs::read(path)
+                        && crate::digest::digest_bytes(&bytes) == *expected
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                // Ignore our own generated writes, and ignore removals of stale
+                // generated files already dropped by the last successful build,
+                // while rebuilding when a live generated source output (or a
+                // conflicting file after a failed build) is removed.
+                let removed = matches!(event.kind, EventKind::Remove(_))
+                    || (matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
+                        && !path.exists());
+                return removed
+                    && (!self.last_build_succeeded
+                        || self.previous_state.is_none_or(|state| {
+                            state.output_locations.get(&asset) == Some(&false)
+                                || state.assets.contains_key(&asset)
+                        }));
+            }
+            !name.contains(".build-runner-accelerator-")
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1076,20 +1097,17 @@ mod manifest_tests {
                 ("generated/location-only.final", true),
                 ("generated/untracked.final", false),
             ] {
+                let generated = GeneratedOutputs::default();
+                let context = EventContext {
+                    workspace: &workspace,
+                    generated_outputs: &generated,
+                    selected_config: Some("selected/config.yaml"),
+                    previous_state: Some(&state),
+                    last_build_succeeded: true,
+                    filtered: false,
+                };
                 let event = Event::new(kind).add_path(root.join(relative));
-                assert_eq!(
-                    is_relevant_event(
-                        &workspace,
-                        &event,
-                        &GeneratedOutputs::default(),
-                        Some("selected/config.yaml"),
-                        Some(&state),
-                        true,
-                        false
-                    ),
-                    relevant,
-                    "{kind:?} {relative}"
-                );
+                assert_eq!(context.is_relevant(&event), relevant, "{kind:?} {relative}");
             }
         }
         fs::remove_dir_all(root).unwrap();
@@ -1139,73 +1157,35 @@ mod manifest_tests {
                 ..Default::default()
             },
         );
-        assert!(!is_relevant_event(
-            &workspace,
-            &event,
-            &generated,
-            None,
-            Some(&state),
-            true,
-            true
-        ));
+        let is_relevant =
+            |event: &Event, previous_state: Option<&GraphState>, last_build_succeeded, filtered| {
+                EventContext {
+                    workspace: &workspace,
+                    generated_outputs: &generated,
+                    selected_config: None,
+                    previous_state,
+                    last_build_succeeded,
+                    filtered,
+                }
+                .is_relevant(event)
+            };
+        assert!(!is_relevant(&event, Some(&state), true, true));
         fs::write(&output, "external edit").unwrap();
-        assert!(is_relevant_event(
-            &workspace,
-            &event,
-            &generated,
-            None,
-            Some(&state),
-            true,
-            true
-        ));
+        assert!(is_relevant(&event, Some(&state), true, true));
         // Removing a live committed source output triggers restoration.
-        assert!(is_relevant_event(
-            &workspace,
-            &remove,
-            &generated,
-            None,
-            Some(&state),
-            true,
-            false
-        ));
+        assert!(is_relevant(&remove, Some(&state), true, false));
         // An undemanded output has no committed digest, even when an external
         // write leaves the same bytes on disk. It must reach conflict cleanup.
         state.actions.clear();
         state.output_locations.clear();
-        assert!(is_relevant_event(
-            &workspace,
-            &event,
-            &generated,
-            None,
-            Some(&state),
-            true,
-            true
-        ));
+        assert!(is_relevant(&event, Some(&state), true, true));
         // Removing a stale generated output already dropped by a successful
         // build does not trigger a redundant no-op rebuild, while removal
         // after a failed build still retries conflict resolution.
-        assert!(!is_relevant_event(
-            &workspace,
-            &remove,
-            &generated,
-            None,
-            Some(&state),
-            true,
-            false
-        ));
-        assert!(is_relevant_event(
-            &workspace,
-            &remove,
-            &generated,
-            None,
-            Some(&state),
-            false,
-            false
-        ));
+        assert!(!is_relevant(&remove, Some(&state), true, false));
+        assert!(is_relevant(&remove, Some(&state), false, false));
         // Ordinary watch retains its existing event contract.
-        assert!(!is_relevant_event(
-            &workspace, &event, &generated, None, None, false, false
-        ));
+        assert!(!is_relevant(&event, None, false, false));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1239,17 +1219,17 @@ mod manifest_tests {
             .insert("member|lib/cache.gen".into(), true);
         let classify = |path: &str, selected, kind| {
             let event = Event::new(kind).add_path(root.join(path));
+            let context = EventContext {
+                workspace: &paths,
+                generated_outputs: &generated,
+                selected_config: selected,
+                previous_state: Some(&state),
+                last_build_succeeded: true,
+                filtered: false,
+            };
             (
-                is_configuration_event(&paths, &event, selected),
-                is_relevant_event(
-                    &paths,
-                    &event,
-                    &generated,
-                    selected,
-                    Some(&state),
-                    true,
-                    false,
-                ),
+                context.is_configuration(&event),
+                context.is_relevant(&event),
             )
         };
         let modify = EventKind::Modify(ModifyKind::Any);
@@ -1301,9 +1281,15 @@ mod manifest_tests {
             }
         }
         let edit = Event::new(modify).add_path(root.join("member/lib/b.gen"));
-        assert!(is_relevant_event(
-            &paths, &edit, &generated, selected, None, false, false
-        ));
+        let context = EventContext {
+            workspace: &paths,
+            generated_outputs: &generated,
+            selected_config: selected,
+            previous_state: None,
+            last_build_succeeded: false,
+            filtered: false,
+        };
+        assert!(context.is_relevant(&edit));
     }
 
     #[test]
@@ -1440,5 +1426,441 @@ mod manifest_tests {
         let generated = GeneratedOutputs::load(root, Some(&config), None, false);
         assert!(generated.matches(root, &root.join("lib/model.g.dart"), "app"));
         assert!(!generated.matches(root, &root.join("lib/rules.meta.txt"), "app"));
+    }
+
+    #[test]
+    fn watch_batch_record_handles_renames_multi_path_config_and_filtered_conflicts() {
+        let (_dir, workspace) =
+            crate::test_support::TempDir::workspace("watch-batch-record", "app").unwrap();
+        let root = workspace.root.clone();
+        let paths = WatchPaths::new(&workspace, BTreeSet::new());
+        let generated = GeneratedOutputs {
+            source_patterns: vec![".final".into()],
+            ..Default::default()
+        };
+        let existing = root.join("lib/existing.dart");
+        let renamed_to = root.join("lib/new.dart");
+        let committed = root.join("lib/committed.final");
+        let conflict = root.join("lib/conflict.final");
+        fs::write(&existing, "// existing").unwrap();
+        fs::write(&renamed_to, "// new").unwrap();
+        fs::write(&committed, "generated").unwrap();
+        fs::write(&conflict, "external").unwrap();
+
+        let mut state = GraphState::default();
+        state
+            .output_locations
+            .insert("app|lib/committed.final".into(), false);
+        state.actions.insert(
+            "producer".into(),
+            crate::graph::ActionState {
+                outputs: vec!["app|lib/committed.final".into()],
+                output_digests: [(
+                    "app|lib/committed.final".into(),
+                    crate::digest::digest_bytes(b"generated"),
+                )]
+                .into(),
+                ..Default::default()
+            },
+        );
+        let context = EventContext {
+            workspace: &paths,
+            generated_outputs: &generated,
+            selected_config: Some("build.alt.yaml"),
+            previous_state: Some(&state),
+            last_build_succeeded: true,
+            filtered: true,
+        };
+
+        let mut batch = WatchBatch::default();
+        assert!(
+            !batch.record(
+                &context,
+                &Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(root.join(".dart_tool/noise.tmp")),
+            )
+        );
+        assert!(
+            !batch.record(
+                &context,
+                &Event::new(EventKind::Access(notify::event::AccessKind::Any))
+                    .add_path(existing.clone()),
+            )
+        );
+        assert!(!batch.record(
+            &context,
+            &Event::new(EventKind::Modify(ModifyKind::Any)).add_path(committed.clone()),
+        ));
+        assert_eq!(batch, WatchBatch::default());
+
+        assert!(
+            batch.record(
+                &context,
+                &Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                    .add_path(root.join("lib/./old.dart"))
+                    .add_path(root.join("lib/../lib/new.dart")),
+            )
+        );
+        assert!(!batch.configuration_changed);
+        assert_eq!(
+            batch.changes.paths,
+            BTreeSet::from([root.join("lib/old.dart"), renamed_to.clone()])
+        );
+        assert_eq!(
+            batch.changes.added_paths,
+            BTreeSet::from([renamed_to.clone()])
+        );
+
+        assert!(
+            batch.record(
+                &context,
+                &Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                    .add_path(root.join("lib/./existing.dart"))
+                    .add_path(root.join("lib/missing.dart"))
+                    .add_path(root.join("lib")),
+            )
+        );
+        assert!(!batch.configuration_changed);
+        assert!(batch.changes.paths.contains(&existing));
+        assert!(batch.changes.paths.contains(&root.join("lib/missing.dart")));
+        assert!(batch.changes.paths.contains(&root.join("lib")));
+        assert_eq!(
+            batch.changes.added_paths,
+            BTreeSet::from([renamed_to.clone(), existing.clone()])
+        );
+
+        // Undemanded filtered output collision and externally edited committed output.
+        assert!(
+            batch.record(
+                &context,
+                &Event::new(EventKind::Create(notify::event::CreateKind::File))
+                    .add_path(root.join("lib/./conflict.final")),
+            )
+        );
+        fs::write(&committed, "external conflict").unwrap();
+        assert!(batch.record(
+            &context,
+            &Event::new(EventKind::Modify(ModifyKind::Any)).add_path(committed.clone()),
+        ));
+        assert!(batch.changes.paths.contains(&conflict));
+        assert!(batch.changes.paths.contains(&committed));
+        assert_eq!(
+            batch.changes.added_paths,
+            BTreeSet::from([renamed_to, existing, conflict])
+        );
+
+        // Multi-path event containing a selected config flips configuration_changed,
+        // and later non-configuration events preserve that flag.
+        assert!(
+            batch.record(
+                &context,
+                &Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(root.join("lib/other.dart"))
+                    .add_path(root.join("./build.alt.yaml")),
+            )
+        );
+        assert!(batch.configuration_changed);
+        assert!(batch.changes.paths.contains(&root.join("lib/other.dart")));
+        assert!(batch.changes.paths.contains(&root.join("build.alt.yaml")));
+
+        assert!(batch.record(
+            &context,
+            &Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("lib/after.dart")),
+        ));
+        assert!(batch.configuration_changed);
+        assert!(batch.changes.paths.contains(&root.join("lib/after.dart")));
+    }
+
+    #[test]
+    fn irrelevant_events_and_debounce_errors_do_not_extend_quiet_deadline() {
+        use std::cell::Cell;
+        use std::collections::VecDeque;
+
+        let (_dir, workspace) =
+            crate::test_support::TempDir::workspace("watch-quiet-deadline", "app").unwrap();
+        let root = workspace.root.clone();
+        let paths = WatchPaths::new(&workspace, BTreeSet::new());
+        let generated = GeneratedOutputs {
+            source_patterns: vec![".final".into()],
+            ..Default::default()
+        };
+        let committed = root.join("lib/committed.final");
+        fs::write(&committed, "generated").unwrap();
+        let mut state = GraphState::default();
+        state
+            .output_locations
+            .insert("app|lib/committed.final".into(), false);
+        state.actions.insert(
+            "producer".into(),
+            crate::graph::ActionState {
+                outputs: vec!["app|lib/committed.final".into()],
+                output_digests: [(
+                    "app|lib/committed.final".into(),
+                    crate::digest::digest_bytes(b"generated"),
+                )]
+                .into(),
+                ..Default::default()
+            },
+        );
+        let context = EventContext {
+            workspace: &paths,
+            generated_outputs: &generated,
+            selected_config: None,
+            previous_state: Some(&state),
+            last_build_succeeded: true,
+            filtered: true,
+        };
+
+        let now = Cell::new(Instant::now());
+        let mut initial = VecDeque::from([
+            Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                .add_path(root.join(".dart_tool/ignored.txt"))),
+            Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("lib/a.dart"))),
+        ]);
+        let mut debounced = VecDeque::from([
+            (
+                Duration::from_millis(10),
+                Ok(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(root.join(".dart_tool/aot.dill")))),
+            ),
+            (
+                Duration::from_millis(2),
+                Ok(Ok(
+                    Event::new(EventKind::Modify(ModifyKind::Any)).add_path(committed)
+                )),
+            ),
+            (
+                Duration::from_millis(1),
+                Ok(Err(notify::Error::generic("transient watcher error"))),
+            ),
+            (
+                Duration::from_millis(2),
+                Err(mpsc::RecvTimeoutError::Timeout),
+            ),
+        ]);
+        let mut observed_timeouts = Vec::new();
+        let batch = wait_for_relevant_event_with(
+            &context,
+            None,
+            || now.get(),
+            || initial.pop_front().ok_or(mpsc::RecvError),
+            |timeout| {
+                observed_timeouts.push(timeout);
+                let (elapsed, outcome) = debounced.pop_front().unwrap();
+                now.set(now.get() + elapsed);
+                outcome
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            observed_timeouts,
+            vec![
+                Duration::from_millis(15),
+                Duration::from_millis(5),
+                Duration::from_millis(3),
+                Duration::from_millis(2),
+            ]
+        );
+        assert!(!batch.configuration_changed);
+        assert_eq!(
+            batch.changes.paths,
+            BTreeSet::from([root.join("lib/a.dart")])
+        );
+        assert!(batch.changes.added_paths.is_empty());
+    }
+
+    #[test]
+    fn debounce_coalesces_burst_restores_longer_window_and_caps_at_deadline() {
+        use std::cell::Cell;
+        use std::collections::VecDeque;
+
+        let (_dir, workspace) =
+            crate::test_support::TempDir::workspace("watch-debounce-burst", "app").unwrap();
+        let root = workspace.root.clone();
+        let paths = WatchPaths::new(&workspace, BTreeSet::new());
+        let generated = GeneratedOutputs {
+            source_patterns: vec![".final".into()],
+            ..Default::default()
+        };
+        let existing = root.join("lib/existing.dart");
+        let conflict = root.join("lib/conflict.final");
+        fs::write(&existing, "// existing").unwrap();
+        fs::write(&conflict, "external").unwrap();
+        let state = GraphState::default();
+        let context = EventContext {
+            workspace: &paths,
+            generated_outputs: &generated,
+            selected_config: None,
+            previous_state: Some(&state),
+            last_build_succeeded: true,
+            filtered: true,
+        };
+
+        let now = Cell::new(Instant::now());
+        let mut initial = VecDeque::from([Ok(
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("lib/a.dart"))
+        )]);
+        let mut debounced = VecDeque::from([
+            (
+                Duration::from_millis(10),
+                Ok(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+                    RenameMode::Both,
+                )))
+                .add_path(root.join("lib/./old.dart"))
+                .add_path(root.join("lib/new.dart")))),
+            ),
+            (
+                Duration::from_millis(40),
+                Ok(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(root.join(".dart_tool/ignored.tmp")))),
+            ),
+            (
+                Duration::from_millis(60),
+                Ok(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+                    RenameMode::Any,
+                )))
+                .add_path(root.join("lib/./existing.dart"))
+                .add_path(root.join("lib/missing.dart"))
+                .add_path(root.join("build.yaml")))),
+            ),
+            (
+                Duration::from_millis(50),
+                Ok(Ok(Event::new(EventKind::Create(
+                    notify::event::CreateKind::File,
+                ))
+                .add_path(conflict.clone()))),
+            ),
+            (
+                Duration::from_millis(200),
+                Err(mpsc::RecvTimeoutError::Timeout),
+            ),
+        ]);
+        let mut observed_timeouts = Vec::new();
+        let batch = wait_for_relevant_event_with(
+            &context,
+            None,
+            || now.get(),
+            || initial.pop_front().ok_or(mpsc::RecvError),
+            |timeout| {
+                observed_timeouts.push(timeout);
+                let (elapsed, outcome) = debounced.pop_front().unwrap();
+                now.set(now.get() + elapsed);
+                outcome
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            observed_timeouts,
+            vec![
+                Duration::from_millis(15),
+                Duration::from_millis(200),
+                Duration::from_millis(160),
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+            ]
+        );
+        assert!(batch.configuration_changed);
+        assert_eq!(
+            batch.changes.paths,
+            BTreeSet::from([
+                root.join("lib/a.dart"),
+                root.join("lib/old.dart"),
+                root.join("lib/new.dart"),
+                existing.clone(),
+                root.join("lib/missing.dart"),
+                root.join("build.yaml"),
+                conflict.clone(),
+            ])
+        );
+        assert_eq!(
+            batch.changes.added_paths,
+            BTreeSet::from([root.join("lib/new.dart"), existing, conflict])
+        );
+
+        // Sustained relevant bursts stop at the absolute deadline.
+        let now = Cell::new(Instant::now());
+        let mut initial = VecDeque::from([Ok(
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("lib/a.dart"))
+        )]);
+        let mut steps = 0usize;
+        let capped = wait_for_relevant_event_with(
+            &context,
+            Some(50),
+            || now.get(),
+            || initial.pop_front().ok_or(mpsc::RecvError),
+            |_| {
+                steps += 1;
+                now.set(now.get() + Duration::from_secs(1));
+                Ok(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(root.join("lib/a.dart"))))
+            },
+        )
+        .unwrap();
+        assert_eq!(steps, 2);
+        assert_eq!(
+            capped.changes.paths,
+            BTreeSet::from([root.join("lib/a.dart")])
+        );
+    }
+
+    #[test]
+    fn wait_for_relevant_event_propagates_initial_errors_and_ignores_debounce_errors() {
+        let (_dir, workspace) =
+            crate::test_support::TempDir::workspace("watch-channel-errors", "app").unwrap();
+        let root = workspace.root.clone();
+        let paths = WatchPaths::new(&workspace, BTreeSet::new());
+        let generated = GeneratedOutputs::default();
+        let context = EventContext {
+            workspace: &paths,
+            generated_outputs: &generated,
+            selected_config: None,
+            previous_state: None,
+            last_build_succeeded: true,
+            filtered: false,
+        };
+
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Err(notify::Error::generic("initial watcher failure")))
+            .unwrap();
+        assert!(wait_for_relevant_event(&receiver, &context, Some(20)).is_err());
+
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        assert!(wait_for_relevant_event(&receiver, &context, Some(20)).is_err());
+
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Ok(
+                Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("lib/a.dart"))
+            ))
+            .unwrap();
+        sender
+            .send(Err(notify::Error::generic("ignored debounce error")))
+            .unwrap();
+        sender
+            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+                RenameMode::Both,
+            )))
+            .add_path(root.join("lib/./old.dart"))
+            .add_path(root.join("lib/new.dart"))))
+            .unwrap();
+        drop(sender);
+        let batch = wait_for_relevant_event(&receiver, &context, Some(50)).unwrap();
+        assert!(!batch.configuration_changed);
+        assert_eq!(
+            batch.changes.paths,
+            BTreeSet::from([
+                root.join("lib/a.dart"),
+                root.join("lib/old.dart"),
+                root.join("lib/new.dart"),
+            ])
+        );
+        assert_eq!(
+            batch.changes.added_paths,
+            BTreeSet::from([root.join("lib/new.dart")])
+        );
     }
 }
