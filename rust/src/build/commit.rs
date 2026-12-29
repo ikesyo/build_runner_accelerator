@@ -7,7 +7,7 @@ use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::recovery::Change;
@@ -136,7 +136,10 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
     let transaction_changed = collect_transaction_changed(&transaction);
 
     let undo = crate::wall::Span::new("commit_undo_prepare");
-    let mutations = prepare_journal(
+    let PreparedJournal {
+        mutations,
+        deletion_paths,
+    } = prepare_journal(
         workspace,
         state_path,
         state.verified_disk_hash(),
@@ -170,22 +173,13 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
             Err(error) => return Err(error),
         }
     }
-    for (location, asset) in transaction.pending_deletions {
-        remove_output(&location_path(workspace, location, &asset)?)?;
+    // Remove pending deletions and obsolete action outputs before publishing
+    // new results: a new post-process action may reuse a dynamic output from a
+    // deleted action.
+    for path in deletion_paths {
+        remove_output(&path)?;
     }
-    // Remove obsolete action outputs before publishing new results: a new
-    // post-process action may reuse a dynamic output from a deleted action.
-    for (action_key, action) in transaction.deleted_actions {
-        let builder = build_config
-            .definition(&action.builder)
-            .ok_or_else(|| io::Error::other(format!("unsupported builder: {}", action.builder)))?;
-        for output in &action.outputs {
-            if expected_outputs.contains(output) {
-                continue;
-            }
-            let path = output_path(workspace, builder, output)?;
-            remove_output(&path)?;
-        }
+    for (action_key, _) in transaction.deleted_actions {
         state.actions.remove(&action_key);
     }
     boundary("after_deletions")?;
@@ -376,6 +370,37 @@ fn collect_transaction_changed(transaction: &PendingTransaction) -> BTreeSet<Str
     transaction_changed
 }
 
+struct PreparedJournal {
+    mutations: BTreeSet<PathBuf>,
+    deletion_paths: Vec<PathBuf>,
+}
+
+/// Resolves filesystem paths to delete before writing new outputs: explicit
+/// pending deletions followed by obsolete action outputs not claimed by
+/// `expected_outputs`.
+fn resolve_deletion_paths(
+    workspace: &Workspace,
+    build_config: &RustBuildConfig,
+    expected_outputs: &BTreeSet<String>,
+    transaction: &PendingTransaction,
+) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::with_capacity(transaction.pending_deletions.len());
+    for (location, asset) in &transaction.pending_deletions {
+        paths.push(location_path(workspace, *location, asset)?);
+    }
+    for (_, action) in &transaction.deleted_actions {
+        let builder = build_config
+            .definition(&action.builder)
+            .ok_or_else(|| io::Error::other("previous builder unavailable"))?;
+        for asset in &action.outputs {
+            if !expected_outputs.contains(asset) {
+                paths.push(output_path(workspace, builder, asset)?);
+            }
+        }
+    }
+    Ok(paths)
+}
+
 fn prepare_journal(
     workspace: &Workspace,
     state_path: &Path,
@@ -383,7 +408,7 @@ fn prepare_journal(
     build_config: &RustBuildConfig,
     expected_outputs: &BTreeSet<String>,
     transaction: &PendingTransaction,
-) -> io::Result<BTreeSet<std::path::PathBuf>> {
+) -> io::Result<PreparedJournal> {
     let mut changes = BTreeMap::new();
     if transaction.clean_artifact_tree {
         collect_cache_deletions(
@@ -393,18 +418,10 @@ fn prepare_journal(
             &mut changes,
         )?;
     }
-    for (location, asset) in &transaction.pending_deletions {
-        changes.insert(location_path(workspace, *location, asset)?, Change::Delete);
-    }
-    for (_, action) in &transaction.deleted_actions {
-        let builder = build_config
-            .definition(&action.builder)
-            .ok_or_else(|| io::Error::other("previous builder unavailable"))?;
-        for asset in &action.outputs {
-            if !expected_outputs.contains(asset) {
-                changes.insert(output_path(workspace, builder, asset)?, Change::Delete);
-            }
-        }
+    let deletion_paths =
+        resolve_deletion_paths(workspace, build_config, expected_outputs, transaction)?;
+    for path in &deletion_paths {
+        changes.insert(path.clone(), Change::Delete);
     }
     for (asset, output) in &transaction.pending_outputs {
         let path = output_path(workspace, &output.builder, asset)?;
@@ -436,11 +453,15 @@ fn prepare_journal(
             },
         );
     }
-    if changes.is_empty() {
-        Ok(BTreeSet::new())
+    let mutations = if changes.is_empty() {
+        BTreeSet::new()
     } else {
-        super::recovery::prepare(state_path, changes, verified_graph_hash)
-    }
+        super::recovery::prepare(state_path, changes, verified_graph_hash)?
+    };
+    Ok(PreparedJournal {
+        mutations,
+        deletion_paths,
+    })
 }
 
 fn update_graph_metadata(
@@ -734,4 +755,561 @@ pub(super) fn boundary(_name: &str) -> io::Result<()> {
         }
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::tests::configured_builder;
+    use crate::build::transaction::PendingOutput;
+    use crate::builder::{BuildTo, BuilderDefinition};
+    use crate::digest::digest_bytes;
+    use crate::graph::ActionState;
+    use crate::test_support::TempDir;
+    use std::sync::Arc;
+
+    struct CommitFixture {
+        _dir: TempDir,
+        workspace: Workspace,
+        state_path: PathBuf,
+        source: Arc<BuilderDefinition>,
+        cache: Arc<BuilderDefinition>,
+        config: RustBuildConfig,
+    }
+
+    impl CommitFixture {
+        fn new() -> io::Result<Self> {
+            let (mut dir, _) = TempDir::workspace("commit-deletion-paths", "app")?;
+            dir.0 = crate::workspace::canonicalize(&dir.0)?;
+            let workspace = Workspace::load(dir.0.clone())?;
+            let state_path = super::super::graph_path(&workspace);
+            let source = configured_builder("source", "app:default", 0, 0);
+            let mut cache = configured_builder("cache", "app:default", 0, 1);
+            Arc::make_mut(&mut cache.definition).build_to = BuildTo::Cache;
+            let config = RustBuildConfig {
+                asset_sources: None,
+                builders: vec![source.clone(), cache.clone()],
+                definitions: BTreeMap::from([
+                    (source.definition.id.clone(), source.definition.clone()),
+                    (cache.definition.id.clone(), cache.definition.clone()),
+                ]),
+                worker_entrypoint: None,
+                manifest_signature: None,
+                trigger_digest: None,
+            };
+            Ok(Self {
+                _dir: dir,
+                workspace,
+                state_path,
+                source: source.definition,
+                cache: cache.definition,
+                config,
+            })
+        }
+
+        fn source_path(&self, rel: &str) -> PathBuf {
+            self.workspace.root.join(rel)
+        }
+
+        fn cache_path(&self, rel: &str) -> PathBuf {
+            self.workspace
+                .root
+                .join(".dart_tool/build_runner_accelerator/cache/app")
+                .join(rel)
+        }
+
+        fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, bytes)
+        }
+
+        fn action(builder: &str, input: &str, outputs: &[&str]) -> ActionState {
+            ActionState {
+                builder: builder.to_owned(),
+                input: input.to_owned(),
+                outputs: outputs.iter().map(|output| (*output).to_owned()).collect(),
+                status: "success".to_owned(),
+                ..ActionState::default()
+            }
+        }
+
+        fn commit_inputs<'a>(
+            &'a self,
+            scanned_packages: &'a BTreeSet<String>,
+            expected_outputs: BTreeSet<String>,
+            transaction: PendingTransaction,
+        ) -> CommitInputs<'a> {
+            CommitInputs {
+                only_check: false,
+                keep_modified_outputs: false,
+                explicit_keep_modified_outputs: false,
+                workspace: &self.workspace,
+                state_path: &self.state_path,
+                build_config: &self.config,
+                config_digest: "committed".to_owned(),
+                scanned_packages,
+                expected_outputs,
+                source_snapshot_evidence: None,
+                filtered_snapshot_evidence: None,
+                transaction,
+            }
+        }
+    }
+
+    struct BoundaryGuard {
+        previous: Option<BoundaryHook>,
+    }
+
+    impl BoundaryGuard {
+        fn install(hook: BoundaryHook) -> Self {
+            let previous = COMMIT_BOUNDARY.with(|slot| slot.borrow_mut().replace(hook));
+            Self { previous }
+        }
+    }
+
+    impl Drop for BoundaryGuard {
+        fn drop(&mut self) {
+            COMMIT_BOUNDARY.with(|slot| {
+                *slot.borrow_mut() = self.previous;
+            });
+        }
+    }
+
+    #[test]
+    fn expected_and_obsolete_deletion_boundary() -> io::Result<()> {
+        let fixture = CommitFixture::new()?;
+        let kept_source = fixture.source_path("lib/kept_expected.out");
+        let obsolete_source = fixture.source_path("lib/obsolete_source.out");
+        let kept_cache = fixture.cache_path("lib/kept_expected.cache");
+        let obsolete_cache = fixture.cache_path("lib/obsolete.cache");
+        let explicit_pending_expected = fixture.source_path("lib/explicit_pending_expected.out");
+
+        CommitFixture::write_file(&kept_source, b"kept source")?;
+        CommitFixture::write_file(&obsolete_source, b"obsolete source")?;
+        CommitFixture::write_file(&kept_cache, b"kept cache")?;
+        CommitFixture::write_file(&obsolete_cache, b"obsolete cache")?;
+        CommitFixture::write_file(&explicit_pending_expected, b"explicit delete")?;
+
+        let mut state = GraphState {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            config_digest: "previous".to_owned(),
+            actions: BTreeMap::from([
+                (
+                    "obsolete-source-action".to_owned(),
+                    CommitFixture::action(
+                        "source",
+                        "app|lib/a.dart",
+                        &["app|lib/kept_expected.out", "app|lib/obsolete_source.out"],
+                    ),
+                ),
+                (
+                    "obsolete-cache-action".to_owned(),
+                    CommitFixture::action(
+                        "cache",
+                        "app|lib/b.dart",
+                        &["app|lib/kept_expected.cache", "app|lib/obsolete.cache"],
+                    ),
+                ),
+                (
+                    "obsolete-all-expected-action".to_owned(),
+                    CommitFixture::action(
+                        "source",
+                        "app|lib/c.dart",
+                        &["app|lib/kept_expected.out"],
+                    ),
+                ),
+            ]),
+            ..GraphState::default()
+        };
+        let expected_outputs = BTreeSet::from([
+            "app|lib/kept_expected.out".to_owned(),
+            "app|lib/kept_expected.cache".to_owned(),
+            "app|lib/explicit_pending_expected.out".to_owned(),
+        ]);
+
+        // An unknown builder on a deleted action fails before any file or journal mutation.
+        let mut missing_builder_tx = PendingTransaction::new(
+            &[],
+            &state,
+            vec![(
+                "unknown-action".to_owned(),
+                CommitFixture::action("missing_builder", "app|lib/x.dart", &[]),
+            )],
+        );
+        missing_builder_tx.clean_artifact_tree = false;
+        let err = resolve_deletion_paths(
+            &fixture.workspace,
+            &fixture.config,
+            &expected_outputs,
+            &missing_builder_tx,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "previous builder unavailable");
+
+        let deleted_actions = vec![
+            (
+                "obsolete-source-action".to_owned(),
+                state.actions["obsolete-source-action"].clone(),
+            ),
+            (
+                "obsolete-cache-action".to_owned(),
+                state.actions["obsolete-cache-action"].clone(),
+            ),
+            (
+                "obsolete-all-expected-action".to_owned(),
+                state.actions["obsolete-all-expected-action"].clone(),
+            ),
+        ];
+        let mut transaction = PendingTransaction::new(&[], &state, deleted_actions);
+        transaction.pending_deletions.push((
+            BuildTo::Source,
+            "app|lib/explicit_pending_expected.out".to_owned(),
+        ));
+
+        let resolved = resolve_deletion_paths(
+            &fixture.workspace,
+            &fixture.config,
+            &expected_outputs,
+            &transaction,
+        )?;
+        assert_eq!(
+            resolved,
+            vec![
+                explicit_pending_expected.clone(),
+                obsolete_source.clone(),
+                obsolete_cache.clone(),
+            ]
+        );
+
+        let scanned = BTreeSet::from(["app".to_owned()]);
+        commit(
+            &mut state,
+            fixture.commit_inputs(&scanned, expected_outputs, transaction),
+        )?;
+
+        assert_eq!(fs::read(&kept_source)?, b"kept source");
+        assert_eq!(fs::read(&kept_cache)?, b"kept cache");
+        assert!(!obsolete_source.exists());
+        assert!(!obsolete_cache.exists());
+        assert!(!explicit_pending_expected.exists());
+        assert!(state.actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn delete_then_rewrite_same_path_publishes_and_journals() -> io::Result<()> {
+        let fixture = CommitFixture::new()?;
+        let reused_obsolete_same = fixture.source_path("lib/reused_obsolete_same.out");
+        let reused_obsolete_updated = fixture.source_path("lib/reused_obsolete_updated.out");
+        let reused_cache_same = fixture.cache_path("lib/reused_cache_same.cache");
+        let recreated_pending_same = fixture.source_path("lib/recreated_pending_same.out");
+        let expected_unchanged = fixture.source_path("lib/expected_unchanged.out");
+
+        CommitFixture::write_file(&reused_obsolete_same, b"same")?;
+        CommitFixture::write_file(&reused_obsolete_updated, b"old")?;
+        CommitFixture::write_file(&reused_cache_same, b"same")?;
+        CommitFixture::write_file(&recreated_pending_same, b"same")?;
+        CommitFixture::write_file(&expected_unchanged, b"same")?;
+
+        let mut state = GraphState {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            config_digest: "previous".to_owned(),
+            actions: BTreeMap::from([
+                (
+                    "obsolete-dynamic".to_owned(),
+                    CommitFixture::action(
+                        "source",
+                        "app|lib/old.dart",
+                        &[
+                            "app|lib/reused_obsolete_same.out",
+                            "app|lib/reused_obsolete_updated.out",
+                            "app|lib/expected_unchanged.out",
+                        ],
+                    ),
+                ),
+                (
+                    "obsolete-cache-dynamic".to_owned(),
+                    CommitFixture::action(
+                        "cache",
+                        "app|lib/old_cache.dart",
+                        &["app|lib/reused_cache_same.cache"],
+                    ),
+                ),
+            ]),
+            ..GraphState::default()
+        };
+        let expected_outputs = BTreeSet::from(["app|lib/expected_unchanged.out".to_owned()]);
+
+        let build_transaction = |state: &GraphState| {
+            let deleted_actions = vec![
+                (
+                    "obsolete-dynamic".to_owned(),
+                    state.actions["obsolete-dynamic"].clone(),
+                ),
+                (
+                    "obsolete-cache-dynamic".to_owned(),
+                    state.actions["obsolete-cache-dynamic"].clone(),
+                ),
+            ];
+            let mut transaction = PendingTransaction::new(&[], state, deleted_actions);
+            transaction.pending_deletions.push((
+                BuildTo::Source,
+                "app|lib/recreated_pending_same.out".to_owned(),
+            ));
+            for (asset, builder, bytes) in [
+                (
+                    "app|lib/reused_obsolete_same.out",
+                    &fixture.source,
+                    &b"same"[..],
+                ),
+                (
+                    "app|lib/reused_obsolete_updated.out",
+                    &fixture.source,
+                    &b"new"[..],
+                ),
+                (
+                    "app|lib/reused_cache_same.cache",
+                    &fixture.cache,
+                    &b"same"[..],
+                ),
+                (
+                    "app|lib/recreated_pending_same.out",
+                    &fixture.source,
+                    &b"same"[..],
+                ),
+                (
+                    "app|lib/expected_unchanged.out",
+                    &fixture.source,
+                    &b"same"[..],
+                ),
+            ] {
+                transaction.pending_outputs.insert(
+                    asset.to_owned(),
+                    PendingOutput::new(builder.clone(), Arc::from(bytes)),
+                );
+            }
+            transaction
+        };
+
+        // Paths deleted before rewrite must be journaled even when final bytes match,
+        // while an unchanged output excluded by expected_outputs is skipped.
+        let prepared = prepare_journal(
+            &fixture.workspace,
+            &fixture.state_path,
+            None,
+            &fixture.config,
+            &expected_outputs,
+            &build_transaction(&state),
+        )?;
+        assert_eq!(
+            prepared.deletion_paths,
+            vec![
+                recreated_pending_same.clone(),
+                reused_obsolete_same.clone(),
+                reused_obsolete_updated.clone(),
+                reused_cache_same.clone(),
+            ]
+        );
+        assert_eq!(
+            prepared.mutations,
+            BTreeSet::from([
+                recreated_pending_same.clone(),
+                reused_obsolete_same.clone(),
+                reused_obsolete_updated.clone(),
+                reused_cache_same.clone(),
+            ])
+        );
+        super::super::recovery::finish(&fixture.state_path)?;
+
+        let scanned = BTreeSet::from(["app".to_owned()]);
+        let transaction = build_transaction(&state);
+        let metrics = commit(
+            &mut state,
+            fixture.commit_inputs(&scanned, expected_outputs, transaction),
+        )?;
+
+        assert_eq!(metrics.written_outputs, 4);
+        assert_eq!(fs::read(&reused_obsolete_same)?, b"same");
+        assert_eq!(fs::read(&reused_obsolete_updated)?, b"new");
+        assert_eq!(fs::read(&reused_cache_same)?, b"same");
+        assert_eq!(fs::read(&recreated_pending_same)?, b"same");
+        assert_eq!(fs::read(&expected_unchanged)?, b"same");
+        assert!(!super::super::recovery::pending(&fixture.state_path));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_commit_journal_targets_match_resolved_deletions() -> io::Result<()> {
+        let fixture = CommitFixture::new()?;
+        let kept_expected = fixture.source_path("lib/kept_expected.out");
+        let expected_unchanged = fixture.source_path("lib/expected_unchanged.out");
+        let obsolete_source = fixture.source_path("lib/obsolete_source.out");
+        let obsolete_cache = fixture.cache_path("lib/obsolete.cache");
+        let pending_deleted = fixture.source_path("lib/pending_deleted.out");
+        let reused_same = fixture.source_path("lib/reused_same.out");
+        let reused_updated = fixture.source_path("lib/reused_updated.out");
+
+        CommitFixture::write_file(&kept_expected, b"keep expected")?;
+        CommitFixture::write_file(&expected_unchanged, b"same")?;
+        CommitFixture::write_file(&obsolete_source, b"old obsolete source")?;
+        CommitFixture::write_file(&obsolete_cache, b"old obsolete cache")?;
+        CommitFixture::write_file(&pending_deleted, b"pending del")?;
+        CommitFixture::write_file(&reused_same, b"same")?;
+        CommitFixture::write_file(&reused_updated, b"old reused")?;
+
+        let mut initial_state = GraphState {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            config_digest: "previous".to_owned(),
+            actions: BTreeMap::from([
+                (
+                    "obsolete-source".to_owned(),
+                    CommitFixture::action(
+                        "source",
+                        "app|lib/a.dart",
+                        &[
+                            "app|lib/kept_expected.out",
+                            "app|lib/expected_unchanged.out",
+                            "app|lib/obsolete_source.out",
+                            "app|lib/reused_same.out",
+                            "app|lib/reused_updated.out",
+                        ],
+                    ),
+                ),
+                (
+                    "obsolete-cache".to_owned(),
+                    CommitFixture::action("cache", "app|lib/b.dart", &["app|lib/obsolete.cache"]),
+                ),
+            ]),
+            ..GraphState::default()
+        };
+        initial_state.save(&fixture.state_path)?;
+
+        let mut state = super::super::recovery::recover_and_load(&fixture.state_path)?;
+        let deleted_actions = vec![
+            (
+                "obsolete-source".to_owned(),
+                state.actions["obsolete-source"].clone(),
+            ),
+            (
+                "obsolete-cache".to_owned(),
+                state.actions["obsolete-cache"].clone(),
+            ),
+        ];
+        let mut transaction = PendingTransaction::new(&[], &state, deleted_actions);
+        transaction
+            .pending_deletions
+            .push((BuildTo::Source, "app|lib/pending_deleted.out".to_owned()));
+        for (asset, bytes) in [
+            ("app|lib/expected_unchanged.out", &b"same"[..]),
+            ("app|lib/reused_same.out", &b"same"[..]),
+            ("app|lib/reused_updated.out", &b"new reused"[..]),
+        ] {
+            transaction.pending_outputs.insert(
+                asset.to_owned(),
+                PendingOutput::new(fixture.source.clone(), Arc::from(bytes)),
+            );
+        }
+
+        let expected_outputs = BTreeSet::from([
+            "app|lib/kept_expected.out".to_owned(),
+            "app|lib/expected_unchanged.out".to_owned(),
+        ]);
+        let scanned = BTreeSet::from(["app".to_owned()]);
+        let result = {
+            let _guard = BoundaryGuard::install(|name| {
+                if name == "after_deletions" {
+                    Err(io::Error::other("injected after_deletions failure"))
+                } else {
+                    Ok(())
+                }
+            });
+            commit(
+                &mut state,
+                fixture.commit_inputs(&scanned, expected_outputs, transaction),
+            )
+        };
+        let err = match result {
+            Ok(_) => panic!("expected interrupted commit error"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("Undo journal preserved"));
+        assert!(super::super::recovery::pending(&fixture.state_path));
+
+        // Inspect journal.json directly to pin the exact set of journaled targets.
+        let journal_path = fixture
+            .state_path
+            .with_extension("commit-undo")
+            .join("journal.json");
+        let journal: serde_json::Value = serde_json::from_slice(&fs::read(&journal_path)?)?;
+        let entries: BTreeMap<PathBuf, (Option<String>, Option<String>)> = journal["entries"]
+            .as_array()
+            .expect("journal entries array")
+            .iter()
+            .map(|entry| {
+                (
+                    PathBuf::from(entry["path"].as_str().expect("entry path")),
+                    (
+                        entry["before"].as_str().map(str::to_owned),
+                        entry["after"].as_str().map(str::to_owned),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            BTreeMap::from([
+                (
+                    obsolete_cache.clone(),
+                    (Some(digest_bytes(b"old obsolete cache")), None),
+                ),
+                (
+                    obsolete_source.clone(),
+                    (Some(digest_bytes(b"old obsolete source")), None),
+                ),
+                (
+                    pending_deleted.clone(),
+                    (Some(digest_bytes(b"pending del")), None),
+                ),
+                (
+                    reused_same.clone(),
+                    (Some(digest_bytes(b"same")), Some(digest_bytes(b"same"))),
+                ),
+                (
+                    reused_updated.clone(),
+                    (
+                        Some(digest_bytes(b"old reused")),
+                        Some(digest_bytes(b"new reused")),
+                    ),
+                ),
+            ])
+        );
+        assert!(!entries.contains_key(&kept_expected));
+        assert!(!entries.contains_key(&expected_unchanged));
+
+        // At after_deletions, exactly the resolved deletion paths were removed.
+        assert!(!obsolete_source.exists());
+        assert!(!obsolete_cache.exists());
+        assert!(!pending_deleted.exists());
+        assert!(!reused_same.exists());
+        assert!(!reused_updated.exists());
+        assert_eq!(fs::read(&kept_expected)?, b"keep expected");
+        assert_eq!(fs::read(&expected_unchanged)?, b"same");
+
+        // Recovery restores every deleted target and the previous graph state.
+        let recovered = super::super::recovery::recover_and_load(&fixture.state_path)?;
+        assert!(!super::super::recovery::pending(&fixture.state_path));
+        assert_eq!(recovered.config_digest, "previous");
+        assert!(recovered.actions.contains_key("obsolete-source"));
+        assert!(recovered.actions.contains_key("obsolete-cache"));
+        assert_eq!(fs::read(&obsolete_source)?, b"old obsolete source");
+        assert_eq!(fs::read(&obsolete_cache)?, b"old obsolete cache");
+        assert_eq!(fs::read(&pending_deleted)?, b"pending del");
+        assert_eq!(fs::read(&reused_same)?, b"same");
+        assert_eq!(fs::read(&reused_updated)?, b"old reused");
+        assert_eq!(fs::read(&kept_expected)?, b"keep expected");
+        assert_eq!(fs::read(&expected_unchanged)?, b"same");
+        Ok(())
+    }
 }
