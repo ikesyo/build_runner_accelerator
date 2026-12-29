@@ -121,6 +121,13 @@ pub(super) fn write_output(path: &Path, bytes: &[u8]) -> io::Result<()> {
         path.parent()
             .ok_or_else(|| io::Error::other("output has no parent"))?,
     )?;
+    write_output_in_existing_dir(path, bytes)
+}
+
+/// Writes an already-reserved output whose parent directory already exists.
+/// Safe to invoke concurrently across disjoint output paths because `prepare`
+/// verified that no sibling temporary path overlaps another output.
+pub(super) fn write_output_in_existing_dir(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = temporary(path)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
