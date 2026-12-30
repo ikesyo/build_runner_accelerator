@@ -1,9 +1,10 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
 import 'package:path/path.dart' as p;
+
+import 'release_downloader_codec.dart';
 
 const _releaseDownloaderEntrypoint = 'release_downloader_entrypoint.dart';
 
@@ -22,7 +23,17 @@ abstract interface class FrontendReleaseInstaller {
 /// Runs the release downloader without adding its archive and crypto
 /// dependencies to the launcher's normal startup path.
 class LauncherReleaseInstaller implements FrontendReleaseInstaller {
-  const LauncherReleaseInstaller();
+  const LauncherReleaseInstaller({
+    bool Function()? runsFromDartSource,
+    Uri? isolateEntrypoint,
+    Uri? processEntrypoint,
+  }) : _runsFromDartSource = runsFromDartSource,
+       _isolateEntrypoint = isolateEntrypoint,
+       _processEntrypoint = processEntrypoint;
+
+  final bool Function()? _runsFromDartSource;
+  final Uri? _isolateEntrypoint;
+  final Uri? _processEntrypoint;
 
   @override
   Future<String> ensureInstalled({
@@ -34,34 +45,32 @@ class LauncherReleaseInstaller implements FrontendReleaseInstaller {
     required String? dartBinary,
     required String workingDirectory,
   }) async {
-    if (!_launcherRunsFromDartSource()) {
-      return _ensureInstalledInProcess(
-        cacheDirectory: cacheDirectory,
-        baseUrl: baseUrl,
-        version: version,
-        target: target,
-        binaryName: binaryName,
+    final request = ReleaseDownloaderRequest(
+      cacheDirectory: cacheDirectory,
+      baseUrl: baseUrl,
+      version: version,
+      target: target,
+      binaryName: binaryName,
+    );
+    if (!(_runsFromDartSource ?? _launcherRunsFromDartSource)()) {
+      return ensureInstalledInProcess(
+        request,
         dartBinary: dartBinary,
         workingDirectory: workingDirectory,
+        entrypoint: _processEntrypoint,
       );
     }
     try {
-      return await _ensureInstalledInSpawnedIsolate(
-        cacheDirectory: cacheDirectory,
-        baseUrl: baseUrl,
-        version: version,
-        target: target,
-        binaryName: binaryName,
+      return await ensureInstalledInSpawnedIsolate(
+        request,
+        entrypoint: _isolateEntrypoint,
       );
     } on _DownloaderSpawnFailure {
-      return _ensureInstalledInProcess(
-        cacheDirectory: cacheDirectory,
-        baseUrl: baseUrl,
-        version: version,
-        target: target,
-        binaryName: binaryName,
+      return ensureInstalledInProcess(
+        request,
         dartBinary: dartBinary,
         workingDirectory: workingDirectory,
+        entrypoint: _processEntrypoint,
       );
     }
   }
@@ -115,22 +124,19 @@ class _DownloaderSpawnFailure implements Exception {
   final Object error;
 }
 
-Future<String> _ensureInstalledInSpawnedIsolate({
-  required String cacheDirectory,
-  required String baseUrl,
-  required String version,
-  required String target,
-  required String binaryName,
+Future<String> ensureInstalledInSpawnedIsolate(
+  ReleaseDownloaderRequest request, {
+  Uri? entrypoint,
 }) async {
-  final entrypoint = _findReleaseDownloaderEntrypoint();
+  final downloaderEntrypoint = entrypoint ?? _findReleaseDownloaderEntrypoint();
   final responsePort = ReceivePort();
   final errorPort = ReceivePort();
   Isolate? downloaderIsolate;
   try {
     try {
       downloaderIsolate = await Isolate.spawnUri(
-        entrypoint,
-        [cacheDirectory, baseUrl, version, target, binaryName],
+        downloaderEntrypoint,
+        request.toArguments(),
         responsePort.sendPort,
         errorsAreFatal: false,
         onError: errorPort.sendPort,
@@ -139,22 +145,20 @@ Future<String> _ensureInstalledInSpawnedIsolate({
       throw _DownloaderSpawnFailure(error);
     }
     final response =
-        await Future.any<Object?>([
-          responsePort.first,
+        await Future.any<ReleaseDownloaderResponse>([
+          responsePort.first.then(ReleaseDownloaderResponse.fromWire),
           errorPort.first.then(
-            (error) => <String, Object>{
-              'ok': false,
-              'error': 'release downloader isolate failed: $error',
-            },
+            (error) => ReleaseDownloaderResponse.failure(
+              'release downloader isolate failed: $error',
+            ),
           ),
         ]).timeout(
           const Duration(minutes: 2),
-          onTimeout: () => <String, Object>{
-            'ok': false,
-            'error': 'release downloader isolate timed out',
-          },
+          onTimeout: () => const ReleaseDownloaderResponse.failure(
+            'release downloader isolate timed out',
+          ),
         );
-    return _unwrapDownloaderResponse(response);
+    return response.unwrapPath();
   } on TimeoutException {
     throw StateError('release downloader isolate timed out');
   } finally {
@@ -164,28 +168,21 @@ Future<String> _ensureInstalledInSpawnedIsolate({
   }
 }
 
-Future<String> _ensureInstalledInProcess({
-  required String cacheDirectory,
-  required String baseUrl,
-  required String version,
-  required String target,
-  required String binaryName,
+Future<String> ensureInstalledInProcess(
+  ReleaseDownloaderRequest request, {
   required String? dartBinary,
   required String workingDirectory,
+  Uri? entrypoint,
 }) async {
-  final entrypoint = _findReleaseDownloaderEntrypoint();
+  final downloaderEntrypoint = entrypoint ?? _findReleaseDownloaderEntrypoint();
   final packageConfig = Isolate.packageConfigSync;
   final arguments = <String>[
     '--suppress-analytics',
     'run',
     if (packageConfig != null && packageConfig.isScheme('file'))
       '--packages=${packageConfig.toFilePath()}',
-    entrypoint.toFilePath(),
-    cacheDirectory,
-    baseUrl,
-    version,
-    target,
-    binaryName,
+    downloaderEntrypoint.toFilePath(),
+    ...request.toArguments(),
   ];
   final result = await Process.run(
     dartBinary ?? 'dart',
@@ -204,29 +201,11 @@ Future<String> _ensureInstalledInProcess({
   if (output.isEmpty) {
     throw StateError('release downloader process returned no result');
   }
-  return _unwrapDownloaderResponse(decodeReleaseDownloaderResponse(output));
+  return decodeReleaseDownloaderResponse(output).unwrapPath();
 }
 
-String _unwrapDownloaderResponse(Object? response) {
-  if (response is Map && response['ok'] == true && response['path'] is String) {
-    return response['path'] as String;
-  }
-  final error = response is Map ? response['error'] : response;
-  final stack = response is Map ? response['stack'] : null;
-  throw StateError(
-    'release artifact download failed: $error${stack is String ? '\n$stack' : ''}',
-  );
-}
-
-Object? decodeReleaseDownloaderResponse(String output) {
-  try {
-    return jsonDecode(output.split('\n').last);
-  } on FormatException catch (error) {
-    throw StateError(
-      'release downloader process returned invalid JSON: $output\n$error',
-    );
-  }
-}
+ReleaseDownloaderResponse decodeReleaseDownloaderResponse(String output) =>
+    ReleaseDownloaderResponse.decodeOutput(output);
 
 bool _launcherRunsFromDartSource() {
   final script = Platform.script;
