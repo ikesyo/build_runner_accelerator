@@ -4,15 +4,22 @@ use crate::metrics::graph_file_size;
 use crate::plan::output_path;
 use crate::snapshot::{AssetSnapshot, Snapshot, SnapshotLookup};
 use crate::workspace::Workspace;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Instant;
 
 use super::recovery::Change;
 use super::snapshot;
-use super::transaction::{PendingTransaction, SourceEdit};
+use super::transaction::{PendingOutput, PendingTransaction, SourceEdit};
+
+const PARALLEL_COMMIT_THRESHOLD: usize = 32;
+const MIN_COMMIT_OPS_PER_WORKER: usize = 16;
+const MAX_COMMIT_IO_WORKERS: usize = 4;
 
 pub(super) struct GraphSaveMetrics {
     pub(super) graph_save_us: u128,
@@ -139,6 +146,7 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
     let PreparedJournal {
         mutations,
         deletion_paths,
+        pending_output_paths,
     } = prepare_journal(
         workspace,
         state_path,
@@ -158,6 +166,7 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
         BTreeSet::new()
     };
     drop(transaction.overlay);
+    let parallelism = commit_io_parallelism();
     let outputs = crate::wall::Span::new("output_commit");
     boundary("before_deletions")?;
     // Commit only after every dirty action succeeded. Cache-built part files
@@ -176,22 +185,18 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
     // Remove pending deletions and obsolete action outputs before publishing
     // new results: a new post-process action may reuse a dynamic output from a
     // deleted action.
-    for path in deletion_paths {
-        remove_output(&path)?;
-    }
+    execute_deletions_with_parallelism(deletion_paths, parallelism)?;
     for (action_key, _) in transaction.deleted_actions {
         state.actions.remove(&action_key);
     }
     boundary("after_deletions")?;
-    let mut published_outputs = 0;
-    for (asset, output) in transaction.pending_outputs {
-        let path = output_path(workspace, &output.builder, &asset)?;
-        if mutations.contains(&path) {
-            super::recovery::write_output(&path, &output.bytes)?;
-            published_outputs += 1;
-            boundary("after_output")?;
-        }
-    }
+    let write_targets = collect_write_targets(
+        transaction.pending_outputs,
+        pending_output_paths,
+        &mutations,
+    );
+    let published_outputs = execute_writes_with_parallelism(&write_targets, parallelism)?;
+    drop(write_targets);
     for (key, action) in transaction.pending_actions {
         state.actions.insert(key, action);
     }
@@ -373,6 +378,7 @@ fn collect_transaction_changed(transaction: &PendingTransaction) -> BTreeSet<Str
 struct PreparedJournal {
     mutations: BTreeSet<PathBuf>,
     deletion_paths: Vec<PathBuf>,
+    pending_output_paths: Vec<PathBuf>,
 }
 
 /// Resolves filesystem paths to delete before writing new outputs: explicit
@@ -423,8 +429,10 @@ fn prepare_journal(
     for path in &deletion_paths {
         changes.insert(path.clone(), Change::Delete);
     }
+    let mut pending_output_paths = Vec::with_capacity(transaction.pending_outputs.len());
     for (asset, output) in &transaction.pending_outputs {
         let path = output_path(workspace, &output.builder, asset)?;
+        pending_output_paths.push(path.clone());
         let remove_first = changes.contains_key(&path);
         changes.insert(
             path,
@@ -461,7 +469,194 @@ fn prepare_journal(
     Ok(PreparedJournal {
         mutations,
         deletion_paths,
+        pending_output_paths,
     })
+}
+
+fn commit_io_parallelism() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+}
+
+fn commit_io_worker_count(item_count: usize, parallelism: usize) -> usize {
+    if item_count < PARALLEL_COMMIT_THRESHOLD || has_boundary_hook() {
+        1
+    } else {
+        parallelism
+            .min(MAX_COMMIT_IO_WORKERS)
+            .min(item_count / MIN_COMMIT_OPS_PER_WORKER)
+            .max(1)
+    }
+}
+
+fn deduplicate_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    if paths.len() <= 1 {
+        return paths;
+    }
+    let mut seen = HashSet::with_capacity(paths.len());
+    paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+fn collect_write_targets(
+    pending_outputs: BTreeMap<String, PendingOutput>,
+    pending_output_paths: Vec<PathBuf>,
+    mutations: &BTreeSet<PathBuf>,
+) -> Vec<(PathBuf, Arc<[u8]>)> {
+    let mut targets: Vec<(PathBuf, Arc<[u8]>)> = Vec::with_capacity(pending_outputs.len());
+    let mut by_path: HashMap<PathBuf, usize> = HashMap::with_capacity(pending_outputs.len());
+    for (output, path) in pending_outputs.into_values().zip(pending_output_paths) {
+        if !mutations.contains(&path) {
+            continue;
+        }
+        if let Some(&existing) = by_path.get(&path) {
+            targets[existing].1 = output.bytes;
+        } else {
+            by_path.insert(path.clone(), targets.len());
+            targets.push((path, output.bytes));
+        }
+    }
+    targets
+}
+
+enum ChunkOutcome {
+    Complete,
+    Stopped { next_index: usize },
+    DescriptorExhausted { failed_index: usize },
+    Failed(io::Error),
+}
+
+/// Runs independent per-path commit mutations across a small bounded worker set.
+/// All workers are joined before returning, preserving deterministic error
+/// selection and ensuring no background thread touches disk after failure.
+/// Descriptor exhaustion (`EMFILE`/`ENFILE`) finishes remaining items serially
+/// after all worker file handles have been released.
+fn run_bounded_commit_ops<T: Sync>(
+    items: &[T],
+    workers: usize,
+    op: impl Fn(&T) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    if workers <= 1 || items.len() <= 1 {
+        for item in items {
+            op(item)?;
+        }
+        return Ok(());
+    }
+    let stop = AtomicBool::new(false);
+    let chunks: Vec<&[T]> = items.chunks(items.len().div_ceil(workers)).collect();
+    let outcomes = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(chunks.len());
+        let mut by_index = BTreeMap::new();
+        let stop = &stop;
+        let op = &op;
+        let run_chunk = move |chunk: &[T]| {
+            for (index, item) in chunk.iter().enumerate() {
+                if stop.load(Ordering::Relaxed) {
+                    return ChunkOutcome::Stopped { next_index: index };
+                }
+                if let Err(error) = op(item) {
+                    stop.store(true, Ordering::Relaxed);
+                    if crate::snapshot::is_descriptor_exhaustion(&error) {
+                        return ChunkOutcome::DescriptorExhausted {
+                            failed_index: index,
+                        };
+                    }
+                    return ChunkOutcome::Failed(error);
+                }
+            }
+            ChunkOutcome::Complete
+        };
+        for (index, &chunk) in chunks.iter().enumerate() {
+            // Thread creation failure must not fail an otherwise viable commit.
+            match thread::Builder::new().spawn_scoped(scope, move || run_chunk(chunk)) {
+                Ok(handle) => handles.push((index, handle)),
+                Err(_) => {
+                    by_index.insert(index, run_chunk(chunk));
+                }
+            }
+        }
+        // Join every worker before inspecting outcomes so no worker continues
+        // writing after commit returns an error.
+        for (index, handle) in handles {
+            let outcome = handle.join().unwrap_or_else(|_| {
+                ChunkOutcome::Failed(io::Error::other("commit I/O thread panicked"))
+            });
+            by_index.insert(index, outcome);
+        }
+        by_index
+    });
+    let mut needs_serial_retry = false;
+    let mut remaining = Vec::new();
+    for (index, outcome) in outcomes {
+        match outcome {
+            ChunkOutcome::Failed(error) => return Err(error),
+            ChunkOutcome::DescriptorExhausted { failed_index } => {
+                needs_serial_retry = true;
+                remaining.push((index, failed_index));
+            }
+            ChunkOutcome::Stopped { next_index } => remaining.push((index, next_index)),
+            ChunkOutcome::Complete => {}
+        }
+    }
+    if needs_serial_retry {
+        for (index, start) in remaining {
+            for item in &chunks[index][start..] {
+                op(item)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn execute_deletions_with_parallelism(
+    deletion_paths: Vec<PathBuf>,
+    parallelism: usize,
+) -> io::Result<()> {
+    let mut unique_paths = deduplicate_paths(deletion_paths);
+    if unique_paths.is_empty() {
+        return Ok(());
+    }
+    let workers = commit_io_worker_count(unique_paths.len(), parallelism);
+    if workers > 1 {
+        // Group sibling paths into contiguous chunks to reduce parent directory
+        // lock contention across workers.
+        unique_paths.sort();
+    }
+    run_bounded_commit_ops(&unique_paths, workers, |path| remove_output(path))
+}
+
+fn execute_writes_with_parallelism(
+    writes: &[(PathBuf, Arc<[u8]>)],
+    parallelism: usize,
+) -> io::Result<usize> {
+    if writes.is_empty() {
+        return Ok(0);
+    }
+    if has_boundary_hook() {
+        for (path, bytes) in writes {
+            super::recovery::write_output(path, bytes)?;
+            boundary("after_output")?;
+        }
+        return Ok(writes.len());
+    }
+    let mut parents = BTreeSet::new();
+    for (path, _) in writes {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("output has no parent"))?;
+        parents.insert(parent);
+    }
+    for parent in parents {
+        fs::create_dir_all(parent)?;
+    }
+    let workers = commit_io_worker_count(writes.len(), parallelism);
+    run_bounded_commit_ops(writes, workers, |(path, bytes)| {
+        super::recovery::write_output_in_existing_dir(path, bytes)
+    })?;
+    Ok(writes.len())
 }
 
 fn update_graph_metadata(
@@ -743,6 +938,17 @@ type BoundaryHook = fn(&str) -> io::Result<()>;
 #[cfg(test)]
 thread_local! {
     pub(super) static COMMIT_BOUNDARY: std::cell::RefCell<Option<BoundaryHook>> = const { std::cell::RefCell::new(None) };
+}
+
+fn has_boundary_hook() -> bool {
+    #[cfg(test)]
+    {
+        COMMIT_BOUNDARY.with(|hook| hook.borrow().is_some())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
 }
 
 pub(super) fn boundary(_name: &str) -> io::Result<()> {
@@ -1310,6 +1516,424 @@ mod tests {
         assert_eq!(fs::read(&reused_updated)?, b"old reused");
         assert_eq!(fs::read(&kept_expected)?, b"keep expected");
         assert_eq!(fs::read(&expected_unchanged)?, b"same");
+        Ok(())
+    }
+
+    #[test]
+    fn commit_io_worker_count_bounds_small_and_large_batches() {
+        assert_eq!(commit_io_worker_count(0, 16), 1);
+        assert_eq!(commit_io_worker_count(1, 16), 1);
+        assert_eq!(commit_io_worker_count(31, 16), 1);
+        assert_eq!(commit_io_worker_count(32, 4), 2);
+        assert_eq!(commit_io_worker_count(48, 4), 3);
+        assert_eq!(commit_io_worker_count(64, 16), MAX_COMMIT_IO_WORKERS);
+        assert_eq!(commit_io_worker_count(1000, 16), MAX_COMMIT_IO_WORKERS);
+        assert_eq!(commit_io_worker_count(64, 1), 1);
+        assert_eq!(commit_io_worker_count(64, 2), 2);
+
+        let _guard = BoundaryGuard::install(|_| Ok(()));
+        assert_eq!(commit_io_worker_count(1000, 16), 1);
+    }
+
+    #[test]
+    fn parallel_commit_matches_expected_outputs_and_snapshot() -> io::Result<()> {
+        let fixture = CommitFixture::new()?;
+        let mut initial_actions = BTreeMap::new();
+        let mut expected_outputs = BTreeSet::new();
+        let mut obsolete_source_outputs = Vec::new();
+        let mut obsolete_cache_outputs = Vec::new();
+
+        // Seed 48 obsolete source outputs:
+        // - 0..8 retained via expected_outputs
+        // - 8..24 deleted and rewritten with identical/updated bytes
+        // - 24..48 purely obsolete (some duplicated in pending_deletions)
+        for i in 0..48 {
+            let rel = format!("lib/g{}/old_{i:02}.out", i % 4);
+            let asset = format!("app|{rel}");
+            CommitFixture::write_file(
+                &fixture.source_path(&rel),
+                format!("old-src-{i}").as_bytes(),
+            )?;
+            obsolete_source_outputs.push(asset.clone());
+            if i < 8 {
+                expected_outputs.insert(asset);
+            }
+        }
+        // Seed 24 obsolete cache outputs (0..8 deleted & rewritten, 8..24 deleted).
+        for i in 0..24 {
+            let rel = format!("lib/cache/old_{i:02}.cache");
+            let asset = format!("app|{rel}");
+            CommitFixture::write_file(
+                &fixture.cache_path(&rel),
+                format!("old-cache-{i}").as_bytes(),
+            )?;
+            obsolete_cache_outputs.push(asset);
+        }
+
+        initial_actions.insert(
+            "obsolete-source".to_owned(),
+            ActionState {
+                builder: "source".to_owned(),
+                input: "app|lib/obsolete_src.dart".to_owned(),
+                outputs: obsolete_source_outputs,
+                status: "success".to_owned(),
+                ..ActionState::default()
+            },
+        );
+        initial_actions.insert(
+            "obsolete-cache".to_owned(),
+            ActionState {
+                builder: "cache".to_owned(),
+                input: "app|lib/obsolete_cache.dart".to_owned(),
+                outputs: obsolete_cache_outputs,
+                status: "success".to_owned(),
+                ..ActionState::default()
+            },
+        );
+        let mut state = GraphState {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            config_digest: "previous".to_owned(),
+            actions: initial_actions,
+            ..GraphState::default()
+        };
+        let deleted_actions: Vec<_> = state
+            .actions
+            .iter()
+            .map(|(key, action)| (key.clone(), action.clone()))
+            .collect();
+        let mut transaction = PendingTransaction::new(&[], &state, deleted_actions);
+
+        // Add duplicate explicit pending_deletions alongside deleted_actions.
+        for i in 24..36 {
+            let rel = format!("lib/g{}/old_{i:02}.out", i % 4);
+            transaction
+                .pending_deletions
+                .push((BuildTo::Source, format!("app|{rel}")));
+        }
+
+        // Rewrite 8..24 (8 identical bytes, 8 updated bytes) + 48 brand-new source outputs
+        // across nested subdirectories, plus 16 cache outputs (8 rewritten, 8 new).
+        let mut expected_written_files = BTreeMap::new();
+        for i in 8..24 {
+            let rel = format!("lib/g{}/old_{i:02}.out", i % 4);
+            let asset = format!("app|{rel}");
+            let bytes: Vec<u8> = if i < 16 {
+                format!("old-src-{i}").into_bytes()
+            } else {
+                format!("rewritten-src-{i}").into_bytes()
+            };
+            expected_written_files
+                .insert(asset.clone(), (fixture.source_path(&rel), bytes.clone()));
+            transaction.pending_outputs.insert(
+                asset,
+                PendingOutput::new(fixture.source.clone(), Arc::from(bytes)),
+            );
+        }
+        for i in 0..48 {
+            let rel = format!("lib/new_g{}/fresh_{i:02}.out", i % 6);
+            let asset = format!("app|{rel}");
+            let bytes = format!("fresh-src-{i}").into_bytes();
+            expected_written_files
+                .insert(asset.clone(), (fixture.source_path(&rel), bytes.clone()));
+            transaction.pending_outputs.insert(
+                asset,
+                PendingOutput::new(fixture.source.clone(), Arc::from(bytes)),
+            );
+        }
+        for i in 0..16 {
+            let rel = if i < 8 {
+                format!("lib/cache/old_{i:02}.cache")
+            } else {
+                format!("lib/cache/fresh_{i:02}.cache")
+            };
+            let asset = format!("app|{rel}");
+            let bytes = format!("cache-payload-{i}").into_bytes();
+            expected_written_files.insert(asset.clone(), (fixture.cache_path(&rel), bytes.clone()));
+            transaction.pending_outputs.insert(
+                asset,
+                PendingOutput::new(fixture.cache.clone(), Arc::from(bytes)),
+            );
+        }
+
+        // Record new actions so post-commit snapshot tracks both source and cache outputs.
+        transaction.pending_actions.insert(
+            "new-source".to_owned(),
+            ActionState {
+                builder: "source".to_owned(),
+                input: "app|lib/new.dart".to_owned(),
+                outputs: expected_written_files
+                    .keys()
+                    .filter(|asset| asset.ends_with(".out"))
+                    .cloned()
+                    .collect(),
+                status: "success".to_owned(),
+                ..ActionState::default()
+            },
+        );
+        transaction.pending_actions.insert(
+            "new-cache".to_owned(),
+            ActionState {
+                builder: "cache".to_owned(),
+                input: "app|lib/new_cache.dart".to_owned(),
+                outputs: expected_written_files
+                    .keys()
+                    .filter(|asset| asset.ends_with(".cache"))
+                    .cloned()
+                    .collect(),
+                status: "success".to_owned(),
+                ..ActionState::default()
+            },
+        );
+
+        let scanned = BTreeSet::from(["app".to_owned()]);
+        let metrics = commit(
+            &mut state,
+            fixture.commit_inputs(&scanned, expected_outputs, transaction),
+        )?;
+
+        assert_eq!(metrics.written_outputs, expected_written_files.len());
+        assert!(!super::super::recovery::pending(&fixture.state_path));
+
+        for (asset, (path, expected_bytes)) in &expected_written_files {
+            assert_eq!(fs::read(path)?, *expected_bytes, "mismatch for {asset}");
+            let entry = state
+                .assets
+                .get(asset)
+                .unwrap_or_else(|| panic!("missing post-commit snapshot for {asset}"));
+            assert!(entry.exists, "snapshot marked absent for {asset}");
+            assert_eq!(entry.digest, digest_bytes(expected_bytes));
+        }
+        for i in 0..8 {
+            let rel = format!("lib/g{}/old_{i:02}.out", i % 4);
+            assert_eq!(
+                fs::read(fixture.source_path(&rel))?,
+                format!("old-src-{i}").as_bytes()
+            );
+        }
+        for i in 24..48 {
+            let rel = format!("lib/g{}/old_{i:02}.out", i % 4);
+            assert!(!fixture.source_path(&rel).exists());
+        }
+        for i in 8..24 {
+            let rel = format!("lib/cache/old_{i:02}.cache");
+            assert!(!fixture.cache_path(&rel).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_write_failure_preserves_journal_and_recovers_all_outputs() -> io::Result<()> {
+        let fixture = CommitFixture::new()?;
+        let mut initial_state = GraphState {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            config_digest: "previous".to_owned(),
+            ..GraphState::default()
+        };
+        initial_state.save(&fixture.state_path)?;
+
+        let mut transaction = PendingTransaction::new(&[], &initial_state, Vec::new());
+        for i in 0..64 {
+            let rel = format!("lib/g{}/item_{i:02}.out", i % 4);
+            CommitFixture::write_file(&fixture.source_path(&rel), format!("old-{i}").as_bytes())?;
+            transaction.pending_outputs.insert(
+                format!("app|{rel}"),
+                PendingOutput::new(
+                    fixture.source.clone(),
+                    Arc::from(format!("new-{i}").into_bytes()),
+                ),
+            );
+        }
+
+        let PreparedJournal {
+            mutations,
+            pending_output_paths,
+            ..
+        } = prepare_journal(
+            &fixture.workspace,
+            &fixture.state_path,
+            None,
+            &fixture.config,
+            &BTreeSet::new(),
+            &transaction,
+        )?;
+        assert_eq!(mutations.len(), 64);
+        assert!(super::super::recovery::pending(&fixture.state_path));
+
+        let write_targets = collect_write_targets(
+            transaction.pending_outputs,
+            pending_output_paths,
+            &mutations,
+        );
+        // Inject a conflicting sibling temporary file after prepare so one
+        // parallel worker fails `create_new` while others may already write.
+        let blocked_path = &write_targets[40].0;
+        let blocked_name = blocked_path.file_name().unwrap().to_str().unwrap();
+        let blocked_tmp = blocked_path.with_file_name(format!(
+            ".{blocked_name}.build-runner-accelerator-commit.tmp"
+        ));
+        fs::write(&blocked_tmp, b"partial")?;
+
+        let err = execute_writes_with_parallelism(&write_targets, MAX_COMMIT_IO_WORKERS)
+            .expect_err("parallel write must fail on conflicting temporary file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(super::super::recovery::pending(&fixture.state_path));
+
+        let recovered = super::super::recovery::recover_and_load(&fixture.state_path)?;
+        assert!(!super::super::recovery::pending(&fixture.state_path));
+        assert_eq!(recovered.config_digest, "previous");
+        assert!(!blocked_tmp.exists());
+        for i in 0..64 {
+            let rel = format!("lib/g{}/item_{i:02}.out", i % 4);
+            assert_eq!(
+                fs::read(fixture.source_path(&rel))?,
+                format!("old-{i}").as_bytes()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_commit_ops_retries_descriptor_exhaustion_and_surfaces_fatal_errors() -> io::Result<()>
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        #[cfg(unix)]
+        let emfile_code = 24;
+        #[cfg(windows)]
+        let emfile_code = 4;
+
+        // First call on item 20 fails with EMFILE; sequential retry finishes all
+        // remaining items without re-running already-completed items.
+        let items: Vec<usize> = (0..64).collect();
+        let counts: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
+        let injected = AtomicBool::new(false);
+        run_bounded_commit_ops(&items, 4, |&item| {
+            if item == 20 && !injected.swap(true, Ordering::SeqCst) {
+                return Err(io::Error::from_raw_os_error(emfile_code));
+            }
+            counts[item].fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })?;
+        for (item, count) in counts.iter().enumerate() {
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                1,
+                "item {item} should run exactly once"
+            );
+        }
+
+        // A fatal error in one chunk must not be masked by EMFILE in another chunk.
+        let both_entered = std::sync::Barrier::new(2);
+        let err = run_bounded_commit_ops(&items, 4, |&item| match item {
+            0 => {
+                both_entered.wait();
+                Err(io::Error::from_raw_os_error(emfile_code))
+            }
+            16 => {
+                both_entered.wait();
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "fatal chunk error",
+                ))
+            }
+            _ => Ok(()),
+        })
+        .expect_err("fatal error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("fatal chunk error"));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_rejects_output_parent_overlapping_reserved_temporary_path() -> io::Result<()> {
+        let fixture = CommitFixture::new()?;
+        let mut state = GraphState {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            config_digest: "previous".to_owned(),
+            ..GraphState::default()
+        };
+        let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+        transaction.pending_outputs.insert(
+            "app|lib/-a.out".to_owned(),
+            PendingOutput::new(fixture.source.clone(), Arc::from(&b"first"[..])),
+        );
+        transaction.pending_outputs.insert(
+            "app|lib/.-a.out.build-runner-accelerator-commit.tmp/child".to_owned(),
+            PendingOutput::new(fixture.source.clone(), Arc::from(&b"second"[..])),
+        );
+
+        let scanned = BTreeSet::from(["app".to_owned()]);
+        let err = match commit(
+            &mut state,
+            fixture.commit_inputs(&scanned, BTreeSet::new(), transaction),
+        ) {
+            Ok(_) => panic!("expected temporary path overlap rejection"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("commit temporary path overlaps another output")
+        );
+        assert!(!super::super::recovery::pending(&fixture.state_path));
+        assert!(
+            !fixture
+                .source_path("lib/.-a.out.build-runner-accelerator-commit.tmp")
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "performance measurement; run release with --ignored --nocapture"]
+    fn commit_io_parallel_benchmark() -> io::Result<()> {
+        let payload: Arc<[u8]> = Arc::from(vec![b'x'; 4096]);
+        let samples = 7;
+
+        let median_ms = |mut values: Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            values[values.len() / 2]
+        };
+
+        for (label, count, existing) in [
+            ("noop_0", 0usize, false),
+            ("one_file_1", 1, true),
+            ("clean_500", 500, false),
+            ("broad_overwrite_500", 500, true),
+        ] {
+            for workers in [1usize, MAX_COMMIT_IO_WORKERS] {
+                let mut write_samples = Vec::with_capacity(samples);
+                let mut delete_samples = Vec::with_capacity(samples);
+                for _ in 0..samples {
+                    let fixture = CommitFixture::new()?;
+                    let mut writes = Vec::with_capacity(count);
+                    let mut deletes = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let path = fixture
+                            .source_path(&format!("lib/feature_{:02}/out_{i:04}.g.dart", i / 50));
+                        if existing {
+                            CommitFixture::write_file(&path, b"previous")?;
+                        }
+                        writes.push((path.clone(), payload.clone()));
+                        deletes.push(path);
+                    }
+                    let start = Instant::now();
+                    let written = execute_writes_with_parallelism(&writes, workers)?;
+                    let write_ms = start.elapsed().as_secs_f64() * 1e3;
+                    assert_eq!(written, count);
+                    write_samples.push(write_ms);
+
+                    let start = Instant::now();
+                    execute_deletions_with_parallelism(deletes, workers)?;
+                    let delete_ms = start.elapsed().as_secs_f64() * 1e3;
+                    delete_samples.push(delete_ms);
+                }
+                eprintln!(
+                    "commit-io-bench,{label},workers={workers},write_median_ms={:.3},delete_median_ms={:.3}",
+                    median_ms(write_samples),
+                    median_ms(delete_samples),
+                );
+            }
+        }
         Ok(())
     }
 }
