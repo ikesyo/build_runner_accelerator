@@ -4,7 +4,7 @@ use crate::atomic_file::write_atomic;
 use crate::digest::digest_bytes;
 use crate::graph::GraphState;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -186,24 +186,36 @@ pub(super) fn prepare(
             "unfinished commit must be recovered before publication",
         ));
     }
-    if changes.contains_key(graph)
-        || changes.contains_key(&temporary(graph)?)
-        || changes
-            .keys()
-            .any(|path| path.starts_with(directory(graph)))
+    let dir = directory(graph);
+    let graph_temp = temporary(graph)?;
+    // Track every change destination and its ancestor directories so reserved
+    // sibling temporary files cannot collide with another output or any parent
+    // directory created before publication.
+    let mut occupied = HashSet::with_capacity(changes.len().saturating_mul(2));
+    for path in changes.keys() {
+        for ancestor in path.ancestors() {
+            if !occupied.insert(ancestor) {
+                break;
+            }
+        }
+    }
+    if occupied.contains(graph)
+        || occupied.contains(graph_temp.as_path())
+        || occupied.contains(dir.as_path())
+        || changes.keys().any(|path| path.starts_with(&dir))
     {
         return Err(io::Error::other("output overlaps graph recovery state"));
     }
     require_unreserved(graph)?;
     for path in changes.keys() {
-        if changes.contains_key(&temporary(path)?) || temporary(path)? == graph {
+        let temp = temporary(path)?;
+        if occupied.contains(temp.as_path()) || graph.starts_with(&temp) || dir.starts_with(&temp) {
             return Err(io::Error::other(
                 "commit temporary path overlaps another output",
             ));
         }
         require_unreserved(path)?;
     }
-    let dir = directory(graph);
     check_no_symlinks(&dir)?;
     let mut entries = Vec::new();
     for (path, change) in changes {
@@ -1057,5 +1069,56 @@ mod tests {
         .unwrap();
         let invalidated = recover_and_load(&fixture.graph()).unwrap();
         assert!(invalidated.verified_disk_hash().is_none());
+    }
+
+    #[test]
+    fn prepare_rejects_temporary_path_overlapping_output_parent() {
+        let fixture = Fixture::new();
+        let output = fixture.0.path().join("lib/-a.out");
+        let overlapping_child = temporary(&output).unwrap().join("child");
+        let err = prepare(
+            &fixture.graph(),
+            BTreeMap::from([
+                (output.clone(), write(b"first", false)),
+                (overlapping_child.clone(), write(b"second", false)),
+            ]),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("commit temporary path overlaps another output")
+        );
+        assert!(!pending(&fixture.graph()));
+        assert!(!temporary(&output).unwrap().exists());
+
+        let nested_child = temporary(&output).unwrap().join("nested/child");
+        let err = prepare(
+            &fixture.graph(),
+            BTreeMap::from([
+                (output.clone(), write(b"first", false)),
+                (nested_child, write(b"second", false)),
+            ]),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("commit temporary path overlaps another output")
+        );
+        assert!(!pending(&fixture.graph()));
+
+        let graph_temp_child = temporary(&fixture.graph()).unwrap().join("child");
+        let err = prepare(
+            &fixture.graph(),
+            BTreeMap::from([(graph_temp_child, write(b"graph-overlap", false))]),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("output overlaps graph recovery state")
+        );
+        assert!(!pending(&fixture.graph()));
     }
 }

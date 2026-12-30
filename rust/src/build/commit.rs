@@ -1845,6 +1845,45 @@ mod tests {
     }
 
     #[test]
+    fn commit_rejects_output_parent_overlapping_reserved_temporary_path() -> io::Result<()> {
+        let fixture = CommitFixture::new()?;
+        let mut state = GraphState {
+            schema_version: GRAPH_SCHEMA_VERSION,
+            config_digest: "previous".to_owned(),
+            ..GraphState::default()
+        };
+        let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+        transaction.pending_outputs.insert(
+            "app|lib/-a.out".to_owned(),
+            PendingOutput::new(fixture.source.clone(), Arc::from(&b"first"[..])),
+        );
+        transaction.pending_outputs.insert(
+            "app|lib/.-a.out.build-runner-accelerator-commit.tmp/child".to_owned(),
+            PendingOutput::new(fixture.source.clone(), Arc::from(&b"second"[..])),
+        );
+
+        let scanned = BTreeSet::from(["app".to_owned()]);
+        let err = match commit(
+            &mut state,
+            fixture.commit_inputs(&scanned, BTreeSet::new(), transaction),
+        ) {
+            Ok(_) => panic!("expected temporary path overlap rejection"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("commit temporary path overlaps another output")
+        );
+        assert!(!super::super::recovery::pending(&fixture.state_path));
+        assert!(
+            !fixture
+                .source_path("lib/.-a.out.build-runner-accelerator-commit.tmp")
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "performance measurement; run release with --ignored --nocapture"]
     fn commit_io_parallel_benchmark() -> io::Result<()> {
         let payload: Arc<[u8]> = Arc::from(vec![b'x'; 4096]);
