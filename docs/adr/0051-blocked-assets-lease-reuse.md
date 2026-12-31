@@ -32,9 +32,19 @@ batches keep reuse enabled.
 Initialization clears both endpoints' caches. Build and resolver resets retain
 them: reuse explicitly names the last batch list, not current resolver state.
 Changed visibility, logical deletions or phase contexts still construct and
-compare the full candidate list, so a context change cannot silently reuse an
+compare the candidate list, so a context change cannot silently reuse an
 outdated hint. Only one list and parsed set are retained per worker. The Rust
 asset RPC remains independently authoritative for visibility.
+
+Normal batches carry the full blocked-assets list for their phase and pending
+deletions. For post-process batches, the hint is projected onto the batch's
+primary inputs (the sorted, deduplicated primary inputs belonging to the full
+post-process blocked union) because the worker gates non-primary assets before
+consulting the hint and the Rust asset RPC applies the full visibility and
+deletion policy independently. The projected list participates in the same
+per-connection reuse check, and the native cache clears its normal-batch input
+key on post-process batches so a following normal batch recomputes its full
+list.
 
 No graph format, scheduler policy, output publication or build_runner behavior
 changes. The capability is an optional transport optimization within the

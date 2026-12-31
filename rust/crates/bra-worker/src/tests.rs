@@ -138,9 +138,10 @@ mod batch_transport {
         assert_eq!(reset["deleted_cache"], json!([]));
         assert_eq!(reset["released_sources"], json!([]));
         assert_eq!(reset["released_cache"], json!([]));
-        assert_eq!(requests[3]["blocked_assets"], json!([missing, removed]));
-        assert_eq!(requests[5]["blocked_assets"], json!([]));
-        assert_eq!(requests[5]["blocked_assets_reuse"], json!(true));
+        assert_eq!(requests[3]["blocked_assets"], json!([]));
+        assert_eq!(requests[3]["blocked_assets_reuse"], json!(true));
+        assert_eq!(requests[5]["blocked_assets"], json!([missing, removed]));
+        assert_eq!(requests[5]["blocked_assets_reuse"], json!(false));
         Ok(())
     }
 
@@ -461,8 +462,8 @@ fi
             vec![
                 build_request(0, false),
                 build_request(0, false),
-                build_request(1, true),
-                build_request(1, true),
+                request_with_input(1, true, "example|lib/skip_b_del.dart"),
+                request_with_input(1, true, "example|lib/skip_c_del.dart"),
                 build_request(1, false),
                 build_request(2, false),
             ],
@@ -2450,6 +2451,199 @@ fn blocked_assets_reuse_tracks_shared_lists_per_connection() {
     let mut other = BlockedAssetsCache::default();
     let (sent, reuse) = other.prepare_list(Arc::clone(&assets));
     assert!(Arc::ptr_eq(&sent, &assets) && !reuse);
+}
+
+fn post_process_visibility_fixture() -> AssetVisibility {
+    use bra_model::builder::{BuildTo, BuilderDefinition, BuilderKind, RustBuildConfig};
+    use bra_model::graph::{ActionState, GraphState};
+    use bra_model::plan::{BuildAction, BuilderInstance};
+
+    let normal_def = Arc::new(BuilderDefinition {
+        adds_to_library: false,
+        id: "app:normal".into(),
+        kind: BuilderKind::Normal,
+        extensions: Vec::new(),
+        post_process_input_extensions: Vec::new(),
+        build_to: BuildTo::Cache,
+        phase: 0,
+        is_optional: false,
+        output_is_optional: false,
+        required_input_suffixes: Vec::new(),
+        excluded_input_suffixes: Vec::new(),
+        applies_builder: None,
+        triggers: Vec::new(),
+    });
+    let post_def = Arc::new(BuilderDefinition {
+        adds_to_library: false,
+        id: "app:post".into(),
+        kind: BuilderKind::PostProcess,
+        extensions: Vec::new(),
+        post_process_input_extensions: Vec::new(),
+        build_to: BuildTo::Cache,
+        phase: 0,
+        is_optional: false,
+        output_is_optional: false,
+        required_input_suffixes: Vec::new(),
+        excluded_input_suffixes: Vec::new(),
+        applies_builder: None,
+        triggers: Vec::new(),
+    });
+    let normal_spec = Arc::new(BuildAction {
+        instance: Arc::new(BuilderInstance {
+            builder: Arc::clone(&normal_def),
+            target: "app:app".into(),
+            package: "app".into(),
+            is_root: true,
+            phase: 0,
+            instance_key: "app:normal".into(),
+            options: serde_json::Map::new(),
+            part_directive_suffix: None,
+            api_cutoff: false,
+        }),
+        input: "app|lib/a.dart".into(),
+        outputs: vec!["app|lib/normal.g.dart".into()],
+    });
+    let state = GraphState {
+        actions: BTreeMap::from([(
+            "post".into(),
+            ActionState {
+                builder: post_def.id.clone(),
+                outputs: vec!["app|lib/post_a.txt".into(), "app|lib/post_b.txt".into()],
+                ..ActionState::default()
+            },
+        )]),
+        ..GraphState::default()
+    };
+    let config = RustBuildConfig {
+        asset_sources: None,
+        builders: Vec::new(),
+        worker_entrypoint: None,
+        manifest_signature: None,
+        trigger_digest: None,
+        definitions: BTreeMap::from([
+            (normal_def.id.clone(), normal_def),
+            (post_def.id.clone(), post_def),
+        ]),
+    };
+    AssetVisibility::from_specs(&[normal_spec], &state, &config)
+}
+
+fn request_with_input(phase: u32, post_process: bool, input: &str) -> BuildRequest {
+    let mut request = build_request(phase, post_process);
+    request.input = input.to_owned();
+    request
+}
+
+#[test]
+fn post_process_blocked_assets_projects_sorted_unique_blocked_inputs() {
+    let visibility = post_process_visibility_fixture();
+    let deleted = BTreeSet::from([
+        "app|lib/del_b.dart".to_owned(),
+        "app|lib/del_a.dart".to_owned(),
+        "app|lib/unrelated_deleted.dart".to_owned(),
+    ]);
+    let requests = vec![
+        request_with_input(0, true, "app|lib/unblocked.dart"),
+        request_with_input(0, true, "app|lib/normal.g.dart"),
+        request_with_input(0, true, "app|lib/post_b.txt"),
+        request_with_input(0, true, "app|lib/del_b.dart"),
+        request_with_input(0, true, "app|lib/del_a.dart"),
+        request_with_input(0, true, "app|lib/del_b.dart"),
+        request_with_input(0, true, "app|lib/post_b.txt"),
+    ];
+    let mut cache = BlockedAssetsCache::default();
+    let (sent, reuse) = cache.prepare(&requests, &visibility, &deleted).unwrap();
+    assert!(!reuse);
+    assert_eq!(
+        *sent,
+        vec![
+            "app|lib/del_a.dart".to_owned(),
+            "app|lib/del_b.dart".to_owned(),
+            "app|lib/post_b.txt".to_owned(),
+        ]
+    );
+
+    // Unblocked inputs project to an empty list even when deleted/post-process
+    // outputs are non-empty.
+    let unblocked = vec![
+        request_with_input(0, true, "app|lib/ok.dart"),
+        request_with_input(0, true, "app|lib/normal.g.dart"),
+    ];
+    let mut fresh = BlockedAssetsCache::default();
+    let (sent, reuse) = fresh.prepare(&unblocked, &visibility, &deleted).unwrap();
+    assert!(!reuse);
+    assert!(sent.is_empty());
+}
+
+#[test]
+fn blocked_assets_cache_transitions_between_post_process_and_normal_batches() {
+    let visibility = post_process_visibility_fixture();
+    let deleted = BTreeSet::from([
+        "app|lib/del_a.dart".to_owned(),
+        "app|lib/del_b.dart".to_owned(),
+    ]);
+    let full_normal = vec![
+        "app|lib/del_a.dart".to_owned(),
+        "app|lib/del_b.dart".to_owned(),
+        "app|lib/normal.g.dart".to_owned(),
+        "app|lib/post_a.txt".to_owned(),
+        "app|lib/post_b.txt".to_owned(),
+    ];
+    let normal_req = vec![request_with_input(0, false, "app|lib/a.dart")];
+    let pp_del_b = vec![
+        request_with_input(0, true, "app|lib/del_b.dart"),
+        request_with_input(0, true, "app|lib/ok.dart"),
+    ];
+    let pp_del_b_same_proj = vec![
+        request_with_input(0, true, "app|lib/other_ok.dart"),
+        request_with_input(0, true, "app|lib/del_b.dart"),
+    ];
+    let pp_post_a = vec![request_with_input(0, true, "app|lib/post_a.txt")];
+    let pp_unblocked = vec![request_with_input(0, true, "app|lib/ok.dart")];
+
+    let mut cache = BlockedAssetsCache::default();
+
+    // Normal -> full normal list.
+    let (sent, reuse) = cache.prepare(&normal_req, &visibility, &deleted).unwrap();
+    assert!(!reuse);
+    assert_eq!(*sent, full_normal);
+
+    // Normal -> PP sends projection instead of full normal list.
+    let (sent, reuse) = cache.prepare(&pp_del_b, &visibility, &deleted).unwrap();
+    assert!(!reuse);
+    assert_eq!(*sent, vec!["app|lib/del_b.dart".to_owned()]);
+
+    // Repeated identical PP projection reuses.
+    let (sent, reuse) = cache
+        .prepare(&pp_del_b_same_proj, &visibility, &deleted)
+        .unwrap();
+    assert!(reuse && sent.is_empty());
+
+    // Changing PP inputs under identical phase/deleted updates the projection.
+    let (sent, reuse) = cache.prepare(&pp_post_a, &visibility, &deleted).unwrap();
+    assert!(!reuse);
+    assert_eq!(*sent, vec!["app|lib/post_a.txt".to_owned()]);
+
+    // PP -> Normal recomputes and sends full normal list even when visibility,
+    // phase, and deleted match the earlier normal batch.
+    let (sent, reuse) = cache.prepare(&normal_req, &visibility, &deleted).unwrap();
+    assert!(!reuse);
+    assert_eq!(*sent, full_normal);
+
+    // Subsequent identical normal batch reuses via last_input.
+    let (sent, reuse) = cache.prepare(&normal_req, &visibility, &deleted).unwrap();
+    assert!(reuse && sent.is_empty());
+
+    // Normal -> empty PP projection sends empty list, then repeats reuse.
+    let (sent, reuse) = cache.prepare(&pp_unblocked, &visibility, &deleted).unwrap();
+    assert!(!reuse && sent.is_empty());
+    let (sent, reuse) = cache.prepare(&pp_unblocked, &visibility, &deleted).unwrap();
+    assert!(reuse && sent.is_empty());
+
+    // Empty PP projection -> normal still resends full normal list.
+    let (sent, reuse) = cache.prepare(&normal_req, &visibility, &deleted).unwrap();
+    assert!(!reuse);
+    assert_eq!(*sent, full_normal);
 }
 
 #[test]

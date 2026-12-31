@@ -97,6 +97,11 @@ pub(super) fn batch_context(requests: &[BuildRequest]) -> io::Result<Option<(u32
     Ok(Some((first.phase, build_request_kind(first))))
 }
 
+pub(super) fn empty_blocked_assets() -> Arc<Vec<String>> {
+    static EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
 /// Produces the one batch-level visibility hint shared by all requests.
 /// The list is memoized in the visibility, so equal batch contexts share
 /// one `Arc` and an unchanged hint is a pointer comparison.
@@ -106,10 +111,42 @@ pub(super) fn batch_blocked_assets(
     deleted_overlay: &BTreeSet<String>,
 ) -> io::Result<Arc<Vec<String>>> {
     let Some((phase, kind)) = batch_context(requests)? else {
-        static EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
-        return Ok(Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new()))));
+        return Ok(empty_blocked_assets());
     };
     Ok(visibility.blocked_assets_cached(phase, kind, deleted_overlay))
+}
+
+/// Projects the post-process blocked-assets union (`post_process_outputs` and
+/// `deleted_overlay`) onto the batch's primary inputs in sorted, deduplicated
+/// order.
+pub(super) fn post_process_blocked_assets(
+    requests: &[BuildRequest],
+    phase: u32,
+    visibility: &AssetVisibility,
+    deleted_overlay: &BTreeSet<String>,
+) -> Arc<Vec<String>> {
+    static EMPTY_DELETED: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
+    let base = visibility.blocked_assets_cached(
+        phase,
+        BuilderKind::PostProcess,
+        EMPTY_DELETED.get_or_init(BTreeSet::new),
+    );
+    if deleted_overlay.is_empty() && base.is_empty() {
+        return empty_blocked_assets();
+    }
+    let mut projected: Vec<String> = requests
+        .iter()
+        .filter(|request| {
+            deleted_overlay.contains(&request.input) || base.binary_search(&request.input).is_ok()
+        })
+        .map(|request| request.input.clone())
+        .collect();
+    if projected.is_empty() {
+        return empty_blocked_assets();
+    }
+    projected.sort();
+    projected.dedup();
+    Arc::new(projected)
 }
 
 /// Forms the v1 JSON representation used only to report comparison size in
