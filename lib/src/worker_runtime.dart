@@ -18,6 +18,7 @@ import 'blake3.dart';
 import 'current_build_runtime.dart';
 import 'protocol.dart';
 import 'remote_build_step.dart';
+import 'resolver_metrics.dart' show workerSummaryMetrics;
 import 'resolver_host.dart';
 import 'resolver_reads.dart';
 import 'sync_shadow.dart';
@@ -551,31 +552,62 @@ class WorkerRuntime {
     if (phase <= _lastDepDrainPhase) {
       return (reads: const <AssetId>{}, resolverReads: const <AssetId>{});
     }
-    if (resetState.pendingReset != null || resetState.resolverPoisoned) {
-      if (resolver.phasedAssetDeps().assetDeps.isEmpty) {
-        return (reads: const <AssetId>{}, resolverReads: const <AssetId>{});
+    // Time the whole drain decision, including the gate scan and any
+    // forced reset apply, so summary metrics cover the gated-out path
+    // that is the common case after this optimization.
+    final timer = workerSummaryMetrics.startTimer();
+    var skipped = false;
+    try {
+      final poisoned = resetState.resolverPoisoned || resolver.isPoisoned;
+      if (poisoned) {
+        if (!resolver.model.hasDepGraphEntries) {
+          skipped = true;
+          return (reads: const <AssetId>{}, resolverReads: const <AssetId>{});
+        }
+        io.shadow?.record('dep_drain');
+        await ensureResolverCurrent();
+      } else if (resetState.pendingReset != null) {
+        if (!resolver.model.hasDepGraphEntries) {
+          skipped = true;
+          return (reads: const <AssetId>{}, resolverReads: const <AssetId>{});
+        }
+        if (resolver.model.depLoadDrainTrigger(phase) == null) {
+          _lastDepDrainPhase = phase;
+          skipped = true;
+          return (reads: const <AssetId>{}, resolverReads: const <AssetId>{});
+        }
+        io.shadow?.record('dep_drain');
+        await ensureResolverCurrent();
       }
-      io.shadow?.record('dep_drain');
-      await ensureResolverCurrent();
+      _lastDepDrainPhase = phase;
+      // Expired dep entries are re-loaded eagerly by the next library load
+      // regardless of which closure they belong to. Completing those queued
+      // loads first keeps the bookkeeping reads attributable so they can be
+      // excluded from this action's recorded reads; the completed deps still
+      // reach the exported dep graph.
+      final readsBeforeDrain = Set<AssetId>.of(io.observedReads);
+      final resolverReadsBeforeDrain = Set<AssetId>.of(
+        io.resolverObservedReads,
+      );
+      final drained = await resolver.model.drainPendingDepLoads(
+        builderFilesystem: buildFilesystem,
+        phase: phase,
+      );
+      skipped = !drained;
+      return (
+        reads: io.observedReads.difference(readsBeforeDrain),
+        resolverReads: io.resolverObservedReads.difference(
+          resolverReadsBeforeDrain,
+        ),
+      );
+    } finally {
+      if (timer != null) {
+        workerSummaryMetrics.recordDepDrain(
+          timer.elapsedMicroseconds,
+          skipped: skipped,
+        );
+      }
     }
-    _lastDepDrainPhase = phase;
-    // Expired dep entries are re-loaded eagerly by the next library load
-    // regardless of which closure they belong to. Completing those queued
-    // loads first keeps the bookkeeping reads attributable so they can be
-    // excluded from this action's recorded reads; the completed deps still
-    // reach the exported dep graph.
-    final readsBeforeDrain = Set<AssetId>.of(io.observedReads);
-    final resolverReadsBeforeDrain = Set<AssetId>.of(io.resolverObservedReads);
-    await resolver.model.drainPendingDepLoads(
-      builderFilesystem: buildFilesystem,
-      phase: phase,
-    );
-    return (
-      reads: io.observedReads.difference(readsBeforeDrain),
-      resolverReads: io.resolverObservedReads.difference(
-        resolverReadsBeforeDrain,
-      ),
-    );
   }
 
   /// Direct dependency edges the resolver loader has recorded so far.
@@ -587,57 +619,31 @@ class WorkerRuntime {
   /// `previousLibraryCycleGraphLoader`. Only the subgraph reachable from
   /// [entrypoints] is serialized: entries for assets this batch never resolved
   /// cannot affect the dirty checks that follow from these entrypoints.
-  Map<String, List<String>> encodeDepGraphDelta(Set<AssetId> entrypoints) {
-    final deps = resolver.phasedAssetDeps();
-    final result = <String, List<String>>{};
-    final visited = <AssetId>{};
-    final pending = entrypoints.toList();
-    while (pending.isNotEmpty) {
-      final id = pending.removeLast();
-      if (!visited.add(id)) continue;
-      final values = deps.assetDeps[id]?.values;
-      if (values == null || values.isEmpty) continue;
-      final assetDeps = values.last.value.deps;
-      // Empty dep lists are serialized too: the Rust merge replaces edges per
-      // key, and skipping the record would leave stale edges behind.
-      // An entry already sent with the same recorded value does not need
-      // another copy; a rebuilt graph produces fresh value objects.
-      if (identical(sentDepGraphValues[id], values.last)) {
-        pending.addAll(assetDeps);
-        continue;
-      }
-      sentDepGraphValues[id] = values.last;
-      result[id.toString()] = <String>[
-        for (final dep in assetDeps) dep.toString(),
-      ];
-      pending.addAll(assetDeps);
-    }
-    return result;
-  }
+  Map<String, List<String>> encodeDepGraphDelta(Set<AssetId> entrypoints) =>
+      resolver.model.encodeDepGraphDelta(entrypoints, sentDepGraphValues);
 
   /// API fingerprints the dep walk learned that Rust has not been sent
-  /// yet (ADR 0056): the delta of learned fingerprints against
+  /// yet (ADR 0056): the delta of dirty learned fingerprints against
   /// [sentApiFingerprints], which is updated in place. Each value binds the
   /// fingerprint to the digest of the content that produced it; units whose
   /// fingerprint is unavailable are sent as null so the frontend drops any
   /// fingerprint it recorded for an earlier content of the same asset.
   Map<String, Object?> encodeApiFingerprintsDelta() {
-    final learned = resolver.model.learnedApiFingerprints();
     final result = <String, Object?>{};
-    for (final entry in learned.entries) {
-      if (sentApiFingerprints.containsKey(entry.key) &&
-          sentApiFingerprints[entry.key] == entry.value) {
-        continue;
+    resolver.model.drainDirtyApiFingerprints((key, value) {
+      if (sentApiFingerprints.containsKey(key) &&
+          sentApiFingerprints[key] == value) {
+        return;
       }
-      sentApiFingerprints[entry.key] = entry.value;
-      final fingerprint = entry.value.fingerprint;
-      result[entry.key] = fingerprint == null
+      sentApiFingerprints[key] = value;
+      final fingerprint = value.fingerprint;
+      result[key] = fingerprint == null
           ? null
           : <String, String>{
-              'digest': entry.value.digest,
+              'digest': value.digest,
               'fingerprint': fingerprint,
             };
-    }
+    });
     return result;
   }
 

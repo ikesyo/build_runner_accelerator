@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
@@ -57,6 +58,7 @@ typedef ApiFingerprintLedgerSnapshot = ({
   Map<String, LearnedApiFingerprint> learned,
   Map<String, String> learnedContents,
   Map<String, String> learnedDigests,
+  Set<String> dirty,
 });
 
 /// Diagnostic snapshot reported to [WorkerAnalysisDriverModel.onDriverUpdateForTesting]
@@ -84,8 +86,17 @@ class ApiFingerprintLedger {
   /// fingerprint is unavailable. Reported to the frontend with the
   /// build results, delta-encoded against what it already has, like
   /// the dep graph.
+  ///
+  /// Production mutation must go through [record], [invalidate], [clear], and
+  /// [restore] so dirty tracking stays accurate.
   final Map<String, LearnedApiFingerprint> learned =
       <String, LearnedApiFingerprint>{};
+
+  /// Keys whose [learned] entry changed since the last delta drain.
+  final Set<String> _dirty = <String>{};
+
+  /// Unmodifiable snapshot of currently dirty keys.
+  Set<String> get dirtyKeys => Set<String>.unmodifiable(_dirty);
 
   /// The exact content instance each asset's learned fingerprint was
   /// computed from, and the content digest recorded alongside it.
@@ -124,27 +135,31 @@ class ApiFingerprintLedger {
       _learnedContents.remove(key);
       _learnedDigests.remove(key);
       learned.remove(key);
+      _dirty.remove(key);
     }
   }
 
-  /// Clears [learned] and the learning memos. Called at each build
-  /// start: only the new build's own observations may be reported,
+  /// Clears [learned], the learning memos, and dirty keys. Called at each
+  /// build start: only the new build's own observations may be reported,
   /// and the memos must not outlive that boundary.
   void clear() {
     learned.clear();
     _learnedContents.clear();
     _learnedDigests.clear();
+    _dirty.clear();
   }
 
-  /// Captures a copy of [learned] and the content/digest memos so a
-  /// read-only preflight query can roll back its side effects.
+  /// Captures a copy of [learned], the content/digest memos, and the dirty
+  /// key set so a read-only preflight query can roll back its side effects.
   ApiFingerprintLedgerSnapshot snapshot() => (
     learned: Map<String, LearnedApiFingerprint>.of(learned),
     learnedContents: Map<String, String>.of(_learnedContents),
     learnedDigests: Map<String, String>.of(_learnedDigests),
+    dirty: Set<String>.of(_dirty),
   );
 
-  /// Restores [learned] and the content/digest memos from [saved].
+  /// Restores [learned], the content/digest memos, and the dirty key set from
+  /// [saved].
   void restore(ApiFingerprintLedgerSnapshot saved) {
     learned
       ..clear()
@@ -155,6 +170,32 @@ class ApiFingerprintLedger {
     _learnedDigests
       ..clear()
       ..addAll(saved.learnedDigests);
+    _dirty
+      ..clear()
+      ..addAll(saved.dirty);
+  }
+
+  /// Visits each dirty key currently in [learned] and clears the dirty set.
+  void drainDirty(
+    void Function(String key, LearnedApiFingerprint value) visit,
+  ) {
+    if (_dirty.isEmpty) return;
+    for (final key in _dirty) {
+      final value = learned[key];
+      if (value != null) {
+        visit(key, value);
+      }
+    }
+    _dirty.clear();
+  }
+
+  void _setLearned(String key, LearnedApiFingerprint next) {
+    final had = learned.containsKey(key);
+    final previous = learned[key];
+    learned[key] = next;
+    if (!had || previous != next) {
+      _dirty.add(key);
+    }
   }
 
   /// Records the API fingerprint of the unit [id] with source
@@ -197,7 +238,7 @@ class ApiFingerprintLedger {
       final digest = digestOfContent();
       _learnedContents[key] = content;
       _learnedDigests[key] = digest;
-      learned[key] = (digest: digest, fingerprint: null);
+      _setLearned(key, (digest: digest, fingerprint: null));
       return;
     }
     if (identical(_learnedContents[key], content) && learned.containsKey(key)) {
@@ -234,10 +275,10 @@ class ApiFingerprintLedger {
         if (digestOfContent() == frontendDigest) {
           _learnedContents[key] = content;
           _learnedDigests[key] = frontendDigest;
-          learned[key] = (
+          _setLearned(key, (
             digest: frontendDigest,
             fingerprint: cache.lookup(frontendDigest, package: id.package),
-          );
+          ));
           return;
         }
       }
@@ -248,12 +289,12 @@ class ApiFingerprintLedger {
       return;
     }
     _learnedDigests[key] = digest;
-    learned[key] = (
+    _setLearned(key, (
       digest: digest,
       fingerprint: parsed != null
           ? cache.fingerprintForParse(digest, parsed, package: id.package)
           : cache.fingerprintFor(digest, content, package: id.package),
-    );
+    ));
   }
 }
 
@@ -266,11 +307,50 @@ class ApiFingerprintLedger {
 /// reload on their own, so keeping the graph across an in-build phase commit
 /// is safe.
 class WorkerAnalysisDriverModel extends AnalysisDriverModel {
+  static const int _reverseReachabilityMaxDirty = 64;
+  static const int _reverseReachabilityMaxVisited = 8192;
+
+  /// Test-only override for the reverse-reachability visited cap.
+  int debugReverseReachabilityMaxVisited = _reverseReachabilityMaxVisited;
+
   final _workerPool = Pool(1);
   PoolResource? _workerLock;
 
   final LibraryCycleGraphLoader _workerGraphLoader = LibraryCycleGraphLoader();
   final ApiFingerprintLedger _fingerprintLedger = ApiFingerprintLedger();
+
+  /// Mirror of the latest [ExpiringValue] loaded into [_workerGraphLoader] per
+  /// asset, maintained by [_CachingAssetDepsLoader.load] and cleared alongside
+  /// [_workerGraphLoader.clear].
+  final Map<AssetId, ExpiringValue<AssetDeps>> _depGraphMirror =
+      <AssetId, ExpiringValue<AssetDeps>>{};
+
+  /// Dirty subset of [_depGraphMirror] not yet transmitted as reachable.
+  final Map<AssetId, ExpiringValue<AssetDeps>> _dirtyDepGraph =
+      <AssetId, ExpiringValue<AssetDeps>>{};
+
+  /// Reverse adjacency index over [_depGraphMirror]: dep -> parents.
+  final Map<AssetId, Set<AssetId>> _depGraphParents = <AssetId, Set<AssetId>>{};
+
+  bool get hasDepGraphEntries => _depGraphMirror.isNotEmpty;
+
+  void _recordLoadedDeps(AssetId id, ExpiringValue<AssetDeps> lastValue) {
+    final previous = _depGraphMirror[id];
+    if (previous != null) {
+      for (final oldDep in previous.value.deps) {
+        final parents = _depGraphParents[oldDep];
+        if (parents != null) {
+          parents.remove(id);
+          if (parents.isEmpty) _depGraphParents.remove(oldDep);
+        }
+      }
+    }
+    _depGraphMirror[id] = lastValue;
+    _dirtyDepGraph[id] = lastValue;
+    for (final dep in lastValue.value.deps) {
+      (_depGraphParents[dep] ??= <AssetId>{}).add(id);
+    }
+  }
 
   bool _driverPoisoned = false;
 
@@ -324,7 +404,12 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
   ///
   /// With [clearGraph] false the loaded library-cycle graph is kept.
   void endBuildAndUnlock({bool clearGraph = true}) {
-    if (clearGraph) _workerGraphLoader.clear();
+    if (clearGraph) {
+      _workerGraphLoader.clear();
+      _depGraphMirror.clear();
+      _dirtyDepGraph.clear();
+      _depGraphParents.clear();
+    }
     _workerLock?.release();
     _workerLock = null;
   }
@@ -370,37 +455,70 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
   void invalidatePendingFingerprints(Iterable<AssetId> ids) =>
       _fingerprintLedger.invalidate(ids);
 
+  /// Visits each dirty API fingerprint entry on this instance's
+  /// [ApiFingerprintLedger] and clears its dirty set.
+  void drainDirtyApiFingerprints(
+    void Function(String key, LearnedApiFingerprint value) visit,
+  ) => _fingerprintLedger.drainDirty(visit);
+
+  /// Selects a trigger asset for [drainPendingDepLoads] at [phase], or returns
+  /// `null` when no loaded asset entry has expired before [phase].
+  ///
+  /// Scans the mirror's last values: a phased value's expiry is its last
+  /// value's expiry, so this avoids copying the loader's whole dep map.
+  /// Prefers a non-expired leaf (last value has empty deps), then any
+  /// non-expired entry, then the first expired entry, early-exiting once both
+  /// an expired entry and a non-expired leaf are known.
+  AssetId? depLoadDrainTrigger(int phase) {
+    var hasExpired = false;
+    AssetId? nonExpiredLeaf;
+    AssetId? nonExpired;
+    AssetId? firstExpired;
+    for (final entry in _depGraphMirror.entries) {
+      final value = entry.value;
+      final expiresAfter = value.expiresAfter;
+      if (expiresAfter != null && expiresAfter < phase) {
+        hasExpired = true;
+        firstExpired ??= entry.key;
+      } else {
+        nonExpired ??= entry.key;
+        if (nonExpiredLeaf == null && value.value.deps.isEmpty) {
+          nonExpiredLeaf = entry.key;
+        }
+      }
+      if (hasExpired && nonExpiredLeaf != null) {
+        return nonExpiredLeaf;
+      }
+    }
+    if (!hasExpired) return null;
+    return nonExpiredLeaf ?? nonExpired ?? firstExpired;
+  }
+
   /// Completes dep loads queued for [phase] or earlier.
   ///
   /// An expired `PhasedValue.unavailable` entry is queued in the loader's
   /// `_idsToLoad` and is re-loaded eagerly by the next `_load` at a late
   /// enough phase, under whichever action happens to run it. Draining the
-  /// queue while no action owns the reader keeps those bookkeeping reload
-  /// reads out of any action's observed reads; the completed deps still
-  /// reach the dep graph exported for dependency-based invalidation.
-  /// Fingerprint learning is suspended for the drain: these are
-  /// bookkeeping loads owned by no action, so they must not learn
-  /// under whatever action's opt-in happens to be active.
-  Future<void> drainPendingDepLoads({
+  /// queue before the action's own resolver work lets the caller subtract
+  /// those bookkeeping reload reads from the action's observed reads; the
+  /// completed deps still reach the dep graph exported for
+  /// dependency-based invalidation. Fingerprint learning is suspended for
+  /// the drain: these are bookkeeping loads, so they must not learn under
+  /// whatever action's opt-in happens to be active.
+  /// Returns whether a drain actually ran (false when gated out because
+  /// no entry expired before [phase]).
+  Future<bool> drainPendingDepLoads({
     required BuilderFilesystem builderFilesystem,
     required int phase,
   }) async {
-    final deps = _workerGraphLoader.phasedAssetDeps();
-    AssetId? id;
-    for (final entry in deps.assetDeps.entries) {
-      final expiresAfter = entry.value.expiresAfter;
-      if (expiresAfter == null || expiresAfter >= phase) {
-        id = entry.key;
-        break;
-      }
-      id ??= entry.key;
-    }
-    if (id == null) return;
+    final id = depLoadDrainTrigger(phase);
+    if (id == null) return false;
     final loader = _CachingAssetDepsLoader(
       builderFilesystem,
       phase,
       filesystem,
       _fingerprintLedger,
+      onLoadedDeps: _recordLoadedDeps,
     );
     final wasEnabled = _fingerprintLedger.learningEnabled;
     _fingerprintLedger.learningEnabled = false;
@@ -409,6 +527,108 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
     } finally {
       _fingerprintLedger.learningEnabled = wasEnabled;
     }
+    return true;
+  }
+
+  /// Encodes dirty dep-graph entries reachable from [entrypoints] whose value
+  /// is not identical to [sentDepGraphValues], updating both in place.
+  ///
+  /// Unreachable dirty entries remain dirty so a later batch or outer action
+  /// whose entrypoints reach them still transmits their edges.
+  Map<String, List<String>> encodeDepGraphDelta(
+    Set<AssetId> entrypoints,
+    Map<AssetId, Object> sentDepGraphValues,
+  ) {
+    if (_dirtyDepGraph.isEmpty || entrypoints.isEmpty) {
+      return <String, List<String>>{};
+    }
+    final result = <String, List<String>>{};
+    var reverseExamined = 0;
+    if (_dirtyDepGraph.length <= _reverseReachabilityMaxDirty) {
+      final reachableDirty = <AssetId>[];
+      var fellBack = false;
+      for (final id in _dirtyDepGraph.keys) {
+        final (reachable, visited) = _isReachableReverse(id, entrypoints);
+        reverseExamined += visited;
+        if (reachable == null) {
+          fellBack = true;
+          break;
+        }
+        if (reachable) {
+          reachableDirty.add(id);
+        }
+      }
+      if (!fellBack) {
+        for (final id in reachableDirty) {
+          final value = _dirtyDepGraph.remove(id)!;
+          if (identical(sentDepGraphValues[id], value)) continue;
+          sentDepGraphValues[id] = value;
+          // Empty dep lists are serialized too: the Rust merge replaces edges
+          // per key, and skipping the record would leave stale edges behind.
+          result[id.toString()] = <String>[
+            for (final dep in value.value.deps) dep.toString(),
+          ];
+        }
+        if (workerSummaryMetrics.enabled) {
+          workerSummaryMetrics.recordDepGraphDelta(
+            examined: reverseExamined,
+            emitted: result.length,
+          );
+        }
+        return result;
+      }
+    }
+
+    // Forward walk from entrypoints over the mirror (no BuiltMap copy).
+    final visited = <AssetId>{};
+    final pending = entrypoints.toList();
+    while (pending.isNotEmpty) {
+      final id = pending.removeLast();
+      if (!visited.add(id)) continue;
+      final value = _depGraphMirror[id];
+      if (value == null) continue;
+      final deps = value.value.deps;
+      final dirtyValue = _dirtyDepGraph.remove(id);
+      if (dirtyValue != null &&
+          !identical(sentDepGraphValues[id], dirtyValue)) {
+        sentDepGraphValues[id] = dirtyValue;
+        result[id.toString()] = <String>[
+          for (final dep in deps) dep.toString(),
+        ];
+      }
+      pending.addAll(deps);
+    }
+    if (workerSummaryMetrics.enabled) {
+      workerSummaryMetrics.recordDepGraphDelta(
+        examined: reverseExamined + visited.length,
+        emitted: result.length,
+      );
+    }
+    return result;
+  }
+
+  /// Returns whether [start] is reachable from [entrypoints] via
+  /// [_depGraphParents] (`true`), ancestors are exhausted without matching
+  /// (`false`), or the BFS exceeds the visited cap (`null`), together with
+  /// the number of nodes visited.
+  (bool?, int) _isReachableReverse(AssetId start, Set<AssetId> entrypoints) {
+    if (entrypoints.contains(start)) return (true, 1);
+    final visited = <AssetId>{start};
+    final queue = Queue<AssetId>()..add(start);
+    while (queue.isNotEmpty) {
+      final current = queue.removeFirst();
+      final parents = _depGraphParents[current];
+      if (parents == null) continue;
+      for (final parent in parents) {
+        if (entrypoints.contains(parent)) return (true, visited.length + 1);
+        if (!visited.add(parent)) continue;
+        if (visited.length > debugReverseReachabilityMaxVisited) {
+          return (null, visited.length);
+        }
+        queue.add(parent);
+      }
+    }
+    return (false, visited.length);
   }
 
   /// Computes the direct resolver deps of [id] from explicit [content]
@@ -450,6 +670,7 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
       buildStep.phase,
       filesystem,
       _fingerprintLedger,
+      onLoadedDeps: _recordLoadedDeps,
     );
     final walkTimer = resolverActionMetrics.startTimer();
     final summaryWalkTimer = workerSummaryMetrics.startTimer();
@@ -486,6 +707,7 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
           buildStep.phase,
           filesystem,
           _fingerprintLedger,
+          onLoadedDeps: _recordLoadedDeps,
         );
         buildStep.inputTracker.addResolverEntrypoint(entrypoint);
         final walkTimer = resolverActionMetrics.startTimer();
@@ -855,9 +1077,11 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
     BuilderFilesystem filesystem,
     int phase,
     this._contentCache,
-    this._fingerprintLedger,
-  ) : _filesystem = filesystem,
-      super(filesystem, phase);
+    this._fingerprintLedger, {
+    void Function(AssetId id, ExpiringValue<AssetDeps> lastValue)? onLoadedDeps,
+  }) : _filesystem = filesystem,
+       _onLoadedDeps = onLoadedDeps,
+       super(filesystem, phase);
 
   static const _ignoredSchemes = ['dart', 'dart-ext'];
 
@@ -869,6 +1093,8 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
   final FileContentCache? _contentCache;
 
   final ApiFingerprintLedger _fingerprintLedger;
+  final void Function(AssetId id, ExpiringValue<AssetDeps> lastValue)?
+  _onLoadedDeps;
 
   // Lazy: the first action pays the directory stat once; disabled via
   // `BUILD_RUNNER_ACCELERATOR_DEP_CACHE=0` stays `null`.
@@ -966,7 +1192,9 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       if (filesystem is RemoteBuilderFilesystem) {
         await filesystem.prefetchDepReads(digestHit.deps);
       }
-      return PhasedValue.fixed(digestHit);
+      final fixed = PhasedValue.fixed(digestHit);
+      _onLoadedDeps?.call(id, fixed.values.last);
+      return fixed;
     }
     // On the first build the frontend has no digest for newly discovered
     // dependencies. Use the same immutable bytes as collectResolverReads so
@@ -1027,6 +1255,7 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
     if (result.isComplete && filesystem is RemoteBuilderFilesystem) {
       await filesystem.prefetchDepReads(result.lastValue.deps);
     }
+    _onLoadedDeps?.call(id, result.values.last);
     return result;
   }
 
