@@ -1,14 +1,23 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:build/build.dart';
 import 'package:build_runner/src/build/asset_content.dart' show AssetContent;
+import 'package:build_runner/src/build/build_step_impl.dart' show BuildStepImpl;
+import 'package:build_runner/src/build/input_tracker.dart' show InputTracker;
+import 'package:build_runner_accelerator/src/protocol.dart'
+    show FrameReader, FrameWriter, RpcSession;
 import 'package:build_runner_accelerator/src/remote_build_step.dart'
     show VisiblePackageAssetsEntry;
 import 'package:build_runner_accelerator/src/reset_directives.dart'
     show ResetDirectiveContent;
 import 'package:build_runner_accelerator/src/resolver_host.dart'
     show ResolverInitializationProfile;
+import 'package:build_runner_accelerator/src/resolver_metrics.dart'
+    show ActionMetric, resolverActionMetrics;
+import 'package:build_runner_accelerator/src/resolver_reads.dart'
+    show collectResolverReads;
 import 'package:build_runner_accelerator/src/worker_reset.dart'
     show PendingResolverReset;
 import 'package:build_runner_accelerator/src/worker_resolvers.dart'
@@ -633,4 +642,307 @@ void main() {
     expect(runtime.resetState.receivedBaseline.epoch, 3);
     expect(runtime.resetState.receivedBaseline.baselineId, 0);
   });
+
+  test(
+    'drain gate skips pending reset when graph has no expired entries and still enforces poison',
+    () async {
+      final (:runtime, profile: _) = await createStartedRuntime();
+      final leaf = pkgAsset('_drain_gate_leaf.dart');
+      final generated = pkgAsset('_drain_gate_other.g.dart');
+      runtime.readCache[leaf] = utf8.encode('class Leaf {}\n');
+      runtime.readableCache.add(leaf);
+
+      // Seed the dep graph with a non-expired fixed entry at phase 0.
+      runtime.io.beginAction(
+        rpc: _missingRpc(),
+        package: 'build_runner_accelerator',
+        primaryInput: null,
+        blockedAssets: const <AssetId>{},
+      );
+      try {
+        final step = BuildStepImpl(
+          inputId: leaf,
+          expectedOutputs: const [],
+          inputTracker: InputTracker(
+            runtime.io.filesystem,
+            primaryInput: leaf,
+            builderLabel: 'test:builder',
+          ),
+          buildFilesystem: runtime.buildFilesystem,
+          phase: 0,
+          resolvers: runtime.resolver,
+          resourceManager: runtime.resourceManager,
+        );
+        await runtime.resolver.model.resolverClosureOf(step, leaf);
+      } finally {
+        runtime.io.endAction();
+      }
+      expect(
+        runtime.resolver.phasedAssetDeps().assetDeps.containsKey(leaf),
+        isTrue,
+      );
+
+      // Queue an incremental reset without applying it yet.
+      runtime.producedOutputs[generated] = AssetContent.bytes(
+        utf8.encode('class Gen {}\n'),
+      );
+      await runtime.resetResolver(
+        updatedSources: {generated},
+        incremental: true,
+      );
+      final pendingBefore = runtime.resetState.pendingReset;
+      expect(pendingBefore, isNotNull);
+      expect(runtime.resetState.resetsApplied, 0);
+
+      // Phase 1 drain sees no expired entries: must record the phase without
+      // applying the pending reset.
+      final drained = await runtime.drainPendingDepLoadsForPhase(1);
+      expect(drained.reads, isEmpty);
+      expect(drained.resolverReads, isEmpty);
+      expect(runtime.lastDepDrainPhase, 1);
+      expect(runtime.resetState.resetsApplied, 0);
+      expect(identical(runtime.resetState.pendingReset, pendingBefore), isTrue);
+
+      // Poisoned + non-expired graph must still force ensureResolverCurrent
+      // and surface the poison failure rather than skipping.
+      runtime.resetState.resolverPoisoned = true;
+      await expectLater(
+        runtime.drainPendingDepLoadsForPhase(2),
+        throwsStateError,
+      );
+    },
+  );
+
+  test(
+    'drain reloads expired entries after pending reset and isolates bookkeeping reads',
+    () async {
+      final (:runtime, profile: _) = await createStartedRuntime();
+      final root = pkgAsset('_drain_expired_root.dart');
+      final gen = pkgAsset('_drain_expired_gen.g.dart');
+      final depOfGen = pkgAsset('_drain_expired_dep.dart');
+      final unrelated = pkgAsset('_drain_expired_unrelated.dart');
+
+      runtime.readCache[root] = utf8.encode(
+        "import '_drain_expired_gen.g.dart';\nclass Root {}\n",
+      );
+      runtime.readCache[depOfGen] = utf8.encode('class DepOfGen {}\n');
+      runtime.readCache[unrelated] = utf8.encode('class Unrelated {}\n');
+      runtime.readableCache.addAll({root, depOfGen, unrelated});
+
+      // Phase 0: `gen` is blocked so readPhased records an entry expiring
+      // after phase 0.
+      runtime.io.beginAction(
+        rpc: _missingRpc(),
+        package: 'build_runner_accelerator',
+        primaryInput: null,
+        blockedAssets: {gen},
+      );
+      try {
+        final step = BuildStepImpl(
+          inputId: root,
+          expectedOutputs: const [],
+          inputTracker: InputTracker(
+            runtime.io.filesystem,
+            primaryInput: root,
+            builderLabel: 'test:builder',
+          ),
+          buildFilesystem: runtime.buildFilesystem,
+          phase: 0,
+          resolvers: runtime.resolver,
+          resourceManager: runtime.resourceManager,
+        );
+        await runtime.resolver.model.resolverClosureOf(step, root);
+      } finally {
+        runtime.io.endAction();
+      }
+      expect(
+        runtime.resolver.phasedAssetDeps().assetDeps[gen]?.expiresAfter,
+        0,
+      );
+
+      // Commit `gen` via a pending incremental reset; its content imports
+      // `depOfGen`.
+      runtime.producedOutputs[gen] = AssetContent.bytes(
+        utf8.encode("import '_drain_expired_dep.dart';\nclass Gen {}\n"),
+      );
+      await runtime.resetResolver(updatedSources: {gen}, incremental: true);
+      expect(runtime.resetState.pendingReset, isNotNull);
+      expect(runtime.resetState.resetsApplied, 0);
+
+      // The unavailable entry is transmitted as an empty dep list first.
+      expect(runtime.encodeDepGraphDelta({root}), {
+        root.toString(): [gen.toString()],
+        gen.toString(): <String>[],
+      });
+
+      // Phase 1 action for an unrelated input: drain must force the pending
+      // reset, reload `gen` (and `depOfGen`), and return those bookkeeping
+      // reads so the action can subtract them from its own reads.
+      runtime.io.beginAction(
+        rpc: _missingRpc(),
+        package: 'build_runner_accelerator',
+        primaryInput: null,
+        blockedAssets: const <AssetId>{},
+      );
+      try {
+        final drained = await runtime.drainPendingDepLoadsForPhase(1);
+        expect(runtime.resetState.resetsApplied, 1);
+        expect(runtime.resetState.pendingReset, isNull);
+        expect(runtime.lastDepDrainPhase, 1);
+        expect(drained.resolverReads, containsAll([gen, depOfGen]));
+        expect(
+          runtime.io.resolverObservedReads.difference(drained.resolverReads),
+          isEmpty,
+        );
+        expect(
+          runtime.resolver.phasedAssetDeps().assetDeps[gen]?.isComplete,
+          isTrue,
+        );
+        expect(
+          runtime.resolver.phasedAssetDeps().assetDeps[gen]?.lastValue.deps,
+          contains(depOfGen),
+        );
+        // The reload refreshed the mirror/reverse index: encoding through
+        // the original parent now emits gen's new edges (replacing the
+        // empty list sent above) and depOfGen's empty list.
+        expect(runtime.encodeDepGraphDelta({root}), {
+          gen.toString(): [depOfGen.toString()],
+          depOfGen.toString(): <String>[],
+        });
+        expect(runtime.encodeDepGraphDelta({root}), isEmpty);
+      } finally {
+        runtime.io.endAction();
+      }
+    },
+  );
+
+  test(
+    'resolverDependencyCache is retained across reset receipts and recomputes changed assets',
+    () async {
+      final (:runtime, profile: _) = await createStartedRuntime();
+      final unchanged = pkgAsset('_cache_retain_unchanged.dart');
+      final changed = pkgAsset('_cache_retain_changed.dart');
+      final condOld = pkgAsset('_cache_retain_cond_old.dart');
+      final condNew = pkgAsset('_cache_retain_cond_new.dart');
+
+      runtime.readCache[unchanged] = utf8.encode(
+        "import '_cache_retain_cond_old.dart' if (dart.library.io) 'dart:io';\n",
+      );
+      runtime.readCache[changed] = utf8.encode(
+        "import '_cache_retain_cond_old.dart' if (dart.library.io) 'dart:io';\n",
+      );
+      runtime.readCache[condOld] = utf8.encode('class Old {}\n');
+      runtime.readCache[condNew] = utf8.encode('class New {}\n');
+
+      Future<Set<AssetId>> collectFor(AssetId seed) async {
+        runtime.io.beginAction(
+          rpc: _missingRpc(),
+          package: 'build_runner_accelerator',
+          primaryInput: null,
+          blockedAssets: const <AssetId>{},
+        );
+        try {
+          runtime.io.observedReads.add(seed);
+          await collectResolverReads(
+            runtime.io,
+            runtime.packageConfig,
+            runtime.resolverDependencyCache,
+          );
+          return Set<AssetId>.of(runtime.io.observedReads);
+        } finally {
+          runtime.io.endAction();
+        }
+      }
+
+      expect(await collectFor(unchanged), contains(condOld));
+      expect(await collectFor(changed), contains(condOld));
+      final countBeforeReset =
+          runtime.resolverDependencyCache.scannedAssetCount;
+      expect(countBeforeReset, greaterThanOrEqualTo(3));
+
+      // Reset receipt updates `changed` and leaves `unchanged` intact.
+      final updatedBytes = utf8.encode(
+        "import '_cache_retain_cond_new.dart' if (dart.library.io) 'dart:io';\n",
+      );
+      runtime.producedOutputs[changed] = AssetContent.bytes(updatedBytes);
+      await runtime.resetResolver(updatedSources: {changed}, incremental: true);
+
+      // Entries survive the reset receipt.
+      expect(
+        runtime.resolverDependencyCache.scannedAssetCount,
+        countBeforeReset,
+      );
+
+      // Unchanged asset hits in-memory cache without recomputing.
+      resolverActionMetrics.beginAction();
+      expect(await collectFor(unchanged), contains(condOld));
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsMemoryHits],
+        greaterThanOrEqualTo(2),
+      );
+
+      // Changed asset mismatches digest and recomputes its new conditional dep.
+      runtime.readCache[changed] = updatedBytes;
+      final afterChange = await collectFor(changed);
+      expect(afterChange, contains(condNew));
+      expect(afterChange, isNot(contains(condOld)));
+
+      // A full build reset still clears resolverDependencyCache.
+      await runtime.reset();
+      expect(runtime.resolverDependencyCache.scannedAssetCount, 0);
+    },
+  );
+}
+
+RpcSession _missingRpc() {
+  final responses = StreamController<List<int>>();
+  final reader = FrameReader(responses.stream);
+  final writer = FrameWriter(IOSink(_CanReadFalseConsumer(responses)));
+  return RpcSession(reader, writer, buildId: 1, phase: 0, postProcess: false);
+}
+
+class _CanReadFalseConsumer implements StreamConsumer<List<int>> {
+  _CanReadFalseConsumer(this._responses);
+
+  final StreamController<List<int>> _responses;
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    final buffer = <int>[];
+    await for (final chunk in stream) {
+      buffer.addAll(chunk);
+      while (buffer.length >= 4) {
+        final len =
+            (buffer[0] << 24) |
+            (buffer[1] << 16) |
+            (buffer[2] << 8) |
+            buffer[3];
+        if (buffer.length < 4 + len) break;
+        final payloadBytes = buffer.sublist(4, 4 + len);
+        buffer.removeRange(0, 4 + len);
+        final message = jsonDecode(utf8.decode(payloadBytes)) as Map;
+        final response = utf8.encode(
+          jsonEncode(<String, dynamic>{
+            'v': 1,
+            'type': 'asset_response',
+            'id': message['id'],
+            'ok': true,
+            'value': false,
+          }),
+        );
+        _responses.add([
+          (response.length >> 24) & 0xff,
+          (response.length >> 16) & 0xff,
+          (response.length >> 8) & 0xff,
+          response.length & 0xff,
+          ...response,
+        ]);
+      }
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    await _responses.close();
+  }
 }

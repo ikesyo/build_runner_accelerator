@@ -312,6 +312,67 @@ void main() {
         fingerprint: fingerprintB,
       ));
     });
+
+    test(
+      'dirty tracking records changes, ignores unchanged, clears on invalidate, and restores snapshots',
+      () {
+        final ledger = ApiFingerprintLedger();
+        final keyA = idA.toString();
+        final keyB = idB.toString();
+
+        // Recording marks dirty; draining clears dirty.
+        ledger.record(idA, sourceA, cache: cache);
+        expect(ledger.dirtyKeys, {keyA});
+        final drained1 = <String, LearnedApiFingerprint>{};
+        ledger.drainDirty((k, v) => drained1[k] = v);
+        expect(drained1.keys, [keyA]);
+        expect(ledger.dirtyKeys, isEmpty);
+
+        // Re-recording unchanged content (even as a distinct String instance)
+        // does not re-mark dirty.
+        final sourceACopy = String.fromCharCodes(sourceA.codeUnits);
+        expect(identical(sourceA, sourceACopy), isFalse);
+        ledger.record(idA, sourceACopy, cache: cache);
+        expect(ledger.dirtyKeys, isEmpty);
+
+        // Closing the AST gate transitions value to unavailable (marks dirty);
+        // repeating with a new string instance while closed stays identical and
+        // does not re-mark dirty.
+        debugSetAstModelSupported(false);
+        addTearDown(() => debugSetAstModelSupported(null));
+        ledger.record(idA, sourceA, cache: cache);
+        expect(ledger.dirtyKeys, {keyA});
+        expect(ledger.learned[keyA]?.fingerprint, isNull);
+        ledger.drainDirty((_, _) {});
+        ledger.record(idA, sourceACopy, cache: cache);
+        expect(ledger.dirtyKeys, isEmpty);
+        debugSetAstModelSupported(null);
+
+        // Invalidate removes dirty key before drain and allows identical relearn
+        // to mark dirty again.
+        ledger.record(idB, sourceB, cache: cache);
+        expect(ledger.dirtyKeys, {keyB});
+        ledger.invalidate([idB]);
+        expect(ledger.dirtyKeys, isEmpty);
+        ledger.record(idB, sourceB, cache: cache);
+        expect(ledger.dirtyKeys, {keyB});
+
+        // Snapshot/restore carries an independent copy of the dirty set.
+        final saved = ledger.snapshot();
+        ledger.record(idA, sourceB, cache: cache);
+        expect(ledger.dirtyKeys, {keyA, keyB});
+        ledger.drainDirty((_, _) {});
+        expect(ledger.dirtyKeys, isEmpty);
+
+        ledger.restore(saved);
+        expect(ledger.dirtyKeys, {keyB});
+        // Mutating after restore must not corrupt the saved snapshot.
+        ledger.drainDirty((_, _) {});
+        expect(ledger.dirtyKeys, isEmpty);
+        ledger.restore(saved);
+        expect(ledger.dirtyKeys, {keyB});
+      },
+    );
   });
 
   group('WorkerAnalysisDriverModel', () {
@@ -2285,6 +2346,387 @@ void main() {
         } finally {
           runtime.io.endAction();
         }
+      },
+    );
+
+    test(
+      'depLoadDrainTrigger gates on expiry and prefers non-expired leaf, then non-expired, then first expired',
+      () async {
+        final model = WorkerAnalysisDriverModel();
+        final packages = buildPackagesFor(
+          PackageConfig([Package('app', Uri.file('/app/'))]),
+          'app',
+        );
+        final root = AssetId('app', 'lib/root.dart');
+        final leaf = AssetId('app', 'lib/leaf.dart');
+        final gen = AssetId('app', 'lib/gen.g.dart');
+        final readCache = AssetReadCache({
+          root: utf8.encode(
+            "import 'leaf.dart';\nimport 'gen.g.dart';\nclass Root {}\n",
+          ),
+          leaf: utf8.encode('class Leaf {}\n'),
+        });
+        final readableCache = <AssetId>{root, leaf};
+        final io = RemoteAssetReaderWriter(
+          readCache: readCache,
+          readableCache: readableCache,
+        );
+        final fs = RemoteBuilderFilesystem(
+          buildPackages: packages,
+          buildState: RemoteBuildState({'app'}, phaseCount: 4),
+          readerWriter: io,
+          inputRestrictions: const {},
+        );
+        await model.takeLockAndStartBuild(
+          builderFilesystem: fs,
+          buildInputs: cleanBuildInputs(),
+        );
+        addTearDown(() => model.endBuildAndUnlock());
+
+        // Empty graph -> null.
+        expect(model.depLoadDrainTrigger(0), isNull);
+        expect(model.depLoadDrainTrigger(1), isNull);
+
+        Future<void> loadAt(
+          AssetId entry, {
+          int phase = 0,
+          Set<AssetId> blocked = const {},
+        }) async {
+          io.beginAction(
+            rpc: _missingRpc(),
+            package: 'app',
+            primaryInput: null,
+            blockedAssets: blocked,
+          );
+          try {
+            final step = BuildStepImpl(
+              inputId: entry,
+              expectedOutputs: const [],
+              inputTracker: InputTracker(
+                io.filesystem,
+                primaryInput: entry,
+                builderLabel: 'test:builder',
+              ),
+              buildFilesystem: fs,
+              phase: phase,
+              resolvers: _UnusedResolvers(),
+              resourceManager: ResourceManager(),
+            );
+            await model.resolverClosureOf(step, entry);
+          } finally {
+            io.endAction();
+          }
+        }
+
+        // Load only an expired entry at phase 0.
+        await loadAt(gen, phase: 0, blocked: {gen});
+        expect(model.depLoadDrainTrigger(0), isNull);
+        // Only expired entry exists -> returns first expired entry.
+        expect(model.depLoadDrainTrigger(1), gen);
+
+        // Add a non-expired non-leaf (`root`, blocking `leaf` isn't desired;
+        // load a non-leaf that imports `gen` only).
+        final nonLeaf = AssetId('app', 'lib/non_leaf.dart');
+        readCache[nonLeaf] = utf8.encode(
+          "import 'gen.g.dart';\nclass NonLeaf {}\n",
+        );
+        readableCache.add(nonLeaf);
+        await loadAt(nonLeaf, phase: 0, blocked: {gen});
+        // No non-expired leaf yet -> prefers non-expired entry over expired.
+        expect(model.depLoadDrainTrigger(1), nonLeaf);
+
+        // Add a non-expired leaf (`leaf`, empty deps) -> prefers leaf.
+        await loadAt(leaf, phase: 0, blocked: {gen});
+        expect(model.depLoadDrainTrigger(1), leaf);
+
+        // Fresh model with only non-expired entries -> null at any phase.
+        final model2 = WorkerAnalysisDriverModel();
+        final fs2 = RemoteBuilderFilesystem(
+          buildPackages: packages,
+          buildState: RemoteBuildState({'app'}, phaseCount: 4),
+          readerWriter: io,
+          inputRestrictions: const {},
+        );
+        await model2.takeLockAndStartBuild(
+          builderFilesystem: fs2,
+          buildInputs: cleanBuildInputs(),
+        );
+        addTearDown(() => model2.endBuildAndUnlock());
+        io.beginAction(
+          rpc: _missingRpc(),
+          package: 'app',
+          primaryInput: null,
+          blockedAssets: const {},
+        );
+        try {
+          final step = BuildStepImpl(
+            inputId: leaf,
+            expectedOutputs: const [],
+            inputTracker: InputTracker(
+              io.filesystem,
+              primaryInput: leaf,
+              builderLabel: 'test:builder',
+            ),
+            buildFilesystem: fs2,
+            phase: 0,
+            resolvers: _UnusedResolvers(),
+            resourceManager: ResourceManager(),
+          );
+          await model2.resolverClosureOf(step, leaf);
+        } finally {
+          io.endAction();
+        }
+        expect(model2.depLoadDrainTrigger(3), isNull);
+      },
+    );
+
+    test(
+      'encodeDepGraphDelta emits reachable dirty once, retains unreachable dirty, sends empty deps, clears on graph clear, and isolates nested entrypoints',
+      () async {
+        final model = WorkerAnalysisDriverModel();
+        final packages = buildPackagesFor(
+          PackageConfig([Package('app', Uri.file('/app/'))]),
+          'app',
+        );
+        final outerA = AssetId('app', 'lib/outer_a.dart');
+        final outerLeaf = AssetId('app', 'lib/outer_leaf.dart');
+        final nestedEntry = AssetId('app', 'lib/nested.dart');
+        final nestedLeaf = AssetId('app', 'lib/nested_leaf.dart');
+
+        final readCache = AssetReadCache({
+          outerA: utf8.encode("import 'outer_leaf.dart';\nclass OuterA {}\n"),
+          outerLeaf: utf8.encode('class OuterLeaf {}\n'),
+          nestedEntry: utf8.encode(
+            "import 'nested_leaf.dart';\nclass Nested {}\n",
+          ),
+          nestedLeaf: utf8.encode('class NestedLeaf {}\n'),
+        });
+        final readableCache = <AssetId>{
+          outerA,
+          outerLeaf,
+          nestedEntry,
+          nestedLeaf,
+        };
+        final io = RemoteAssetReaderWriter(
+          readCache: readCache,
+          readableCache: readableCache,
+        );
+        final fs = RemoteBuilderFilesystem(
+          buildPackages: packages,
+          buildState: RemoteBuildState({'app'}, phaseCount: 4),
+          readerWriter: io,
+          inputRestrictions: const {},
+        );
+        await model.takeLockAndStartBuild(
+          builderFilesystem: fs,
+          buildInputs: cleanBuildInputs(),
+        );
+        addTearDown(() => model.endBuildAndUnlock());
+
+        Future<void> loadClosure(AssetId entry, {int phase = 0}) async {
+          io.beginAction(
+            rpc: _missingRpc(),
+            package: 'app',
+            primaryInput: null,
+            blockedAssets: const {},
+          );
+          try {
+            final step = BuildStepImpl(
+              inputId: entry,
+              expectedOutputs: const [],
+              inputTracker: InputTracker(
+                io.filesystem,
+                primaryInput: entry,
+                builderLabel: 'test:builder',
+              ),
+              buildFilesystem: fs,
+              phase: phase,
+              resolvers: _UnusedResolvers(),
+              resourceManager: ResourceManager(),
+            );
+            await model.resolverClosureOf(step, entry);
+          } finally {
+            io.endAction();
+          }
+        }
+
+        // Load both outer and nested subgraphs before encoding.
+        await loadClosure(outerA);
+        await loadClosure(nestedEntry);
+
+        final sent = <AssetId, Object>{};
+
+        // Nested single build encodes with its own entrypoint only:
+        // must send nestedEntry + empty-deps nestedLeaf, and NOT consume outer
+        // dirty entries.
+        final nestedDelta = model.encodeDepGraphDelta({nestedEntry}, sent);
+        expect(nestedDelta, {
+          nestedEntry.toString(): [nestedLeaf.toString()],
+          nestedLeaf.toString(): <String>[],
+        });
+
+        // Second encode for nestedEntry is empty.
+        expect(model.encodeDepGraphDelta({nestedEntry}, sent), isEmpty);
+
+        // Outer encode still receives the retained outer dirty entries,
+        // including outerLeaf's empty dep list.
+        final outerDelta = model.encodeDepGraphDelta({outerA}, sent);
+        expect(outerDelta, {
+          outerA.toString(): [outerLeaf.toString()],
+          outerLeaf.toString(): <String>[],
+        });
+
+        // Second outer encode is empty.
+        expect(model.encodeDepGraphDelta({outerA}, sent), isEmpty);
+
+        // Large dirty batch (> 64 entries) exercises forward-walk fallback,
+        // emitting only reachable entries and keeping unreachable ones dirty.
+        final chain = <AssetId>[
+          for (var i = 0; i < 70; i++) AssetId('app', 'lib/chain_$i.dart'),
+        ];
+        final unreached = AssetId('app', 'lib/unreached.dart');
+        for (var i = 0; i < chain.length; i++) {
+          final src = i + 1 < chain.length
+              ? "import 'chain_${i + 1}.dart';\nclass C$i {}\n"
+              : 'class C$i {}\n';
+          readCache[chain[i]] = utf8.encode(src);
+          readableCache.add(chain[i]);
+        }
+        readCache[unreached] = utf8.encode('class Unreached {}\n');
+        readableCache.add(unreached);
+
+        await loadClosure(chain.first);
+        await loadClosure(unreached);
+
+        final forwardDelta = model.encodeDepGraphDelta({chain.first}, sent);
+        expect(forwardDelta.length, chain.length);
+        expect(forwardDelta.containsKey(unreached.toString()), isFalse);
+        expect(forwardDelta[chain.last.toString()], isEmpty);
+
+        // Unreached entry stayed dirty and is sent once reachable.
+        final unreachedDelta = model.encodeDepGraphDelta({unreached}, sent);
+        expect(unreachedDelta, {unreached.toString(): <String>[]});
+
+        // Reverse visited-cap overflow falls back to the forward walk even
+        // with a small dirty set.
+        model.debugReverseReachabilityMaxVisited = 2;
+        final capChain = <AssetId>[
+          for (var i = 0; i < 5; i++) AssetId('app', 'lib/cap_chain_$i.dart'),
+        ];
+        for (var i = 0; i < capChain.length; i++) {
+          final src = i + 1 < capChain.length
+              ? "import 'cap_chain_${i + 1}.dart';\nclass CapC$i {}\n"
+              : 'class CapC$i {}\n';
+          readCache[capChain[i]] = utf8.encode(src);
+          readableCache.add(capChain[i]);
+        }
+        await loadClosure(capChain.first);
+        final capDelta = model.encodeDepGraphDelta({capChain.first}, sent);
+        expect(capDelta.length, capChain.length);
+        expect(capDelta[capChain.last.toString()], isEmpty);
+        model.debugReverseReachabilityMaxVisited = 8192;
+
+        // Graph clear drops unemitted dirty entries.
+        final dropped = AssetId('app', 'lib/dropped.dart');
+        readCache[dropped] = utf8.encode('class Dropped {}\n');
+        readableCache.add(dropped);
+        await loadClosure(dropped);
+
+        model.endBuildAndUnlock(clearGraph: true);
+        expect(model.encodeDepGraphDelta({dropped}, sent), isEmpty);
+      },
+    );
+
+    test(
+      'WorkerRuntime encodeApiFingerprintsDelta sends dirty only, handles invalidate+relearn, and preflight rolls back dirty',
+      () async {
+        final previousVersions = ApiFingerprintCache.packageLanguageVersions;
+        addTearDown(
+          () => ApiFingerprintCache.packageLanguageVersions = previousVersions,
+        );
+        final packageConfig = await loadPackageConfig(
+          File('.dart_tool/package_config.json').absolute,
+        );
+        final runtime = WorkerRuntime(
+          packageConfig,
+          ResolverInitializationProfile(enabled: false),
+        );
+        addTearDown(runtime.close);
+        await runtime.startBuild(
+          'build_runner_accelerator',
+          phaseCount: 4,
+          inputRestrictions: const {},
+        );
+
+        final assetA = AssetId('build_runner_accelerator', 'lib/_fp_a.dart');
+        final assetB = AssetId('build_runner_accelerator', 'lib/_fp_b.dart');
+        const srcA = 'int fpA() => 1;\n';
+        const srcB = 'String fpB() => "b";\n';
+        runtime.readCache[assetA] = utf8.encode(srcA);
+        runtime.readCache[assetB] = utf8.encode(srcB);
+        runtime.readableCache.addAll({assetA, assetB});
+
+        // Learn assetA through preflightUnitDeps with learning enabled.
+        runtime.resolver.model.setFingerprintLearningEnabled(true);
+        runtime.resolver.model.preflightUnitDeps(
+          assetA,
+          srcA,
+          builderFilesystem: runtime.buildFilesystem,
+          phase: 0,
+        );
+        final firstDelta = runtime.encodeApiFingerprintsDelta();
+        expect(firstDelta.keys, [assetA.toString()]);
+        expect(runtime.encodeApiFingerprintsDelta(), isEmpty);
+
+        // Re-recording unchanged content does not re-send.
+        runtime.resolver.model.preflightUnitDeps(
+          assetA,
+          String.fromCharCodes(srcA.codeUnits),
+          builderFilesystem: runtime.buildFilesystem,
+          phase: 0,
+        );
+        expect(runtime.encodeApiFingerprintsDelta(), isEmpty);
+
+        // Preflight query runs inside snapshot/restore and must roll back
+        // dirty marks for assetB so it does not leak into the next delta.
+        runtime.io.beginAction(
+          rpc: _missingRpc(),
+          package: 'build_runner_accelerator',
+          primaryInput: null,
+          blockedAssets: const {},
+        );
+        try {
+          final queryResult = await runtime.apiFingerprintQuery([
+            (
+              asset: assetB.toString(),
+              digest: 'b3-${blake3Hex(utf8.encode(srcB))}',
+            ),
+          ]);
+          expect(
+            (queryResult[assetB.toString()] as Map)['fingerprint'],
+            isNotNull,
+          );
+        } finally {
+          runtime.io.endAction();
+        }
+        expect(runtime.encodeApiFingerprintsDelta(), isEmpty);
+
+        // Invalidate + clear sent (as reset does) + relearn identical value
+        // must re-send assetA.
+        runtime.resolver.model.invalidatePendingFingerprints([assetA]);
+        runtime.sentApiFingerprints.remove(assetA.toString());
+        runtime.resolver.model.preflightUnitDeps(
+          assetA,
+          srcA,
+          builderFilesystem: runtime.buildFilesystem,
+          phase: 0,
+        );
+        final relearnedDelta = runtime.encodeApiFingerprintsDelta();
+        expect(relearnedDelta.keys, [assetA.toString()]);
+        expect(
+          relearnedDelta[assetA.toString()],
+          firstDelta[assetA.toString()],
+        );
       },
     );
   });

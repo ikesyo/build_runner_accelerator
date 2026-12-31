@@ -461,6 +461,16 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     bool hidden = false,
   }) async => List<int>.from((await readContent(id)).bytes);
 
+  /// Synchronous visibility check mirroring [readContent]'s action-local gates
+  /// without recording a read or issuing an RPC.
+  bool isVisibleToCurrentAction(AssetId id) {
+    final primaryInput = _state.primaryInput;
+    if (primaryInput != null && id != primaryInput) return false;
+    if (_state.outputs.containsKey(id)) return true;
+    if (_isBlocked(id)) return false;
+    return true;
+  }
+
   /// Internal immutable snapshot for collectors, decoding and hashing. Uses
   /// the same visibility and read tracking path as public builder reads.
   Future<AssetReadContent> readContent(AssetId id) async {

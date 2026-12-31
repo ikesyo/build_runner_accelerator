@@ -180,8 +180,14 @@ final class WorkerSummaryMetrics {
   int analysisStartupWaits = 0;
   int analysisStartupWaitUs = 0;
   int depParseCacheHits = 0;
+  int depParseResidentHits = 0;
   int depParseCacheMisses = 0;
   int depParseCacheLookupUs = 0;
+  int depDrainCalls = 0;
+  int depDrainSkips = 0;
+  int depDrainUs = 0;
+  int depGraphDeltaExamined = 0;
+  int depGraphDeltaEmitted = 0;
 
   /// Builder of the action currently running on this worker; cycle graph
   /// walks are attributed to it.
@@ -222,14 +228,32 @@ final class WorkerSummaryMetrics {
     _changed = true;
   }
 
-  void recordDepParseCacheLookup(int us, {required bool hit}) {
+  void recordDepParseCacheLookup(
+    int us, {
+    required bool hit,
+    bool resident = false,
+  }) {
     if (hit) {
       depParseCacheHits++;
+      if (resident) depParseResidentHits++;
     } else {
       depParseCacheMisses++;
     }
     depParseCacheLookupUs += us;
     _changed = true;
+  }
+
+  void recordDepDrain(int us, {required bool skipped}) {
+    depDrainCalls++;
+    if (skipped) depDrainSkips++;
+    depDrainUs += us;
+    _changed = true;
+  }
+
+  void recordDepGraphDelta({required int examined, required int emitted}) {
+    depGraphDeltaExamined += examined;
+    depGraphDeltaEmitted += emitted;
+    if (examined > 0 || emitted > 0) _changed = true;
   }
 
   void recordCycleGraphWalk(int us) {
@@ -255,7 +279,7 @@ final class WorkerSummaryMetrics {
     if (!enabled || !_changed) return const <String>[];
     _changed = false;
     final lines = <String>[
-      'Dart summary metrics: worker_pid=$pid packed_byte_store_gets=$byteStoreGets packed_byte_store_hits=$byteStoreHits packed_byte_store_get_us=$byteStoreGetUs packed_byte_store_puts=$byteStorePuts packed_byte_store_put_us=$byteStorePutUs analysis_startup_waits=$analysisStartupWaits analysis_startup_wait_us=$analysisStartupWaitUs dep_parse_cache_hits=$depParseCacheHits dep_parse_cache_misses=$depParseCacheMisses dep_parse_cache_lookup_us=$depParseCacheLookupUs',
+      'Dart summary metrics: worker_pid=$pid packed_byte_store_gets=$byteStoreGets packed_byte_store_hits=$byteStoreHits packed_byte_store_get_us=$byteStoreGetUs packed_byte_store_puts=$byteStorePuts packed_byte_store_put_us=$byteStorePutUs analysis_startup_waits=$analysisStartupWaits analysis_startup_wait_us=$analysisStartupWaitUs dep_parse_cache_hits=$depParseCacheHits dep_parse_resident_hits=$depParseResidentHits dep_parse_cache_misses=$depParseCacheMisses dep_parse_cache_lookup_us=$depParseCacheLookupUs dep_drain_calls=$depDrainCalls dep_drain_skips=$depDrainSkips dep_drain_us=$depDrainUs dep_graph_delta_examined=$depGraphDeltaExamined dep_graph_delta_emitted=$depGraphDeltaEmitted',
     ];
     for (final entry in _cycleGraphWalkUsByBuilder.entries) {
       final walks = _cycleGraphWalksByBuilder[entry.key]!;

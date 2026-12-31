@@ -98,7 +98,6 @@ Future<void> _runResetResolverWithTransported({
     differ._stages['delta_prepare_us'] = deltaPrepareUs;
   }
 
-  runtime.resolverDependencyCache.clear();
   final changedAssets = <AssetId>{
     ...updatedSources,
     ...deletedSources,

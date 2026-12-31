@@ -22,8 +22,12 @@ void main() {
         ..recordByteStoreGet(20, hit: false)
         ..recordByteStorePut(5)
         ..recordAnalysisStartupWait(7)
-        ..recordDepParseCacheLookup(3, hit: true)
-        ..recordDepParseCacheLookup(4, hit: false);
+        ..recordDepParseCacheLookup(3, hit: true, resident: true)
+        ..recordDepParseCacheLookup(6, hit: true, resident: false)
+        ..recordDepParseCacheLookup(4, hit: false)
+        ..recordDepDrain(11, skipped: true)
+        ..recordDepDrain(29, skipped: false)
+        ..recordDepGraphDelta(examined: 12, emitted: 3);
 
       final lines = metrics.drainLines();
       expect(lines, hasLength(1));
@@ -34,9 +38,15 @@ void main() {
       expect(lines.single, contains('packed_byte_store_put_us=5'));
       expect(lines.single, contains('analysis_startup_waits=1'));
       expect(lines.single, contains('analysis_startup_wait_us=7'));
-      expect(lines.single, contains('dep_parse_cache_hits=1'));
+      expect(lines.single, contains('dep_parse_cache_hits=2'));
+      expect(lines.single, contains('dep_parse_resident_hits=1'));
       expect(lines.single, contains('dep_parse_cache_misses=1'));
-      expect(lines.single, contains('dep_parse_cache_lookup_us=7'));
+      expect(lines.single, contains('dep_parse_cache_lookup_us=13'));
+      expect(lines.single, contains('dep_drain_calls=2'));
+      expect(lines.single, contains('dep_drain_skips=1'));
+      expect(lines.single, contains('dep_drain_us=40'));
+      expect(lines.single, contains('dep_graph_delta_examined=12'));
+      expect(lines.single, contains('dep_graph_delta_emitted=3'));
       expect(metrics.drainLines(), isEmpty);
     });
 

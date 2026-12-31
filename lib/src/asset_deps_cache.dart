@@ -34,9 +34,23 @@ import 'resolver_metrics.dart';
 ///
 /// Disable with `BUILD_RUNNER_ACCELERATOR_DEP_CACHE=0`.
 final class AssetDepsCache {
-  AssetDepsCache._(this._packed);
+  AssetDepsCache._(
+    this._packed, {
+    int maxEntries = maxResidentEntries,
+    int maxEdges = maxResidentEdges,
+  }) : _maxEntries = maxEntries,
+       _maxEdges = maxEdges;
+
+  /// Test-only constructor backed by [packed] with optional resident caps.
+  AssetDepsCache.forTesting(
+    IndexedBlobStore packed, {
+    int maxEntries = maxResidentEntries,
+    int maxEdges = maxResidentEdges,
+  }) : this._(packed, maxEntries: maxEntries, maxEdges: maxEdges);
 
   static const _packedVersion = 'v5';
+  static const int maxResidentEntries = 16384;
+  static const int maxResidentEdges = 131072;
 
   /// Opens the shared pack with a fresh in-memory cache, or returns `null`
   /// when disabled.
@@ -57,6 +71,8 @@ final class AssetDepsCache {
   }
 
   final IndexedBlobStore _packed;
+  final int _maxEntries;
+  final int _maxEdges;
 
   /// Cache key binding the importing asset and its exact content. Relative
   /// directive URIs resolve against [id], so identical content in different
@@ -70,25 +86,44 @@ final class AssetDepsCache {
     return '$id\n$contentDigest';
   }
 
-  // AssetDeps owns an immutable BuiltSet. Keep one bounded generation per
+  // AssetDeps owns an immutable BuiltSet. Keep a bounded LRU generation per
   // worker across resolver resets. The loader still reads the current phase.
   final _resident = <String, AssetDeps>{};
   int _edges = 0;
 
   void _remember(String key, AssetDeps deps) {
-    if (deps.deps.length > 65536) return;
-    if (_resident.length >= 8192 || _edges + deps.deps.length > 65536) {
-      _resident.clear();
-      _edges = 0;
+    final newEdges = deps.deps.length;
+    if (newEdges > _maxEdges) return;
+    final existing = _resident.remove(key);
+    if (existing != null) {
+      _edges -= existing.deps.length;
     }
+    while (_resident.isNotEmpty &&
+        (_resident.length >= _maxEntries || _edges + newEdges > _maxEdges)) {
+      // Evict a batch of the oldest entries in one pass: repeatedly taking
+      // keys.first rescans deleted LinkedHashMap slots, which degrades
+      // under sustained overflow. A quarter batch keeps eviction amortized
+      // while retaining most of the resident working set.
+      final batch = _resident.length ~/ 4;
+      final oldestKeys = _resident.keys.take(batch < 1 ? 1 : batch).toList();
+      for (final oldestKey in oldestKeys) {
+        final evicted = _resident.remove(oldestKey)!;
+        _edges -= evicted.deps.length;
+      }
+    }
+    if (_resident.length >= _maxEntries) return;
     _resident[key] = deps;
-    _edges += deps.deps.length;
+    _edges += newEdges;
   }
 
   AssetDeps? lookup(String key) {
     final timer = workerSummaryMetrics.startTimer();
-    var deps = _resident[key];
-    if (deps == null) {
+    var deps = _resident.remove(key);
+    final residentHit = deps != null;
+    if (residentHit) {
+      // Promote resident hit to the newest end of the LinkedHashMap (LRU).
+      _resident[key] = deps;
+    } else {
       deps = _lookup(key);
       if (deps != null) _remember(key, deps);
     }
@@ -96,6 +131,7 @@ final class AssetDepsCache {
       workerSummaryMetrics.recordDepParseCacheLookup(
         timer.elapsedMicroseconds,
         hit: deps != null,
+        resident: residentHit,
       );
     }
     return deps;
