@@ -5,10 +5,14 @@ import 'package:build/build.dart';
 import 'package:build_runner/src/build/asset_content.dart' show AssetContent;
 import 'package:build_runner_accelerator/src/remote_build_step.dart'
     show VisiblePackageAssetsEntry;
+import 'package:build_runner_accelerator/src/reset_directives.dart'
+    show ResetDirectiveContent;
 import 'package:build_runner_accelerator/src/resolver_host.dart'
     show ResolverInitializationProfile;
 import 'package:build_runner_accelerator/src/worker_reset.dart'
     show PendingResolverReset;
+import 'package:build_runner_accelerator/src/worker_resolvers.dart'
+    show WorkerResolversImpl;
 import 'package:build_runner_accelerator/src/worker_runtime.dart';
 import 'package:package_config/package_config.dart';
 import 'package:test/test.dart';
@@ -21,6 +25,23 @@ class _NoopBuilder implements Builder {
 
   @override
   Future<void> build(BuildStep buildStep) async {}
+}
+
+class _ModelPoisonProbe implements WorkerResolversImpl {
+  _ModelPoisonProbe(this.delegate, {required this.poisoned});
+
+  final WorkerResolversImpl delegate;
+  bool poisoned;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+
+  @override
+  bool get isPoisoned => poisoned || delegate.isPoisoned;
+
+  @override
+  void reset({bool clearGraph = true}) =>
+      delegate.reset(clearGraph: clearGraph);
 }
 
 void main() {
@@ -220,16 +241,195 @@ void main() {
     },
   );
 
-  test('reset continues to replace the resolver', () async {
+  test('reset retains a healthy resolver and clears per-build state', () async {
     final (:runtime, :profile) = await createStartedRuntime();
     final initialResolver = runtime.resolver;
+    final cached = AssetId('build_runner_accelerator', 'lib/cached.dart');
+    var disposed = 0;
+    final res = Resource<String>(() => 'live', dispose: (_) => disposed++);
+    expect(await runtime.resourceManager.fetch(res), 'live');
+
+    runtime.readCache[cached] = utf8.encode('cached');
+    runtime.pathCache[cached] = '/tmp/cached.dart';
+    runtime.readableCache.add(cached);
+    runtime.visibleAssetsCache.put(
+      (package: 'build_runner_accelerator', phase: 0, postProcess: false),
+      VisiblePackageAssetsEntry(
+        blockedAssets: <AssetId>{},
+        sources: const ['lib/a.dart'],
+        generated: const [],
+      ),
+    );
+    runtime.producedOutputs[cached] = AssetContent.bytes(utf8.encode('out'));
+    runtime.sentDepGraphValues[cached] = Object();
+    runtime.sentApiFingerprints[cached.toString()] = (
+      digest: 'd1',
+      fingerprint: 'fp1',
+    );
+    runtime.resolver.model.learnedApiFingerprints()[cached.toString()] = (
+      digest: 'd1',
+      fingerprint: 'fp1',
+    );
+    runtime.builders[('test:builder', 'test:builder')] = _NoopBuilder();
+    runtime.resetState.previousOverlayExtractions = {
+      cached: ResetDirectiveContent('x'),
+    };
+    await runtime.drainPendingDepLoadsForPhase(2);
+    expect(runtime.lastDepDrainPhase, 2);
+    runtime.resetState.pendingReset = PendingResolverReset();
 
     await runtime.reset();
 
-    expect(identical(runtime.resolver, initialResolver), isFalse);
-    expect(profile.resolverReplacements, 1);
+    expect(identical(runtime.resolver, initialResolver), isTrue);
+    expect(profile.resolverReplacements, 0);
     expect(runtime.buildStarted, isTrue);
+    expect(disposed, 1);
+    expect(runtime.readCache, isEmpty);
+    expect(runtime.pathCache, isEmpty);
+    expect(runtime.readableCache, isEmpty);
+    expect(runtime.visibleAssetsCache.keys, isEmpty);
+    expect(runtime.producedOutputs, isEmpty);
+    expect(runtime.sentDepGraphValues, isEmpty);
+    expect(runtime.sentApiFingerprints, isEmpty);
+    expect(runtime.resolver.model.learnedApiFingerprints(), isEmpty);
+    expect(runtime.builders, isEmpty);
+    expect(runtime.resetState.pendingReset, isNull);
+    expect(runtime.resetState.resetsDiscarded, 1);
+    expect(runtime.resetState.previousOverlayExtractions, isEmpty);
+    expect(runtime.lastDepDrainPhase, -1);
   });
+
+  test(
+    'reset replaces resolver when resetState latch or model poison is set',
+    () async {
+      final (:runtime, :profile) = await createStartedRuntime();
+      final first = runtime.resolver;
+      runtime.resetState.resolverPoisoned = true;
+
+      await runtime.reset();
+      expect(identical(runtime.resolver, first), isFalse);
+      expect(profile.resolverReplacements, 1);
+      expect(runtime.resetState.resolverPoisoned, isFalse);
+      expect(runtime.buildStarted, isTrue);
+
+      final second = runtime.resolver;
+      final probe = _ModelPoisonProbe(second, poisoned: true);
+      runtime.resolver = probe;
+      expect(runtime.resetState.resolverPoisoned, isFalse);
+
+      await runtime.reset();
+      expect(identical(runtime.resolver, probe), isFalse);
+      expect(identical(runtime.resolver, second), isFalse);
+      expect(profile.resolverReplacements, 2);
+      expect(runtime.resolver.isPoisoned, isFalse);
+      expect(runtime.resetState.resolverPoisoned, isFalse);
+      expect(runtime.buildStarted, isTrue);
+    },
+  );
+
+  test(
+    'reset rechecks poison after disposeAll before clearing per-build state',
+    () async {
+      final (:runtime, :profile) = await createStartedRuntime();
+      final initialResolver = runtime.resolver;
+      final res = Resource<String>(
+        () => 'live',
+        dispose: (_) {
+          runtime.resetState.resolverPoisoned = true;
+        },
+      );
+      await runtime.resourceManager.fetch(res);
+
+      await runtime.reset();
+
+      expect(identical(runtime.resolver, initialResolver), isFalse);
+      expect(profile.resolverReplacements, 1);
+      expect(runtime.resetState.resolverPoisoned, isFalse);
+      expect(runtime.buildStarted, isTrue);
+    },
+  );
+
+  test(
+    'reset latches poison on startup failure and recovers with replacement on retry',
+    () async {
+      final (:runtime, :profile) = await createStartedRuntime();
+      final initialResolver = runtime.resolver;
+      final savedPackage = runtime.currentPackage;
+      runtime.currentPackage = null;
+
+      await expectLater(runtime.reset(), throwsStateError);
+      expect(runtime.buildStarted, isFalse);
+      expect(runtime.resetState.resolverPoisoned, isTrue);
+      // Initial failed attempt retained the healthy resolver before _startBuild failed.
+      expect(identical(runtime.resolver, initialResolver), isTrue);
+      expect(profile.resolverReplacements, 0);
+
+      runtime.currentPackage = savedPackage;
+      await runtime.reset();
+
+      expect(runtime.buildStarted, isTrue);
+      expect(runtime.resetState.resolverPoisoned, isFalse);
+      expect(identical(runtime.resolver, initialResolver), isFalse);
+      expect(profile.resolverReplacements, 1);
+    },
+  );
+
+  test(
+    'restartCleanAfterReset retains healthy resolver, replaces when poisoned, and latches startup failure',
+    () async {
+      final (:runtime, :profile) = await createStartedRuntime();
+      final initialResolver = runtime.resolver;
+      final unchanged = AssetId('build_runner_accelerator', 'lib/keep.dart');
+      runtime.producedOutputs[unchanged] = AssetContent.bytes(
+        utf8.encode('keep'),
+      );
+      runtime.resolver.model.learnedApiFingerprints()[unchanged.toString()] = (
+        digest: 'd1',
+        fingerprint: 'fp1',
+      );
+      runtime.resetState.previousOverlayExtractions = {
+        unchanged: ResetDirectiveContent('x'),
+      };
+
+      await runtime.restartCleanAfterReset();
+      expect(identical(runtime.resolver, initialResolver), isTrue);
+      expect(profile.resolverReplacements, 0);
+      expect(runtime.buildStarted, isTrue);
+      expect(runtime.producedOutputs.containsKey(unchanged), isTrue);
+      expect(
+        runtime.resolver.model.learnedApiFingerprints()[unchanged.toString()],
+        (digest: 'd1', fingerprint: 'fp1'),
+      );
+      expect(runtime.resetState.previousOverlayExtractions, isEmpty);
+
+      // Poisoned via model latch only.
+      final probe = _ModelPoisonProbe(initialResolver, poisoned: true);
+      runtime.resolver = probe;
+      await runtime.restartCleanAfterReset();
+      expect(identical(runtime.resolver, probe), isFalse);
+      expect(identical(runtime.resolver, initialResolver), isFalse);
+      expect(profile.resolverReplacements, 1);
+      expect(runtime.resolver.isPoisoned, isFalse);
+      expect(runtime.buildStarted, isTrue);
+
+      // Startup failure latches poison and leaves buildStarted false; retry replaces.
+      final beforeFailure = runtime.resolver;
+      final savedPackage = runtime.currentPackage;
+      runtime.currentPackage = null;
+      await expectLater(runtime.restartCleanAfterReset(), throwsStateError);
+      expect(runtime.buildStarted, isFalse);
+      expect(runtime.resetState.resolverPoisoned, isTrue);
+      expect(identical(runtime.resolver, beforeFailure), isTrue);
+      expect(profile.resolverReplacements, 1);
+
+      runtime.currentPackage = savedPackage;
+      await runtime.resetResolver(incremental: false);
+      expect(runtime.buildStarted, isTrue);
+      expect(runtime.resetState.resolverPoisoned, isFalse);
+      expect(identical(runtime.resolver, beforeFailure), isFalse);
+      expect(profile.resolverReplacements, 2);
+    },
+  );
 
   AssetId pkgAsset(String name) =>
       AssetId('build_runner_accelerator', 'lib/$name');

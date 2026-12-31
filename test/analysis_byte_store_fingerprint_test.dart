@@ -74,6 +74,159 @@ void main() {
     });
   });
 
+  group('AnalysisByteStoreFingerprintMemo', () {
+    test(
+      'hits for identical buffer and snapshots experiments by value',
+      () async {
+        final dir = Directory.systemTemp.createTempSync('fp-memo-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final snapshot = File('${dir.path}/sdk-fingerprint-v1');
+        var calls = 0;
+        final memo = AnalysisByteStoreFingerprintMemo(
+          resolve:
+              (
+                bytes, {
+                required experiments,
+                required analyzerRoot,
+                required snapshot,
+              }) {
+                calls++;
+                return 'fp-$calls';
+              },
+        );
+        final bytes = Uint8List.fromList([1, 2, 3, 4]);
+        final flags = <String>['alpha'];
+
+        final first = memo.resolve(
+          bytes,
+          experiments: flags,
+          analyzerRoot: 'file:///analyzer-a/',
+          cacheDir: dir.path,
+          snapshot: snapshot,
+        );
+        expect(first, 'fp-1');
+        expect(calls, 1);
+
+        // Same buffer instance and equal settings hit without delegating.
+        final second = memo.resolve(
+          bytes,
+          experiments: ['alpha'],
+          analyzerRoot: 'file:///analyzer-a/',
+          cacheDir: dir.path,
+          snapshot: snapshot,
+        );
+        expect(second, 'fp-1');
+        expect(calls, 1);
+
+        // Mutating the caller's list after memoization must miss.
+        flags.add('beta');
+        final afterMutation = memo.resolve(
+          bytes,
+          experiments: flags,
+          analyzerRoot: 'file:///analyzer-a/',
+          cacheDir: dir.path,
+          snapshot: snapshot,
+        );
+        expect(afterMutation, 'fp-2');
+        expect(calls, 2);
+
+        // Changing analyzerRoot misses.
+        final afterRoot = memo.resolve(
+          bytes,
+          experiments: ['alpha', 'beta'],
+          analyzerRoot: 'file:///analyzer-b/',
+          cacheDir: dir.path,
+          snapshot: snapshot,
+        );
+        expect(afterRoot, 'fp-3');
+        expect(calls, 3);
+
+        // Changing cacheDir misses.
+        final afterCacheDir = memo.resolve(
+          bytes,
+          experiments: ['alpha', 'beta'],
+          analyzerRoot: 'file:///analyzer-b/',
+          cacheDir: '${dir.path}/other',
+          snapshot: snapshot,
+        );
+        expect(afterCacheDir, 'fp-4');
+        expect(calls, 4);
+
+        // Changing only snapshot.path misses.
+        final otherSnapshot = File('${dir.path}/sdk-fingerprint-v2');
+        final afterSnapshotPath = memo.resolve(
+          bytes,
+          experiments: ['alpha', 'beta'],
+          analyzerRoot: 'file:///analyzer-b/',
+          cacheDir: '${dir.path}/other',
+          snapshot: otherSnapshot,
+        );
+        expect(afterSnapshotPath, 'fp-5');
+        expect(calls, 5);
+
+        // Fresh byte instance always falls through to full comparison.
+        final freshBytes = Uint8List.fromList(bytes);
+        final afterFresh = memo.resolve(
+          freshBytes,
+          experiments: ['alpha', 'beta'],
+          analyzerRoot: 'file:///analyzer-b/',
+          cacheDir: '${dir.path}/other',
+          snapshot: otherSnapshot,
+        );
+        expect(afterFresh, 'fp-6');
+        expect(calls, 6);
+
+        // Clearing drops the memoized entry.
+        memo.clear();
+        final afterClear = memo.resolve(
+          freshBytes,
+          experiments: ['alpha', 'beta'],
+          analyzerRoot: 'file:///analyzer-b/',
+          cacheDir: '${dir.path}/other',
+          snapshot: otherSnapshot,
+        );
+        expect(afterClear, 'fp-7');
+        expect(calls, 7);
+      },
+    );
+
+    test(
+      'fresh byte instances still run full cachedAnalysisByteStoreFingerprint comparison',
+      () {
+        final dir = Directory.systemTemp.createTempSync('fp-memo-fresh-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        final snapshot = File('${dir.path}/sdk-fingerprint-v1');
+        final memo = AnalysisByteStoreFingerprintMemo();
+        final firstBytes = Uint8List.fromList([1, 2, 3, 4, 5, 6, 7, 8]);
+        final modifiedSameLength = Uint8List.fromList([9, 2, 3, 4, 5, 6, 7, 8]);
+
+        final first = memo.resolve(
+          firstBytes,
+          experiments: const [],
+          analyzerRoot: 'file:///analyzer/',
+          cacheDir: dir.path,
+          snapshot: snapshot,
+        );
+        final second = memo.resolve(
+          modifiedSameLength,
+          experiments: const [],
+          analyzerRoot: 'file:///analyzer/',
+          cacheDir: dir.path,
+          snapshot: snapshot,
+        );
+        expect(second, isNot(first));
+        expect(
+          second,
+          analysisByteStoreFingerprint(
+            modifiedSameLength,
+            experiments: const [],
+            analyzerRoot: 'file:///analyzer/',
+          ),
+        );
+      },
+    );
+  });
+
   test('fingerprint is deterministic across chunk and SHA block boundaries', () {
     for (final length in [0, 1, 55, 56, 63, 64, 65, 127, 128, 129, 4096]) {
       final bytes = Uint8List.fromList([

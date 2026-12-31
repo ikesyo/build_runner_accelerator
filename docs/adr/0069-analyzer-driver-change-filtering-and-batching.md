@@ -116,9 +116,10 @@ with no safe in-place replay.
   `BuildStepImpl.complete()` so a builder catching the resolver exception cannot
   publish catch-path outputs.
 - Recovery requires replacing the resolver and driver: `resetResolver` and
-  `resetResolverDelta` force a clean restart, `setPackage` refuses
-  `preserveState` and replaces the resolver, and `reset` / `startBuild` replace
-  the resolver.
+  `resetResolverDelta` force a clean restart (replacing the resolver when either
+  poison latch is set), `setPackage` refuses `preserveState` and replaces the
+  resolver, `reset` replaces the resolver when poisoned (reusing a healthy
+  driver otherwise), and `startBuild` replaces the resolver.
 
 ### Compatibility-validation strategy
 

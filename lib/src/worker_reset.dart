@@ -71,7 +71,8 @@ Future<void> _runResetResolverWithTransported({
   final state = runtime.resetState;
   final updatedAll = updatedSources.followedBy(updatedCache);
   final deletedAll = deletedSources.followedBy(deletedCache);
-  final forceCleanFromPoison = state.resolverPoisoned;
+  final forceCleanFromPoison =
+      state.resolverPoisoned || runtime.resolver.isPoisoned;
   if (forceCleanFromPoison) {
     _markUnknownDartKeys(state, updatedAll);
     _markUnknownDartKeys(state, deletedAll);

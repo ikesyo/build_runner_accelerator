@@ -113,3 +113,85 @@ bool _matches(Uint8List record, int offset, List<int> input) {
   }
   return true;
 }
+
+/// Process-local identity memo over [cachedAnalysisByteStoreFingerprint] for
+/// loader-owned immutable SDK summary byte buffers.
+///
+/// Matches on exact [bytes] identity, snapshot-by-value [experiments],
+/// [analyzerRoot], [cacheDir], and [snapshot] path. Fresh byte instances
+/// always fall through to [cachedAnalysisByteStoreFingerprint] for
+/// full-content comparison.
+class AnalysisByteStoreFingerprintMemo {
+  AnalysisByteStoreFingerprintMemo({
+    String Function(
+      Uint8List bytes, {
+      required List<String> experiments,
+      required String analyzerRoot,
+      required File snapshot,
+    })?
+    resolve,
+  }) : _resolve = resolve ?? cachedAnalysisByteStoreFingerprint;
+
+  final String Function(
+    Uint8List bytes, {
+    required List<String> experiments,
+    required String analyzerRoot,
+    required File snapshot,
+  })
+  _resolve;
+
+  ({
+    Uint8List bytes,
+    List<String> experiments,
+    String analyzerRoot,
+    String cacheDir,
+    String snapshotPath,
+    String fingerprint,
+  })?
+  _last;
+
+  String resolve(
+    Uint8List bytes, {
+    required List<String> experiments,
+    required String analyzerRoot,
+    required String cacheDir,
+    required File snapshot,
+  }) {
+    final last = _last;
+    if (last != null &&
+        identical(last.bytes, bytes) &&
+        last.cacheDir == cacheDir &&
+        last.snapshotPath == snapshot.path &&
+        last.analyzerRoot == analyzerRoot &&
+        _stringListEquals(last.experiments, experiments)) {
+      return last.fingerprint;
+    }
+    final fingerprint = _resolve(
+      bytes,
+      snapshot: snapshot,
+      experiments: experiments,
+      analyzerRoot: analyzerRoot,
+    );
+    _last = (
+      bytes: bytes,
+      experiments: List<String>.unmodifiable(experiments),
+      analyzerRoot: analyzerRoot,
+      cacheDir: cacheDir,
+      snapshotPath: snapshot.path,
+      fingerprint: fingerprint,
+    );
+    return fingerprint;
+  }
+
+  void clear() {
+    _last = null;
+  }
+}
+
+bool _stringListEquals(List<String> a, List<String> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
+}

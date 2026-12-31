@@ -477,7 +477,8 @@ void main() {
       expect(recreated.apply['directive_stats']['old_cache_misses'], 1);
 
       File(path).writeAsStringSync("import 'b.dart';\nclass OnDisk {}");
-      // A watch build replaces the resolver and discards build-scoped extraction.
+      // A watch reset clears the graph and discards build-scoped extraction
+      // while retaining a healthy resolver.
       await send({'type': 'reset'});
       final next = await resetAndApply(
         content: "import 'b.dart';\nclass Body {}",
@@ -1358,6 +1359,332 @@ void main() {
         expect(reusedB.metrics['resolver_replacements'], 0);
         expect(reinitB.metrics['driver_creations'], 2);
         expect(reinitB.metrics['resolver_replacements'], 1);
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+
+    test(
+      'reuses analysis driver across healthy reset while matching fresh re-initialize across edits, deletes, recreates, and renames',
+      () async {
+        final dir = Directory(
+          '.dart_tool',
+        ).createTempSync('healthy-reset-freshness-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+
+        final depFile = File('${dir.path}/dep.dart')
+          ..writeAsStringSync('int depValue() => 1;\n');
+        final oldFile = File('${dir.path}/old_name.dart')
+          ..writeAsStringSync('double oldValue() => 1.5;\n');
+        final newFile = File('${dir.path}/new_name.dart')
+          ..writeAsStringSync('bool newValue() => true;\n');
+        final entryFile = File('${dir.path}/entry.dart')
+          ..writeAsStringSync(
+            "import 'package:path/dep.dart';\n"
+            "import 'package:path/old_name.dart';\n"
+            'final v = depValue();\n'
+            'final r = oldValue();\n',
+          );
+
+        final diskFiles = <String, String>{
+          'path|lib/dep.dart': depFile.absolute.path,
+          'path|lib/old_name.dart': oldFile.absolute.path,
+          'build_runner_accelerator|lib/entry.dart': entryFile.absolute.path,
+        };
+
+        final reused = await _WorkerSession.start(
+          helper: workerEntrypoint,
+          cacheDir: sharedCacheDir.absolute.path,
+          diskFiles: diskFiles,
+        );
+        addTearDown(reused.close);
+        final reinit = await _WorkerSession.start(
+          helper: workerEntrypoint,
+          cacheDir: sharedCacheDir.absolute.path,
+          diskFiles: diskFiles,
+        );
+        addTearDown(reinit.close);
+
+        await reused.initialize('build_runner_accelerator');
+        await reinit.initialize('build_runner_accelerator');
+
+        final reused1 = await reused.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        final reinit1 = await reinit.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        expect(reused1.output, 'r:double\nv:int');
+        expect(reused1.output, reinit1.output);
+        expect(reused1.metrics['driver_creations'], 1);
+        expect(reused1.metrics['resolver_replacements'], 0);
+
+        // Edit inferred return type and rename old_name.dart -> new_name.dart.
+        depFile.writeAsStringSync("String depValue() => 'updated';\n");
+        diskFiles.remove('path|lib/old_name.dart');
+        oldFile.deleteSync();
+        diskFiles['path|lib/new_name.dart'] = newFile.absolute.path;
+        entryFile.writeAsStringSync(
+          "import 'package:path/dep.dart';\n"
+          "import 'package:path/new_name.dart';\n"
+          'final v = depValue();\n'
+          'final r = newValue();\n',
+        );
+
+        await reused.send({'type': 'reset'});
+        await reinit.initialize('build_runner_accelerator');
+
+        final reused2 = await reused.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        final reinit2 = await reinit.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        expect(reused2.output, 'r:bool\nv:String');
+        expect(reused2.output, reinit2.output);
+        expect(reused2.metrics['driver_creations'], 1);
+        expect(reused2.metrics['resolver_replacements'], 0);
+        expect(reinit2.metrics['driver_creations'], 2);
+        expect(reinit2.metrics['resolver_replacements'], 1);
+
+        // Delete dep.dart and verify missing-symbol resolution matches.
+        diskFiles.remove('path|lib/dep.dart');
+        depFile.deleteSync();
+
+        await reused.send({'type': 'reset'});
+        await reinit.initialize('build_runner_accelerator');
+
+        final reused3 = await reused.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        final reinit3 = await reinit.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        expect(reused3.output, reinit3.output);
+        expect(reused3.output, contains('r:bool'));
+        expect(reused3.output, isNot(contains('v:String')));
+        expect(reused3.metrics['driver_creations'], 1);
+        expect(reused3.metrics['resolver_replacements'], 0);
+
+        // Recreate dep.dart with a new return type.
+        depFile.writeAsStringSync('List<int> depValue() => const [1];\n');
+        diskFiles['path|lib/dep.dart'] = depFile.absolute.path;
+
+        await reused.send({'type': 'reset'});
+        await reinit.initialize('build_runner_accelerator');
+
+        final reused4 = await reused.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        final reinit4 = await reinit.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        expect(reused4.output, 'r:bool\nv:List<int>');
+        expect(reused4.output, reinit4.output);
+        expect(reused4.metrics['driver_creations'], 1);
+        expect(reused4.metrics['resolver_replacements'], 0);
+      },
+      timeout: const Timeout(Duration(minutes: 2)),
+    );
+
+    test(
+      'reuses analysis driver with fresh results across delta overlay release, non-incremental clean restart, and missing-overlay fallback',
+      () async {
+        final dir = Directory(
+          '.dart_tool',
+        ).createTempSync('clean-restart-freshness-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+
+        final depAsset = 'path|lib/dep.dart';
+        final depFile = File('${dir.path}/dep.dart')
+          ..writeAsStringSync('int depValue() => 1;\n');
+        final entryFile = File('${dir.path}/entry.dart')
+          ..writeAsStringSync(
+            "import 'package:path/dep.dart';\n"
+            'final v = depValue();\n',
+          );
+
+        final diskFiles = <String, String>{
+          depAsset: depFile.absolute.path,
+          'build_runner_accelerator|lib/entry.dart': entryFile.absolute.path,
+        };
+        const overlaySource = "String depValue() => 'overlay';\n";
+        final overlayBytes = utf8.encode(overlaySource);
+        final overlayBlobFile = File('${dir.path}/overlay_dep.blob')
+          ..writeAsBytesSync(overlayBytes);
+
+        // Keep reused's RPC overlay empty so the overlay dependency is served
+        // solely from the delta reset_resolver overlay blob.
+        final reused = await _WorkerSession.start(
+          helper: workerEntrypoint,
+          cacheDir: sharedCacheDir.absolute.path,
+          diskFiles: diskFiles,
+        );
+        addTearDown(reused.close);
+        final reinitOverlay = <String, String>{depAsset: overlaySource};
+        final reinit = await _WorkerSession.start(
+          helper: workerEntrypoint,
+          cacheDir: sharedCacheDir.absolute.path,
+          diskFiles: diskFiles,
+          overlay: reinitOverlay,
+        );
+        addTearDown(reinit.close);
+
+        await reused.initialize('build_runner_accelerator');
+        await reinit.initialize('build_runner_accelerator');
+
+        // 1. Resolve an overlay dependency installed by a delta reset.
+        await reused.send({
+          'type': 'reset_resolver',
+          'epoch': 1,
+          'base': 0,
+          'target': 1,
+          'updated_sources': [depAsset],
+          'deleted_sources': <String>[],
+          'updated_cache': <String>[],
+          'deleted_cache': <String>[],
+          'released_sources': <String>[],
+          'released_cache': <String>[],
+          'incremental': true,
+          'overlay_blob': {
+            'path': overlayBlobFile.absolute.path,
+            'length': overlayBytes.length,
+            'index': {
+              depAsset: {'offset': 0, 'length': overlayBytes.length},
+            },
+          },
+        });
+
+        final reused1 = await reused.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        final reinit1 = await reinit.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        expect(reused1.output, 'v:String');
+        expect(reused1.output, reinit1.output);
+        expect(reused1.metrics['driver_creations'], 1);
+        expect(reused1.metrics['resolver_replacements'], 0);
+        expect(reinit1.metrics['driver_creations'], 1);
+        expect(reinit1.metrics['resolver_replacements'], 0);
+
+        // 2. Delta release returns the dependency to its disk version (int).
+        await reused.send({
+          'type': 'reset_resolver',
+          'epoch': 1,
+          'base': 1,
+          'target': 2,
+          'updated_sources': <String>[],
+          'deleted_sources': <String>[],
+          'updated_cache': <String>[],
+          'deleted_cache': <String>[],
+          'released_sources': [depAsset],
+          'released_cache': <String>[],
+          'incremental': true,
+          'overlay_blob': {
+            'path': null,
+            'length': 0,
+            'index': <String, Object?>{},
+          },
+        });
+        reinitOverlay.remove(depAsset);
+        await reinit.initialize('build_runner_accelerator');
+
+        final reused2 = await reused.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        final reinit2 = await reinit.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        expect(reused2.output, 'v:int');
+        expect(reused2.output, reinit2.output);
+        expect(reused2.metrics['driver_creations'], 1);
+        expect(reused2.metrics['resolver_replacements'], 0);
+        expect(reinit2.metrics['driver_creations'], 2);
+        expect(reinit2.metrics['resolver_replacements'], 1);
+
+        // 3. Non-incremental clean restart picks up updated disk type (double).
+        depFile.writeAsStringSync('double depValue() => 2.5;\n');
+        await reused.send({
+          'type': 'reset_resolver',
+          'incremental': false,
+          'updated_sources': [depAsset],
+          'updated_cache': <String>[],
+          'deleted_sources': <String>[],
+          'deleted_cache': <String>[],
+          'overlay_blob': null,
+        });
+        await reinit.initialize('build_runner_accelerator');
+
+        final reused3 = await reused.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        final reinit3 = await reinit.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        expect(reused3.output, 'v:double');
+        expect(reused3.output, reinit3.output);
+        expect(reused3.metrics['driver_creations'], 1);
+        expect(reused3.metrics['resolver_replacements'], 0);
+        expect(reinit3.metrics['driver_creations'], 3);
+        expect(reinit3.metrics['resolver_replacements'], 2);
+
+        // 4. Missing-overlay fallback picks up updated disk type (bool).
+        depFile.writeAsStringSync('bool depValue() => true;\n');
+        await reused.send({
+          'type': 'reset_resolver',
+          'incremental': true,
+          'updated_sources': [depAsset],
+          'updated_cache': <String>[],
+          'deleted_sources': <String>[],
+          'deleted_cache': <String>[],
+          'overlay_blob': null,
+        });
+        await reinit.initialize('build_runner_accelerator');
+
+        final reused4 = await reused.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        final reinit4 = await reinit.runBuilder(
+          builder: 'reset_directives_test:inferred_type',
+          input: 'build_runner_accelerator|lib/entry.dart',
+          output: 'build_runner_accelerator|lib/entry.types',
+        );
+        expect(reused4.output, 'v:bool');
+        expect(reused4.output, reinit4.output);
+        expect(reused4.metrics['driver_creations'], 1);
+        expect(reused4.metrics['resolver_replacements'], 0);
+        expect(reinit4.metrics['driver_creations'], 4);
+        expect(reinit4.metrics['resolver_replacements'], 3);
       },
       timeout: const Timeout(Duration(minutes: 2)),
     );

@@ -392,6 +392,11 @@ class WorkerRuntime {
   /// Ends the previous build and starts the next one with a fresh build
   /// filesystem while retaining Resource identity and reusable read caches only
   /// where current worker semantics allow it.
+  ///
+  /// Assumes no resolver operation is in flight: IPC dispatch is serialized
+  /// and build actions await resolver work before returning. Unapplied pending
+  /// resets are discarded safely by [_clearPerBuildState] without awaiting
+  /// deferred apply futures.
   Future<void> reset() async {
     if (!_buildStarted &&
         !resetState.resolverPoisoned &&
@@ -399,11 +404,25 @@ class WorkerRuntime {
       return;
     }
     await resourceManager.disposeAll();
-    _replaceResolver();
+    // Recheck poison after disposeAll() completes, before _clearPerBuildState()
+    // clears resetState.resolverPoisoned.
+    final poisoned = resetState.resolverPoisoned || resolver.isPoisoned;
+    if (poisoned) {
+      _replaceResolver();
+    } else {
+      resolver.reset(clearGraph: true);
+    }
     _buildStarted = false;
     resetState.clearOverlayExtractions();
     _clearPerBuildState();
-    await _startBuild();
+    try {
+      await _startBuild();
+    } catch (_) {
+      // Leave buildStarted false and latch poison so a later reset retries
+      // with resolver replacement instead of early-returning success.
+      resetState.resolverPoisoned = true;
+      rethrow;
+    }
   }
 
   /// Reopens the current resolver's analysis model after Rust commits a
@@ -489,11 +508,29 @@ class WorkerRuntime {
     ).whenComplete(() => _pendingApplyFuture = null);
   }
 
+  /// Restarts the analysis model cleanly after a non-incremental reset,
+  /// missing-overlay fallback, workspace delta release, or poisoned recovery.
+  ///
+  /// Assumes no resolver operation is in flight: IPC dispatch is serialized
+  /// and build actions await resolver work before returning. Pending resets
+  /// are discarded by the caller before invoking this method.
   Future<void> restartCleanAfterReset() async {
     syncShadow?.evictedGlobKeys.addAll(visibleAssetsCache.keys);
-    _replaceResolver();
+    final poisoned = resetState.resolverPoisoned || resolver.isPoisoned;
+    if (poisoned) {
+      _replaceResolver();
+    } else {
+      resolver.reset(clearGraph: true);
+    }
     _buildStarted = false;
-    await _startBuild();
+    try {
+      await _startBuild();
+    } catch (_) {
+      // Leave buildStarted false and latch poison so a later reset retries
+      // with resolver replacement instead of early-returning success.
+      resetState.resolverPoisoned = true;
+      rethrow;
+    }
     resetState.clearOverlayExtractions();
   }
 
