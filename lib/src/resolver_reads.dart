@@ -17,17 +17,19 @@ import 'resolver_directives.dart';
 
 /// Caches dependency candidates found while inspecting Dart assets.
 ///
-/// Call [clear] when a build starts or the resolver is reset for a new source
-/// phase. Resolved entries are also tied to the asset's content digest because
-/// a post-process builder can rewrite its primary input within a phase.
-/// Conditional URI extraction survives resets in an SDK-namespaced,
-/// content-keyed store; missing/corrupt entries are recomputed. Resolved asset
-/// lists are cleared when the package configuration changes. No existence or
-/// branch selection result is persisted.
+/// Call [clear] when a build starts or the package configuration changes.
+/// Entries are retained across in-build resolver resets because each entry is
+/// keyed by `(asset, content digest)` under a fixed package configuration: any
+/// post-reset content change or post-process rewrite of a primary input
+/// mismatches the digest and recomputes. Conditional URI extraction also
+/// persists in an SDK-namespaced, content-keyed store; missing/corrupt entries
+/// are recomputed. No existence or branch selection result is persisted.
 ///
-/// This cache does not cache action visibility. Callers must read each asset
-/// through the active [RemoteAssetReaderWriter] action before using a cached
-/// dependency list.
+/// This cache does not cache action visibility. Callers must enforce the active
+/// [RemoteAssetReaderWriter] action's visibility before using a cached
+/// dependency list, and must only supply a frontend digest for snapshot
+/// content (never for locally produced outputs, whose bytes the digest does
+/// not describe).
 class ResolverDependencyCache {
   ResolverDependencyCache({IndexedBlobStore? directiveStore})
     : _directiveStore = directiveStore ?? _sharedDirectiveStore();
@@ -68,12 +70,18 @@ class ResolverDependencyCache {
     final cached = _directiveStore?.get(digest);
     List<String>? uris;
     if (cached != null) {
-      try {
-        uris = (jsonDecode(utf8.decode(cached)) as List).cast<String>();
-        // Force validation now, so malformed cache values become misses.
-        uris = List<String>.of(uris);
-      } on Object {
-        uris = null;
+      // Most Dart files have no conditional directives; avoid UTF-8 and JSON
+      // decoding on the common empty-list payload `[]`.
+      if (cached.length == 2 && cached[0] == 0x5b && cached[1] == 0x5d) {
+        uris = const <String>[];
+      } else {
+        try {
+          uris = (jsonDecode(utf8.decode(cached)) as List).cast<String>();
+          // Force validation now, so malformed cache values become misses.
+          uris = List<String>.of(uris);
+        } on Object {
+          uris = null;
+        }
       }
     }
     metrics.stopTimer(ActionMetric.resolverReadsCacheUs, lookupTimer);
@@ -203,6 +211,10 @@ Future<void> collectResolverReads(
   while (pending.isNotEmpty) {
     final asset = pending.removeFirst();
     if (!visited.add(asset)) continue;
+    // Enforce the active action's visibility before consulting frontend-digest
+    // shortcuts so blocked assets and non-primary post-process inputs cannot
+    // expand cached conditional dependencies.
+    if (!io.isVisibleToCurrentAction(asset)) continue;
 
     // With a frontend-supplied digest (`asset-digests-v1`, ADR 0054) the
     // caches can answer before the asset is read: the store is keyed by

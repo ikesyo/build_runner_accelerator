@@ -62,7 +62,7 @@ void main(List<String> args) {
   final wide = AssetDeps([
     for (var i = 0; i < 1024; i++) AssetId('app', 'lib/d$i.dart'),
   ]);
-  for (var i = 0; i < 64; i++) {
+  for (var i = 0; i < AssetDepsCache.maxResidentEdges ~/ 1024; i++) {
     reopened.store(reopened.keyForDigest(id, 'v$i'), wide);
   }
   final reloaded = reopened.lookup(key);

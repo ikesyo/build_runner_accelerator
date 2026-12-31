@@ -399,15 +399,22 @@ void main() {
     final packageConfig = await loadPackageConfigUri(packageConfigUri!);
     final shared = AssetId('app', 'lib/shared.dart');
     final dependency = AssetId('app', 'lib/dependency.dart');
+    final dependencyIo = AssetId('app', 'lib/dependency_io.dart');
     final anotherInput = AssetId('app', 'lib/other.dart');
+    final sharedBytes = utf8.encode(
+      "import 'dependency.dart' if (dart.library.io) 'dependency_io.dart';",
+    );
+    final depBytes = utf8.encode('class Dependency {}');
+    final depIoBytes = utf8.encode('class DependencyIo {}');
+    final digests = <AssetId, String>{
+      shared: blake3Hex(sharedBytes),
+      dependency: blake3Hex(depBytes),
+      dependencyIo: blake3Hex(depIoBytes),
+    };
     final readCache = AssetReadCache(<AssetId, List<int>>{
-      shared: utf8.encode(
-        "import 'dependency.dart' if (dart.library.io) 'dependency_io.dart';",
-      ),
-      dependency: utf8.encode('class Dependency {}'),
-      AssetId('app', 'lib/dependency_io.dart'): utf8.encode(
-        'class DependencyIo {}',
-      ),
+      shared: sharedBytes,
+      dependency: depBytes,
+      dependencyIo: depIoBytes,
     });
     final io = RemoteAssetReaderWriter(
       readCache: readCache,
@@ -426,30 +433,118 @@ void main() {
     expect(io.observedReads, contains(dependency));
     io.endAction();
 
-    io.beginAction(
-      rpc: _rpc(),
-      package: 'app',
-      primaryInput: anotherInput,
-      blockedAssets: <AssetId>{},
-    );
-    io.observedReads.add(shared);
-    await collectResolverReads(io, packageConfig, cache);
-    expect(io.observedReads, contains(shared));
-    expect(io.observedReads, isNot(contains(dependency)));
-    io.endAction();
+    // Verify visibility both without and with frontend digests (memory hit and
+    // persistent hit): blocked assets and non-primary post-process inputs must
+    // never expand conditional dependencies via digest shortcuts.
+    for (final withDigest in [false, true]) {
+      for (final clearMemory in [false, true]) {
+        if (clearMemory && !withDigest) continue;
+        if (clearMemory) cache.clear();
+        final digestFor = withDigest ? (AssetId asset) => digests[asset] : null;
 
-    io.beginAction(
-      rpc: _rpc(),
-      package: 'app',
-      primaryInput: null,
-      blockedAssets: <AssetId>{shared},
-    );
-    io.observedReads.add(shared);
-    await collectResolverReads(io, packageConfig, cache);
-    expect(io.observedReads, contains(shared));
-    expect(io.observedReads, isNot(contains(dependency)));
-    io.endAction();
+        io.beginAction(
+          rpc: _rpc(),
+          package: 'app',
+          primaryInput: anotherInput,
+          blockedAssets: <AssetId>{},
+        );
+        expect(io.isVisibleToCurrentAction(shared), isFalse);
+        expect(io.isVisibleToCurrentAction(anotherInput), isTrue);
+        io.observedReads.add(shared);
+        await collectResolverReads(
+          io,
+          packageConfig,
+          cache,
+          frontendDigestFor: digestFor,
+        );
+        expect(io.observedReads, contains(shared));
+        expect(io.observedReads, isNot(contains(dependency)));
+        expect(io.observedReads, isNot(contains(dependencyIo)));
+        io.endAction();
+
+        io.beginAction(
+          rpc: _rpc(),
+          package: 'app',
+          primaryInput: null,
+          blockedAssets: <AssetId>{shared},
+        );
+        expect(io.isVisibleToCurrentAction(shared), isFalse);
+        expect(io.isVisibleToCurrentAction(dependency), isTrue);
+        // A locally produced output overrides blockedAssets, matching readContent.
+        await io.writeAsBytes(shared, sharedBytes);
+        expect(io.isVisibleToCurrentAction(shared), isTrue);
+        io.endAction();
+
+        io.beginAction(
+          rpc: _rpc(),
+          package: 'app',
+          primaryInput: null,
+          blockedAssets: <AssetId>{shared},
+        );
+        io.observedReads.add(shared);
+        await collectResolverReads(
+          io,
+          packageConfig,
+          cache,
+          frontendDigestFor: digestFor,
+        );
+        expect(io.observedReads, contains(shared));
+        expect(io.observedReads, isNot(contains(dependency)));
+        expect(io.observedReads, isNot(contains(dependencyIo)));
+        io.endAction();
+      }
+    }
   });
+
+  test(
+    'persistent hit with empty conditional list returns empty without parsing',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'resolver-empty-fastpath-',
+      );
+      final store = IndexedBlobStore('${directory.path}/store.bin');
+      addTearDown(() async {
+        store.close();
+        await directory.delete(recursive: true);
+      });
+      final main = AssetId('app', 'lib/plain.dart');
+      final bytes = utf8.encode("import 'ordinary.dart'; class Plain {}");
+      final digest = blake3Hex(bytes);
+      final cache = ResolverDependencyCache(directiveStore: store);
+
+      // Cold miss stores `[]` in the persistent store.
+      final io1 = RemoteAssetReaderWriter(
+        readCache: AssetReadCache({main: bytes}),
+        readableCache: {},
+      );
+      io1.observedReads.add(main);
+      await collectResolverReads(io1, PackageConfig([]), cache);
+      expect(utf8.decode(store.get(digest)!), '[]');
+
+      // Clear in-memory cache and re-collect via both read and frontend-digest
+      // persistent-hit paths; empty conditional list must hit without parsing.
+      cache.clear();
+      resolverActionMetrics.beginAction();
+      final io2 = RemoteAssetReaderWriter(
+        readCache: AssetReadCache({}),
+        readableCache: {},
+      );
+      io2.observedReads.add(main);
+      await collectResolverReads(
+        io2,
+        PackageConfig([]),
+        cache,
+        frontendDigestFor: (asset) => asset == main ? digest : null,
+      );
+      expect(io2.observedReads, {main});
+      expect(
+        resolverActionMetrics[ActionMetric.resolverReadsPersistentHits],
+        1,
+      );
+      expect(resolverActionMetrics[ActionMetric.resolverReadsParses], 0);
+      expect(cache.dependenciesFor(main, bytes), isEmpty);
+    },
+  );
 
   test('propagates non-asset-not-found read failures', () async {
     final packageConfigUri = await Isolate.packageConfig;
