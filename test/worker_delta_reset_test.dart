@@ -17,6 +17,8 @@ import 'package:build_runner_accelerator/src/frontend_binary_resolver.dart'
 import 'package:build_runner_accelerator/src/protocol.dart';
 import 'package:build_runner_accelerator/src/resolver_host.dart'
     show ResolverInitializationProfile;
+import 'package:build_runner_accelerator/src/worker_analysis_driver_model.dart'
+    show WorkerAnalysisDriverModel;
 import 'package:build_runner_accelerator/src/worker_runtime.dart';
 import 'package:package_config/package_config.dart';
 import 'package:test/test.dart';
@@ -111,10 +113,11 @@ void main() {
 
   Future<WorkerRuntime> startRuntime({
     String package = 'build_runner_accelerator',
+    ResolverInitializationProfile? profile,
   }) async {
     final runtime = WorkerRuntime(
       packageConfig,
-      ResolverInitializationProfile(enabled: false),
+      profile ?? ResolverInitializationProfile(enabled: false),
     );
     addTearDown(runtime.close);
     await runtime.startBuild(
@@ -1250,4 +1253,167 @@ void main() {
       isTrue,
     );
   });
+
+  test(
+    'healthy clean restarts retain resolver across non-incremental, missing-overlay, repeated resets, and fingerprint survival',
+    () async {
+      final profile = ResolverInitializationProfile(enabled: true);
+      final runtime = await startRuntime(profile: profile);
+      final initialResolver = runtime.resolver;
+
+      final unchanged = asset('unchanged.dart');
+      final changed = asset('changed.dart');
+      final missing = asset('missing.dart');
+      runtime.producedOutputs[unchanged] = AssetContent.bytes(
+        utf8.encode('class U {}'),
+      );
+      runtime.readCache[unchanged] = utf8.encode('class U {}');
+      runtime.resolver.model.learnedApiFingerprints()[unchanged.toString()] = (
+        digest: 'u1',
+        fingerprint: 'fp-u1',
+      );
+      runtime.sentApiFingerprints[unchanged.toString()] = (
+        digest: 'u1',
+        fingerprint: 'fp-u1',
+      );
+      runtime.resolver.model.learnedApiFingerprints()[changed.toString()] = (
+        digest: 'c1',
+        fingerprint: 'fp-c1',
+      );
+      runtime.sentApiFingerprints[changed.toString()] = (
+        digest: 'c1',
+        fingerprint: 'fp-c1',
+      );
+
+      // Non-incremental clean reset.
+      await runtime.resetResolver(
+        updatedSources: {changed},
+        incremental: false,
+        overlayBlob: _writeBlob(tempDir, 'clean1', {
+          '$changed': utf8.encode('class C2 {}'),
+        }),
+      );
+      expect(identical(runtime.resolver, initialResolver), isTrue);
+      expect(profile.resolverReplacements, 0);
+      expect(runtime.producedOutputs.containsKey(unchanged), isTrue);
+      expect(runtime.readCache.containsKey(unchanged), isTrue);
+      expect(
+        runtime.resolver.model.learnedApiFingerprints()[unchanged.toString()],
+        (digest: 'u1', fingerprint: 'fp-u1'),
+      );
+      expect(runtime.sentApiFingerprints[unchanged.toString()], (
+        digest: 'u1',
+        fingerprint: 'fp-u1',
+      ));
+      expect(
+        runtime.resolver.model.learnedApiFingerprints().containsKey(
+          changed.toString(),
+        ),
+        isFalse,
+      );
+      expect(
+        runtime.sentApiFingerprints.containsKey(changed.toString()),
+        isFalse,
+      );
+
+      // Missing-overlay fallback.
+      await runtime.resetResolver(updatedSources: {missing}, incremental: true);
+      expect(identical(runtime.resolver, initialResolver), isTrue);
+      expect(profile.resolverReplacements, 0);
+      expect(
+        runtime.resolver.model.learnedApiFingerprints()[unchanged.toString()],
+        (digest: 'u1', fingerprint: 'fp-u1'),
+      );
+
+      // Repeated clean reset.
+      await runtime.resetResolver(incremental: false);
+      expect(identical(runtime.resolver, initialResolver), isTrue);
+      expect(profile.resolverReplacements, 0);
+
+      // Model-poison-only union forces clean restart and replaces resolver.
+      final probe = _ModelPoisonProbe(initialResolver, poisoned: true);
+      runtime.resolver = probe;
+      expect(runtime.resetState.resolverPoisoned, isFalse);
+      await runtime.resetResolver(incremental: true);
+      expect(identical(runtime.resolver, probe), isFalse);
+      expect(identical(runtime.resolver, initialResolver), isFalse);
+      expect(profile.resolverReplacements, 1);
+      expect(runtime.resolver.isPoisoned, isFalse);
+      expect(runtime.resetState.resolverPoisoned, isFalse);
+    },
+  );
+
+  test(
+    'delta release retains healthy resolver while invalidating released asset fingerprint',
+    () async {
+      final profile = ResolverInitializationProfile(enabled: true);
+      final runtime = await startRuntime(profile: profile);
+      final initialResolver = runtime.resolver;
+      final kept = asset('kept_release.dart');
+      final released = asset('released_fp.dart');
+
+      await receive(
+        runtime,
+        sources: {
+          kept: utf8.encode('class K {}'),
+          released: utf8.encode('class R {}'),
+        },
+      );
+      runtime.resolver.model.learnedApiFingerprints()[kept.toString()] = (
+        digest: 'k1',
+        fingerprint: 'fp-k1',
+      );
+      runtime.sentApiFingerprints[kept.toString()] = (
+        digest: 'k1',
+        fingerprint: 'fp-k1',
+      );
+      runtime.resolver.model.learnedApiFingerprints()[released.toString()] = (
+        digest: 'r1',
+        fingerprint: 'fp-r1',
+      );
+      runtime.sentApiFingerprints[released.toString()] = (
+        digest: 'r1',
+        fingerprint: 'fp-r1',
+      );
+
+      await receive(runtime, releasedSources: {released});
+
+      expect(identical(runtime.resolver, initialResolver), isTrue);
+      expect(profile.resolverReplacements, 0);
+      expect(runtime.resolver.model.learnedApiFingerprints()[kept.toString()], (
+        digest: 'k1',
+        fingerprint: 'fp-k1',
+      ));
+      expect(
+        runtime.resolver.model.learnedApiFingerprints().containsKey(
+          released.toString(),
+        ),
+        isFalse,
+      );
+      expect(
+        runtime.sentApiFingerprints.containsKey(released.toString()),
+        isFalse,
+      );
+    },
+  );
+}
+
+class _ModelPoisonProbe implements WorkerResolversImpl {
+  _ModelPoisonProbe(this.delegate, {required this.poisoned});
+
+  final WorkerResolversImpl delegate;
+  bool poisoned;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+
+  @override
+  bool get isPoisoned => poisoned || delegate.isPoisoned;
+
+  @override
+  WorkerAnalysisDriverModel get model => delegate.model;
+
+  @override
+  void reset({bool clearGraph = true}) =>
+      delegate.reset(clearGraph: clearGraph);
 }
