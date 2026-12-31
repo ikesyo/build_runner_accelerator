@@ -1,5 +1,8 @@
 use super::overlay_blob::{OverlayBlobEntry, OverlayBlobMetadata};
-use super::request::{BuildRequest, batch_blocked_assets, batch_context};
+use super::request::{
+    BuildRequest, batch_blocked_assets, batch_context, empty_blocked_assets,
+    post_process_blocked_assets,
+};
 use bra_model::builder::BuilderKind;
 use bra_model::protocol::{encode_frame_into_buffer, write_frame_buffered};
 use bra_model::visibility::AssetVisibility;
@@ -60,6 +63,16 @@ impl BlockedAssetsCache {
         deleted_overlay: &BTreeSet<String>,
     ) -> io::Result<(Arc<Vec<String>>, bool)> {
         let context = batch_context(requests)?;
+        if let Some((phase, BuilderKind::PostProcess)) = context {
+            // Post-process actions gate non-primary reads before consulting
+            // the hint, and the Rust asset RPC applies full visibility and
+            // deletion checks independently. Project onto the batch's primary
+            // inputs and clear `last_input` so a following normal batch
+            // recomputes its full list rather than reusing a projected one.
+            let assets = post_process_blocked_assets(requests, phase, visibility, deleted_overlay);
+            self.last_input = None;
+            return Ok(self.prepare_list(assets));
+        }
         if self.last.is_some()
             && self
                 .last_input
@@ -70,8 +83,7 @@ impl BlockedAssetsCache {
                         && (context.is_none() || deleted.as_ref() == deleted_overlay)
                 })
         {
-            static EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
-            return Ok((Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new()))), true));
+            return Ok((empty_blocked_assets(), true));
         }
         let assets = batch_blocked_assets(requests, visibility, deleted_overlay)?;
         let prepared = self.prepare_list(assets);
@@ -98,8 +110,7 @@ impl BlockedAssetsCache {
             .as_ref()
             .is_some_and(|last| Arc::ptr_eq(last, &assets) || last.as_slice() == assets.as_slice())
         {
-            static EMPTY: std::sync::OnceLock<Arc<Vec<String>>> = std::sync::OnceLock::new();
-            return (Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new()))), true);
+            return (empty_blocked_assets(), true);
         }
         self.last = Some(Arc::clone(&assets));
         (assets, false)

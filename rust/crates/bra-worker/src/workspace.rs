@@ -266,11 +266,64 @@ where
 /// by the phase guard need not be transported or invalidate a resident view.
 pub struct WorkspaceBaseline {
     id: u64,
-    overlay: BTreeMap<String, Arc<[u8]>>,
-    deleted: BTreeSet<String>,
-    deleted_notify: BTreeSet<String>,
-    cache_assets: BTreeSet<String>,
+    overlay: Arc<BTreeMap<String, Arc<[u8]>>>,
+    deleted: Arc<BTreeSet<String>>,
+    deleted_notify: Arc<BTreeSet<String>>,
+    cache_assets: Arc<BTreeSet<String>>,
     overlay_bytes: u64,
+}
+
+enum PendingBaseline {
+    Unchanged(Arc<WorkspaceBaseline>),
+    InPlace(Arc<WorkspaceBaseline>),
+    Detached(WorkspaceBaseline),
+    Transitioning,
+}
+
+impl PendingBaseline {
+    fn as_ref(&self) -> &WorkspaceBaseline {
+        match self {
+            Self::Unchanged(baseline) | Self::InPlace(baseline) => baseline,
+            Self::Detached(baseline) => baseline,
+            Self::Transitioning => unreachable!("pending baseline left transitioning"),
+        }
+    }
+
+    fn make_mut(&mut self) -> &mut WorkspaceBaseline {
+        if matches!(self, Self::Unchanged(_)) {
+            let Self::Unchanged(mut previous) = std::mem::replace(self, Self::Transitioning) else {
+                unreachable!();
+            };
+            let next_id = NEXT_BASELINE_ID.fetch_add(1, Ordering::Relaxed);
+            if let Some(inner) = Arc::get_mut(&mut previous) {
+                inner.id = next_id;
+                *self = Self::InPlace(previous);
+            } else {
+                *self = Self::Detached(WorkspaceBaseline {
+                    id: next_id,
+                    overlay: Arc::clone(&previous.overlay),
+                    deleted: Arc::clone(&previous.deleted),
+                    deleted_notify: Arc::clone(&previous.deleted_notify),
+                    cache_assets: Arc::clone(&previous.cache_assets),
+                    overlay_bytes: previous.overlay_bytes,
+                });
+            }
+        }
+        match self {
+            Self::InPlace(baseline) => Arc::get_mut(baseline).expect("uniquely held baseline"),
+            Self::Detached(baseline) => baseline,
+            Self::Unchanged(_) | Self::Transitioning => unreachable!(),
+        }
+    }
+
+    fn finish(self) -> (Arc<WorkspaceBaseline>, bool) {
+        match self {
+            Self::Unchanged(previous) => (previous, false),
+            Self::InPlace(mutated) => (mutated, true),
+            Self::Detached(baseline) => (Arc::new(baseline), true),
+            Self::Transitioning => unreachable!("pending baseline left transitioning"),
+        }
+    }
 }
 
 impl WorkspaceBaseline {
@@ -279,17 +332,26 @@ impl WorkspaceBaseline {
     pub(super) fn empty() -> Arc<Self> {
         Arc::new(Self {
             id: 0,
-            overlay: BTreeMap::new(),
-            deleted: BTreeSet::new(),
-            deleted_notify: BTreeSet::new(),
-            cache_assets: BTreeSet::new(),
+            overlay: Arc::new(BTreeMap::new()),
+            deleted: Arc::new(BTreeSet::new()),
+            deleted_notify: Arc::new(BTreeSet::new()),
+            cache_assets: Arc::new(BTreeSet::new()),
             overlay_bytes: 0,
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn id(&self) -> u64 {
+    pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Reports whether `self` and `other` have identical visible state on
+    /// every field except `id`.
+    pub fn content_eq(&self, other: &Self) -> bool {
+        self.overlay == other.overlay
+            && self.deleted == other.deleted
+            && self.deleted_notify == other.deleted_notify
+            && self.cache_assets == other.cache_assets
+            && self.overlay_bytes == other.overlay_bytes
     }
 
     /// Reports whether this baseline matches the phase-visible view of
@@ -309,7 +371,7 @@ impl WorkspaceBaseline {
             VisibleEntries::new(overlay.iter(), overlay.len(), hidden, |(asset, _)| {
                 asset.as_str()
             });
-        for (asset, bytes) in &self.overlay {
+        for (asset, bytes) in self.overlay.iter() {
             match visible.next() {
                 Some((candidate, candidate_bytes))
                     if candidate == asset
@@ -374,12 +436,111 @@ impl WorkspaceBaseline {
         let overlay_bytes = overlay.values().map(|bytes| bytes.len() as u64).sum();
         Arc::new(Self {
             id: NEXT_BASELINE_ID.fetch_add(1, Ordering::Relaxed),
-            overlay,
-            deleted,
-            deleted_notify,
-            cache_assets,
+            overlay: Arc::new(overlay),
+            deleted: Arc::new(deleted),
+            deleted_notify: Arc::new(deleted_notify),
+            cache_assets: Arc::new(cache_assets),
             overlay_bytes,
         })
+    }
+
+    /// Derives the phase-visible baseline from `previous` by updating only the
+    /// non-hidden journal `candidates` recorded since `previous` was verified.
+    ///
+    /// Returns `(baseline, derived)`. When no candidate changes the visible
+    /// state, returns `previous` unchanged with its existing `id` and
+    /// `derived == false`. Otherwise allocates a fresh `id`, mutating uniquely
+    /// held outer/collection `Arc`s in place and cloning only shared changed
+    /// collections so outstanding leases and acknowledged baselines remain
+    /// immutable.
+    pub fn derive(
+        previous: Arc<Self>,
+        overlay: &BTreeMap<String, Arc<[u8]>>,
+        deleted: &BTreeSet<String>,
+        deleted_notify: &BTreeSet<String>,
+        visibility: &AssetVisibility,
+        hidden: &[String],
+        candidates: &[String],
+    ) -> (Arc<Self>, bool) {
+        let mut unique: Vec<&str> = Vec::new();
+        for candidate in candidates {
+            if hidden.binary_search(candidate).is_err() {
+                unique.push(candidate.as_str());
+            }
+        }
+        if unique.is_empty() {
+            return (previous, false);
+        }
+        unique.sort_unstable();
+        unique.dedup();
+
+        let mut state = PendingBaseline::Unchanged(previous);
+        for asset in unique {
+            let current = state.as_ref();
+            let prev_overlay = current.overlay.get(asset);
+            let new_overlay = overlay.get(asset);
+            let overlay_changed = match (prev_overlay, new_overlay) {
+                (None, None) => false,
+                (Some(old), Some(new)) => !(Arc::ptr_eq(old, new) || old.as_ref() == new.as_ref()),
+                _ => true,
+            };
+            let prev_overlay_len = prev_overlay.map_or(0, |bytes| bytes.len() as u64);
+            let prev_deleted = current.deleted.contains(asset);
+            let new_deleted = deleted.contains(asset);
+            let deleted_changed = prev_deleted != new_deleted;
+            let prev_notify = current.deleted_notify.contains(asset);
+            let new_notify = new_deleted && deleted_notify.contains(asset) && new_overlay.is_none();
+            let notify_changed = prev_notify != new_notify;
+            let prev_cache = current.cache_assets.contains(asset);
+            let new_cache = (new_overlay.is_some() || new_notify)
+                && visibility.location(asset) == Some(BuildTo::Cache);
+            let cache_changed = prev_cache != new_cache;
+
+            if !(overlay_changed || deleted_changed || notify_changed || cache_changed) {
+                continue;
+            }
+
+            let target = state.make_mut();
+            if overlay_changed {
+                let map = Arc::make_mut(&mut target.overlay);
+                match new_overlay {
+                    Some(bytes) => {
+                        let new_len = bytes.len() as u64;
+                        map.insert(asset.to_owned(), Arc::clone(bytes));
+                        target.overlay_bytes = target.overlay_bytes - prev_overlay_len + new_len;
+                    }
+                    None => {
+                        map.remove(asset);
+                        target.overlay_bytes -= prev_overlay_len;
+                    }
+                }
+            }
+            if deleted_changed {
+                let set = Arc::make_mut(&mut target.deleted);
+                if new_deleted {
+                    set.insert(asset.to_owned());
+                } else {
+                    set.remove(asset);
+                }
+            }
+            if notify_changed {
+                let set = Arc::make_mut(&mut target.deleted_notify);
+                if new_notify {
+                    set.insert(asset.to_owned());
+                } else {
+                    set.remove(asset);
+                }
+            }
+            if cache_changed {
+                let set = Arc::make_mut(&mut target.cache_assets);
+                if new_cache {
+                    set.insert(asset.to_owned());
+                } else {
+                    set.remove(asset);
+                }
+            }
+        }
+        state.finish()
     }
 
     /// Computes the linear-merge delta from `self` (`A`) to `target` (`B`)
@@ -1070,7 +1231,7 @@ mod tests {
         assert!(initial_diff.release_sources.is_empty());
         assert!(initial_diff.release_cache.is_empty());
         assert_eq!(
-            baseline.deleted,
+            *baseline.deleted,
             [source, cache, missing_source, missing_cache]
                 .map(str::to_owned)
                 .into()
@@ -1631,14 +1792,14 @@ mod tests {
                 WorkspaceBaseline::new(overlay, deleted, deleted_notify, visibility, hidden);
             let expected = ref_new(overlay, deleted, deleted_notify, visibility, &hidden_set);
 
-            assert_eq!(actual.overlay, expected.overlay, "{label}: overlay");
-            assert_eq!(actual.deleted, expected.deleted, "{label}: deleted");
+            assert_eq!(*actual.overlay, expected.overlay, "{label}: overlay");
+            assert_eq!(*actual.deleted, expected.deleted, "{label}: deleted");
             assert_eq!(
-                actual.deleted_notify, expected.deleted_notify,
+                *actual.deleted_notify, expected.deleted_notify,
                 "{label}: deleted_notify"
             );
             assert_eq!(
-                actual.cache_assets, expected.cache_assets,
+                *actual.cache_assets, expected.cache_assets,
                 "{label}: cache_assets"
             );
             assert_eq!(
@@ -2059,5 +2220,226 @@ mod tests {
                 &mut rng,
             );
         }
+    }
+
+    #[test]
+    fn derive_cache_cleanup_deletion_preserves_cache_assets_immutability_and_in_place() {
+        use bra_model::builder::{BuilderDefinition, BuilderKind, RustBuildConfig};
+        use bra_model::graph::{ActionState, GraphState};
+
+        let cache_part = "app|lib/model.g.part";
+        let cache_other = "app|lib/other.g.part";
+        let source_out = "app|lib/model.g.dart";
+        let cache_builder = Arc::new(BuilderDefinition {
+            adds_to_library: false,
+            id: "app:cache".into(),
+            kind: BuilderKind::Normal,
+            extensions: Vec::new(),
+            post_process_input_extensions: Vec::new(),
+            build_to: BuildTo::Cache,
+            phase: 0,
+            is_optional: false,
+            output_is_optional: false,
+            required_input_suffixes: Vec::new(),
+            excluded_input_suffixes: Vec::new(),
+            applies_builder: None,
+            triggers: Vec::new(),
+        });
+        let state = GraphState {
+            actions: BTreeMap::from([(
+                "cache".into(),
+                ActionState {
+                    builder: cache_builder.id.clone(),
+                    outputs: vec![cache_part.into(), cache_other.into()],
+                    ..ActionState::default()
+                },
+            )]),
+            ..GraphState::default()
+        };
+        let config = RustBuildConfig {
+            asset_sources: None,
+            builders: Vec::new(),
+            worker_entrypoint: None,
+            manifest_signature: None,
+            trigger_digest: None,
+            definitions: BTreeMap::from([(cache_builder.id.clone(), cache_builder)]),
+        };
+        let visibility = AssetVisibility::from_specs(&[], &state, &config);
+
+        let mut overlay = BTreeMap::from([
+            (
+                cache_part.to_owned(),
+                Arc::<[u8]>::from(&b"hello world"[..]),
+            ),
+            (source_out.to_owned(), Arc::<[u8]>::from(&b"final"[..])),
+        ]);
+        let mut deleted = BTreeSet::new();
+        let mut notify = BTreeSet::new();
+        let previous = WorkspaceBaseline::new(&overlay, &deleted, &notify, &visibility, &[]);
+        let previous_id = previous.id();
+        assert_eq!(previous.overlay_bytes, 16);
+        assert!(previous.cache_assets.contains(cache_part));
+
+        // Cleanup deletion removes the generated cache part from overlay and
+        // marks it deleted+notified; cache_assets membership is unchanged.
+        overlay.remove(cache_part);
+        deleted.insert(cache_part.to_owned());
+        notify.insert(cache_part.to_owned());
+
+        // Hold an extra reference to `previous` to verify copy-on-write
+        // immutability of outstanding leases/acked baselines.
+        let held = Arc::clone(&previous);
+        let (derived, changed) = WorkspaceBaseline::derive(
+            previous,
+            &overlay,
+            &deleted,
+            &notify,
+            &visibility,
+            &[],
+            &[cache_part.to_owned()],
+        );
+        assert!(changed);
+        assert_ne!(derived.id(), previous_id);
+        let expected = WorkspaceBaseline::new(&overlay, &deleted, &notify, &visibility, &[]);
+        assert!(derived.content_eq(&expected));
+        assert!(!derived.overlay.contains_key(cache_part));
+        assert!(derived.deleted.contains(cache_part));
+        assert!(derived.deleted_notify.contains(cache_part));
+        assert!(derived.cache_assets.contains(cache_part));
+        assert_eq!(derived.overlay_bytes, 5);
+        // Unchanged collection Arc is shared; held previous baseline is intact.
+        assert!(Arc::ptr_eq(&held.cache_assets, &derived.cache_assets));
+        assert_eq!(held.id(), previous_id);
+        assert!(held.overlay.contains_key(cache_part));
+        assert!(held.deleted.is_empty());
+        assert!(held.deleted_notify.is_empty());
+        assert_eq!(held.overlay_bytes, 16);
+
+        // When uniquely held, derivation mutates the outer Arc in place with
+        // a fresh id and updates only changed collections.
+        drop(held);
+        let derived_ptr = Arc::as_ptr(&derived);
+        let derived_id = derived.id();
+        overlay.insert(cache_other.to_owned(), Arc::<[u8]>::from(&b"part2"[..]));
+        let (in_place, changed) = WorkspaceBaseline::derive(
+            derived,
+            &overlay,
+            &deleted,
+            &notify,
+            &visibility,
+            &[],
+            &[cache_other.to_owned()],
+        );
+        assert!(changed);
+        assert_eq!(Arc::as_ptr(&in_place), derived_ptr);
+        assert_ne!(in_place.id(), derived_id);
+        let expected = WorkspaceBaseline::new(&overlay, &deleted, &notify, &visibility, &[]);
+        assert!(in_place.content_eq(&expected));
+        assert_eq!(in_place.overlay_bytes, 10);
+    }
+
+    #[test]
+    fn derive_handles_duplicates_cancellations_hidden_and_zero_length() {
+        let visibility = AssetVisibility::default();
+        let visible_a = "app|lib/a.dart";
+        let visible_b = "app|lib/b.dart";
+        let hidden_h = "app|lib/h.dart";
+        let hidden = vec![hidden_h.to_owned()];
+
+        let mut overlay = BTreeMap::from([
+            (visible_a.to_owned(), Arc::<[u8]>::from(&b"aaaa"[..])),
+            (hidden_h.to_owned(), Arc::<[u8]>::from(&b"h1"[..])),
+        ]);
+        let mut deleted = BTreeSet::new();
+        let mut notify = BTreeSet::new();
+        let base = WorkspaceBaseline::new(&overlay, &deleted, &notify, &visibility, &hidden);
+        let base_id = base.id();
+
+        // Hidden-only candidates reuse the original Arc and id even when the
+        // hidden asset changed in overlay, deleted, and deleted_notify.
+        overlay.remove(hidden_h);
+        deleted.insert(hidden_h.to_owned());
+        notify.insert(hidden_h.to_owned());
+        let (after_hidden, changed) = WorkspaceBaseline::derive(
+            Arc::clone(&base),
+            &overlay,
+            &deleted,
+            &notify,
+            &visibility,
+            &hidden,
+            &[hidden_h.to_owned(), hidden_h.to_owned()],
+        );
+        assert!(!changed);
+        assert!(Arc::ptr_eq(&after_hidden, &base));
+        assert_eq!(after_hidden.id(), base_id);
+
+        // Cancelling changes (replaced with equal bytes in a fresh Arc, or
+        // added and removed before derive) reuse the original Arc and id.
+        overlay.insert(visible_a.to_owned(), Arc::<[u8]>::from(&b"aaaa"[..]));
+        let (after_cancel, changed) = WorkspaceBaseline::derive(
+            Arc::clone(&base),
+            &overlay,
+            &deleted,
+            &notify,
+            &visibility,
+            &hidden,
+            &[
+                visible_a.to_owned(),
+                visible_b.to_owned(),
+                visible_a.to_owned(),
+            ],
+        );
+        assert!(!changed);
+        assert!(Arc::ptr_eq(&after_cancel, &base));
+        assert_eq!(after_cancel.id(), base_id);
+
+        // Duplicate candidates adjust overlay_bytes once and handle zero-length
+        // entries as present (suppressing deleted_notify while present).
+        overlay.insert(
+            visible_a.to_owned(),
+            Arc::<[u8]>::from(&b"longer-value"[..]),
+        );
+        overlay.insert(visible_b.to_owned(), Arc::<[u8]>::from(&b""[..]));
+        deleted.insert(visible_b.to_owned());
+        notify.insert(visible_b.to_owned());
+        let (after_dup, changed) = WorkspaceBaseline::derive(
+            Arc::clone(&base),
+            &overlay,
+            &deleted,
+            &notify,
+            &visibility,
+            &hidden,
+            &[
+                visible_a.to_owned(),
+                visible_b.to_owned(),
+                visible_a.to_owned(),
+                visible_b.to_owned(),
+                hidden_h.to_owned(),
+            ],
+        );
+        assert!(changed);
+        assert_ne!(after_dup.id(), base_id);
+        let expected = WorkspaceBaseline::new(&overlay, &deleted, &notify, &visibility, &hidden);
+        assert!(after_dup.content_eq(&expected));
+        assert_eq!(after_dup.overlay_bytes, 12);
+        assert!(after_dup.overlay.contains_key(visible_b));
+        assert!(!after_dup.deleted_notify.contains(visible_b));
+
+        // Removing the zero-length overlay entry exposes deleted_notify.
+        overlay.remove(visible_b);
+        let (after_rm, changed) = WorkspaceBaseline::derive(
+            after_dup,
+            &overlay,
+            &deleted,
+            &notify,
+            &visibility,
+            &hidden,
+            &[visible_b.to_owned(), visible_b.to_owned()],
+        );
+        assert!(changed);
+        let expected = WorkspaceBaseline::new(&overlay, &deleted, &notify, &visibility, &hidden);
+        assert!(after_rm.content_eq(&expected));
+        assert_eq!(after_rm.overlay_bytes, 12);
+        assert!(after_rm.deleted_notify.contains(visible_b));
     }
 }

@@ -201,9 +201,10 @@ struct PhaseBaselineCache {
     verified_journal_pos: usize,
 }
 
-/// Shadow verification re-runs `matches()` on every journal skip and
-/// asserts it would have agreed. Always on in debug builds; release
-/// builds opt in with BUILD_RUNNER_ACCELERATOR_VERIFY_BASELINE_JOURNAL=1.
+/// Shadow verification re-runs `WorkspaceBaseline::new` on every journal
+/// derivation/reuse and asserts exact field equality (excluding `id`). Always
+/// on in debug builds; release builds opt in with
+/// BUILD_RUNNER_ACCELERATOR_VERIFY_BASELINE_JOURNAL=1.
 fn baseline_journal_shadow_enabled() -> bool {
     if cfg!(debug_assertions) {
         return true;
@@ -215,6 +216,13 @@ fn baseline_journal_shadow_enabled() -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaselineCaptureKind {
+    Reused,
+    Derived,
+    Rebuilt,
+}
+
 impl PhaseBaselineCache {
     fn new(hidden: Arc<Vec<String>>) -> Self {
         Self {
@@ -224,62 +232,91 @@ impl PhaseBaselineCache {
         }
     }
 
-    /// Captures the phase-visible baseline, reusing the cached one when
-    /// it still matches. When every visibility-journal candidate since
-    /// the last verification is hidden from this phase, the visible
-    /// overlay / deleted / derived notify view cannot have changed
-    /// (the journal is a superset of changed assets; see
-    /// `PendingTransaction::visibility_journal`), so the full
-    /// `matches()` walk is skipped.
+    /// Captures the phase-visible baseline. When a prior baseline exists and
+    /// the transaction's visibility journal is active, derives the next
+    /// baseline incrementally from the journal entries recorded since the last
+    /// verification, mutating uniquely held state in place or reusing the
+    /// original `Arc` when no visible asset changed. Without a journal, falls
+    /// back to `matches()` / `WorkspaceBaseline::new()`.
     fn capture(
         &mut self,
         transaction: &PendingTransaction,
         visibility: &crate::visibility::AssetVisibility,
-    ) -> Arc<WorkspaceBaseline> {
+    ) -> (Arc<WorkspaceBaseline>, BaselineCaptureKind) {
         let journal = transaction.visibility_journal.as_deref();
-        let reusable = self.baseline.as_ref().is_some_and(|baseline| {
-            let all_hidden = journal.is_some_and(|journal| {
+        match (self.baseline.take(), journal) {
+            (Some(previous), Some(journal)) => {
                 // The journal is append-only within an attempt and caches
                 // never cross transactions, so the verified position is
                 // always within bounds.
-                journal[self.verified_journal_pos..]
-                    .iter()
-                    .all(|candidate| self.hidden.binary_search(candidate).is_ok())
-            });
-            if all_hidden {
+                let candidates = &journal[self.verified_journal_pos..];
+                let (next, derived) = WorkspaceBaseline::derive(
+                    previous,
+                    &transaction.overlay,
+                    &transaction.deleted_overlay,
+                    &transaction.deleted_notify,
+                    visibility,
+                    &self.hidden,
+                    candidates,
+                );
                 if baseline_journal_shadow_enabled() {
+                    let expected = WorkspaceBaseline::new(
+                        &transaction.overlay,
+                        &transaction.deleted_overlay,
+                        &transaction.deleted_notify,
+                        visibility,
+                        &self.hidden,
+                    );
                     assert!(
-                        baseline.matches(
-                            &transaction.overlay,
-                            &transaction.deleted_overlay,
-                            &transaction.deleted_notify,
-                            &self.hidden,
-                        ),
-                        "visibility journal skipped baseline revalidation \
-                         but the visible view changed"
+                        next.content_eq(&expected),
+                        "incremental baseline derivation disagreed with full baseline construction"
                     );
                 }
-                true
-            } else {
-                baseline.matches(
+                self.verified_journal_pos = journal.len();
+                self.baseline = Some(Arc::clone(&next));
+                let kind = if derived {
+                    BaselineCaptureKind::Derived
+                } else {
+                    BaselineCaptureKind::Reused
+                };
+                (next, kind)
+            }
+            (Some(previous), None) => {
+                self.verified_journal_pos = 0;
+                if previous.matches(
                     &transaction.overlay,
                     &transaction.deleted_overlay,
                     &transaction.deleted_notify,
                     &self.hidden,
-                )
+                ) {
+                    self.baseline = Some(Arc::clone(&previous));
+                    (previous, BaselineCaptureKind::Reused)
+                } else {
+                    drop(previous);
+                    let rebuilt = WorkspaceBaseline::new(
+                        &transaction.overlay,
+                        &transaction.deleted_overlay,
+                        &transaction.deleted_notify,
+                        visibility,
+                        &self.hidden,
+                    );
+                    self.baseline = Some(Arc::clone(&rebuilt));
+                    (rebuilt, BaselineCaptureKind::Rebuilt)
+                }
             }
-        });
-        if !reusable {
-            self.baseline = Some(WorkspaceBaseline::new(
-                &transaction.overlay,
-                &transaction.deleted_overlay,
-                &transaction.deleted_notify,
-                visibility,
-                &self.hidden,
-            ));
+            (None, journal) => {
+                let rebuilt = WorkspaceBaseline::new(
+                    &transaction.overlay,
+                    &transaction.deleted_overlay,
+                    &transaction.deleted_notify,
+                    visibility,
+                    &self.hidden,
+                );
+                self.verified_journal_pos = journal.map_or(0, <[String]>::len);
+                self.baseline = Some(Arc::clone(&rebuilt));
+                (rebuilt, BaselineCaptureKind::Rebuilt)
+            }
         }
-        self.verified_journal_pos = journal.map_or(0, <[String]>::len);
-        self.baseline.clone().expect("baseline captured above")
     }
 }
 
@@ -1006,8 +1043,20 @@ impl Schedule<'_> {
                                     &BTreeSet::new(),
                                 ))
                             });
-                            prepared.baseline =
-                                Some(cache.capture(self.transaction, &self.plan.visibility));
+                            let capture_started = summary_metrics.then(std::time::Instant::now);
+                            let (baseline, kind) =
+                                cache.capture(self.transaction, &self.plan.visibility);
+                            if let Some(capture_started) = capture_started {
+                                metrics.baseline_capture_ns +=
+                                    capture_started.elapsed().as_nanos() as u64;
+                                metrics.baseline_captures += 1;
+                                match kind {
+                                    BaselineCaptureKind::Reused => metrics.baseline_reused += 1,
+                                    BaselineCaptureKind::Derived => metrics.baseline_derived += 1,
+                                    BaselineCaptureKind::Rebuilt => metrics.baseline_rebuilt += 1,
+                                }
+                            }
+                            prepared.baseline = Some(baseline);
                             prepared.baseline_capture = if is_normal_group
                                 && let Some(guard) = guard.as_ref()
                                 && phase_remaining
@@ -2188,14 +2237,17 @@ mod tests {
         assert!(message.contains("`a|lib/a.g.dart` (13 edges"), "{message}");
     }
     /// Differential test: random sequences through the real result
-    /// recording paths must never let the journal skip a capture whose
-    /// visible view actually changed. Covers pending replacement,
-    /// missing primary inputs, part-filter empty results, post-process
-    /// dynamic outputs and primary deletion, notify seeding from
-    /// on-disk expected outputs, and several phase caches with
-    /// different hidden sets capturing against one journal.
+    /// recording paths must derive baselines that match
+    /// `WorkspaceBaseline::new(...)` on every field except `id` (with
+    /// real source/cache and post-process visibility). Covers pending
+    /// replacement, missing primary inputs, part-filter empty results,
+    /// post-process dynamic outputs and primary deletion, notify seeding
+    /// from on-disk expected outputs, held-baseline immutability, and
+    /// several phase caches with different hidden sets capturing against
+    /// one journal.
     #[test]
     fn visibility_journal_skip_agrees_with_matches_on_random_sequences() -> io::Result<()> {
+        use crate::builder::{BuildTo, RustBuildConfig};
         use crate::graph::ActionState;
         use crate::protocol::BuildOutput;
 
@@ -2203,14 +2255,18 @@ mod tests {
             crate::test_support::TempDir::workspace("visibility-journal", "app")?;
 
         let normal0 = builder("app", 0, 0);
-        let normal1 = builder("app", 0, 1);
+        let mut normal1 = builder("app", 0, 1);
+        Arc::make_mut(&mut normal1.definition).id = "copy_cache".into();
+        Arc::make_mut(&mut normal1.definition).build_to = BuildTo::Cache;
         let mut post = builder("app", 0, 0);
         Arc::make_mut(&mut post.definition).kind = BuilderKind::PostProcess;
         Arc::make_mut(&mut post.definition).id = "post".into();
+        Arc::make_mut(&mut post.definition).build_to = BuildTo::Cache;
 
-        // Six normal actions alternating phases, each with a declared
-        // output and a stale graph output the plan no longer declares,
-        // plus a post-process action per generated output.
+        // Six normal actions alternating source (phase 0) and cache
+        // (phase 1) outputs, each with a declared output and a stale
+        // graph output the plan no longer declares, plus a post-process
+        // action per generated output.
         let mut normal_specs = Vec::new();
         let mut post_specs = Vec::new();
         let mut actions = BTreeMap::new();
@@ -2260,10 +2316,28 @@ mod tests {
             actions,
             ..GraphState::default()
         };
-        let visibility = crate::visibility::AssetVisibility::default();
+        let all_specs: Vec<BuildSpec> = normal_specs
+            .iter()
+            .chain(post_specs.iter())
+            .cloned()
+            .collect();
+        let config = RustBuildConfig {
+            asset_sources: None,
+            builders: Vec::new(),
+            worker_entrypoint: None,
+            manifest_signature: None,
+            trigger_digest: None,
+            definitions: BTreeMap::from([
+                (normal0.definition.id.clone(), normal0.definition.clone()),
+                (normal1.definition.id.clone(), normal1.definition.clone()),
+                (post.definition.id.clone(), post.definition.clone()),
+            ]),
+        };
+        let visibility =
+            crate::visibility::AssetVisibility::from_specs(&all_specs, &state, &config);
 
         // Phase caches with different hidden sets: phase-0 outputs,
-        // phase-1 outputs plus stale outputs, and nothing hidden.
+        // phase-1 outputs plus stale outputs, and post-process outputs.
         let hidden_sets: Vec<Vec<String>> = vec![
             (0..6)
                 .step_by(2)
@@ -2278,6 +2352,8 @@ mod tests {
                 })
                 .filter(|asset| asset.contains("old") || asset.contains(['1', '3', '5']))
                 .collect(),
+            (*visibility.blocked_assets_cached(0, BuilderKind::PostProcess, &BTreeSet::new()))
+                .clone(),
             Vec::new(),
         ];
 
@@ -2303,6 +2379,9 @@ mod tests {
                 .collect();
             let mut version = 0u64;
             let mut skips = 0usize;
+            let mut derived_count = 0usize;
+            let mut reused_count = 0usize;
+            let mut rebuilt_count = 0usize;
             for _step in 0..300 {
                 let i = (next() % 6) as usize;
                 match next() % 6 {
@@ -2364,19 +2443,25 @@ mod tests {
                     }
                     _ => transaction.activate(&state, &post_specs[i]),
                 }
-                // Capture from every cache after most steps; the skip
-                // decision must agree with a real matches() call.
+                // Capture from every cache after most steps; verify both
+                // uniquely-held (in-place) and shared (COW) derivation.
                 if next() % 4 == 0 {
                     continue;
                 }
+                let hold_previous = next() % 2 == 0;
                 for cache in &mut caches {
                     let journal = transaction.visibility_journal.as_deref().unwrap();
                     let skippable = cache.baseline.is_some()
                         && journal[cache.verified_journal_pos..]
                             .iter()
                             .all(|c| cache.hidden.binary_search(c).is_ok());
-                    let previous = cache.baseline.clone();
-                    if let Some(baseline) = &previous {
+                    let held = if hold_previous {
+                        cache.baseline.clone()
+                    } else {
+                        None
+                    };
+                    let previous_id = cache.baseline.as_ref().map(|b| b.id());
+                    if let Some(baseline) = &held {
                         let matches = baseline.matches(
                             &transaction.overlay,
                             &transaction.deleted_overlay,
@@ -2390,24 +2475,104 @@ mod tests {
                         if skippable {
                             skips += 1;
                         }
+                    } else if skippable {
+                        skips += 1;
                     }
-                    let captured = cache.capture(&transaction, &visibility);
-                    assert!(captured.matches(
+                    let (captured, kind) = cache.capture(&transaction, &visibility);
+                    match kind {
+                        BaselineCaptureKind::Reused => {
+                            reused_count += 1;
+                            assert_eq!(Some(captured.id()), previous_id);
+                        }
+                        BaselineCaptureKind::Derived => {
+                            derived_count += 1;
+                            assert_ne!(Some(captured.id()), previous_id);
+                        }
+                        BaselineCaptureKind::Rebuilt => {
+                            rebuilt_count += 1;
+                            assert!(previous_id.is_none());
+                        }
+                    }
+                    let expected = WorkspaceBaseline::new(
                         &transaction.overlay,
                         &transaction.deleted_overlay,
                         &transaction.deleted_notify,
+                        &visibility,
                         &cache.hidden,
-                    ));
+                    );
+                    assert!(
+                        captured.content_eq(&expected),
+                        "derived baseline disagreed with WorkspaceBaseline::new (seed {seed})"
+                    );
                     if skippable {
-                        assert!(Arc::ptr_eq(&captured, previous.as_ref().unwrap()));
+                        assert_eq!(kind, BaselineCaptureKind::Reused);
+                        if let Some(previous) = &held {
+                            assert!(Arc::ptr_eq(&captured, previous));
+                        }
                     }
                 }
             }
-            // The sequences must actually exercise the skip path, or the
-            // assertions above prove nothing.
+            // The sequences must exercise reuse, derivation, and initial rebuild.
             assert!(skips > 0, "no journal skips exercised (seed {seed})");
+            assert!(
+                reused_count > 0,
+                "no baseline reuses exercised (seed {seed})"
+            );
+            assert!(
+                derived_count > 0,
+                "no baseline derivations exercised (seed {seed})"
+            );
+            assert_eq!(rebuilt_count, caches.len());
         }
         Ok(())
+    }
+
+    #[test]
+    fn phase_baseline_cache_reuses_on_cancelling_changes_and_falls_back_without_journal() {
+        let visibility = crate::visibility::AssetVisibility::default();
+        let state = GraphState::default();
+        let mut transaction = PendingTransaction::new(&[], &state, Vec::new());
+        transaction.enable_visibility_journal();
+        let asset = "app|lib/a.g.dart".to_owned();
+        transaction
+            .overlay
+            .insert(asset.clone(), Arc::from(&b"v1"[..]));
+
+        let mut cache = PhaseBaselineCache::new(Arc::new(Vec::new()));
+        let (initial, kind) = cache.capture(&transaction, &visibility);
+        assert_eq!(kind, BaselineCaptureKind::Rebuilt);
+
+        // Record a change and revert it before capture; capture must reuse the
+        // original Arc/id and still advance verified_journal_pos.
+        transaction
+            .visibility_journal
+            .as_mut()
+            .unwrap()
+            .extend([asset.clone(), asset.clone()]);
+        transaction
+            .overlay
+            .insert(asset.clone(), Arc::from(&b"v2"[..]));
+        transaction
+            .overlay
+            .insert(asset.clone(), Arc::from(&b"v1"[..]));
+        let (after_cancel, kind) = cache.capture(&transaction, &visibility);
+        assert_eq!(kind, BaselineCaptureKind::Reused);
+        assert!(Arc::ptr_eq(&initial, &after_cancel));
+        assert_eq!(initial.id(), after_cancel.id());
+        assert_eq!(
+            cache.verified_journal_pos,
+            transaction.visibility_journal.as_ref().unwrap().len()
+        );
+
+        // Without a journal, capture falls back to matches()/new().
+        transaction.visibility_journal = None;
+        let (reused_no_journal, kind) = cache.capture(&transaction, &visibility);
+        assert_eq!(kind, BaselineCaptureKind::Reused);
+        assert!(Arc::ptr_eq(&initial, &reused_no_journal));
+        transaction.overlay.insert(asset, Arc::from(&b"v3"[..]));
+        let (rebuilt_no_journal, kind) = cache.capture(&transaction, &visibility);
+        assert_eq!(kind, BaselineCaptureKind::Rebuilt);
+        assert_ne!(initial.id(), rebuilt_no_journal.id());
     }
     /// Each candidate source must be load-bearing on its own: in every
     /// scenario below, removing that one source from the journal would
