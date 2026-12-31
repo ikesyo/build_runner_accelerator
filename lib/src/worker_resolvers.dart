@@ -162,7 +162,7 @@ class WorkerResolversImpl implements Resolvers {
       final sdkSummaryReadTimer = _profile?.enabled == true
           ? (Stopwatch()..start())
           : null;
-      final sdkSummaryBytes = await File(sdkSummary.path).readAsBytes();
+      final sdkSummaryBytes = await readSharedSdkSummaryBytes(sdkSummary.path);
       if (sdkSummaryReadTimer != null) {
         _profile?.sdkSummaryReadUs = sdkSummaryReadTimer.elapsedMicroseconds;
       }
@@ -403,6 +403,7 @@ const _byteStoreEnv = 'BUILD_RUNNER_ACCELERATOR_BYTE_STORE';
 /// recomputed.
 final _sharedByteStores = <String, ByteStore>{};
 final _sharedStartupGates = <ByteStore, AnalysisStartupGate>{};
+final _sharedByteStoreFingerprintMemo = AnalysisByteStoreFingerprintMemo();
 
 /// A [ByteStore] shared between workers and across builds.
 ///
@@ -428,8 +429,9 @@ ByteStore sharedAnalysisByteStore(
   if (disabled) return MemoryByteStore();
 
   final cache = acceleratorCacheDirectory();
-  final fingerprint = cachedAnalysisByteStoreFingerprint(
+  final fingerprint = _sharedByteStoreFingerprintMemo.resolve(
     sdkSummaryBytes,
+    cacheDir: cache,
     snapshot: File(p.join(cache, 'byte_store', 'sdk-fingerprint-v1')),
     experiments: enabledExperiments,
     analyzerRoot: packageConfig['analyzer']?.root.toString() ?? '',
