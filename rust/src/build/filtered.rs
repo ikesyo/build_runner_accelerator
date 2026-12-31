@@ -49,6 +49,7 @@ pub(super) fn run(
     current_snapshot: &crate::snapshot::Snapshot,
     changed_paths: &BTreeSet<std::path::PathBuf>,
     retained_output_guard: bool,
+    scan_policy: &crate::snapshot::ScanPolicy,
     started: Instant,
 ) -> io::Result<()> {
     let settings = &options.settings;
@@ -350,6 +351,7 @@ pub(super) fn run(
                 &generated_assets,
                 lazy.filtered_snapshot_delta(),
             )),
+            scan_policy: Some(scan_policy),
             transaction,
         },
     )?;

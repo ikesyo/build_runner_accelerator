@@ -29,6 +29,7 @@ impl DirtyPlan {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn analyze(
     workspace: &Workspace,
     state: &GraphState,
@@ -42,7 +43,38 @@ pub(super) fn analyze(
     dirty_context: &crate::graph::DirtyContext<'_>,
     schedule_observation: Option<&DigestObservation>,
 ) -> io::Result<DirtyPlan> {
-    analyze_with_metrics(
+    analyze_with_policy(
+        workspace,
+        state,
+        build_config,
+        config_digest,
+        current_snapshot,
+        plan,
+        retained_outputs,
+        filesystem_metrics,
+        cutoff,
+        dirty_context,
+        schedule_observation,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn analyze_with_policy(
+    workspace: &Workspace,
+    state: &GraphState,
+    build_config: &RustBuildConfig,
+    config_digest: &str,
+    current_snapshot: &BTreeMap<String, crate::snapshot::AssetSnapshot>,
+    plan: &PlannedActions,
+    retained_outputs: &BTreeSet<String>,
+    filesystem_metrics: &mut FilesystemMetrics,
+    cutoff: Option<&CutoffEvidence>,
+    dirty_context: &crate::graph::DirtyContext<'_>,
+    schedule_observation: Option<&DigestObservation>,
+    scan_policy: Option<&crate::snapshot::ScanPolicy>,
+) -> io::Result<DirtyPlan> {
+    analyze_with_metrics_and_policy(
         workspace,
         state,
         build_config,
@@ -55,10 +87,12 @@ pub(super) fn analyze(
         dirty_context,
         crate::metrics::full_enabled(),
         schedule_observation,
+        scan_policy,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(super) fn analyze_with_metrics(
     workspace: &Workspace,
     state: &GraphState,
@@ -72,6 +106,39 @@ pub(super) fn analyze_with_metrics(
     dirty_context: &crate::graph::DirtyContext<'_>,
     record_other_dirty: bool,
     schedule_observation: Option<&DigestObservation>,
+) -> io::Result<DirtyPlan> {
+    analyze_with_metrics_and_policy(
+        workspace,
+        state,
+        build_config,
+        config_digest,
+        current_snapshot,
+        plan,
+        retained_outputs,
+        filesystem_metrics,
+        cutoff,
+        dirty_context,
+        record_other_dirty,
+        schedule_observation,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_with_metrics_and_policy(
+    workspace: &Workspace,
+    state: &GraphState,
+    build_config: &RustBuildConfig,
+    config_digest: &str,
+    current_snapshot: &BTreeMap<String, crate::snapshot::AssetSnapshot>,
+    plan: &PlannedActions,
+    retained_outputs: &BTreeSet<String>,
+    filesystem_metrics: &mut FilesystemMetrics,
+    cutoff: Option<&CutoffEvidence>,
+    dirty_context: &crate::graph::DirtyContext<'_>,
+    record_other_dirty: bool,
+    schedule_observation: Option<&DigestObservation>,
+    scan_policy: Option<&crate::snapshot::ScanPolicy>,
 ) -> io::Result<DirtyPlan> {
     let dirty_check_started = Instant::now();
     let specs = &plan.specs;
@@ -98,8 +165,14 @@ pub(super) fn analyze_with_metrics(
             deleted_actions: Vec::new(),
         });
     }
-    let (recorded_digests, spec_digests, observation) =
-        sample_output_digests(workspace, state, build_config, specs)?;
+    let (recorded_digests, spec_digests, observation) = sample_output_digests(
+        workspace,
+        state,
+        build_config,
+        current_snapshot,
+        specs,
+        scan_policy,
+    )?;
     // Cutoff evidence computed against an earlier digest sample (the
     // conservative schedule) is only sound while both computations
     // observe the same files. If the outputs changed between the
@@ -192,7 +265,7 @@ struct DirtyRoots {
 /// conservative schedule and the dirty analysis that follows it —
 /// compare observations: if the files changed between the samples,
 /// the schedule evidence is discarded rather than trusted.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct DigestObservation(pub(super) Vec<(String, Option<String>)>);
 
 /// Samples the current output digests once and records the
@@ -201,10 +274,35 @@ fn sample_output_digests<'a>(
     workspace: &Workspace,
     state: &'a GraphState,
     build_config: &RustBuildConfig,
+    current_snapshot: &BTreeMap<String, crate::snapshot::AssetSnapshot>,
     specs: &'a [BuildSpec],
+    scan_policy: Option<&crate::snapshot::ScanPolicy>,
 ) -> io::Result<(OutputDigests<'a>, Vec<OutputDigests<'a>>, DigestObservation)> {
-    let (recorded, declared) =
-        collect_output_digests(workspace, state, build_config, specs, output_digest)?;
+    let physical = match scan_policy {
+        Some(policy) => crate::snapshot::PhysicalScan::with_policy(policy, Some(current_snapshot)),
+        None => crate::snapshot::PhysicalScan::new(workspace, Some(current_snapshot)),
+    };
+    sample_output_digests_with(workspace, state, build_config, specs, &physical)
+}
+
+pub(super) fn sample_output_digests_with<'a>(
+    workspace: &Workspace,
+    state: &'a GraphState,
+    build_config: &RustBuildConfig,
+    specs: &'a [BuildSpec],
+    physical: &crate::snapshot::PhysicalScan<'_>,
+) -> io::Result<(OutputDigests<'a>, Vec<OutputDigests<'a>>, DigestObservation)> {
+    let (recorded, declared) = collect_output_digests_with(
+        workspace,
+        state,
+        build_config,
+        specs,
+        |asset, path, buffer| match physical.read(asset, path, buffer) {
+            Ok(entry) => Ok(Some(entry.digest)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        },
+    )?;
     let observation = DigestObservation(
         recorded
             .iter()
@@ -350,6 +448,7 @@ pub(super) fn conservative_schedule(
     plan: &PlannedActions,
     retained_outputs: &BTreeSet<String>,
     dirty_context: &crate::graph::DirtyContext<'_>,
+    scan_policy: Option<&crate::snapshot::ScanPolicy>,
 ) -> io::Result<(BTreeSet<String>, DigestObservation)> {
     let specs = &plan.specs;
     if state.actions.is_empty() {
@@ -358,8 +457,14 @@ pub(super) fn conservative_schedule(
             DigestObservation(Vec::new()),
         ));
     }
-    let (recorded_digests, spec_digests, observation) =
-        sample_output_digests(workspace, state, build_config, specs)?;
+    let (recorded_digests, spec_digests, observation) = sample_output_digests(
+        workspace,
+        state,
+        build_config,
+        current_snapshot,
+        specs,
+        scan_policy,
+    )?;
     let roots = roots_from_sample(
         state,
         build_config,
@@ -402,16 +507,29 @@ fn apply_output_digests(current: &mut BTreeMap<String, String>, digests: OutputD
     );
 }
 
-/// Resolve both recorded (including dynamic/optional) and declared outputs,
-/// deduplicate by physical path, and read each path once on the scoped pool.
-/// The result, including NotFound, lives only for this analyze call. Logical
-/// IDs and replay order are kept separately from the physical-path work list.
+#[cfg(test)]
 pub(super) fn collect_output_digests<'a>(
     workspace: &Workspace,
     state: &'a GraphState,
     build_config: &RustBuildConfig,
     specs: &'a [BuildSpec],
     digest_at_path: impl Fn(&Path) -> io::Result<Option<String>> + Sync,
+) -> io::Result<(OutputDigests<'a>, Vec<OutputDigests<'a>>)> {
+    collect_output_digests_with(workspace, state, build_config, specs, |_, path, _| {
+        digest_at_path(path)
+    })
+}
+
+/// Resolve both recorded (including dynamic/optional) and declared outputs,
+/// deduplicate by physical path, and read each path once on the scoped pool.
+/// The result, including NotFound, lives only for this analyze call. Logical
+/// IDs and replay order are kept separately from the physical-path work list.
+pub(super) fn collect_output_digests_with<'a>(
+    workspace: &Workspace,
+    state: &'a GraphState,
+    build_config: &RustBuildConfig,
+    specs: &'a [BuildSpec],
+    digest_at_path: impl Fn(&str, &Path, &mut [u8]) -> io::Result<Option<String>> + Sync,
 ) -> io::Result<(OutputDigests<'a>, Vec<OutputDigests<'a>>)> {
     let mut requests = Vec::new();
     for action in state.actions.values() {
@@ -432,31 +550,55 @@ pub(super) fn collect_output_digests<'a>(
                 .map(|output| (spec.instance.builder.as_ref(), output.as_str())),
         );
     }
-    // Path resolution was previously parallel with reading. Keep it parallel:
-    // serial resolution/registration especially penalizes clean builds, where
-    // there are no recorded outputs to share with the declarations.
-    let resolved = collect_parallel(&requests, |(builder, output)| {
+    // Deduplicate identical (location, asset) requests before resolving paths
+    // so recorded outputs shared with spec declarations resolve only once, then
+    // deduplicate again by resolved physical path for cross-package aliases.
+    let mut unique_requests = Vec::new();
+    let mut request_indices = HashMap::with_capacity(requests.len());
+    let unique_indices = requests
+        .iter()
+        .map(|&(builder, output)| {
+            let next = unique_requests.len();
+            *request_indices
+                .entry((builder.build_to == crate::builder::BuildTo::Cache, output))
+                .or_insert_with(|| {
+                    unique_requests.push((builder, output));
+                    next
+                })
+        })
+        .collect::<Vec<_>>();
+    drop(request_indices);
+    let resolved = collect_parallel(&unique_requests, |(builder, output)| {
         output_path(workspace, builder, output)
     })?;
-    let mut paths = Vec::<&Path>::new();
+    let mut targets = Vec::<(&str, &Path)>::new();
     let mut path_indices = HashMap::with_capacity(resolved.len());
-    let indices = resolved
+    let unique_target_indices = unique_requests
         .iter()
-        .map(|path| {
-            let next = paths.len();
+        .zip(&resolved)
+        .map(|((_, output), path)| {
+            let next = targets.len();
             *path_indices.entry(path.as_path()).or_insert_with(|| {
-                paths.push(path.as_path());
+                targets.push((*output, path.as_path()));
                 next
             })
         })
         .collect::<Vec<_>>();
-    let digests = collect_parallel(&paths, |path| digest_at_path(path))?;
+    let mut digests = Vec::with_capacity(targets.len());
+    crate::snapshot::scan_items(
+        targets,
+        crate::snapshot::scan_parallelism(),
+        |&(asset, path), buffer, _| digest_at_path(asset, path, buffer),
+        |_, digest| digests.push(digest),
+    )?;
     // Borrow logical IDs until a successful digest is applied. In particular,
     // clean-build misses require no logical-ID or digest string allocations.
     let mut replay = requests
         .into_iter()
-        .zip(indices)
-        .map(|((_, output), index)| (output, digests[index].clone()));
+        .zip(unique_indices)
+        .map(|((_, output), unique_index)| {
+            (output, digests[unique_target_indices[unique_index]].clone())
+        });
     let recorded = replay.by_ref().take(recorded_count).collect();
     let declared = specs
         .iter()

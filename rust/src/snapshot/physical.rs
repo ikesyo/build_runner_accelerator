@@ -4,22 +4,19 @@ use std::{fs, io, path::Path};
 #[cfg(unix)]
 use crate::file_stamp::{Stamp, is_settled, metadata_stamp, reusable_devices, stamp};
 
-/// One policy and time boundary for every reader in a scan. Only the
-/// initial scan receives recorded digests.
-pub(crate) struct PhysicalScan<'a> {
-    recorded: Option<&'a Snapshot>,
+/// Mount policy resolved once per build and shared across initial, dirty, and
+/// committed scans without repeating mount-table parsing or root canonicalization.
+#[derive(Clone)]
+pub(crate) struct ScanPolicy {
     #[cfg(unix)]
-    devices: Option<std::collections::BTreeSet<u64>>,
-    #[cfg(unix)]
-    now: std::time::SystemTime,
+    devices: Option<std::sync::Arc<std::collections::BTreeSet<u64>>>,
 }
 
-impl<'a> PhysicalScan<'a> {
-    pub(crate) fn new(workspace: &Workspace, recorded: Option<&'a Snapshot>) -> Self {
+impl ScanPolicy {
+    pub(crate) fn new(workspace: &Workspace) -> Self {
         #[cfg(not(unix))]
         let _ = workspace;
         Self {
-            recorded,
             #[cfg(unix)]
             devices: reusable_devices(
                 std::iter::once(workspace.root.as_path()).chain(
@@ -28,17 +25,43 @@ impl<'a> PhysicalScan<'a> {
                         .map(|(_, root)| root)
                         .filter(|root| *root != workspace.root),
                 ),
-            ),
+            )
+            .map(std::sync::Arc::new),
+        }
+    }
+}
+
+/// One policy and time boundary for every reader in a scan.
+pub(crate) struct PhysicalScan<'a> {
+    recorded: Option<&'a Snapshot>,
+    #[cfg(unix)]
+    devices: Option<std::sync::Arc<std::collections::BTreeSet<u64>>>,
+    #[cfg(unix)]
+    now: std::time::SystemTime,
+}
+
+impl<'a> PhysicalScan<'a> {
+    pub(crate) fn new(workspace: &Workspace, recorded: Option<&'a Snapshot>) -> Self {
+        Self::with_policy(&ScanPolicy::new(workspace), recorded)
+    }
+
+    pub(crate) fn with_policy(policy: &ScanPolicy, recorded: Option<&'a Snapshot>) -> Self {
+        Self {
+            recorded,
+            #[cfg(unix)]
+            devices: policy.devices.clone(),
             #[cfg(unix)]
             now: std::time::SystemTime::now(),
         }
     }
 
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn settled(workspace: &Workspace, recorded: Option<&'a Snapshot>) -> Self {
         Self {
             recorded,
-            devices: Some([stamp(&workspace.root).unwrap()[0]].into()),
+            devices: Some(std::sync::Arc::new(
+                [stamp(&workspace.root).unwrap()[0]].into(),
+            )),
             now: crate::file_stamp::settled_test_time(),
         }
     }
@@ -116,7 +139,7 @@ impl<'a> PhysicalScan<'a> {
 
 // Credentials can change between builds without changing the file stamp.
 // Only a positive check allows reuse. Otherwise open supplies the real error.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn readable(path: &Path, buffer: &mut [u8]) -> bool {
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -135,7 +158,7 @@ fn readable(path: &Path, buffer: &mut [u8]) -> bool {
     CStr::from_bytes_with_nul(space).is_ok_and(check)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn readable(_path: &Path, _buffer: &mut [u8]) -> bool {
     false
 }
@@ -151,7 +174,7 @@ fn matches_read(before: &Stamp, path: &Path, file: &fs::File, size: u64) -> bool
         && stamp(path).is_ok_and(|after| after == *before)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use crate::{digest::digest_bytes, file_stamp::expected_stamp, test_support::TempDir};
