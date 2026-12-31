@@ -70,7 +70,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0056](0056-api-signature-early-cutoff.md) | API-signature early cutoff for resolver reads |
 | [0057](0057-phase-visible-asset-listing-glob-cache.md) | Phase-visible package asset listing and worker-local glob cache |
 | [0058](0058-lightweight-package-switch.md) | Lightweight package switches that retain connection transport state |
-| [0059](0059-analyzer-driver-reuse-on-package-switch.md) | Analyzer driver reuse across healthy `set_package` switches |
+| [0059](0059-analyzer-driver-reuse-on-package-switch.md) | Analyzer driver reuse across healthy `set_package` switches, resets, and clean restarts |
 | [0060](0060-per-worker-delta-resolver-reset.md) | Per-worker delta resolver resets on the workspace path |
 | [0061](0061-two-stage-api-cutoff-for-generated-parts.md) | Builder-boundary API cutoff for generated parts |
 | [0062](0062-workspace-package-switch-state.md) | Same-build workspace worker state preservation on package switches |
