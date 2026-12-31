@@ -1,5 +1,5 @@
 mod physical;
-pub(crate) use physical::PhysicalScan;
+pub(crate) use physical::{PhysicalScan, ScanPolicy};
 
 use crate::digest::digest_bytes;
 use crate::workspace::Workspace;
@@ -333,7 +333,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(forced, expected);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let scan = PhysicalScan::settled(&workspace, None);
             let serial =

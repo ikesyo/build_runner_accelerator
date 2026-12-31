@@ -686,6 +686,7 @@ fn filtered_commit_prunes_edges_after_whole_cache_cleanup() -> io::Result<()> {
         &preflight.snapshot,
         &BTreeSet::new(),
         false,
+        &crate::snapshot::ScanPolicy::new(&workspace),
         std::time::Instant::now(),
     )?;
     let saved = super::recovery::recover_and_load(&path)?;
@@ -742,7 +743,7 @@ fn check_post_process_deletion(retain: bool) -> io::Result<()> {
     let packages = BTreeSet::from(["app".into()]);
     let generated = BTreeSet::from([cached.into()]);
     let (initial, _, _) =
-        super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+        super::snapshot::scan_committed(&workspace, &state, &config, &packages, None, None, None)?;
     assert!(initial[cached].exists);
     state.assets = initial.clone();
     let mut transaction = PendingTransaction::new(&[], &state, vec![]);
@@ -779,6 +780,7 @@ fn check_post_process_deletion(retain: bool) -> io::Result<()> {
             expected_outputs: generated.clone(),
             source_snapshot_evidence: Some((&initial, &generated)),
             filtered_snapshot_evidence: None,
+            scan_policy: None,
             transaction,
         },
     )?;
@@ -840,9 +842,11 @@ fn committed_dependencies_reuse_only_known_sources_outside_globs() -> io::Result
         &config,
         &packages,
         Some(&|asset| initial.get(asset)),
+        None,
+        None,
     )?;
     let (fresh, _, _) =
-        super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+        super::snapshot::scan_committed(&workspace, &state, &config, &packages, None, None, None)?;
     assert_eq!(post[known].digest, digest_bytes(b"before"));
     assert_eq!(fresh[known].digest, digest_bytes(b"after"));
     for asset in [member, new] {
@@ -972,13 +976,14 @@ fn commit_snapshot_matches_full_scan_with_build_start_source_evidence() -> io::R
             expected_outputs: BTreeSet::from([write.into(), cached.into()]),
             source_snapshot_evidence: Some((&initial, &generated)),
             filtered_snapshot_evidence: None,
+            scan_policy: None,
             transaction,
         },
     )?;
 
     workspace.clear_asset_caches()?;
     let (mut recomputed, _, _) =
-        super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+        super::snapshot::scan_committed(&workspace, &state, &config, &packages, None, None, None)?;
     assert_ne!(recomputed[source], initial[source]);
     assert_ne!(recomputed[member], initial[member]);
     assert_ne!(recomputed[edit], initial[edit]);
@@ -1073,6 +1078,7 @@ fn commit_reused_dynamic_output(previous_bytes: &[u8]) -> io::Result<()> {
             expected_outputs: BTreeSet::new(),
             source_snapshot_evidence: None,
             filtered_snapshot_evidence: None,
+            scan_policy: None,
             transaction,
         },
     )?;
@@ -1153,6 +1159,7 @@ fn equal_output_commit_updates_dependencies_without_backups() -> io::Result<()> 
             expected_outputs: BTreeSet::from([asset.into()]),
             source_snapshot_evidence: None,
             filtered_snapshot_evidence: None,
+            scan_policy: None,
             transaction,
         },
     );
@@ -1323,6 +1330,7 @@ fn workspace_delete_notifications_keep_prior_or_existing_outputs() -> io::Result
                     expected_outputs: outputs.map(str::to_owned).into(),
                     source_snapshot_evidence: None,
                     filtered_snapshot_evidence: None,
+                    scan_policy: None,
                     transaction: pending,
                 },
             )?;
@@ -6485,6 +6493,7 @@ fn recovery_commit_fixture(root: &std::path::Path) -> io::Result<()> {
             expected_outputs: BTreeSet::new(),
             source_snapshot_evidence: None,
             filtered_snapshot_evidence: None,
+            scan_policy: None,
             transaction,
         },
     )?;
@@ -6943,6 +6952,7 @@ fn filtered_retention_preserves_bytes_without_recording_implicit_history() -> io
                 expected_outputs: generated.clone(),
                 source_snapshot_evidence: None,
                 filtered_snapshot_evidence: Some((&initial, &generated, &observed)),
+                scan_policy: None,
                 transaction,
             },
         )?;
@@ -7547,8 +7557,9 @@ fn filtered_pool_initialization_sequence_and_stale_report_drain() -> io::Result<
         let mut state = GraphState::default();
         let packages = BTreeSet::from(["app".to_owned()]);
         let config_digest = crate::builder::config_digest(&workspace, &config)?;
-        let (snapshot, _, _) =
-            super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+        let (snapshot, _, _) = super::snapshot::scan_committed(
+            &workspace, &state, &config, &packages, None, None, None,
+        )?;
         let plan =
             super::planning::create(&workspace, &state, &config, &snapshot, &BTreeSet::new())?;
         let expected_digests = crate::snapshot::asset_digests(&snapshot, &plan.expected_outputs());
@@ -7661,6 +7672,7 @@ fn filtered_pool_initialization_sequence_and_stale_report_drain() -> io::Result<
             &snapshot,
             &BTreeSet::new(),
             true,
+            &crate::snapshot::ScanPolicy::new(&workspace),
             std::time::Instant::now(),
         )?;
 
@@ -7721,6 +7733,7 @@ fn filtered_pool_initialization_sequence_and_stale_report_drain() -> io::Result<
             &snapshot,
             &BTreeSet::new(),
             true,
+            &crate::snapshot::ScanPolicy::new(&workspace),
             std::time::Instant::now(),
         )
         .unwrap_err();
@@ -7745,8 +7758,9 @@ fn filtered_pool_initialization_sequence_and_stale_report_drain() -> io::Result<
         let mut state = GraphState::default();
         let packages = BTreeSet::from(["app".to_owned()]);
         let config_digest = crate::builder::config_digest(&workspace, &config)?;
-        let (snapshot, _, _) =
-            super::snapshot::scan_committed(&workspace, &state, &config, &packages, None)?;
+        let (snapshot, _, _) = super::snapshot::scan_committed(
+            &workspace, &state, &config, &packages, None, None, None,
+        )?;
         let plan =
             super::planning::create(&workspace, &state, &config, &snapshot, &BTreeSet::new())?;
         let mut mock = MockCutoffWorker::new(root, "filtered-deferred.sh")?;
@@ -7795,6 +7809,7 @@ fn filtered_pool_initialization_sequence_and_stale_report_drain() -> io::Result<
             &snapshot,
             &BTreeSet::new(),
             true,
+            &crate::snapshot::ScanPolicy::new(&workspace),
             std::time::Instant::now(),
         )?;
         assert_eq!(pool.metrics().worker_starts, 0);
@@ -7816,6 +7831,7 @@ fn filtered_pool_initialization_sequence_and_stale_report_drain() -> io::Result<
             &snapshot,
             &BTreeSet::new(),
             true,
+            &crate::snapshot::ScanPolicy::new(&workspace),
             std::time::Instant::now(),
         )?;
         assert_eq!(pool.metrics().worker_starts, 1);

@@ -2,7 +2,7 @@ use super::*;
 use crate::build::snapshot;
 use crate::build::{self, commit, transaction::PendingTransaction};
 use crate::digest::digest_bytes;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::file_stamp::expected_stamp;
 use crate::snapshot::Snapshot;
 
@@ -32,6 +32,7 @@ fn stamp_changes_preserve_preflight_guards_and_watch_classification() -> io::Res
         plan,
         packages: Default::default(),
         filesystem_metrics: Default::default(),
+        scan_policy: crate::snapshot::ScanPolicy::new(&workspace),
     };
     for entry in assets.values_mut() {
         entry.stamp = Some([1; 8]);
@@ -111,6 +112,7 @@ fn only_check_leaves_obsolete_graph_and_learned_noop_preserves_bytes_and_mtime()
             expected_outputs: Default::default(),
             source_snapshot_evidence: None,
             filtered_snapshot_evidence: None,
+            scan_policy: None,
             transaction,
         },
     )?;
@@ -145,7 +147,7 @@ fn only_check_leaves_obsolete_graph_and_learned_noop_preserves_bytes_and_mtime()
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn initial(
     workspace: &Workspace,
     state: &GraphState,
@@ -163,7 +165,7 @@ fn initial(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn parallel_generated_and_dependency_scans_mix_reuse_rehash_and_missing() -> io::Result<()> {
     let (_temp, workspace) = crate::test_support::TempDir::workspace("parallel-assets", "app")?;
@@ -260,8 +262,15 @@ fn parallel_generated_and_dependency_scans_mix_reuse_rehash_and_missing() -> io:
     check(&scan(&state, 1)?, &expected);
     check(&scan(&state, 8)?, &expected);
     // The committed scan must ignore initial reuse evidence in both stages.
-    let (post, _, _) =
-        snapshot::scan_committed(&workspace, &state, &config, &BTreeSet::new(), None)?;
+    let (post, _, _) = snapshot::scan_committed(
+        &workspace,
+        &state,
+        &config,
+        &BTreeSet::new(),
+        None,
+        None,
+        None,
+    )?;
     assert_eq!(post["app|lib/gen1"].digest, digest_bytes(b"generated"));
     assert_eq!(post["app|lib/dep1"].digest, digest_bytes(b"dependency"));
     Ok(())
@@ -358,7 +367,7 @@ fn parallel_asset_errors_follow_enumeration_order_across_chunks() -> io::Result<
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn tracked_reads_bypass_preflight_bytes_refresh_globs_and_reuse_only_initially() -> io::Result<()> {
     let (_temp, workspace) = crate::test_support::TempDir::workspace("stamp-preflight", "app")?;
@@ -408,8 +417,15 @@ fn tracked_reads_bypass_preflight_bytes_refresh_globs_and_reuse_only_initially()
     }
     state.assets = current;
     let reused = initial(&workspace, &state, &config)?;
-    let (post, _, _) =
-        snapshot::scan_committed(&workspace, &state, &config, &BTreeSet::new(), None)?;
+    let (post, _, _) = snapshot::scan_committed(
+        &workspace,
+        &state,
+        &config,
+        &BTreeSet::new(),
+        None,
+        None,
+        None,
+    )?;
     for asset in [dep, member, added, output] {
         if state.assets[asset].stamp.is_some() {
             assert_eq!(reused[asset].digest, "recorded");
@@ -421,7 +437,7 @@ fn tracked_reads_bypass_preflight_bytes_refresh_globs_and_reuse_only_initially()
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn dependency_selection_tracks_missing_cache_source_links_and_errors() -> io::Result<()> {
     let (_temp, workspace) = crate::test_support::TempDir::workspace("stamp-dep", "app")?;
@@ -487,7 +503,7 @@ fn dependency_selection_tracks_missing_cache_source_links_and_errors() -> io::Re
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn retained_output_learns_physical_stamp_without_binding_manual_edits() -> io::Result<()> {
     let (_temp, workspace) = crate::test_support::TempDir::workspace("stamp-keep", "app")?;
@@ -525,6 +541,423 @@ fn retained_output_learns_physical_stamp_without_binding_manual_edits() -> io::R
     assert_eq!(
         initial(&workspace, &state, &config)?[output].digest,
         digest_bytes(b"manual")
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn dirty_output_sampling_reuses_settled_stamps_and_detects_edits_retention_and_conflicts()
+-> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let (_temp, workspace) = crate::test_support::TempDir::workspace("stamp-dirty", "app")?;
+    let source = configured_builder("source", "app:default", 0, 0);
+    let mut cache = configured_builder("cache", "app:default", 0, 1);
+    Arc::make_mut(&mut cache.definition).build_to = BuildTo::Cache;
+    let config = dirty_test_config(&[source.clone(), cache.clone()]);
+
+    let src_out = "app|lib/src.g.dart";
+    let cache_out = "app|lib/cache.part";
+    let shared = "app|lib/shared.out";
+    let unrecorded = "app|lib/unrecorded.g.dart";
+
+    let src_path = workspace.path_for_asset(src_out)?;
+    let cache_path = workspace.cache_path_for_asset(cache_out)?;
+    let shared_src_path = workspace.path_for_asset(shared)?;
+    let shared_cache_path = workspace.cache_path_for_asset(shared)?;
+    let unrecorded_path = workspace.path_for_asset(unrecorded)?;
+
+    fs::create_dir_all(cache_path.parent().unwrap())?;
+    fs::write(&src_path, b"source-v1")?;
+    fs::write(&cache_path, b"cache-v1")?;
+    fs::write(&shared_src_path, b"shared-src")?;
+    fs::write(&shared_cache_path, b"shared-cache")?;
+
+    let src_spec = build_spec(&source, "app|lib/a.dart", &[src_out, shared, unrecorded]);
+    let cache_spec = build_spec(&cache, "app|lib/b.dart", &[cache_out, shared]);
+    let specs = vec![src_spec.clone(), cache_spec.clone()];
+
+    let mut state = GraphState {
+        schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
+        config_digest: "config".into(),
+        actions: BTreeMap::from([
+            (
+                src_spec.action_key(),
+                ActionState {
+                    builder: source.definition.id.clone(),
+                    input: src_spec.input.clone(),
+                    outputs: vec![src_out.into(), shared.into()],
+                    output_digests: BTreeMap::from([
+                        (src_out.into(), digest_bytes(b"source-v1")),
+                        (shared.into(), digest_bytes(b"shared-src")),
+                    ]),
+                    status: "success".into(),
+                    ..Default::default()
+                },
+            ),
+            (
+                cache_spec.action_key(),
+                ActionState {
+                    builder: cache.definition.id.clone(),
+                    input: cache_spec.input.clone(),
+                    outputs: vec![cache_out.into(), shared.into()],
+                    output_digests: BTreeMap::from([
+                        (cache_out.into(), digest_bytes(b"cache-v1")),
+                        (shared.into(), digest_bytes(b"shared-cache")),
+                    ]),
+                    status: "success".into(),
+                    ..Default::default()
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+
+    // Establish initial physical stamps for every output.
+    let packages = BTreeSet::from(["app".to_owned()]);
+    let mut current = snapshot::scan_initial_with(
+        &workspace,
+        &state,
+        &config,
+        &packages,
+        &mut Default::default(),
+        &crate::snapshot::PhysicalScan::settled(&workspace, None),
+        4,
+    )?;
+    state.assets = current.clone();
+
+    // Inject sentinels while preserving valid settled stamps.
+    for asset in [src_out, cache_out] {
+        current.get_mut(asset).unwrap().digest = "sentinel".into();
+    }
+    // Bind `shared` in `current` to the source path's stamp with a sentinel.
+    let shared_src_stamp = expected_stamp(&shared_src_path)?;
+    current.insert(
+        shared.into(),
+        crate::snapshot::AssetSnapshot {
+            exists: true,
+            digest: "shared-src-sentinel".into(),
+            size: b"shared-src".len() as u64,
+            stamp: shared_src_stamp,
+        },
+    );
+
+    let sample = |recorded: &Snapshot| {
+        build::dirty::sample_output_digests_with(
+            &workspace,
+            &state,
+            &config,
+            &specs,
+            &crate::snapshot::PhysicalScan::settled(&workspace, Some(recorded)),
+        )
+    };
+
+    let (recorded_digests, declared_digests, _) = sample(&current)?;
+    let expected_src = if expected_stamp(&src_path)?.is_some() {
+        "sentinel".to_owned()
+    } else {
+        digest_bytes(b"source-v1")
+    };
+    let expected_cache = if expected_stamp(&cache_path)?.is_some() {
+        "sentinel".to_owned()
+    } else {
+        digest_bytes(b"cache-v1")
+    };
+    let expected_shared_src = if shared_src_stamp.is_some() {
+        "shared-src-sentinel".to_owned()
+    } else {
+        digest_bytes(b"shared-src")
+    };
+    assert_eq!(declared_digests[0][0], (src_out, Some(expected_src)));
+    assert_eq!(declared_digests[0][1], (shared, Some(expected_shared_src)));
+    assert_eq!(declared_digests[0][2], (unrecorded, None));
+    assert_eq!(declared_digests[1][0], (cache_out, Some(expected_cache)));
+    // Cache location for `shared` has a different inode than `shared_src_path`,
+    // so it must hash the real cache bytes instead of reusing the source sentinel.
+    assert_eq!(
+        declared_digests[1][1],
+        (shared, Some(digest_bytes(b"shared-cache")))
+    );
+    assert!(!recorded_digests.is_empty());
+
+    // Unrecorded declared output appears on disk and must be detected.
+    fs::write(&unrecorded_path, b"unexpected")?;
+    let (_, declared_digests, _) = sample(&current)?;
+    assert_eq!(
+        declared_digests[0][2],
+        (unrecorded, Some(digest_bytes(b"unexpected")))
+    );
+    fs::remove_file(&unrecorded_path)?;
+
+    // External same-size edit with restored mtime advances ctime and must rehash.
+    let before_stamp = crate::file_stamp::stamp(&src_path)?;
+    let mtime = src_path.metadata()?.modified()?;
+    fs::write(&src_path, b"source-v2")?;
+    let file = fs::File::options().write(true).open(&src_path)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        file.set_modified(mtime)?;
+        if expected_stamp(&src_path)?.is_none()
+            || crate::file_stamp::stamp(&src_path)?[6..] != before_stamp[6..]
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ctime did not advance"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (_, declared_digests, _) = sample(&current)?;
+    assert_eq!(
+        declared_digests[0][0],
+        (src_out, Some(digest_bytes(b"source-v2")))
+    );
+
+    // Retention (--keep-modified-outputs) clears the edited output's stamp so
+    // dirty sampling still reads pre-retention physical bytes (or None if missing).
+    let mut retained_current = snapshot::scan_initial_with(
+        &workspace,
+        &state,
+        &config,
+        &packages,
+        &mut Default::default(),
+        &crate::snapshot::PhysicalScan::settled(&workspace, None),
+        4,
+    )?;
+    let retained = build::apply_retained_output_snapshots(&state, &mut retained_current);
+    assert!(retained.contains(src_out));
+    assert_eq!(retained_current[src_out].digest, digest_bytes(b"source-v1"));
+    assert_eq!(retained_current[src_out].stamp, None);
+    let (_, declared_digests, _) = sample(&retained_current)?;
+    assert_eq!(
+        declared_digests[0][0],
+        (src_out, Some(digest_bytes(b"source-v2")))
+    );
+    fs::remove_file(&src_path)?;
+    let (_, declared_digests, _) = sample(&retained_current)?;
+    assert_eq!(declared_digests[0][0], (src_out, None));
+
+    // A matching stamp cannot hide an unreadable output file.
+    fs::write(&src_path, b"source-v1")?;
+    let unreadable_stamp = expected_stamp(&src_path)?;
+    fs::set_permissions(&src_path, fs::Permissions::from_mode(0o000))?;
+    if let Err(err) = fs::File::open(&src_path) {
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let mut unreadable = current.clone();
+        unreadable.insert(
+            src_out.into(),
+            crate::snapshot::AssetSnapshot {
+                exists: true,
+                digest: "sentinel".into(),
+                size: b"source-v1".len() as u64,
+                stamp: unreadable_stamp,
+            },
+        );
+        let err = sample(&unreadable).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+    let _ = fs::set_permissions(&src_path, fs::Permissions::from_mode(0o644));
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn committed_scan_reuses_settled_stamps_and_preserves_location_transitions_and_exclusions()
+-> io::Result<()> {
+    let (_temp, workspace) = crate::test_support::TempDir::workspace("stamp-commit", "app")?;
+    let sources = serde_json::from_value(json!({
+        "app": {"targets": [{"include": ["lib/**"], "exclude": ["lib/excluded.g.dart"]}]}
+    }))?;
+    workspace.configure_sources(Some(&Arc::new(sources)));
+
+    let source = configured_builder("source", "app:default", 0, 0);
+    let mut cache = configured_builder("cache", "app:default", 1, 0);
+    Arc::make_mut(&mut cache.definition).build_to = BuildTo::Cache;
+    let config = dirty_test_config(&[source, cache]);
+
+    let unchanged_src = "app|lib/unchanged.g.dart";
+    let edited_src = "app|lib/edited.g.dart";
+    let retained_src = "app|lib/retained.g.dart";
+    let excluded_src = "app|lib/excluded.g.dart";
+    let cached_out = "app|lib/cached.part";
+    let transition = "app|lib/transition.out";
+    let glob_member = "app|lib/glob_item.txt";
+    let glob = crate::protocol::GlobRead {
+        package: "app".into(),
+        pattern: "lib/glob_*.txt".into(),
+    };
+
+    for (asset, bytes) in [
+        (unchanged_src, b"unchanged".as_slice()),
+        (edited_src, b"before".as_slice()),
+        (retained_src, b"manual".as_slice()),
+        (excluded_src, b"excluded".as_slice()),
+        (transition, b"transition-src".as_slice()),
+        (glob_member, b"glob-bytes".as_slice()),
+    ] {
+        fs::write(workspace.path_for_asset(asset)?, bytes)?;
+    }
+    let cache_path = workspace.cache_path_for_asset(cached_out)?;
+    fs::create_dir_all(cache_path.parent().unwrap())?;
+    fs::write(&cache_path, b"cached-bytes")?;
+    fs::write(
+        workspace.cache_path_for_asset(transition)?,
+        b"transition-cache",
+    )?;
+
+    let state = GraphState {
+        actions: BTreeMap::from([
+            (
+                "0_source".into(),
+                ActionState {
+                    builder: "source".into(),
+                    input: "app|lib/a.dart".into(),
+                    outputs: vec![
+                        unchanged_src.into(),
+                        edited_src.into(),
+                        retained_src.into(),
+                        excluded_src.into(),
+                        transition.into(),
+                    ],
+                    glob_reads: vec![glob.clone()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "1_cache".into(),
+                ActionState {
+                    builder: "cache".into(),
+                    input: "app|lib/b.dart".into(),
+                    outputs: vec![cached_out.into(), transition.into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "2_source_again".into(),
+                ActionState {
+                    builder: "source".into(),
+                    input: "app|lib/c.dart".into(),
+                    outputs: vec![transition.into()],
+                    ..Default::default()
+                },
+            ),
+        ]),
+        ..Default::default()
+    };
+
+    let packages = BTreeSet::from(["app".to_owned()]);
+    let mut initial_snapshot = snapshot::scan_initial_with(
+        &workspace,
+        &state,
+        &config,
+        &packages,
+        &mut Default::default(),
+        &crate::snapshot::PhysicalScan::settled(&workspace, None),
+        4,
+    )?;
+    // PackageSources excluded `excluded_src`, yet add_current_generated_assets must read it.
+    assert_eq!(
+        initial_snapshot[excluded_src].digest,
+        digest_bytes(b"excluded")
+    );
+    // Source -> Cache -> Source transition must end on Source even when Source
+    // was already in snapshot from scan_packages_with_parallelism.
+    assert_eq!(
+        initial_snapshot[transition].digest,
+        digest_bytes(b"transition-src")
+    );
+
+    // Inject sentinels for untouched outputs + glob member.
+    for asset in [unchanged_src, excluded_src, cached_out, glob_member] {
+        initial_snapshot.get_mut(asset).unwrap().digest = "sentinel".into();
+    }
+    // Simulate a retained output whose logical digest has stamp = None.
+    initial_snapshot.get_mut(retained_src).unwrap().digest = "logical-retained".into();
+    initial_snapshot.get_mut(retained_src).unwrap().stamp = None;
+    // Simulate an external edit to `edited_src` before commit scan.
+    fs::write(workspace.path_for_asset(edited_src)?, b"externally-edited")?;
+
+    let (post, _, _) = snapshot::scan_committed_with(
+        &workspace,
+        &state,
+        &config,
+        &packages,
+        None,
+        &crate::snapshot::PhysicalScan::settled(&workspace, Some(&initial_snapshot)),
+        4,
+    )?;
+
+    for (asset, path, fallback) in [
+        (
+            unchanged_src,
+            workspace.path_for_asset(unchanged_src)?,
+            b"unchanged".as_slice(),
+        ),
+        (
+            excluded_src,
+            workspace.path_for_asset(excluded_src)?,
+            b"excluded".as_slice(),
+        ),
+        (cached_out, cache_path.clone(), b"cached-bytes".as_slice()),
+        (
+            glob_member,
+            workspace.path_for_asset(glob_member)?,
+            b"glob-bytes".as_slice(),
+        ),
+    ] {
+        if expected_stamp(&path)?.is_some() {
+            assert_eq!(post[asset].digest, "sentinel", "{asset}");
+        } else {
+            assert_eq!(post[asset].digest, digest_bytes(fallback), "{asset}");
+        }
+    }
+    // Externally edited and retained (stamp: None) outputs must always be rehashed.
+    assert_eq!(post[edited_src].digest, digest_bytes(b"externally-edited"));
+    assert_eq!(post[retained_src].digest, digest_bytes(b"manual"));
+    assert_eq!(post[transition].digest, digest_bytes(b"transition-src"));
+
+    // Verify a Source -> Cache transition (without a trailing Source) resolves to Cache
+    // even when `transition` was already scanned by `scan_packages_with_parallelism`.
+    let mut cache_final_state = state.clone();
+    cache_final_state.actions.remove("2_source_again");
+    let (post_cache, _, _) = snapshot::scan_committed_with(
+        &workspace,
+        &cache_final_state,
+        &config,
+        &packages,
+        None,
+        &crate::snapshot::PhysicalScan::settled(&workspace, Some(&initial_snapshot)),
+        4,
+    )?;
+    assert_eq!(
+        post_cache[transition].digest,
+        digest_bytes(b"transition-cache")
+    );
+
+    // If a custom reuse_source blindly returns an entry for a Source output,
+    // add_current_generated_assets must still verify it through PhysicalScan.
+    let stale = crate::snapshot::AssetSnapshot {
+        exists: true,
+        digest: "blind-reuse".into(),
+        size: 5,
+        stamp: None,
+    };
+    let reuse = |asset: &str| (asset == edited_src).then_some(&stale);
+    let (post_reused, _, _) = snapshot::scan_committed_with(
+        &workspace,
+        &state,
+        &config,
+        &packages,
+        Some(&reuse),
+        &crate::snapshot::PhysicalScan::settled(&workspace, Some(&initial_snapshot)),
+        4,
+    )?;
+    assert_eq!(
+        post_reused[edited_src].digest,
+        digest_bytes(b"externally-edited")
     );
     Ok(())
 }

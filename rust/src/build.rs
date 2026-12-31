@@ -80,6 +80,7 @@ pub(crate) struct Preflight {
     plan: planning::PlannedActions,
     packages: std::collections::BTreeSet<String>,
     filesystem_metrics: FilesystemMetrics,
+    scan_policy: crate::snapshot::ScanPolicy,
 }
 
 impl Preflight {
@@ -101,12 +102,14 @@ impl Preflight {
             let config_digest = crate::builder::config_digest(workspace, config)?;
             let packages = snapshot::scanned_packages(workspace, config);
             let mut filesystem_metrics = FilesystemMetrics::default();
+            let scan_policy = crate::snapshot::ScanPolicy::new(workspace);
             let current = snapshot::scan_initial(
                 workspace,
                 state,
                 config,
                 &packages,
                 &mut filesystem_metrics,
+                &scan_policy,
             )?;
             let plan = planning::create(workspace, state, config, &current, api_cutoff)?;
             *slot = Some(Self {
@@ -115,6 +118,7 @@ impl Preflight {
                 plan,
                 packages,
                 filesystem_metrics,
+                scan_policy,
             });
         }
         Ok(slot.as_ref().unwrap())
@@ -209,23 +213,27 @@ pub(crate) fn run_with_config_session(
         |preflight| preflight.packages.clone(),
     );
     let scan = crate::wall::Span::new("initial_snapshot");
-    let (mut current_snapshot, mut filesystem_metrics, reusable_plan) = match preflight {
+    let (mut current_snapshot, mut filesystem_metrics, reusable_plan, scan_policy) = match preflight
+    {
         Some(preflight) if options.command != "watch" => (
             preflight.snapshot,
             preflight.filesystem_metrics,
             Some(preflight.plan),
+            preflight.scan_policy,
         ),
         preflight => {
             let mut metrics = FilesystemMetrics::default();
+            let scan_policy = crate::snapshot::ScanPolicy::new(&workspace);
             let current = snapshot::scan_initial(
                 &workspace,
                 &state,
                 &build_config,
                 &scanned_packages,
                 &mut metrics,
+                &scan_policy,
             )?;
             let plan = preflight.and_then(|preflight| preflight.plan_if_unchanged(&current));
-            (current, metrics, plan)
+            (current, metrics, plan, scan_policy)
         }
     };
     drop(scan);
@@ -298,6 +306,7 @@ pub(crate) fn run_with_config_session(
             &current_snapshot,
             &changed_paths.paths,
             retained_output_guard,
+            &scan_policy,
             started,
         )?;
         return Ok((!settings.only_check).then_some(state));
@@ -346,10 +355,11 @@ pub(crate) fn run_with_config_session(
         pool.as_deref_mut(),
         &mut cached_asset_digests,
         &mut schedule_observation,
+        &scan_policy,
     )?;
     let mut cutoff_pool = cutoff_pool;
     let dirty = crate::wall::Span::new("dirty_check");
-    let dirty_plan = dirty::analyze(
+    let dirty_plan = dirty::analyze_with_policy(
         &workspace,
         &state,
         &build_config,
@@ -361,6 +371,7 @@ pub(crate) fn run_with_config_session(
         cutoff_evidence.as_ref(),
         &dirty_context,
         schedule_observation.as_ref(),
+        Some(&scan_policy),
     )?;
     drop(dirty);
     // Keep dirty analysis on the original graph. Persist verified baseline
@@ -491,6 +502,7 @@ pub(crate) fn run_with_config_session(
             expected_outputs,
             source_snapshot_evidence: Some((&current_snapshot, &generated_assets)),
             filtered_snapshot_evidence: None,
+            scan_policy: Some(&scan_policy),
             transaction,
         },
     )?;
@@ -659,6 +671,7 @@ fn prepare_cutoff(
     pool: Option<&mut WorkerPool>,
     cached_asset_digests: &mut Option<std::collections::BTreeMap<String, String>>,
     schedule_observation: &mut Option<dirty::DigestObservation>,
+    scan_policy: &crate::snapshot::ScanPolicy,
 ) -> io::Result<(Option<cutoff::CutoffEvidence>, Option<WorkerPool>)> {
     if options.api_cutoff.is_empty()
         || options.settings.only_check
@@ -717,6 +730,7 @@ fn prepare_cutoff(
             plan,
             retained_outputs,
             context,
+            Some(scan_policy),
         )?;
         *schedule_observation = Some(observation);
         let mut rescue_diagnostics = cutoff::CutoffDiagnostics {

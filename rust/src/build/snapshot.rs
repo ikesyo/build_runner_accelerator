@@ -31,6 +31,7 @@ pub(super) fn scan_initial(
     build_config: &RustBuildConfig,
     scanned_packages: &BTreeSet<String>,
     filesystem_metrics: &mut FilesystemMetrics,
+    scan_policy: &crate::snapshot::ScanPolicy,
 ) -> io::Result<Snapshot> {
     scan_initial_with(
         workspace,
@@ -38,7 +39,7 @@ pub(super) fn scan_initial(
         build_config,
         scanned_packages,
         filesystem_metrics,
-        &PhysicalScan::new(workspace, Some(&state.assets)),
+        &PhysicalScan::with_policy(scan_policy, Some(&state.assets)),
         scan_parallelism(),
     )
 }
@@ -88,6 +89,7 @@ pub(super) fn scan_initial_with(
         &mut current_snapshot,
         build_config,
         parallelism,
+        None,
     )?;
     drop(timer);
     filesystem_metrics.initial_generated_us = stage_started.elapsed().as_micros();
@@ -125,11 +127,35 @@ pub(super) fn scan_committed(
     build_config: &RustBuildConfig,
     scanned_packages: &BTreeSet<String>,
     reuse_source: Option<SnapshotLookup<'_>>,
+    stamp_evidence: Option<&Snapshot>,
+    scan_policy: Option<&crate::snapshot::ScanPolicy>,
+) -> io::Result<(Snapshot, u128, u128)> {
+    let physical = match scan_policy {
+        Some(policy) => PhysicalScan::with_policy(policy, stamp_evidence),
+        None => PhysicalScan::new(workspace, stamp_evidence),
+    };
+    scan_committed_with(
+        workspace,
+        state,
+        build_config,
+        scanned_packages,
+        reuse_source,
+        &physical,
+        scan_parallelism(),
+    )
+}
+
+pub(super) fn scan_committed_with(
+    workspace: &Workspace,
+    state: &GraphState,
+    build_config: &RustBuildConfig,
+    scanned_packages: &BTreeSet<String>,
+    reuse_source: Option<SnapshotLookup<'_>>,
+    physical: &PhysicalScan<'_>,
+    parallelism: usize,
 ) -> io::Result<(Snapshot, u128, u128)> {
     let scan = crate::wall::Span::new("post_scan");
     let post_scan_started = Instant::now();
-    let physical = PhysicalScan::new(workspace, None);
-    let parallelism = scan_parallelism();
     let globs = tracked_globs(state);
     // Glob digests need post-publication bytes even for dependencies outside
     // the scanned packages. Apply the same exclusions to both readers.
@@ -149,13 +175,8 @@ pub(super) fn scan_committed(
         }
     });
     let lookup = reuse.as_ref().map(|f| f as SnapshotLookup<'_>);
-    let mut post_snapshot = scan_packages_with_parallelism(
-        workspace,
-        scanned_packages,
-        parallelism,
-        &physical,
-        lookup,
-    )?;
+    let mut post_snapshot =
+        scan_packages_with_parallelism(workspace, scanned_packages, parallelism, physical, lookup)?;
     let post_scan_us = post_scan_started.elapsed().as_micros();
 
     drop(scan);
@@ -163,21 +184,22 @@ pub(super) fn scan_committed(
     let post_assets_started = Instant::now();
     add_current_generated_assets(
         workspace,
-        &physical,
+        physical,
         state,
         &mut post_snapshot,
         build_config,
         parallelism,
+        lookup,
     )?;
     add_tracked_dependency_assets(
         workspace,
-        &physical,
+        physical,
         state,
         &mut post_snapshot,
         parallelism,
         lookup,
     )?;
-    add_tracked_glob_assets(workspace, &physical, globs, &mut post_snapshot)?;
+    add_tracked_glob_assets(workspace, physical, globs, &mut post_snapshot)?;
     let post_assets_us = post_assets_started.elapsed().as_micros();
 
     Ok((post_snapshot, post_scan_us, post_assets_us))
@@ -190,6 +212,7 @@ fn add_current_generated_assets(
     snapshot: &mut Snapshot,
     config: &RustBuildConfig,
     parallelism: usize,
+    reuse: Option<SnapshotLookup<'_>>,
 ) -> io::Result<()> {
     let mut outputs = Vec::new();
     let mut locations = HashMap::new();
@@ -200,8 +223,20 @@ fn add_current_generated_assets(
         for output in &action.outputs {
             // Generated reads may replace a package scan entry. Keep location
             // transitions in action order so the last successful read wins.
-            if locations.insert(output, builder.build_to) != Some(builder.build_to) {
-                outputs.push((output, builder));
+            let previous = locations.insert(output, builder.build_to);
+            if previous != Some(builder.build_to) {
+                // Skip re-reading a Source output already physically scanned by
+                // `scan_packages_with_parallelism` with the same `PhysicalScan`
+                // unless an earlier Cache action replaced it, or the entry came
+                // from a placeholder or source-reuse lookup.
+                let already_scanned_source = previous.is_none()
+                    && builder.build_to == crate::builder::BuildTo::Source
+                    && !crate::placeholders::is_placeholder_asset(output)
+                    && snapshot.contains_key(output)
+                    && reuse.is_none_or(|lookup| lookup(output).is_none());
+                if !already_scanned_source {
+                    outputs.push((output, builder));
+                }
             }
         }
     }

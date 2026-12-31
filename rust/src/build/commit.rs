@@ -56,6 +56,7 @@ pub(super) struct CommitInputs<'a> {
         &'a BTreeSet<String>,
         &'a crate::snapshot::Snapshot,
     )>,
+    pub(super) scan_policy: Option<&'a crate::snapshot::ScanPolicy>,
     pub(super) transaction: PendingTransaction,
 }
 
@@ -137,6 +138,7 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
         expected_outputs,
         source_snapshot_evidence,
         filtered_snapshot_evidence,
+        scan_policy,
         transaction,
     } = inputs;
 
@@ -254,6 +256,8 @@ fn commit_inner(state: &mut GraphState, inputs: CommitInputs<'_>) -> io::Result<
         reuse_source
             .as_ref()
             .map(|reuse| reuse as SnapshotLookup<'_>),
+        source_evidence.map(|(initial, _)| initial),
+        scan_policy,
     )?;
     // Retention can restore a deleted output's logical digest. Honor the
     // physical scan first, even for a report made before deletePrimaryInput.
@@ -1059,6 +1063,7 @@ mod tests {
                 expected_outputs,
                 source_snapshot_evidence: None,
                 filtered_snapshot_evidence: None,
+                scan_policy: None,
                 transaction,
             }
         }

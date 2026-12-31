@@ -2,7 +2,7 @@
 #![cfg(unix)]
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::{collections::BTreeMap, path::PathBuf};
 use std::{fs, io, path::Path};
 
@@ -41,7 +41,16 @@ pub(crate) fn reusable_devices<'a>(
         let mounts = fs::read_to_string("/proc/self/mountinfo").ok()?;
         local_devices(&mounts, roots.into_iter().filter_map(observed_root))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let mounts = macos_mounts()?;
+        macos_local_devices(
+            &mounts,
+            roots.into_iter().filter_map(observed_macos_root),
+            probe_macos_mount,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = roots;
         None
@@ -143,6 +152,172 @@ pub(crate) fn local_devices(
     has_local_root.then_some(allowed)
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_MNT_LOCAL: u32 = 0x0000_1000;
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(MACOS_MNT_LOCAL == libc::MNT_LOCAL as u32);
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacOsMount {
+    point: PathBuf,
+    fstype: String,
+    flags: u32,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_allowed_macos_mount(fstype: &str, flags: u32) -> bool {
+    // Require both MNT_LOCAL and an explicit local filesystem allowlist so
+    // FUSE drivers that set MNT_LOCAL and coarse-timestamp filesystems (such
+    // as HFS+, FAT, or ExFAT) always fail closed.
+    (flags & MACOS_MNT_LOCAL) != 0 && fstype == "apfs"
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_local_devices(
+    mounts: &[MacOsMount],
+    roots: impl IntoIterator<Item = (PathBuf, u64, MacOsMount)>,
+    mut probe_mount: impl FnMut(&Path) -> Option<(u64, MacOsMount)>,
+) -> Option<BTreeSet<u64>> {
+    // Later entries cover earlier mounts at the same mount point.
+    let mut visible_by_point = BTreeMap::<&Path, &MacOsMount>::new();
+    for mount in mounts {
+        if !mount.point.is_absolute() {
+            return None;
+        }
+        visible_by_point.insert(mount.point.as_path(), mount);
+    }
+
+    let mut allowed = BTreeSet::new();
+    let mut denied = BTreeSet::new();
+    let mut allowed_roots = Vec::new();
+    for (_root, observed_dev, root_mount) in roots {
+        if !root_mount.point.is_absolute() {
+            return None;
+        }
+        if is_allowed_macos_mount(&root_mount.fstype, root_mount.flags) {
+            allowed_roots.push(observed_dev);
+            allowed.insert(observed_dev);
+        } else {
+            denied.insert(observed_dev);
+        }
+    }
+
+    if !allowed_roots.iter().any(|device| !denied.contains(device)) {
+        return None;
+    }
+
+    // Keep other local APFS mounts for dependencies outside the roots (such as
+    // the Dart SDK or PUB_CACHE on another local volume). Never probe a mount
+    // point whose visible entry is denied or remote.
+    for (point, mount) in visible_by_point {
+        if !is_allowed_macos_mount(&mount.fstype, mount.flags) {
+            continue;
+        }
+        let Some((dev, probed)) = probe_mount(point) else {
+            continue;
+        };
+        if probed.point == point && is_allowed_macos_mount(&probed.fstype, probed.flags) {
+            allowed.insert(dev);
+        } else {
+            denied.insert(dev);
+        }
+    }
+
+    allowed.retain(|device| !denied.contains(device));
+    allowed_roots
+        .iter()
+        .any(|device| allowed.contains(device))
+        .then_some(allowed)
+}
+
+#[cfg(target_os = "macos")]
+fn decode_c_bytes(raw: &[libc::c_char]) -> Option<&[u8]> {
+    // SAFETY: c_char and u8 have identical size and alignment.
+    let bytes = unsafe { std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), raw.len()) };
+    let nul = bytes.iter().position(|&byte| byte == 0)?;
+    Some(&bytes[..nul])
+}
+
+#[cfg(target_os = "macos")]
+fn mount_from_statfs(stat: &libc::statfs) -> Option<MacOsMount> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fstype = std::str::from_utf8(decode_c_bytes(&stat.f_fstypename)?)
+        .ok()?
+        .to_owned();
+    let point = PathBuf::from(OsStr::from_bytes(decode_c_bytes(&stat.f_mntonname)?));
+    Some(MacOsMount {
+        point,
+        fstype,
+        flags: stat.f_flags,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_statfs(path: &Path) -> Option<MacOsMount> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statfs is a C POD struct that can be zero-initialized.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: cpath is NUL-terminated and stat points to valid writable memory.
+    if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    mount_from_statfs(&stat)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_mounts() -> Option<Vec<MacOsMount>> {
+    let mut capacity = {
+        // SAFETY: null buffer with size 0 queries the mounted filesystem count
+        // without blocking on unresponsive remote mounts.
+        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        if count <= 0 {
+            return None;
+        }
+        usize::try_from(count).ok()?.checked_add(16)?
+    };
+    for _ in 0..2 {
+        // SAFETY: statfs is a C POD struct that can be zero-initialized.
+        let mut raw = vec![unsafe { std::mem::zeroed::<libc::statfs>() }; capacity];
+        let bufsize =
+            libc::c_int::try_from(raw.len().checked_mul(std::mem::size_of::<libc::statfs>())?)
+                .ok()?;
+        // SAFETY: raw has at least bufsize writable bytes for statfs entries.
+        let written = unsafe { libc::getfsstat(raw.as_mut_ptr(), bufsize, libc::MNT_NOWAIT) };
+        if written <= 0 {
+            return None;
+        }
+        let written = usize::try_from(written).ok()?;
+        if written < raw.len() {
+            raw.truncate(written);
+            return raw.iter().map(mount_from_statfs).collect();
+        }
+        capacity = written.checked_mul(2)?;
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn observed_macos_root(root: &Path) -> Option<(PathBuf, u64, MacOsMount)> {
+    let path = fs::canonicalize(root).ok()?;
+    let device = stamp(&path).ok()?[0];
+    let mount = macos_statfs(&path)?;
+    Some((path, device, mount))
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_mount(point: &Path) -> Option<(u64, MacOsMount)> {
+    let device = stamp(point).ok()?[0];
+    let mount = macos_statfs(point)?;
+    Some((device, mount))
+}
+
 /// Keep recently written files out of the reuse window, including coarse ticks.
 pub(crate) const STAMP_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -163,13 +338,13 @@ pub(crate) fn is_settled(stamp: &Stamp, now: std::time::SystemTime) -> bool {
     stamp[7] != 0 && old(stamp[4], stamp[5]) && old(stamp[6], stamp[7])
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn settled_test_time() -> std::time::SystemTime {
     std::time::SystemTime::now() + STAMP_SETTLE + std::time::Duration::from_secs(1)
 }
 
 /// Check the fixture independently of the scan. Whole-second ctime cannot mint evidence.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn expected_stamp(path: &Path) -> io::Result<Option<Stamp>> {
     let value = stamp(path)?;
     Ok(is_settled(&value, settled_test_time()).then_some(value))
@@ -315,5 +490,152 @@ mod tests {
         stamp[7] = 100_000_000;
         stamp[6] = u64::MAX;
         assert!(!is_settled(&stamp, now));
+    }
+
+    #[test]
+    fn macos_mount_policy_allows_local_apfs_and_rejects_remote_fuse_coarse_and_covered_mounts() {
+        let mount = |point: &str, fstype: &str, flags: u32| MacOsMount {
+            point: PathBuf::from(point),
+            fstype: fstype.to_owned(),
+            flags,
+        };
+        let mounts = vec![
+            mount("/", "apfs", MACOS_MNT_LOCAL),
+            mount("/System/Volumes/Data", "apfs", MACOS_MNT_LOCAL),
+            mount("/Volumes/SSD", "apfs", MACOS_MNT_LOCAL),
+            mount("/Volumes/Covered", "apfs", MACOS_MNT_LOCAL),
+            // Later mount covers the APFS entry at the same mount point.
+            mount("/Volumes/Covered", "nfs", 0),
+            mount("/Volumes/Remote", "smbfs", 0),
+            mount("/Volumes/Afp", "afpfs", 0),
+            // FUSE drivers can set MNT_LOCAL and must still be rejected.
+            mount("/Volumes/MacFuse", "macfuse", MACOS_MNT_LOCAL),
+            mount("/Volumes/OsxFuse", "osxfuse", MACOS_MNT_LOCAL),
+            mount("/Volumes/FuseT", "fuse-t", MACOS_MNT_LOCAL),
+            // Coarse-timestamp local filesystems must fail closed.
+            mount("/Volumes/Hfs", "hfs", MACOS_MNT_LOCAL),
+            mount("/Volumes/ExFat", "exfat", MACOS_MNT_LOCAL),
+            mount("/Volumes/Fat", "msdos", MACOS_MNT_LOCAL),
+            // APFS without MNT_LOCAL must fail closed.
+            mount("/Volumes/RemoteApfs", "apfs", 0),
+            // Race: APFS at getfsstat time, replaced by NFS before probe.
+            mount("/Volumes/Race", "apfs", MACOS_MNT_LOCAL),
+            // Inaccessible APFS system volume: probe returns None.
+            mount("/System/Volumes/VM", "apfs", MACOS_MNT_LOCAL),
+        ];
+
+        // Firmlinked root `/Users/alice/app` reports mount point `/System/Volumes/Data`.
+        let roots = vec![
+            (
+                PathBuf::from("/Users/alice/app"),
+                20,
+                mount("/System/Volumes/Data", "apfs", MACOS_MNT_LOCAL),
+            ),
+            (
+                PathBuf::from("/Volumes/Remote/dep"),
+                30,
+                mount("/Volumes/Remote", "smbfs", 0),
+            ),
+        ];
+
+        let mut probed = Vec::new();
+        let devices = macos_local_devices(&mounts, roots, |point| {
+            probed.push(point.to_path_buf());
+            match point.to_str()? {
+                "/" => Some((10, mount("/", "apfs", MACOS_MNT_LOCAL))),
+                "/System/Volumes/Data" => {
+                    Some((20, mount("/System/Volumes/Data", "apfs", MACOS_MNT_LOCAL)))
+                }
+                "/Volumes/SSD" => Some((40, mount("/Volumes/SSD", "apfs", MACOS_MNT_LOCAL))),
+                "/Volumes/Race" => Some((50, mount("/Volumes/Race", "nfs", 0))),
+                "/System/Volumes/VM" => None,
+                other => panic!("denied or covered mount must never be probed: {other}"),
+            }
+        });
+        assert_eq!(devices, Some([10, 20, 40].into()));
+        assert!(!probed.iter().any(|p| {
+            matches!(
+                p.to_str(),
+                Some(
+                    "/Volumes/Covered"
+                        | "/Volumes/Remote"
+                        | "/Volumes/Afp"
+                        | "/Volumes/MacFuse"
+                        | "/Volumes/OsxFuse"
+                        | "/Volumes/FuseT"
+                        | "/Volumes/Hfs"
+                        | "/Volumes/ExFat"
+                        | "/Volumes/Fat"
+                        | "/Volumes/RemoteApfs"
+                )
+            )
+        }));
+
+        // No local root -> fail closed without probing other mounts.
+        assert!(
+            macos_local_devices(
+                &mounts,
+                [(
+                    PathBuf::from("/Volumes/Remote/app"),
+                    30,
+                    mount("/Volumes/Remote", "smbfs", 0),
+                )],
+                |_| panic!("must not probe mounts when no root is local"),
+            )
+            .is_none()
+        );
+        assert!(
+            macos_local_devices(&mounts, [], |_| panic!("must not probe without roots")).is_none()
+        );
+
+        // Ambiguous device across allowed and denied roots -> rejected, and
+        // fails closed when no unambiguous local root remains.
+        assert!(
+            macos_local_devices(
+                &mounts,
+                [
+                    (
+                        PathBuf::from("/Users/alice/app"),
+                        20,
+                        mount("/System/Volumes/Data", "apfs", MACOS_MNT_LOCAL),
+                    ),
+                    (
+                        PathBuf::from("/Volumes/Remote/app"),
+                        20,
+                        mount("/Volumes/Remote", "nfs", 0),
+                    ),
+                ],
+                |_| panic!("must not probe when all local roots are ambiguous"),
+            )
+            .is_none()
+        );
+
+        // Non-absolute mount point fails closed.
+        let bad_mounts = vec![mount("relative", "apfs", MACOS_MNT_LOCAL)];
+        assert!(
+            macos_local_devices(
+                &bad_mounts,
+                [(
+                    PathBuf::from("/Users/alice/app"),
+                    20,
+                    mount("/System/Volumes/Data", "apfs", MACOS_MNT_LOCAL),
+                )],
+                |_| None,
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reusable_devices_accepts_local_root_and_rejects_missing() -> io::Result<()> {
+        let temp = crate::test_support::TempDir::new("macos-stamp-roots");
+        let missing = temp.path().join("missing");
+        assert!(reusable_devices([missing.as_path()]).is_none());
+        let expected_dev = stamp(temp.path())?[0];
+        if let Some(devices) = reusable_devices([missing.as_path(), temp.path()]) {
+            assert!(devices.contains(&expected_dev));
+        }
+        Ok(())
     }
 }
