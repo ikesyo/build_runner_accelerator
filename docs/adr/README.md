@@ -88,6 +88,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0074](0074-watch-quiet-window.md) | Default wait for single Dart edits |
 | [0075](0075-worker-aot-inlining.md) | Bound AOT worker inlining |
 | [0076](0076-workspace-watch.md) | Watch a fixed Pub workspace across incremental builds |
+| [0077](0077-output-and-macos-file-stamp-reuse.md) | File-stamp reuse for output checks, post-commit scans, and macOS APFS |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in
