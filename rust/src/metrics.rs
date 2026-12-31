@@ -164,13 +164,27 @@ fn process_rss_kb() -> u64 {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SchedulerMetrics {
     pub normal_barrier_idle_slot_us: u64,
+    pub baseline_captures: u64,
+    pub baseline_reused: u64,
+    pub baseline_derived: u64,
+    pub baseline_rebuilt: u64,
+    pub baseline_capture_ns: u64,
 }
 
 pub(crate) fn print_scheduler_metrics(metrics: SchedulerMetrics) {
-    eprintln!(
-        "Rust scheduler metrics: workspace_normal_barrier_idle_slot_us={}",
-        metrics.normal_barrier_idle_slot_us
-    );
+    eprintln!("{}", format_scheduler_metrics(metrics));
+}
+
+fn format_scheduler_metrics(metrics: SchedulerMetrics) -> String {
+    format!(
+        "Rust scheduler metrics: workspace_normal_barrier_idle_slot_us={} baseline_captures={} baseline_reused={} baseline_derived={} baseline_rebuilt={} baseline_capture_us={}",
+        metrics.normal_barrier_idle_slot_us,
+        metrics.baseline_captures,
+        metrics.baseline_reused,
+        metrics.baseline_derived,
+        metrics.baseline_rebuilt,
+        metrics.baseline_capture_ns / 1_000,
+    )
 }
 
 pub(crate) fn print_pool_metrics(metrics: PoolMetrics, full: bool) {
@@ -271,6 +285,22 @@ mod tests {
         assert_eq!(
             format_pool_metrics(metrics, false),
             full.replace(" build_result_json_bytes=31", "")
+        );
+    }
+
+    #[test]
+    fn scheduler_metrics_formats_baseline_counters() {
+        let formatted = format_scheduler_metrics(SchedulerMetrics {
+            normal_barrier_idle_slot_us: 12,
+            baseline_captures: 10,
+            baseline_reused: 4,
+            baseline_derived: 5,
+            baseline_rebuilt: 1,
+            baseline_capture_ns: 99_999,
+        });
+        assert_eq!(
+            formatted,
+            "Rust scheduler metrics: workspace_normal_barrier_idle_slot_us=12 baseline_captures=10 baseline_reused=4 baseline_derived=5 baseline_rebuilt=1 baseline_capture_us=99"
         );
     }
 }
