@@ -210,9 +210,19 @@ fn macos_local_devices(
 
     // Keep other local APFS mounts for dependencies outside the roots (such as
     // the Dart SDK or PUB_CACHE on another local volume). Never probe a mount
-    // point whose visible entry is denied or remote.
-    for (point, mount) in visible_by_point {
+    // point whose visible entry or visible ancestor is denied or remote.
+    for (&point, &mount) in &visible_by_point {
         if !is_allowed_macos_mount(&mount.fstype, mount.flags) {
+            continue;
+        }
+        // Probing resolves through each ancestor mount, so a denied or remote
+        // ancestor (such as an unresponsive NFS share) could block the lookup.
+        let under_denied_mount = point.ancestors().skip(1).any(|ancestor| {
+            visible_by_point
+                .get(ancestor)
+                .is_some_and(|parent| !is_allowed_macos_mount(&parent.fstype, parent.flags))
+        });
+        if under_denied_mount {
             continue;
         }
         let Some((dev, probed)) = probe_mount(point) else {
@@ -506,7 +516,10 @@ mod tests {
             mount("/Volumes/Covered", "apfs", MACOS_MNT_LOCAL),
             // Later mount covers the APFS entry at the same mount point.
             mount("/Volumes/Covered", "nfs", 0),
+            // Local APFS mounts beneath a remote or covered ancestor must not be probed.
+            mount("/Volumes/Covered/apfs_child", "apfs", MACOS_MNT_LOCAL),
             mount("/Volumes/Remote", "smbfs", 0),
+            mount("/Volumes/Remote/apfs_child", "apfs", MACOS_MNT_LOCAL),
             mount("/Volumes/Afp", "afpfs", 0),
             // FUSE drivers can set MNT_LOCAL and must still be rejected.
             mount("/Volumes/MacFuse", "macfuse", MACOS_MNT_LOCAL),
@@ -558,7 +571,9 @@ mod tests {
                 p.to_str(),
                 Some(
                     "/Volumes/Covered"
+                        | "/Volumes/Covered/apfs_child"
                         | "/Volumes/Remote"
+                        | "/Volumes/Remote/apfs_child"
                         | "/Volumes/Afp"
                         | "/Volumes/MacFuse"
                         | "/Volumes/OsxFuse"
