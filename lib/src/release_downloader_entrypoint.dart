@@ -1,43 +1,46 @@
-import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 
 import 'release_downloader.dart';
+import 'release_downloader_codec.dart';
 
 Future<void> main(List<String> arguments, [Object? message]) async {
-  void sendResponse(Map<String, Object> response, {bool failure = false}) {
+  void sendResponse(ReleaseDownloaderResponse response) {
     if (message is SendPort) {
-      message.send(response);
+      message.send(response.toWire());
     } else {
-      stdout.writeln(jsonEncode(response));
-      if (failure) exitCode = 1;
+      stdout.writeln(response.encodeJson());
+      if (!response.ok) exitCode = 1;
     }
   }
 
-  if (arguments.length != 5) {
-    sendResponse(<String, Object>{
-      'ok': false,
-      'error': 'invalid release downloader invocation',
-    }, failure: true);
+  final request = ReleaseDownloaderRequest.tryFromArguments(arguments);
+  if (request == null) {
+    sendResponse(
+      const ReleaseDownloaderResponse.failure(
+        invalidReleaseDownloaderInvocationMessage,
+      ),
+    );
     return;
   }
 
   try {
     final downloader = ReleaseDownloader(
-      cacheDirectory: arguments[0],
-      baseUrl: arguments[1],
+      cacheDirectory: request.cacheDirectory,
+      baseUrl: request.baseUrl,
     );
     final path = await downloader.ensureInstalled(
-      version: arguments[2],
-      target: arguments[3],
-      binaryName: arguments[4],
+      version: request.version,
+      target: request.target,
+      binaryName: request.binaryName,
     );
-    sendResponse(<String, Object>{'ok': true, 'path': path});
+    sendResponse(ReleaseDownloaderResponse.success(path));
   } on Object catch (error, stackTrace) {
-    sendResponse(<String, Object>{
-      'ok': false,
-      'error': error.toString(),
-      'stack': stackTrace.toString(),
-    }, failure: true);
+    sendResponse(
+      ReleaseDownloaderResponse.failure(
+        error.toString(),
+        stack: stackTrace.toString(),
+      ),
+    );
   }
 }

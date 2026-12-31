@@ -121,6 +121,10 @@ void main() {
     final dependencies = (await depfile.readAsString()).replaceAll(r'\', '/');
     expect(dependencies, isNot(contains('/lib/build_config.dart')));
     expect(dependencies, isNot(contains('/lib/yaml.dart')));
+    expect(dependencies, isNot(contains('/lib/archive.dart')));
+    expect(dependencies, isNot(contains('/lib/crypto.dart')));
+    expect(dependencies, isNot(contains('/src/release_downloader.dart')));
+    expect(dependencies, contains('/src/release_downloader_codec.dart'));
     expect(dependencies, contains('/src/key_normalization.dart'));
   });
 
