@@ -111,6 +111,34 @@ Larger probe chunks (1, 1, 2, 4) were rejected: watch broad improved
 but late-heavy regressed +4.07% in a direct A/B (4/26 wins) from
 delayed detection of heavy inputs.
 
+## Workspace dispatch (78-package synthetic workspace, 4 CPUs)
+
+Warm alternating A/B at `--jobs 4`, medians; generated outputs
+byte-identical in every case. Workspace dispatch now gates slot
+activation on demand, caps normal-application Resolver participation at
+`max(ceil(jobs / 2), 2)` by default, and carries post-process batch
+estimates across applications of the same builder.
+
+| Case | Actions | Wall base -> cand | CPU | Peak RSS | Worker starts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clean | 36584 | 44.3s -> 39.0s (-12%) | -16% | -17% | 4 -> 4 |
+| One-file (hub) | 1534 | 19.6s -> 15.0s (-23%) | -25% | -36% | 4 -> 2 |
+| Broad (20 files) | 887 | 15.5s -> 10.2s (-34%) | -32% | -35% | 4 -> 2 |
+| One-file (leaf package) | 600 | 14.0s -> 9.5s (-32%) | -33% | -35% | 4 -> 2 |
+| One-file (tiny package) | 25 | 5.8s -> 4.0s (-31%) | -32% | -38% | 4 -> 2 |
+| Watch leaf rebuild | 600 | 14.5s -> 9.2s | - | - | 4 -> 2 |
+
+Attribution: with gating and hint carryover but no participation cap,
+clean was neutral (44.1s vs 44.0s) and incremental cases improved
+1-4%. The cap accounts for most of the gain: extra participants in one
+application mostly duplicate per-worker analysis warm-up, so limiting
+concurrent leases per normal application cuts wall time, CPU, and
+memory together. `BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP=0` lifts the
+cap; `BUILD_RUNNER_ACCELERATOR_POOL_PROBE=0` restores eager slot
+activation. Parked workers are reused across watch rebuilds (no new
+starts on the revert rebuild). Hosts with more cores or memory may see
+a smaller cap effect; the env override remains available.
+
 ## Correctness
 
 Generated output is byte-identical to stock build_runner in 23/23
