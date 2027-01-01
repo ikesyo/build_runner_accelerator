@@ -124,6 +124,28 @@ class WallSummaryTest(unittest.TestCase):
         self.assertEqual(categories['unattributed']['exclusive_us'], 0)
         self.assertEqual(sum(c['exclusive_us'] for c in categories.values()), 100)
 
+    def test_cutoff_early_exit_reverse_and_backfill_attribution(self):
+        result = session(
+            event('cutoff_preflight', 0, 50),
+            event('cutoff_assess_early_exit', 10, 40),
+            event('cutoff_assess_reverse', 20, 30),
+            event('results_record', 50, 60),
+            event('cutoff_backfill_scan', 60, 75),
+            event('cutoff_fingerprint_backfill', 75, 95),
+            event('output_commit', 95, 100),
+            end=100,
+        )
+        categories = result['categories']
+        # Nested reverse walk takes priority over early_exit, and both take
+        # priority over cutoff_preflight.
+        self.assertEqual(categories['cutoff_assess_reverse']['exclusive_us'], 10)
+        self.assertEqual(categories['cutoff_assess_early_exit']['exclusive_us'], 20)
+        self.assertEqual(categories['cutoff_preflight']['exclusive_us'], 20)
+        self.assertEqual(categories['cutoff_backfill_scan']['exclusive_us'], 15)
+        self.assertEqual(categories['cutoff_fingerprint_backfill']['exclusive_us'], 20)
+        self.assertEqual(categories['unattributed']['exclusive_us'], 0)
+        self.assertEqual(sum(c['exclusive_us'] for c in categories.values()), 100)
+
     def test_crossing_categories_are_deterministic(self):
         events = [event('workspace_load', 5, 40),
                   event('graph_load', 20, 60), event('planning', 50, 90)]
