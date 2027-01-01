@@ -152,6 +152,11 @@ final class AssetDepsCache {
   void store(String key, AssetDeps deps) {
     final ids = deps.deps.map((id) => id.toString()).join('\n');
     _edges -= _resident.remove(key)?.deps.length ?? 0;
-    if (_packed.put(key, utf8.encode(ids))) _remember(key, deps);
+    // Remember resident even when the packed write fails (for example
+    // under cross-process contention): the key binds the exact asset
+    // and content, so the entry cannot go stale within this process,
+    // and dropping it would force a re-parse on the next lookup.
+    _packed.put(key, utf8.encode(ids));
+    _remember(key, deps);
   }
 }
