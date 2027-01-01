@@ -27,8 +27,10 @@ configurations before emitting the worker entrypoint.
   `triggersByBuilder` maps into an invocation-local input file inside the same
   temporary directory as the result files, using a pure `dart:convert` codec
   (`manifest/trigger_input_codec.dart`). The codec stores unique `List` and
-  `Map` instances once in an identity-indexed flat `nodes` table referenced by
-  index, using iterative encoding and decoding with bounded JSON nesting depth.
+  `Map` instances once in an identity-indexed flat `nodes` table and interns
+  unique `String` values longer than 64 characters by value in the same table,
+  referenced by index using iterative encoding and decoding with bounded JSON
+  nesting depth.
   It preserves package, builder, list, and map iteration order, shared
   collection identity, and arbitrary YAML values (`null`, `bool`, `int`,
   `double` including non-finite values and `-0.0`, `String`, `List`, and `Map`

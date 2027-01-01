@@ -299,11 +299,11 @@ void main() {
       ),
       (
         '{"packages":[["a",[["b",["r","0"]]]]],"nodes":[]}',
-        'Invalid trigger node reference: 0',
+        'Invalid trigger node reference',
       ),
       (
         '{"packages":[["a",[["b",["r",0.0]]]]],"nodes":[]}',
-        'Invalid trigger node reference: 0.0',
+        'Invalid trigger node reference',
       ),
       (
         '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["x",[]]]}',
@@ -398,6 +398,64 @@ void main() {
       BuildTriggers.fromConfigs(BuiltMap.from(directConfigs)).renderWarnings,
     );
   });
+
+  test('trigger input codec interns long YAML scalar aliases', () {
+    final longValue = 'a' * 4096;
+    final yaml = StringBuffer()
+      ..writeln('triggers:')
+      ..writeln('  sample:builder:')
+      ..writeln('    - - &long "$longValue"');
+    for (var i = 0; i < 256; i++) {
+      yaml.writeln('      - *long');
+    }
+    yaml.writeln('    - annotation Marker');
+
+    final parsed = BuildConfig.parse('sample', const [], yaml.toString());
+    final encoded = encodeManifestTriggerInputs({
+      'sample': parsed.triggersByBuilder,
+    });
+    expect(encoded.length, lessThan(16384));
+
+    final decoded = decodeManifestTriggerInputs(encoded);
+    final decodedItems =
+        (decoded['sample']!['sample:builder'] as List)[0] as List;
+    expect(decodedItems, hasLength(257));
+    expect(decodedItems.every((item) => item == longValue), isTrue);
+
+    final directConfigs = {'sample': parsed};
+    final roundTrippedConfigs = {
+      for (final entry in decoded.entries) entry.key: config(entry.value),
+    };
+    expect(
+      manifestTriggerData(roundTrippedConfigs),
+      manifestTriggerData(directConfigs),
+    );
+    expect(
+      BuildTriggers.fromConfigs(
+        BuiltMap.from(roundTrippedConfigs),
+      ).renderWarnings,
+      BuildTriggers.fromConfigs(BuiltMap.from(directConfigs)).renderWarnings,
+    );
+  });
+
+  test(
+    'trigger input codec rejects deeply nested reference IDs without overflow',
+    () {
+      const depth = 10000;
+      final nestedId = '${'[' * depth}0${']' * depth}';
+      final payload = '{"packages":[["a",[["b",["r",$nestedId]]]]],"nodes":[]}';
+      expect(
+        () => decodeManifestTriggerInputs(payload),
+        throwsA(
+          isA<FormatException>().having(
+            (e) => e.message,
+            'message',
+            'Invalid trigger node reference',
+          ),
+        ),
+      );
+    },
+  );
 
   test('trigger input codec handles deeply nested lists without overflow', () {
     const depth = 3000;

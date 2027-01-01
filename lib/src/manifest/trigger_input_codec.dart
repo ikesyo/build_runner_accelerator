@@ -7,24 +7,42 @@ import 'dart:convert';
 /// import closure.
 ///
 /// Package and builder entry order is preserved via ordered entry lists.
-/// Scalar types (`null`, `bool`, `int`, `String`) stay untagged, `double` uses
-/// `['d', text]` to preserve non-finite values, `-0.0`, and `int`-vs-`double`
-/// distinctions, and each unique `List` or `Map` (by object identity) is
+/// Scalar types (`null`, `bool`, `int`, short `String`) stay untagged, `double`
+/// uses `['d', text]` to preserve non-finite values, `-0.0`, and
+/// `int`-vs-`double` distinctions, and each unique `List` or `Map` (by object
+/// identity) plus each unique `String` longer than 64 characters (by value) is
 /// emitted once into a flat `nodes` table and referenced with `['r', id]`.
 ///
 /// Both encoding and decoding are iterative and JSON nesting depth is bounded
-/// regardless of input depth, so YAML alias chains stay compact and deeply
-/// nested or cyclic collections do not overflow the stack.
+/// regardless of input depth, so YAML alias chains and repeated long strings
+/// stay compact and deeply nested or cyclic collections do not overflow the
+/// stack.
+const _internedStringLengthThreshold = 64;
+
 String encodeManifestTriggerInputs(
   Map<String, Map<String, Object>> triggersByPackage,
 ) {
   final nodeIds = Map<Object, int>.identity();
+  final stringIds = <String, int>{};
   final nodes = <Object>[];
-  final worklist = <Object>[];
+  final pendingCollections = <(int, Object)>[];
 
   Object? encodeValue(Object? value) {
-    if (value == null || value is bool || value is int || value is String) {
+    if (value == null || value is bool || value is int) {
       return value;
+    }
+    if (value is String) {
+      if (value.length <= _internedStringLengthThreshold) {
+        return value;
+      }
+      final existing = stringIds[value];
+      if (existing != null) {
+        return <Object>['r', existing];
+      }
+      final id = nodes.length;
+      stringIds[value] = id;
+      nodes.add(<Object>['s', value]);
+      return <Object>['r', id];
     }
     if (value is double) {
       return <Object>['d', value.toString()];
@@ -37,7 +55,7 @@ String encodeManifestTriggerInputs(
       final id = nodes.length;
       nodeIds[value] = id;
       nodes.add(const <Object>[]);
-      worklist.add(value);
+      pendingCollections.add((id, value));
       return <Object>['r', id];
     }
     throw FormatException(
@@ -59,8 +77,8 @@ String encodeManifestTriggerInputs(
       ],
   ];
 
-  for (var id = 0; id < worklist.length; id++) {
-    final collection = worklist[id];
+  for (var i = 0; i < pendingCollections.length; i++) {
+    final (id, collection) = pendingCollections[i];
     if (collection is List) {
       nodes[id] = <Object>[
         'l',
@@ -97,22 +115,32 @@ Map<String, Map<String, Object>> decodeManifestTriggerInputs(String encoded) {
     throw const FormatException('Invalid trigger input node table');
   }
 
-  // Pass 1: validate node headers and allocate empty collection placeholders
-  // so shared references and cycles resolve to the same instance.
+  // Pass 1: validate node headers, populate interned strings, and allocate
+  // empty collection placeholders so shared references and cycles resolve to
+  // the same instance.
   final decodedNodes = List<Object>.filled(rawNodes.length, const <Object>[]);
   for (var id = 0; id < rawNodes.length; id++) {
     final rawNode = rawNodes[id];
     if (rawNode is! List || rawNode.length != 2 || rawNode[0] is! String) {
       throw const FormatException('Invalid trigger input node');
     }
-    if (rawNode[1] is! List) {
-      throw const FormatException('Invalid trigger input node body');
-    }
     switch (rawNode[0] as String) {
       case 'l':
+        if (rawNode[1] is! List) {
+          throw const FormatException('Invalid trigger input node body');
+        }
         decodedNodes[id] = <Object?>[];
       case 'm':
+        if (rawNode[1] is! List) {
+          throw const FormatException('Invalid trigger input node body');
+        }
         decodedNodes[id] = <Object?, Object?>{};
+      case 's':
+        final text = rawNode[1];
+        if (text is! String) {
+          throw const FormatException('Invalid trigger input string node');
+        }
+        decodedNodes[id] = text;
       default:
         throw FormatException('Unknown trigger node tag: ${rawNode[0]}');
     }
@@ -135,7 +163,10 @@ Map<String, Map<String, Object>> decodeManifestTriggerInputs(String encoded) {
             (throw FormatException('Invalid double trigger value: $text'));
       case 'r':
         final id = value[1];
-        if (id is! int || id < 0 || id >= decodedNodes.length) {
+        if (id is! int) {
+          throw const FormatException('Invalid trigger node reference');
+        }
+        if (id < 0 || id >= decodedNodes.length) {
           throw FormatException('Invalid trigger node reference: $id');
         }
         return decodedNodes[id];
@@ -144,10 +175,11 @@ Map<String, Map<String, Object>> decodeManifestTriggerInputs(String encoded) {
     }
   }
 
-  // Pass 2: populate placeholders iteratively.
+  // Pass 2: populate collection placeholders iteratively.
   for (var id = 0; id < rawNodes.length; id++) {
     final rawNode = rawNodes[id] as List;
     final tag = rawNode[0] as String;
+    if (tag == 's') continue;
     final body = rawNode[1] as List;
     if (tag == 'l') {
       final list = decodedNodes[id] as List<Object?>;
