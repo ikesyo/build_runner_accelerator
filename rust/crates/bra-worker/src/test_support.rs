@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -144,7 +144,7 @@ impl WorkerWorkspace for TestWorkspace {
         self.input_restrictions.clone()
     }
 
-    fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Vec<String>> {
+    fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Arc<[String]>> {
         if package != self.root_package {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -160,7 +160,7 @@ impl WorkerWorkspace for TestWorkspace {
             .collect::<Vec<_>>();
         result.sort();
         result.dedup();
-        Ok(result)
+        Ok(Arc::from(result))
     }
 
     fn asset_exists_at(&self, asset: &str, build_to: BuildTo) -> io::Result<bool> {

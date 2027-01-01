@@ -16,6 +16,7 @@ mod workspace;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Root accelerator package version used in the worker `initialize` handshake.
 pub const ACCELERATOR_VERSION: &str = env!("BRA_ACCELERATOR_VERSION");
@@ -24,7 +25,7 @@ pub trait WorkerWorkspace: Sync {
     fn root(&self) -> &Path;
     fn root_package(&self) -> &str;
     fn input_restrictions(&self) -> BTreeMap<String, Vec<String>>;
-    fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Vec<String>>;
+    fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Arc<[String]>>;
     fn asset_exists_at(
         &self,
         asset: &str,

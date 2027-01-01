@@ -13,7 +13,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorkspaceReadMetrics {
@@ -21,9 +21,72 @@ pub struct WorkspaceReadMetrics {
     pub asset_read_cache_misses: u64,
 }
 
-type FindAssetsCache = BTreeMap<(String, String), Vec<String>>;
+type FindAssetsCache = HashMap<String, HashMap<String, Arc<[String]>>>;
 type PackageManifestFiles = [Option<Vec<u8>>; 2];
 type PackageManifestResults = Vec<io::Result<PackageManifestFiles>>;
+
+/// Build-scoped asset enumeration and glob caches. `clear_asset_caches` swaps
+/// the outer `Arc` under a single short lock so in-flight scans started before
+/// a clear can only populate the unreachable prior cache instance.
+#[derive(Debug, Default)]
+struct BuildAssetCaches {
+    asset_index: RwLock<HashMap<String, Arc<[String]>>>,
+    package_scan_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    find_assets_cache: RwLock<FindAssetsCache>,
+}
+
+impl BuildAssetCaches {
+    fn get_or_init_package_index(
+        &self,
+        package: &str,
+        scan: impl FnOnce() -> io::Result<Vec<String>>,
+    ) -> io::Result<Arc<[String]>> {
+        if let Some(assets) = self
+            .asset_index
+            .read()
+            .map_err(|_| io::Error::other("asset index lock is poisoned"))?
+            .get(package)
+        {
+            return Ok(Arc::clone(assets));
+        }
+
+        let scan_lock = {
+            let mut locks = self
+                .package_scan_locks
+                .lock()
+                .map_err(|_| io::Error::other("package scan lock table is poisoned"))?;
+            if let Some(lock) = locks.get(package) {
+                Arc::clone(lock)
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(package.to_owned(), Arc::clone(&lock));
+                lock
+            }
+        };
+        let _scan_guard = scan_lock
+            .lock()
+            .map_err(|_| io::Error::other("package scan mutex is poisoned"))?;
+
+        if let Some(assets) = self
+            .asset_index
+            .read()
+            .map_err(|_| io::Error::other("asset index lock is poisoned"))?
+            .get(package)
+        {
+            return Ok(Arc::clone(assets));
+        }
+
+        let mut assets = scan()?;
+        assets.sort();
+        assets.dedup();
+        let assets: Arc<[String]> = Arc::from(assets);
+        self.asset_index
+            .write()
+            .map_err(|_| io::Error::other("asset index lock is poisoned"))?
+            .insert(package.to_owned(), Arc::clone(&assets));
+        Ok(assets)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -38,8 +101,7 @@ pub struct Workspace {
     package_config_contents: Arc<String>,
     compiler_config_path: PathBuf,
     compiler_config_contents: Arc<String>,
-    asset_index: Arc<Mutex<BTreeMap<String, Arc<Vec<String>>>>>,
-    find_assets_cache: Arc<Mutex<FindAssetsCache>>,
+    asset_caches: Arc<RwLock<Arc<BuildAssetCaches>>>,
     // Lookup-only cache: iteration order is never observed, so a hash
     // map serves the per-build read sharing better than an ordered map.
     asset_read_cache: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
@@ -135,8 +197,7 @@ impl Workspace {
             package_config_contents: original_contents,
             compiler_config_path: prepared.path,
             compiler_config_contents: compiler_contents,
-            asset_index: Arc::new(Mutex::new(BTreeMap::new())),
-            find_assets_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            asset_caches: Arc::new(RwLock::new(Arc::new(BuildAssetCaches::default()))),
             asset_read_cache: Arc::new(Mutex::new(HashMap::new())),
             asset_read_cache_hits: Arc::new(AtomicU64::new(0)),
             asset_read_cache_misses: Arc::new(AtomicU64::new(0)),
@@ -538,18 +599,29 @@ impl Workspace {
             .collect())
     }
 
-    pub fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Vec<String>> {
-        let cache_key = (package.to_owned(), pattern.to_owned());
-        if let Some(assets) = self
+    fn current_asset_caches(&self) -> io::Result<Arc<BuildAssetCaches>> {
+        self.asset_caches
+            .read()
+            .map(|guard| Arc::clone(&guard))
+            .map_err(|_| io::Error::other("asset caches lock is poisoned"))
+    }
+
+    pub fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Arc<[String]>> {
+        let caches = self.current_asset_caches()?;
+        if pattern == "**" {
+            return self.package_asset_index_in(&caches, package);
+        }
+        if let Some(assets) = caches
             .find_assets_cache
-            .lock()
-            .map_err(|_| io::Error::other("find assets cache mutex is poisoned"))?
-            .get(&cache_key)
+            .read()
+            .map_err(|_| io::Error::other("find assets cache lock is poisoned"))?
+            .get(package)
+            .and_then(|patterns| patterns.get(pattern))
         {
-            return Ok(assets.clone());
+            return Ok(Arc::clone(assets));
         }
 
-        let assets = self.package_asset_index(package)?;
+        let assets = self.package_asset_index_in(&caches, package)?;
         let literal_prefix = glob_literal_prefix(pattern);
         let mut result = Vec::new();
         if literal_prefix.is_empty() {
@@ -576,13 +648,18 @@ impl Workspace {
                 }
             }
         }
-        result.sort();
-        result.dedup();
-        self.find_assets_cache
-            .lock()
-            .map_err(|_| io::Error::other("find assets cache mutex is poisoned"))?
-            .insert(cache_key, result.clone());
-        Ok(result)
+        debug_assert!(result.windows(2).all(|pair| pair[0] < pair[1]));
+        let result: Arc<[String]> = Arc::from(result);
+        let mut cache = caches
+            .find_assets_cache
+            .write()
+            .map_err(|_| io::Error::other("find assets cache lock is poisoned"))?;
+        let entry = cache
+            .entry(package.to_owned())
+            .or_default()
+            .entry(pattern.to_owned())
+            .or_insert_with(|| Arc::clone(&result));
+        Ok(Arc::clone(entry))
     }
 
     /// Clear the per-build index after Rust commits new generated/cache files.
@@ -591,14 +668,11 @@ impl Workspace {
     /// the commit plus the explicit overlay, so reusing the index is safe until
     /// the commit boundary.
     pub fn clear_asset_caches(&self) -> io::Result<()> {
-        self.asset_index
-            .lock()
-            .map_err(|_| io::Error::other("asset index mutex is poisoned"))?
-            .clear();
-        self.find_assets_cache
-            .lock()
-            .map_err(|_| io::Error::other("find assets cache mutex is poisoned"))?
-            .clear();
+        *self
+            .asset_caches
+            .write()
+            .map_err(|_| io::Error::other("asset caches lock is poisoned"))? =
+            Arc::new(BuildAssetCaches::default());
         self.asset_read_cache
             .lock()
             .map_err(|_| io::Error::other("asset read cache mutex is poisoned"))?
@@ -619,25 +693,18 @@ impl Workspace {
         Ok(bytes)
     }
 
-    fn package_asset_index(&self, package: &str) -> io::Result<Arc<Vec<String>>> {
-        let mut index = self
-            .asset_index
-            .lock()
-            .map_err(|_| io::Error::other("asset index mutex is poisoned"))?;
-        if let Some(assets) = index.get(package) {
-            return Ok(Arc::clone(assets));
-        }
-
-        let mut assets = self
-            .list_package_assets(package)?
-            .into_iter()
-            .map(|(asset, _)| asset)
-            .collect::<Vec<_>>();
-        assets.sort();
-        assets.dedup();
-        let assets = Arc::new(assets);
-        index.insert(package.to_owned(), Arc::clone(&assets));
-        Ok(assets)
+    fn package_asset_index_in(
+        &self,
+        caches: &BuildAssetCaches,
+        package: &str,
+    ) -> io::Result<Arc<[String]>> {
+        caches.get_or_init_package_index(package, || {
+            Ok(self
+                .list_package_assets(package)?
+                .into_iter()
+                .map(|(asset, _)| asset)
+                .collect())
+        })
     }
 
     pub(crate) fn list_cached_package_assets(
@@ -683,7 +750,7 @@ impl bra_worker::WorkerWorkspace for Workspace {
         Workspace::input_restrictions(self)
     }
 
-    fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Vec<String>> {
+    fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Arc<[String]>> {
         Workspace::find_assets(self, package, pattern)
     }
 
@@ -1385,5 +1452,165 @@ mod tests {
         let cloned = workspace.clone();
         let second = cloned.external_packages();
         assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn build_asset_caches_deduplicate_same_package_scans_without_blocking_other_packages() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+        use std::time::Duration;
+
+        let caches = super::BuildAssetCaches::default();
+        // Pre-seed package B so we can assert warm reads don't block on cold A.
+        let seeded_b = caches
+            .get_or_init_package_index("pkg_b", || Ok(vec!["pkg_b|lib/b.dart".to_owned()]))
+            .unwrap();
+
+        let scans_a = AtomicUsize::new(0);
+        let workers = 8;
+        let entry_barrier = Barrier::new(workers);
+        let scan_entered = (Mutex::new(false), Condvar::new());
+        let release_scan = (Mutex::new(false), Condvar::new());
+
+        let (results_a, hit_b, cold_c) = std::thread::scope(|scope| {
+            let handles_a: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        entry_barrier.wait();
+                        caches
+                            .get_or_init_package_index("pkg_a", || {
+                                scans_a.fetch_add(1, Ordering::SeqCst);
+                                {
+                                    let mut entered = scan_entered.0.lock().unwrap();
+                                    *entered = true;
+                                    scan_entered.1.notify_all();
+                                }
+                                let mut released = release_scan.0.lock().unwrap();
+                                while !*released {
+                                    released = release_scan.1.wait(released).unwrap();
+                                }
+                                Ok(vec![
+                                    "pkg_a|lib/z.dart".to_owned(),
+                                    "pkg_a|lib/a.dart".to_owned(),
+                                ])
+                            })
+                            .unwrap()
+                    })
+                })
+                .collect();
+
+            {
+                let mut entered = scan_entered.0.lock().unwrap();
+                while !*entered {
+                    entered = scan_entered.1.wait(entered).unwrap();
+                }
+            }
+            // While pkg_a is actively scanning, warm reads for pkg_b and cold
+            // scans for pkg_c must complete immediately without blocking.
+            let hit_b = caches
+                .get_or_init_package_index("pkg_b", || panic!("pkg_b must hit cache"))
+                .unwrap();
+            let cold_c = caches
+                .get_or_init_package_index("pkg_c", || Ok(vec!["pkg_c|lib/c.dart".to_owned()]))
+                .unwrap();
+
+            std::thread::sleep(Duration::from_millis(20));
+            {
+                let mut released = release_scan.0.lock().unwrap();
+                *released = true;
+                release_scan.1.notify_all();
+            }
+
+            let results_a: Vec<_> = handles_a.into_iter().map(|h| h.join().unwrap()).collect();
+            (results_a, hit_b, cold_c)
+        });
+
+        assert_eq!(scans_a.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&seeded_b, &hit_b));
+        assert_eq!(&*cold_c, &["pkg_c|lib/c.dart"]);
+        let first_a = &results_a[0];
+        assert_eq!(&**first_a, &["pkg_a|lib/a.dart", "pkg_a|lib/z.dart"]);
+        assert!(results_a.iter().all(|entry| Arc::ptr_eq(first_a, entry)));
+    }
+
+    #[test]
+    fn find_assets_starstar_shortcut_cache_clear_isolation_and_not_found() {
+        use std::sync::Arc;
+
+        let temp = temp_dir();
+        let app_root = temp.path().join("app");
+        fs::create_dir_all(app_root.join(".dart_tool")).unwrap();
+        fs::create_dir_all(app_root.join("lib")).unwrap();
+        fs::write(app_root.join("pubspec.yaml"), "name: app\n").unwrap();
+        fs::write(app_root.join("lib/a.dart"), "// a").unwrap();
+        fs::write(
+            app_root.join(".dart_tool/package_config.json"),
+            serde_json::json!({
+                "configVersion": 2,
+                "packages": [{"name": "app", "rootUri": "../"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let workspace = super::Workspace::load(app_root.clone()).unwrap();
+        let all_first = workspace.find_assets("app", "**").unwrap();
+        let all_second = workspace.find_assets("app", "**").unwrap();
+        assert!(Arc::ptr_eq(&all_first, &all_second));
+        assert_eq!(
+            &*all_first,
+            &[
+                "app|.dart_tool/package_config.json",
+                "app|lib/a.dart",
+                "app|pubspec.yaml",
+            ]
+        );
+
+        let dart_first = workspace.find_assets("app", "lib/*.dart").unwrap();
+        let dart_second = workspace.find_assets("app", "lib/*.dart").unwrap();
+        assert!(Arc::ptr_eq(&dart_first, &dart_second));
+        assert_eq!(&*dart_first, &["app|lib/a.dart"]);
+
+        // Unknown package preserves ErrorKind::NotFound for both ** and globs.
+        assert_eq!(
+            workspace.find_assets("missing", "**").unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            workspace
+                .find_assets("missing", "lib/*.dart")
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        // Clearing replaces the build-scoped cache Arc so an in-flight scan
+        // holding the old cache cannot repopulate the new one.
+        let old_caches = workspace.current_asset_caches().unwrap();
+        fs::write(app_root.join("lib/b.dart"), "// b").unwrap();
+        workspace.clear_asset_caches().unwrap();
+        let _ = old_caches
+            .get_or_init_package_index("stale", || Ok(vec!["stale|lib/old.dart".to_owned()]))
+            .unwrap();
+        let refreshed = workspace.find_assets("app", "**").unwrap();
+        assert!(!Arc::ptr_eq(&all_first, &refreshed));
+        assert_eq!(
+            &*refreshed,
+            &[
+                "app|.dart_tool/package_config.json",
+                "app|lib/a.dart",
+                "app|lib/b.dart",
+                "app|pubspec.yaml",
+            ]
+        );
+        assert!(
+            !workspace
+                .current_asset_caches()
+                .unwrap()
+                .asset_index
+                .read()
+                .unwrap()
+                .contains_key("stale")
+        );
     }
 }

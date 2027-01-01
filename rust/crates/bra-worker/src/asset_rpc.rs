@@ -533,7 +533,8 @@ fn collect_glob_member_parts(
     let mut candidates: BTreeSet<String> = context
         .workspace
         .find_assets(package, pattern)?
-        .into_iter()
+        .iter()
+        .cloned()
         .chain(
             context
                 .visibility
