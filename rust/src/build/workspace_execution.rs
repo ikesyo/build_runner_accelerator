@@ -13,19 +13,19 @@ use super::planning::PlannedActions;
 use super::prefilter::Prefilters;
 use super::results::record_build_result;
 use super::transaction::PendingTransaction;
-use super::workspace_ready::{ReadyApplications, ReadyPriority};
+use super::workspace_ready::{ReadyApplications, ReadyInputs, ReadyPriority};
 use crate::builder::{BuilderKind, ConfiguredBuilder};
 use crate::graph::GraphState;
 use crate::metrics::{SchedulerMetrics, summary_enabled};
 use crate::plan::BuildSpec;
 use crate::protocol::BuildResult;
 use crate::worker::{
-    BuildRequest, InputQueue, WorkerPool, WorkspaceBaseline, WorkspaceDispatch, WorkspaceLease,
-    shared_analysis_cache_enabled,
+    BuildRequest, InputQueue, WorkerPool, WorkspaceBaseline, WorkspaceDispatch, WorkspaceEvent,
+    WorkspaceLease, shared_analysis_cache_enabled,
 };
 use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 
@@ -817,11 +817,135 @@ struct PreparedApplication {
     baseline_capture: Option<u64>,
 }
 
+const NORMAL_INPUTS_PER_SLOT: usize = 8;
+const POST_PROCESS_INPUTS_PER_SLOT: usize = 128;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ActivationDemand {
+    ready_normal: usize,
+    ready_pp: usize,
+    unstaffed_normal: usize,
+}
+
+/// Computes initial slot activation for a workspace dispatch. Adaptive
+/// expansion starts from seeded slots (or slot 0 when none are seeded) only
+/// when the shared analysis cache is enabled; otherwise (including the
+/// owner-pinned shared-cache-disabled path) all slots start active.
+fn initial_activated_slots(
+    slot_count: usize,
+    seeded: &[bool],
+    adaptive_expansion: bool,
+    shared_analysis: bool,
+) -> Vec<bool> {
+    if !adaptive_expansion || !shared_analysis {
+        vec![true; slot_count]
+    } else if seeded.iter().any(|&is_seeded| is_seeded) {
+        seeded.to_vec()
+    } else {
+        let mut flags = vec![false; slot_count];
+        if let Some(first) = flags.first_mut() {
+            *first = true;
+        }
+        flags
+    }
+}
+
+/// Bounds a single normal application's contribution to activation demand by
+/// its resolver participation cap so one large capped application cannot
+/// activate slots that are ineligible to join it.
+fn normal_application_demand(backlog: usize, resolver_cap: Option<usize>) -> usize {
+    match resolver_cap {
+        Some(cap) => backlog.min(cap.saturating_mul(NORMAL_INPUTS_PER_SLOT)),
+        None => backlog,
+    }
+}
+
+/// Width for proportional lease splitting: only workers that can actually
+/// join the application count, so a resolver-capped normal application does
+/// not reserve tail work for ineligible slots. Post-process applications
+/// are uncapped.
+fn lease_width(
+    shared_analysis: bool,
+    activated_count: usize,
+    resolver_cap: Option<usize>,
+    kind: BuilderKind,
+) -> usize {
+    if !shared_analysis {
+        return 1;
+    }
+    let activated = activated_count.max(1);
+    match (kind, resolver_cap) {
+        (BuilderKind::Normal, Some(cap)) => activated.min(cap.max(1)),
+        _ => activated,
+    }
+}
+
+/// Computes the monotonic target number of activated workspace slots from the
+/// currently ready backlog. Activation never shrinks within a dispatch and
+/// always respects the seeded-slot floor.
+fn target_activated_slots(
+    slot_count: usize,
+    seeded_count: usize,
+    activated_count: usize,
+    demand: ActivationDemand,
+) -> usize {
+    if slot_count == 0 {
+        return 0;
+    }
+    let mut target = seeded_count.max(1).max(activated_count);
+    target = target.max(demand.ready_normal.div_ceil(NORMAL_INPUTS_PER_SLOT));
+    target = target.max(demand.ready_pp.div_ceil(POST_PROCESS_INPUTS_PER_SLOT));
+    if demand.unstaffed_normal > activated_count {
+        target = target.max(activated_count.saturating_add(1));
+    }
+    target.min(slot_count)
+}
+
+/// Returns an updated post-process batch hint when every completed result
+/// succeeded (or was not triggered) and reported action execution timing.
+/// Normal builders never carry estimates across applications.
+fn post_process_hint_update(
+    kind: BuilderKind,
+    results: &[BuildResult],
+    estimate: Option<u128>,
+) -> Option<u128> {
+    if kind != BuilderKind::PostProcess || results.is_empty() {
+        return None;
+    }
+    let valid = results.iter().all(|result| {
+        (result.status == "success" || result.status == "not_triggered")
+            && result.execution_us.is_some()
+    });
+    valid.then_some(estimate).flatten()
+}
+
+/// Inserts an application into `ready_inputs` unless it is a normal-kind
+/// application currently saturated at the resolver cap. Post-process
+/// applications and uncapped dispatches are always inserted.
+fn insert_ready_input(
+    ready_inputs: &mut ReadyInputs,
+    index: usize,
+    builder: &ConfiguredBuilder,
+    remaining: usize,
+    in_flight: usize,
+    owner: Option<usize>,
+    resolver_cap: Option<usize>,
+) {
+    if builder.definition.kind == BuilderKind::Normal
+        && resolver_cap.is_some_and(|cap| in_flight >= cap)
+    {
+        ready_inputs.remove(index);
+        return;
+    }
+    ready_inputs.insert(index, &builder.package, remaining, in_flight, owner);
+}
+
 #[derive(Default)]
 struct Application {
     prepared: Option<PreparedApplication>,
     inputs: InputQueue,
     in_flight: usize,
+    in_flight_inputs: usize,
     completed: usize,
     owner: Option<usize>,
 }
@@ -918,9 +1042,19 @@ impl Schedule<'_> {
         let mut applications = (0..builders.len())
             .map(|_| Application::default())
             .collect::<Vec<_>>();
-        let mut running = vec![None; dispatch.worker_count()];
-        let mut packages = dispatch.initial_packages();
+        let slot_count = dispatch.worker_count();
+        let seeded = dispatch.seeded_slots();
+        debug_assert_eq!(seeded.len(), slot_count);
+        let adaptive_expansion = dispatch.adaptive_expansion();
+        let resolver_cap = dispatch.resolver_cap();
+        let seeded_count = seeded.iter().filter(|&&is_seeded| is_seeded).count();
+        let mut started = seeded.to_vec();
         let shared_analysis = shared_analysis_cache_enabled();
+        let mut activated =
+            initial_activated_slots(slot_count, seeded, adaptive_expansion, shared_analysis);
+        let mut activated_count = activated.iter().filter(|&&active| active).count();
+        let mut running = vec![None; slot_count];
+        let mut packages = dispatch.initial_packages();
         let mut dirty_by_application: BTreeMap<BuilderSlot<'_>, Vec<&BuildSpec>> = BTreeMap::new();
         for spec in self.dirty {
             dirty_by_application
@@ -953,6 +1087,7 @@ impl Schedule<'_> {
             None
         };
         let mut dep_graph_phases: BTreeMap<String, (u8, u32)> = BTreeMap::new();
+        let mut post_process_hints: HashMap<String, u128> = HashMap::new();
         let mut guard =
             normal_phase_dag.then(|| SpeculativeGuard::new(builders, self.dirty, self.pending));
         for (group_index, group) in groups.into_iter().enumerate() {
@@ -1002,99 +1137,163 @@ impl Schedule<'_> {
                         }
                         ready.finish(index);
                     } else {
+                        let hint = (builder.definition.kind == BuilderKind::PostProcess)
+                            .then(|| post_process_hints.get(&builder.definition.id).copied())
+                            .flatten();
                         applications[index].completed = 0;
-                        applications[index].inputs = InputQueue::new(prepared.requests.len());
+                        applications[index].in_flight_inputs = 0;
+                        applications[index].inputs =
+                            InputQueue::seeded(prepared.requests.len(), hint);
                         applications[index].prepared = Some(prepared);
-                        ready.inputs.insert(
+                        insert_ready_input(
+                            &mut ready.inputs,
                             index,
-                            &self.builders[index].package,
+                            &self.builders[index],
                             applications[index].inputs.remaining(),
                             0,
                             None,
+                            resolver_cap,
                         );
                     }
                 }
                 if remaining == 0 {
                     break;
                 }
-                for pass in 0..2 {
-                    for worker in 0..running.len() {
-                        if running[worker].is_some() {
+                if adaptive_expansion && activated_count < slot_count {
+                    let mut demand = ActivationDemand::default();
+                    for &index in &group {
+                        let app = &applications[index];
+                        let remaining_inputs = app.inputs.remaining();
+                        if app.prepared.is_none() || remaining_inputs == 0 {
                             continue;
                         }
-                        let package = packages[worker].as_deref();
-                        let selection = if pass == 0 {
-                            ready.inputs.choose_matching(worker, package)
-                        } else {
-                            ready.inputs.choose(worker, package)
-                        };
-                        let Some(index) = selection else {
-                            continue;
-                        };
-                        ready.inputs.remove(index);
-                        let app = &mut applications[index];
-                        let prepared = app.prepared.as_mut().unwrap();
-                        if prepared.baseline.is_none() {
-                            let builder = &self.builders[index];
-                            let cache = phase_baselines.entry(builder.phase).or_insert_with(|| {
-                                PhaseBaselineCache::new(self.plan.visibility.blocked_assets_cached(
-                                    builder.phase,
-                                    builder.definition.kind,
-                                    &BTreeSet::new(),
-                                ))
-                            });
-                            let capture_started = summary_metrics.then(std::time::Instant::now);
-                            let (baseline, kind) =
-                                cache.capture(self.transaction, &self.plan.visibility);
-                            if let Some(capture_started) = capture_started {
-                                metrics.baseline_capture_ns +=
-                                    capture_started.elapsed().as_nanos() as u64;
-                                metrics.baseline_captures += 1;
-                                match kind {
-                                    BaselineCaptureKind::Reused => metrics.baseline_reused += 1,
-                                    BaselineCaptureKind::Derived => metrics.baseline_derived += 1,
-                                    BaselineCaptureKind::Rebuilt => metrics.baseline_rebuilt += 1,
+                        let backlog = remaining_inputs + app.in_flight_inputs;
+                        match builders[index].definition.kind {
+                            BuilderKind::Normal => {
+                                demand.ready_normal +=
+                                    normal_application_demand(backlog, resolver_cap);
+                                if app.in_flight == 0 {
+                                    demand.unstaffed_normal += 1;
                                 }
                             }
-                            prepared.baseline = Some(baseline);
-                            prepared.baseline_capture = if is_normal_group
-                                && let Some(guard) = guard.as_ref()
-                                && phase_remaining
-                                    .keys()
-                                    .next()
-                                    .is_some_and(|&min_phase| min_phase < builder.phase)
-                            {
-                                Some(guard.capture_marker())
-                            } else {
-                                None
-                            };
+                            BuilderKind::PostProcess => {
+                                demand.ready_pp += backlog;
+                            }
                         }
-                        let width = if shared_analysis { running.len() } else { 1 };
-                        let range = app.inputs.take(width).expect("ready input queue");
-                        dispatch.send(
-                            worker,
-                            WorkspaceLease {
-                                trace_context: crate::telemetry::capture(),
-                                queued: None,
-                                application: index,
-                                package: self.builders[index].package.clone(),
-                                requests: prepared.requests.clone(),
-                                range: range.clone(),
-                                baseline: prepared.baseline.as_ref().unwrap().clone(),
-                            },
-                        )?;
-                        ready.inputs.mark_started(index);
-                        app.owner.get_or_insert(worker);
-                        app.in_flight += 1;
-                        ready.inputs.insert(
-                            index,
-                            &self.builders[index].package,
-                            app.inputs.remaining(),
-                            app.in_flight,
-                            if shared_analysis { None } else { app.owner },
-                        );
-                        packages[worker] = Some(self.builders[index].package.clone());
-                        running[worker] = Some((index, range));
+                    }
+                    let target =
+                        target_activated_slots(slot_count, seeded_count, activated_count, demand);
+                    if target > activated_count {
+                        for active in &mut activated {
+                            if !*active {
+                                *active = true;
+                                activated_count += 1;
+                                if activated_count == target {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                for want_started in [true, false] {
+                    for pass in 0..2 {
+                        for worker in 0..slot_count {
+                            if !activated[worker]
+                                || running[worker].is_some()
+                                || started[worker] != want_started
+                            {
+                                continue;
+                            }
+                            let package = packages[worker].as_deref();
+                            let selection = if pass == 0 {
+                                ready.inputs.choose_matching(worker, package)
+                            } else {
+                                ready.inputs.choose(worker, package)
+                            };
+                            let Some(index) = selection else {
+                                continue;
+                            };
+                            ready.inputs.remove(index);
+                            let app = &mut applications[index];
+                            let prepared = app.prepared.as_mut().unwrap();
+                            if prepared.baseline.is_none() {
+                                let builder = &self.builders[index];
+                                let cache =
+                                    phase_baselines.entry(builder.phase).or_insert_with(|| {
+                                        PhaseBaselineCache::new(
+                                            self.plan.visibility.blocked_assets_cached(
+                                                builder.phase,
+                                                builder.definition.kind,
+                                                &BTreeSet::new(),
+                                            ),
+                                        )
+                                    });
+                                let capture_started = summary_metrics.then(std::time::Instant::now);
+                                let (baseline, kind) =
+                                    cache.capture(self.transaction, &self.plan.visibility);
+                                if let Some(capture_started) = capture_started {
+                                    metrics.baseline_capture_ns +=
+                                        capture_started.elapsed().as_nanos() as u64;
+                                    metrics.baseline_captures += 1;
+                                    match kind {
+                                        BaselineCaptureKind::Reused => metrics.baseline_reused += 1,
+                                        BaselineCaptureKind::Derived => {
+                                            metrics.baseline_derived += 1
+                                        }
+                                        BaselineCaptureKind::Rebuilt => {
+                                            metrics.baseline_rebuilt += 1
+                                        }
+                                    }
+                                }
+                                prepared.baseline = Some(baseline);
+                                prepared.baseline_capture = if is_normal_group
+                                    && let Some(guard) = guard.as_ref()
+                                    && phase_remaining
+                                        .keys()
+                                        .next()
+                                        .is_some_and(|&min_phase| min_phase < builder.phase)
+                                {
+                                    Some(guard.capture_marker())
+                                } else {
+                                    None
+                                };
+                            }
+                            let width = lease_width(
+                                shared_analysis,
+                                activated_count,
+                                resolver_cap,
+                                self.builders[index].definition.kind,
+                            );
+                            let range = app.inputs.take(width).expect("ready input queue");
+                            dispatch.send(
+                                worker,
+                                WorkspaceLease {
+                                    trace_context: crate::telemetry::capture(),
+                                    queued: None,
+                                    application: index,
+                                    package: self.builders[index].package.clone(),
+                                    requests: prepared.requests.clone(),
+                                    range: range.clone(),
+                                    baseline: prepared.baseline.as_ref().unwrap().clone(),
+                                },
+                            )?;
+                            ready.inputs.mark_started(index);
+                            app.owner.get_or_insert(worker);
+                            app.in_flight += 1;
+                            app.in_flight_inputs += range.len();
+                            insert_ready_input(
+                                &mut ready.inputs,
+                                index,
+                                &self.builders[index],
+                                app.inputs.remaining(),
+                                app.in_flight,
+                                if shared_analysis { None } else { app.owner },
+                                resolver_cap,
+                            );
+                            packages[worker] = Some(self.builders[index].package.clone());
+                            started[worker] = true;
+                            running[worker] = Some((index, range));
+                        }
                     }
                 }
                 if running.iter().all(Option::is_none) {
@@ -1110,10 +1309,21 @@ impl Schedule<'_> {
                     last_dirty_normal.is_some_and(|last| group_index < last)
                 };
                 let wait = measure_wait_idle.then(|| {
-                    let idle_slots = running.iter().filter(|slot| slot.is_none()).count() as u64;
+                    let idle_slots = running
+                        .iter()
+                        .zip(&activated)
+                        .filter(|(slot, active)| **active && slot.is_none())
+                        .count() as u64;
                     (idle_slots, std::time::Instant::now())
                 });
-                let completed = dispatch.receive()?;
+                let completed = match dispatch.receive()? {
+                    WorkspaceEvent::Completed(completed) => completed,
+                    WorkspaceEvent::Failed { worker, error } => {
+                        return Err(io::Error::other(format!(
+                            "workspace worker {worker} failed: {error}"
+                        )));
+                    }
+                };
                 if let Some((idle_slots, start)) = wait {
                     metrics.normal_barrier_idle_slot_us +=
                         idle_slots * start.elapsed().as_micros() as u64;
@@ -1165,6 +1375,12 @@ impl Schedule<'_> {
                 ready.inputs.remove(completed.application);
                 let app = &mut applications[completed.application];
                 app.inputs.observe_results(completed.elapsed, &results);
+                let builder = &builders[completed.application];
+                let updated_hint = post_process_hint_update(
+                    builder.definition.kind,
+                    &results,
+                    app.inputs.estimate(),
+                );
                 let prepared = app.prepared.as_ref().unwrap();
                 for (spec, result) in prepared.specs[completed.range.clone()].iter().zip(results) {
                     record_build_result(
@@ -1175,14 +1391,20 @@ impl Schedule<'_> {
                         self.transaction,
                     )?;
                 }
+                if let Some(estimate) = updated_hint {
+                    post_process_hints.insert(builder.definition.id.clone(), estimate);
+                }
                 app.completed += completed.range.len();
                 app.in_flight -= 1;
-                ready.inputs.insert(
+                app.in_flight_inputs -= completed.range.len();
+                insert_ready_input(
+                    &mut ready.inputs,
                     completed.application,
-                    &self.builders[completed.application].package,
+                    &self.builders[completed.application],
                     app.inputs.remaining(),
                     app.in_flight,
                     if shared_analysis { None } else { app.owner },
+                    resolver_cap,
                 );
                 if app.completed == prepared.requests.len() {
                     let slot = builder_slot(&builders[completed.application]);
@@ -2780,5 +3002,318 @@ mod tests {
             assert_eq!(decision(&cache, &transaction), (false, false));
         }
         Ok(())
+    }
+
+    #[test]
+    fn lease_width_counts_only_eligible_workers() {
+        // Capped normal applications split leases across participating
+        // workers only, even when more slots are activated.
+        assert_eq!(lease_width(true, 16, Some(1), BuilderKind::Normal), 1);
+        assert_eq!(lease_width(true, 16, Some(2), BuilderKind::Normal), 2);
+        assert_eq!(lease_width(true, 2, Some(8), BuilderKind::Normal), 2);
+        assert_eq!(lease_width(true, 16, None, BuilderKind::Normal), 16);
+        // Post-process applications stay uncapped.
+        assert_eq!(lease_width(true, 16, Some(1), BuilderKind::PostProcess), 16);
+        // Shared-cache-disabled dispatch keeps width one.
+        assert_eq!(lease_width(false, 16, Some(2), BuilderKind::Normal), 1);
+        assert_eq!(lease_width(true, 0, Some(2), BuilderKind::Normal), 1);
+    }
+
+    #[test]
+    fn target_activated_slots_gates_expansion_on_demand() {
+        // Clean-scale normal backlog activates all slots immediately.
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 500,
+                    ready_pp: 0,
+                    unstaffed_normal: 10,
+                }
+            ),
+            8
+        );
+
+        // 1-file-scale stays at 1-2 slots.
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 1,
+                    ready_pp: 0,
+                    unstaffed_normal: 1,
+                }
+            ),
+            1
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 2,
+                    ready_pp: 0,
+                    unstaffed_normal: 2,
+                }
+            ),
+            2
+        );
+
+        // Post-process-only cheap backlog samples on 1 slot first before scaling.
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 0,
+                    ready_pp: 128,
+                    unstaffed_normal: 0,
+                }
+            ),
+            1
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 0,
+                    ready_pp: 129,
+                    unstaffed_normal: 0,
+                }
+            ),
+            2
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 0,
+                    ready_pp: 2048,
+                    unstaffed_normal: 0,
+                }
+            ),
+            8
+        );
+
+        // Unstaffed frontier grows by at most one slot per assignment round.
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 6,
+                    ready_pp: 0,
+                    unstaffed_normal: 6,
+                }
+            ),
+            2
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                2,
+                ActivationDemand {
+                    ready_normal: 6,
+                    ready_pp: 0,
+                    unstaffed_normal: 5,
+                }
+            ),
+            3
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                3,
+                ActivationDemand {
+                    ready_normal: 6,
+                    ready_pp: 0,
+                    unstaffed_normal: 3,
+                }
+            ),
+            3
+        );
+
+        // Seeded floor and monotonic activation never shrink activated slots.
+        assert_eq!(
+            target_activated_slots(8, 4, 4, ActivationDemand::default()),
+            4
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                2,
+                5,
+                ActivationDemand {
+                    ready_normal: 1,
+                    ready_pp: 0,
+                    unstaffed_normal: 1,
+                }
+            ),
+            5
+        );
+        // Target clamps to slot_count.
+        assert_eq!(
+            target_activated_slots(
+                3,
+                4,
+                1,
+                ActivationDemand {
+                    ready_normal: 100,
+                    ready_pp: 0,
+                    unstaffed_normal: 10,
+                }
+            ),
+            3
+        );
+        assert_eq!(
+            target_activated_slots(0, 0, 0, ActivationDemand::default()),
+            0
+        );
+
+        // Normal application demand is capped by resolver participation.
+        assert_eq!(normal_application_demand(500, None), 500);
+        assert_eq!(normal_application_demand(500, Some(2)), 16);
+        assert_eq!(normal_application_demand(5, Some(2)), 5);
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: normal_application_demand(500, Some(2)),
+                    ready_pp: 0,
+                    unstaffed_normal: 1,
+                }
+            ),
+            2
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: normal_application_demand(500, Some(2)) * 2,
+                    ready_pp: 0,
+                    unstaffed_normal: 2,
+                }
+            ),
+            4
+        );
+
+        // Shared-cache-disabled path activates all slots immediately.
+        assert_eq!(
+            initial_activated_slots(4, &[false, false, false, false], true, false),
+            vec![true, true, true, true]
+        );
+        assert_eq!(
+            initial_activated_slots(4, &[false, false, false, false], true, true),
+            vec![true, false, false, false]
+        );
+        assert_eq!(
+            initial_activated_slots(4, &[true, false, true, false], true, true),
+            vec![true, false, true, false]
+        );
+        assert_eq!(
+            initial_activated_slots(4, &[false, false, false, false], false, true),
+            vec![true, true, true, true]
+        );
+    }
+
+    #[test]
+    fn post_process_hint_update_accepts_only_timed_successful_post_process_results() {
+        let timed = |status: &str, micros: Option<u64>| {
+            let mut result = build_result(status);
+            result.execution_us = micros;
+            result
+        };
+
+        assert_eq!(
+            post_process_hint_update(
+                BuilderKind::PostProcess,
+                &[
+                    timed("success", Some(250)),
+                    timed("not_triggered", Some(10))
+                ],
+                Some(250)
+            ),
+            Some(250)
+        );
+        // Normal builders never record hints.
+        assert_eq!(
+            post_process_hint_update(
+                BuilderKind::Normal,
+                &[timed("success", Some(250))],
+                Some(250)
+            ),
+            None
+        );
+        // Missing execution_us or failing status suppresses hint update.
+        assert_eq!(
+            post_process_hint_update(
+                BuilderKind::PostProcess,
+                &[timed("success", Some(250)), timed("success", None)],
+                Some(250)
+            ),
+            None
+        );
+        assert_eq!(
+            post_process_hint_update(
+                BuilderKind::PostProcess,
+                &[timed("success", Some(250)), timed("error", Some(100))],
+                Some(250)
+            ),
+            None
+        );
+        assert_eq!(
+            post_process_hint_update(BuilderKind::PostProcess, &[], Some(250)),
+            None
+        );
+    }
+
+    #[test]
+    fn insert_ready_input_honors_explicit_resolver_cap_for_normal_apps_only() {
+        let normal_a = builder("a", 0, 0);
+        let normal_b = builder("b", 1, 0);
+        let mut post = builder("c", 2, 0);
+        Arc::make_mut(&mut post.definition).kind = BuilderKind::PostProcess;
+
+        // With cap = Some(2), normal app 0 stays selectable at in_flight = 1,
+        // is withheld at in_flight = 2 while app 1 remains selectable, and
+        // becomes selectable again once a completion drops in_flight to 1.
+        let mut ready = ReadyInputs::default();
+        insert_ready_input(&mut ready, 0, &normal_a, 20, 1, None, Some(2));
+        insert_ready_input(&mut ready, 1, &normal_b, 10, 1, None, Some(2));
+        assert_eq!(ready.choose(0, Some("a")), Some(0));
+
+        ready.remove(0);
+        insert_ready_input(&mut ready, 0, &normal_a, 15, 2, None, Some(2));
+        assert_eq!(ready.choose(0, Some("a")), Some(1));
+
+        insert_ready_input(&mut ready, 0, &normal_a, 15, 1, None, Some(2));
+        assert_eq!(ready.choose(0, Some("a")), Some(0));
+
+        // Post-process applications are never capped.
+        let mut post_ready = ReadyInputs::default();
+        insert_ready_input(&mut post_ready, 2, &post, 100, 4, None, Some(1));
+        assert_eq!(post_ready.choose(0, Some("c")), Some(2));
+
+        // Uncapped (None) keeps normal applications selectable regardless of in_flight.
+        let mut uncapped = ReadyInputs::default();
+        insert_ready_input(&mut uncapped, 0, &normal_a, 15, 4, None, None);
+        assert_eq!(uncapped.choose(0, Some("a")), Some(0));
     }
 }

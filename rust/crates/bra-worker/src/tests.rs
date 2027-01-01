@@ -659,7 +659,7 @@ fi
             disconnect_at: Option<usize>,
         ) -> io::Result<Self> {
             use super::super::workspace::{
-                ResetBlobCache, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+                ResetBlobCache, WorkspaceEvent, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
             };
             use std::sync::{OnceLock, mpsc};
 
@@ -755,7 +755,15 @@ fi
                 completed,
                 None,
             );
-            let completions = results.into_iter().collect();
+            let completions = results
+                .into_iter()
+                .map(|event| match event {
+                    WorkspaceEvent::Completed(completion) => completion,
+                    WorkspaceEvent::Failed { worker, error } => {
+                        panic!("unexpected worker {worker} failure in SwitchHarness: {error}")
+                    }
+                })
+                .collect();
             Ok(Self {
                 outcome,
                 completions,
@@ -1391,7 +1399,8 @@ fi
     #[test]
     fn workspace_wrong_reset_ack_retires_worker_without_sending_batch_frame() -> io::Result<()> {
         use super::super::workspace::{
-            ResetBlobCache, WorkspaceBaseline, WorkspaceLease, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceBaseline, WorkspaceEvent, WorkspaceLease,
+            WorkspaceWorkerFactory, run_worker,
         };
         use std::fs;
         use std::sync::{OnceLock, mpsc};
@@ -1564,7 +1573,9 @@ exit 0
                 None,
             );
 
-            let completion = results.recv().unwrap();
+            let WorkspaceEvent::Completed(completion) = results.recv().unwrap() else {
+                panic!("expected WorkspaceEvent::Completed");
+            };
             let req1: Value =
                 serde_json::from_reader(fs::File::open(root.path().join("request-1.json"))?)?;
             let req2: Value =

@@ -1348,7 +1348,8 @@ impl WorkerPool {
         run: impl FnOnce(&super::workspace::WorkspaceDispatch) -> io::Result<R>,
     ) -> io::Result<R> {
         use super::workspace::{
-            ResetBlobCache, WorkspaceDispatch, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceDispatch, WorkspaceEvent, WorkspaceWorkerFactory,
+            WorkspaceWorkerOutcome, panic_message, run_worker,
         };
         use std::sync::{OnceLock, mpsc};
         self.workspace_query_phase_count = None;
@@ -1438,6 +1439,15 @@ impl WorkerPool {
             .iter()
             .map(|seed| seed.as_ref().and_then(|parked| parked.package.clone()))
             .collect::<Vec<_>>();
+        let seeded = slot_seeds.iter().map(Option::is_some).collect::<Vec<_>>();
+        let probe_env = env::var("BUILD_RUNNER_ACCELERATOR_POOL_PROBE").ok();
+        let adaptive_expansion = adaptive_pool_enabled(probe_env.as_deref());
+        let resolver_cap_env = env::var("BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP").ok();
+        let resolver_cap = workspace_resolver_cap(
+            resolver_cap_env.as_deref(),
+            self.max_jobs,
+            shared_analysis_cache_enabled(),
+        );
         let artifact = match self.worker_artifact.clone() {
             Some(artifact) => OnceLock::from(Ok(artifact)),
             None => OnceLock::new(),
@@ -1463,11 +1473,27 @@ impl WorkerPool {
                 let (sender, receiver) = mpsc::sync_channel(1);
                 senders.push(sender);
                 let completed = completed.clone();
+                let failed_sender = completed.clone();
                 let factory = &factory;
                 let context = bra_telemetry::capture();
                 handles.push(scope.spawn(move || {
-                    let _context = bra_telemetry::attach(context);
-                    run_worker(index, factory, receiver, completed, seed)
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let _context = bra_telemetry::attach(context);
+                        run_worker(index, factory, receiver, completed, seed)
+                    })) {
+                        Ok(outcome) => outcome,
+                        Err(payload) => {
+                            let error = panic_message(payload);
+                            let _ = failed_sender.send(WorkspaceEvent::Failed {
+                                worker: index,
+                                error: error.clone(),
+                            });
+                            WorkspaceWorkerOutcome {
+                                error: Some(error),
+                                ..WorkspaceWorkerOutcome::default()
+                            }
+                        }
+                    }
                 }));
             }
             drop(completed);
@@ -1475,6 +1501,9 @@ impl WorkerPool {
                 leases: senders,
                 completions,
                 initial_packages,
+                seeded,
+                adaptive_expansion,
+                resolver_cap,
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&dispatch)))
                 .unwrap_or_else(|_| Err(io::Error::other("workspace controller panicked")));
@@ -1502,6 +1531,9 @@ impl WorkerPool {
                     self.resolver_resets += outcome.resets;
                     self.workspace_reset_metrics.add(outcome.reset_metrics);
                     self.retired_metrics.add(outcome.retired_metrics);
+                    if let Some(error) = outcome.error {
+                        worker_error.get_or_insert_with(|| io::Error::other(error));
+                    }
                     if let Some(parked) = outcome.parked {
                         returned_parked.push(parked);
                     }
@@ -1979,8 +2011,8 @@ pub use bra_core::flags::shared_analysis_cache_enabled;
 /// the cap entirely (every worker joins). Unset keeps the `max(jobs/2, 2)`
 /// default. This exists to measure how per-worker analysis warm-up trades
 /// against intra-builder parallelism on machines of different sizes.
-fn resolver_worker_cap() -> Option<usize> {
-    let value = env::var("BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP").ok()?;
+fn parse_resolver_worker_cap(raw: Option<&str>) -> Option<usize> {
+    let value = raw?;
     match value.parse::<usize>() {
         Ok(0) => Some(usize::MAX),
         Ok(cap) => Some(cap),
@@ -1988,6 +2020,38 @@ fn resolver_worker_cap() -> Option<usize> {
             eprintln!("BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP must be an integer; ignoring {value}");
             None
         }
+    }
+}
+
+fn resolver_worker_cap() -> Option<usize> {
+    parse_resolver_worker_cap(
+        env::var("BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Resolves the workspace normal-application participation cap. Extra
+/// participants duplicate per-worker analysis warm-up; measured on the
+/// synthetic workspace, capping participation at `max(ceil(max_jobs / 2), 2)`
+/// (clamped to `max_jobs`, mirroring the single-package default) reduces wall
+/// time, CPU, and RSS when the shared analysis cache is enabled. Explicit env
+/// overrides the default, `0` lifts the cap (`None`), invalid values warn and
+/// fall back to the default, and the shared-cache-disabled path stays uncapped.
+fn workspace_resolver_cap(
+    raw: Option<&str>,
+    max_jobs: usize,
+    shared_analysis_cache: bool,
+) -> Option<usize> {
+    if !shared_analysis_cache {
+        return None;
+    }
+    let cap =
+        parse_resolver_worker_cap(raw).unwrap_or_else(|| max_jobs.div_ceil(2).max(2.min(max_jobs)));
+    if cap >= max_jobs {
+        None
+    } else {
+        Some(cap.clamp(1, max_jobs))
     }
 }
 
@@ -2162,6 +2226,36 @@ mod tests {
         // Very large or expensive post-process phase expands to 4 in parallel.
         assert_eq!(adaptive_demand(999, 2, 4, false, 100, 13_000, 2), 4);
         assert_eq!(adaptive_demand(20, 2, 4, false, 5_000, 13_000, 2), 4);
+    }
+
+    #[test]
+    fn workspace_resolver_cap_defaults_when_shared_cache_enabled_and_honors_overrides() {
+        // Default mirrors single-package max(ceil(max_jobs / 2), 2) clamped to max_jobs.
+        assert_eq!(workspace_resolver_cap(None, 1, true), None);
+        assert_eq!(workspace_resolver_cap(None, 2, true), None);
+        assert_eq!(workspace_resolver_cap(None, 3, true), Some(2));
+        assert_eq!(workspace_resolver_cap(None, 4, true), Some(2));
+        assert_eq!(workspace_resolver_cap(None, 5, true), Some(3));
+        assert_eq!(workspace_resolver_cap(None, 8, true), Some(4));
+
+        // Explicit env overrides; 0 or >= max_jobs lifts the cap.
+        assert_eq!(workspace_resolver_cap(Some("0"), 8, true), None);
+        assert_eq!(workspace_resolver_cap(Some("8"), 8, true), None);
+        assert_eq!(workspace_resolver_cap(Some("16"), 8, true), None);
+        assert_eq!(workspace_resolver_cap(Some("1"), 1, true), None);
+        assert_eq!(workspace_resolver_cap(Some("1"), 2, true), Some(1));
+        assert_eq!(workspace_resolver_cap(Some("1"), 8, true), Some(1));
+        assert_eq!(workspace_resolver_cap(Some("3"), 8, true), Some(3));
+
+        // Invalid env warns and falls back to the default.
+        assert_eq!(workspace_resolver_cap(Some("invalid"), 8, true), Some(4));
+        assert_eq!(workspace_resolver_cap(Some("invalid"), 4, true), Some(2));
+        assert_eq!(workspace_resolver_cap(Some("invalid"), 2, true), None);
+
+        // Shared-cache-disabled path stays uncapped.
+        assert_eq!(workspace_resolver_cap(None, 8, false), None);
+        assert_eq!(workspace_resolver_cap(Some("2"), 8, false), None);
+        assert_eq!(workspace_resolver_cap(Some("invalid"), 8, false), None);
     }
 
     #[test]
@@ -2588,7 +2682,9 @@ done
     #[cfg(unix)]
     mod workspace_residency_tests {
         use super::*;
-        use crate::workspace::{WorkspaceBaseline, WorkspaceDispatch, WorkspaceLease};
+        use crate::workspace::{
+            WorkspaceBaseline, WorkspaceDispatch, WorkspaceEvent, WorkspaceLease,
+        };
         use bra_model::protocol::{
             BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic, write_frame,
         };
@@ -2839,7 +2935,12 @@ done
                     baseline: Arc::clone(baseline),
                 },
             )?;
-            dispatch.receive()
+            match dispatch.receive()? {
+                WorkspaceEvent::Completed(completion) => Ok(completion),
+                WorkspaceEvent::Failed { worker, error } => Err(io::Error::other(format!(
+                    "workspace worker {worker} failed: {error}"
+                ))),
+            }
         }
 
         #[test]
@@ -4376,6 +4477,266 @@ done
             let request = read_request(&root_c, 1, 1)?;
             assert_eq!(request["type"], "initialize");
             assert_eq!(request["root"], root_c.to_string_lossy().as_ref());
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_seeded_slots_startup_duration_and_worker_panic_handling()
+        -> io::Result<()> {
+            let (root, workspace) =
+                crate::test_support::TempDir::workspace("ws-seeded-startup-panic", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            write_spawn_replies(
+                &root.0,
+                1,
+                &[
+                    MockReply::Init,
+                    MockReply::empty_batch(),
+                    MockReply::empty_batch(),
+                    MockReply::boundary("pkg_a"),
+                    MockReply::empty_batch(),
+                ],
+            )?;
+            write_spawn_replies(&root.0, 2, &[MockReply::Init])?;
+
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+            let empty = source_baseline(&[]);
+
+            // Dispatch 1: neither slot seeded. First lease on slot 0 pays start+init;
+            // second lease on same package and baseline pays zero startup.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                1,
+                2,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(dispatch.seeded_slots(), &[false, false]);
+                    let first = run_lease(dispatch, 0, "pkg_a", &empty)?;
+                    assert!(first.results.is_ok());
+                    assert!(!first.startup.is_zero());
+                    let second = run_lease(dispatch, 0, "pkg_a", &empty)?;
+                    assert!(second.results.is_ok());
+                    assert_eq!(second.startup, std::time::Duration::ZERO);
+                    Ok(())
+                },
+            )?;
+
+            // Dispatch 2: slot 0 is seeded, slot 1 is not. Trigger a panic on slot 1,
+            // capture the Failed event outside the callback, and verify outcome.error
+            // still fails the dispatch even when the controller returns Ok.
+            let mut observed_seeded = None;
+            let mut observed_event = None;
+            let err = pool
+                .with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        observed_seeded = Some(dispatch.seeded_slots().to_vec());
+                        dispatch.send(
+                            1,
+                            WorkspaceLease {
+                                trace_context: None,
+                                queued: None,
+                                application: 1,
+                                package: "pkg_b".to_owned(),
+                                requests: single_request("pkg_b", 0),
+                                range: 0..5,
+                                baseline: Arc::clone(&empty),
+                            },
+                        )?;
+                        observed_event = Some(dispatch.receive()?);
+                        // Return Ok to prove outcome.error still fails the dispatch.
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(observed_seeded.as_deref(), Some(&[true, false][..]));
+            match observed_event {
+                Some(WorkspaceEvent::Failed { worker, error }) => {
+                    assert_eq!(worker, 1);
+                    assert!(
+                        error.contains("workspace worker thread panicked"),
+                        "{error}"
+                    );
+                    assert!(!error.contains("workspace controller panicked"), "{error}");
+                }
+                Some(WorkspaceEvent::Completed(_)) => {
+                    panic!("expected WorkspaceEvent::Failed on worker panic")
+                }
+                None => panic!("expected dispatch callback to receive WorkspaceEvent::Failed"),
+            }
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("workspace worker thread panicked"),
+                "{err_msg}"
+            );
+            assert!(
+                !err_msg.contains("workspace controller panicked"),
+                "{err_msg}"
+            );
+            assert_eq!(pool.metrics().active_workers, 1);
+
+            // Dispatch 2b: callback returns Ok without receiving the Failed event;
+            // the joined worker outcome must still fail dispatch and keep slot 0 parked.
+            write_spawn_replies(&root.0, 3, &[MockReply::Init])?;
+            let mut observed_seeded = None;
+            let err = pool
+                .with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        observed_seeded = Some(dispatch.seeded_slots().to_vec());
+                        dispatch.send(
+                            1,
+                            WorkspaceLease {
+                                trace_context: None,
+                                queued: None,
+                                application: 1,
+                                package: "pkg_b".to_owned(),
+                                requests: single_request("pkg_b", 0),
+                                range: 0..5,
+                                baseline: Arc::clone(&empty),
+                            },
+                        )?;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(observed_seeded.as_deref(), Some(&[true, false][..]));
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("workspace worker thread panicked"),
+                "{err_msg}"
+            );
+            assert!(
+                !err_msg.contains("workspace controller panicked"),
+                "{err_msg}"
+            );
+            assert_eq!(pool.metrics().active_workers, 1);
+
+            // Dispatch 3: controller error keeps precedence over worker outcome.error.
+            write_spawn_replies(&root.0, 4, &[MockReply::Init])?;
+            let mut observed_seeded = None;
+            let err = pool
+                .with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        observed_seeded = Some(dispatch.seeded_slots().to_vec());
+                        dispatch.send(
+                            1,
+                            WorkspaceLease {
+                                trace_context: None,
+                                queued: None,
+                                application: 1,
+                                package: "pkg_b".to_owned(),
+                                requests: single_request("pkg_b", 0),
+                                range: 0..5,
+                                baseline: Arc::clone(&empty),
+                            },
+                        )?;
+                        let _ = dispatch.receive()?;
+                        Err::<(), _>(io::Error::other("controller error wins"))
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(observed_seeded.as_deref(), Some(&[true, false][..]));
+            assert_eq!(err.to_string(), "controller error wins");
+            assert_eq!(pool.metrics().active_workers, 1);
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_first_lease_init_failure_fails_even_if_unconsumed() -> io::Result<()>
+        {
+            let (root, workspace) =
+                crate::test_support::TempDir::workspace("ws-init-fail-unconsumed", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            // Spawn 1 (slot 0): healthy across dispatch 1 and reused in dispatch 2.
+            write_spawn_replies(
+                &root.0,
+                1,
+                &[
+                    MockReply::Init,
+                    MockReply::empty_batch(),
+                    MockReply::boundary("pkg_a"),
+                    MockReply::empty_batch(),
+                ],
+            )?;
+            // Spawn 2 (slot 1): rejects initialize on its first lease.
+            write_spawn_replies(&root.0, 2, &[MockReply::Error("init rejected")])?;
+
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+            let empty = source_baseline(&[]);
+
+            let err = pool
+                .with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        // Dispatch a first lease to slot 1 whose initialize fails, then
+                        // return Ok without consuming its completion.
+                        dispatch.send(
+                            1,
+                            WorkspaceLease {
+                                trace_context: None,
+                                queued: None,
+                                application: 1,
+                                package: "pkg_b".to_owned(),
+                                requests: single_request("pkg_b", 0),
+                                range: 0..1,
+                                baseline: Arc::clone(&empty),
+                            },
+                        )?;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            let err_msg = err.to_string();
+            assert!(err_msg.contains("init rejected"), "{err_msg}");
+            assert!(
+                !err_msg.contains("workspace controller panicked"),
+                "{err_msg}"
+            );
+            assert_eq!(pool.workspace_query_phase_count, None);
+            assert_eq!(pool.metrics().active_workers, 1);
+
+            // Healthy slot 0 remained parked and serves the next dispatch without restart.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                1,
+                2,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(dispatch.seeded_slots(), &[true, false]);
+                    assert_eq!(
+                        dispatch.initial_packages(),
+                        vec![Some("pkg_a".to_owned()), None]
+                    );
+                    assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            assert_eq!(pool.metrics().worker_starts, 2);
             Ok(())
         }
     }

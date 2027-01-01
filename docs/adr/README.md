@@ -89,6 +89,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0075](0075-worker-aot-inlining.md) | Bound AOT worker inlining |
 | [0076](0076-workspace-watch.md) | Watch a fixed Pub workspace across incremental builds |
 | [0077](0077-output-and-macos-file-stamp-reuse.md) | File-stamp reuse for output checks, post-commit scans, and macOS APFS |
+| [0078](0078-workspace-pool-expansion.md) | Demand-gated workspace pool expansion and Resolver participation cap |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in
