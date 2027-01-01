@@ -34,7 +34,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0020](0020-batch-dep-read-resolve.md) | Batched dependency reads for the cycle walk |
 | [0021](0021-packed-shared-cache-stores.md) | Packed shared stores and digest-keyed dep lookups |
 | [0022](0022-packed-cache-write-and-migration-lifecycle.md) | Packed writes and legacy-entry cleanup |
-| [0023](0023-manifest-trigger-parser-isolation.md) | Trigger parser isolation |
+| [0023](0023-manifest-trigger-parser-isolation.md) | Trigger parser isolation; worker loading/command superseded by 0079 |
 | [0024](0024-cold-analysis-single-flight.md) | Single-flight cold analysis |
 | [0025](0025-packed-cache-publication-without-fsync.md) | Packed cache publication policy |
 | [0026](0026-byte-store-publication-index.md) | Byte-store publication index |
@@ -90,6 +90,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0076](0076-workspace-watch.md) | Watch a fixed Pub workspace across incremental builds |
 | [0077](0077-output-and-macos-file-stamp-reuse.md) | File-stamp reuse for output checks, post-commit scans, and macOS APFS |
 | [0078](0078-workspace-pool-expansion.md) | Demand-gated workspace pool expansion and Resolver participation cap |
+| [0079](0079-manifest-trigger-input-transport.md) | Pass loaded trigger inputs to the isolated trigger worker |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in

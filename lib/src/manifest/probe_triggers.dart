@@ -16,15 +16,18 @@ class ManifestTriggers {
 Future<ManifestTriggers> loadManifestTriggers(
   String root,
   String workerEntrypoint, {
-  String? configKey,
-  bool buildWorkspace = false,
+  required Map<String, Map<String, Object>> triggersByPackage,
 }) async {
   final temporary = await Directory.systemTemp.createTemp('manifest-triggers-');
+  final inputFile = File(p.join(temporary.path, 'triggers-input.json'));
   // A timed-out worker may survive termination. Never share its output path
   // with the source retry, or accept a response after a timeout.
   final workerResult = File(p.join(temporary.path, 'worker-result.json'));
   final sourceResult = File(p.join(temporary.path, 'source-result.json'));
   try {
+    await inputFile.writeAsString(
+      encodeManifestTriggerInputs(triggersByPackage),
+    );
     final worker = await _earlyWorkerCommand(root, workerEntrypoint);
     Future<ManifestTriggers?> run(
       String command,
@@ -46,11 +49,9 @@ Future<ManifestTriggers> loadManifestTriggers(
         try {
           final parsed = await run(worker.executable, [
             ...worker.arguments,
-            '--manifest-triggers',
-            root,
+            '--manifest-triggers-input',
+            inputFile.path,
             workerResult.path,
-            jsonEncode(configKey),
-            if (buildWorkspace) 'true',
           ], workerResult);
           if (parsed != null) executor = 'worker-${worker.kind}';
           return parsed;
@@ -71,10 +72,8 @@ Future<ManifestTriggers> loadManifestTriggers(
           [
             '--packages=$config',
             helper.toFilePath(),
-            root,
+            inputFile.path,
             sourceResult.path,
-            jsonEncode(configKey),
-            if (buildWorkspace) 'true',
           ],
           sourceResult,
           timeout: _sourceTriggerTimeout,

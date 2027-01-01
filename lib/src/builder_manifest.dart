@@ -63,8 +63,10 @@ Future<void> generateBuilderManifest(
   final triggers = await loadManifestTriggers(
     loaded.root,
     options.workerEntrypoint,
-    configKey: options.settings.config,
-    buildWorkspace: loaded.buildWorkspace,
+    triggersByPackage: {
+      for (final entry in loaded.configs.entries)
+        entry.key: entry.value.triggersByBuilder,
+    },
   );
   reportStage('triggers');
   final runtimeMappings = await _probeRuntimeMappings(

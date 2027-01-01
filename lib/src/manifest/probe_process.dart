@@ -225,6 +225,21 @@ Future<EarlyWorkerCommand?> _earlyWorkerCommand(
   );
 }
 
+const _earlyWorkerPollBackoff = <Duration>[
+  Duration(milliseconds: 5),
+  Duration(milliseconds: 10),
+  Duration(milliseconds: 20),
+  Duration(milliseconds: 50),
+];
+
+/// Returns the next backoff delay for [attempt], capped to [remaining].
+Duration earlyWorkerPollDelay(int attempt, Duration remaining) {
+  final delay = attempt < _earlyWorkerPollBackoff.length
+      ? _earlyWorkerPollBackoff[attempt]
+      : _earlyWorkerPollBackoff.last;
+  return delay < remaining ? delay : remaining;
+}
+
 /// An invocation-local readiness marker is useful only for identical inputs.
 /// Waiting for compilation is bounded separately from factory execution.
 Future<EarlyWorkerCommand?> waitForEarlyWorker(
@@ -234,6 +249,7 @@ Future<EarlyWorkerCommand?> waitForEarlyWorker(
   Duration timeout = const Duration(seconds: 90),
 }) async {
   final timer = Stopwatch()..start();
+  var attempt = 0;
   while (true) {
     try {
       final ready = jsonDecode(await File(readinessPath).readAsString());
@@ -265,8 +281,9 @@ Future<EarlyWorkerCommand?> waitForEarlyWorker(
     } on Object {
       return null;
     }
-    if (timer.elapsed >= timeout) return null;
-    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final remaining = timeout - timer.elapsed;
+    if (remaining <= Duration.zero) return null;
+    await Future<void>.delayed(earlyWorkerPollDelay(attempt++, remaining));
   }
 }
 

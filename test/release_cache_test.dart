@@ -221,6 +221,66 @@ void main() {
     },
   );
 
+  test(
+    'rejects a cached binary tampered with size and mtime restored',
+    () async {
+      final cache = await Directory.systemTemp.createTemp(
+        'build-runner-accelerator-cache-tamper-test-',
+      );
+      addTearDown(() => cache.delete(recursive: true));
+
+      const version = '0.24.0';
+      const target = 'linux-x64';
+      const binaryName = 'build_runner_accelerator';
+      final targetDirectory = Directory('${cache.path}/$version/$target');
+      await targetDirectory.create(recursive: true);
+      final binary = File('${targetDirectory.path}/$binaryName');
+      final originalBytes = utf8.encode('frontend-binary-v1');
+      await binary.writeAsBytes(originalBytes);
+      final originalMtime = await binary.lastModified();
+      final binaryDigest = crypto.sha256.convert(originalBytes).toString();
+      await File('${targetDirectory.path}/artifact.json').writeAsString(
+        jsonEncode({
+          'schema_version': 1,
+          'package_version': version,
+          'target': target,
+          'binary': binaryName,
+          'archive': 'build_runner_accelerator-linux-x64.tar.gz',
+          'archive_size': 1,
+          'archive_sha256': _sha256,
+          'binary_sha256': binaryDigest,
+        }),
+      );
+
+      expect(
+        await ReleaseCacheMetadata.validBinary(
+          cacheDirectory: cache.path,
+          version: version,
+          target: target,
+          binaryName: binaryName,
+        ),
+        binary.absolute.path,
+      );
+
+      final tamperedBytes = utf8.encode('Frontend-binary-v1');
+      expect(tamperedBytes.length, originalBytes.length);
+      await binary.writeAsBytes(tamperedBytes);
+      await binary.setLastModified(originalMtime);
+      expect(await binary.length(), originalBytes.length);
+      expect(await binary.lastModified(), originalMtime);
+
+      expect(
+        await ReleaseCacheMetadata.validBinary(
+          cacheDirectory: cache.path,
+          version: version,
+          target: target,
+          binaryName: binaryName,
+        ),
+        isNull,
+      );
+    },
+  );
+
   test('extracts the uniquely matching binary from a zip archive', () {
     final bytes = utf8.encode('frontend');
     final archive = Archive()

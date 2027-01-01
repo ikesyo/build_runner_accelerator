@@ -1,3 +1,4 @@
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:path/path.dart' as p;
@@ -83,27 +84,52 @@ class FrontendBinaryResolver {
     workspaceRoot: workspaceRoot,
   );
 
-  static Future<String> detectTarget() async {
-    final os = Platform.isMacOS
-        ? 'macos'
-        : Platform.isWindows
-        ? 'windows'
-        : Platform.isLinux
-        ? 'linux'
-        : throw UnsupportedError(
-            'Unsupported operating system: ${Platform.operatingSystem}',
-          );
-    var architecture = Platform.environment['PROCESSOR_ARCHITECTURE'] ?? '';
-    if (Platform.isWindows) {
-      final emulatedArchitecture =
-          Platform.environment['PROCESSOR_ARCHITEW6432'] ?? '';
+  static Future<String> detectTarget() => resolveTarget(
+    operatingSystem: Platform.operatingSystem,
+    environment: Platform.environment,
+    abi: Platform.isLinux || Platform.isMacOS ? _currentAbi() : null,
+    readFallbackArchitecture: () async {
+      final result = await Process.run('uname', ['-m']);
+      return result.exitCode == 0 ? result.stdout.toString().trim() : '';
+    },
+  );
+
+  /// Maps supported Linux and macOS ABIs to release target architectures.
+  /// Returns null for unrecognized or cross-OS ABIs so callers fall back.
+  static String? architectureFromAbi(String os, Abi abi) => switch ((os, abi)) {
+    ('linux', Abi.linuxX64) || ('macos', Abi.macosX64) => 'x64',
+    ('linux', Abi.linuxArm64) || ('macos', Abi.macosArm64) => 'arm64',
+    _ => null,
+  };
+
+  /// Resolves the release target using environment precedence, then [abi] on
+  /// POSIX platforms, and [readFallbackArchitecture] only when both are absent
+  /// or unrecognized.
+  static Future<String> resolveTarget({
+    required String operatingSystem,
+    required Map<String, String> environment,
+    Abi? abi,
+    Future<String> Function()? readFallbackArchitecture,
+  }) async {
+    final os = switch (operatingSystem) {
+      'macos' || 'windows' || 'linux' => operatingSystem,
+      _ => throw UnsupportedError(
+        'Unsupported operating system: $operatingSystem',
+      ),
+    };
+    var architecture = environment['PROCESSOR_ARCHITECTURE'] ?? '';
+    if (os == 'windows') {
+      final emulatedArchitecture = environment['PROCESSOR_ARCHITEW6432'] ?? '';
       if (architecture.isEmpty || architecture.toLowerCase() == 'x86') {
         architecture = emulatedArchitecture;
       }
-    }
-    if (architecture.isEmpty && !Platform.isWindows) {
-      final result = await Process.run('uname', ['-m']);
-      if (result.exitCode == 0) architecture = result.stdout.toString().trim();
+    } else if (architecture.isEmpty) {
+      if (abi != null) {
+        architecture = architectureFromAbi(os, abi) ?? '';
+      }
+      if (architecture.isEmpty && readFallbackArchitecture != null) {
+        architecture = await readFallbackArchitecture();
+      }
     }
     architecture = switch (architecture.toLowerCase()) {
       'aarch64' || 'arm64' || 'armv8' => 'arm64',
@@ -112,13 +138,21 @@ class FrontendBinaryResolver {
         'Unsupported CPU architecture: $architecture',
       ),
     };
-    if (Platform.isMacOS && architecture == 'x64') {
+    if (os == 'macos' && architecture == 'x64') {
       throw UnsupportedError(
         'macOS Intel (x86_64) is not supported by released frontend artifacts. '
         'Set BUILD_RUNNER_ACCELERATOR_BIN or run dart run build_runner directly.',
       );
     }
     return '$os-$architecture';
+  }
+
+  static Abi? _currentAbi() {
+    try {
+      return Abi.current();
+    } on UnsupportedError {
+      return null;
+    }
   }
 
   static String? _existingFile(String path) {

@@ -54,30 +54,33 @@ void _writeProbeCache(File? cacheFile, String responseText) {
   }
 }
 
-/// Derives the effective probe-cache key by mixing [cacheKey] with the Dart
-/// SDK version and an identity for every package in the probed packages'
-/// transitive dependency closure. A probed factory's observable behavior
-/// is set by all the code it can reach, so the identity must cover mutable
-/// (path/local) transitive dependencies — not only the directly probed
-/// packages. Entries under the pub cache (hosted/git) are addressed by
-/// name plus their versioned directory — they are immutable for a given
-/// version. Everywhere else the sources under `lib/` are digested, so
-/// editing a factory implementation or any code it depends on invalidates
-/// the cached mapping. The traversal follows `dev_dependencies` and
-/// `dependency_overrides` for the workspace's own packages — pub resolves
-/// those for the workspace, unlike in dependency pubspecs. Returns null
-/// when any reachable package's identity cannot be established; the caller
-/// then skips the cache entirely.
-Future<String?> _implementationScopedCacheKey(
+/// Combines [baseKey] with a three-state suffix returned by
+/// [implementationCacheKeySuffix]: `''` (no package imports), `null` (unknown
+/// identity, skipping the cache), or `'-<sha256>'`.
+String? combineScopedCacheKey(String baseKey, String? suffix) =>
+    suffix == null ? null : '$baseKey$suffix';
+
+/// Computes the implementation-identity suffix shared by the probe response
+/// and kernel-helper cache keys:
+/// - `''` when no request imports a `package:` URI
+/// - `null` when any reachable package's identity cannot be established
+/// - `'-<sha256>'` mixing the Dart SDK version and sorted package identities
+///
+/// A probed factory's observable behavior is set by all the code it can reach,
+/// so the identity covers mutable (path/local) transitive dependencies — not
+/// only the directly probed packages. Entries under the pub cache (hosted/git)
+/// are addressed by name plus their versioned directory. Everywhere else the
+/// sources under `lib/` are digested. The traversal follows `dev_dependencies`
+/// and `dependency_overrides` for the workspace's own packages.
+Future<String?> implementationCacheKeySuffix(
   String workspaceRoot,
   String packageConfigPath,
-  String cacheKey,
   List<FactoryProbeRequest> requests,
 ) async {
   final packageNames = <String?>{
     for (final request in requests) _importPackage(request),
   }..remove(null);
-  if (packageNames.isEmpty) return cacheKey;
+  if (packageNames.isEmpty) return '';
 
   Map<String, String> packageRoots;
   try {
@@ -130,7 +133,7 @@ Future<String?> _implementationScopedCacheKey(
   // The probe compiles and runs factories under the resolved Dart SDK, so
   // the recorded runtime types and mappings can change with it.
   final keyMaterial = 'dart-sdk:${Platform.version}\n${identities.join('\n')}';
-  return '$cacheKey-${sha256.convert(utf8.encode(keyMaterial))}';
+  return '-${sha256.convert(utf8.encode(keyMaterial))}';
 }
 
 Future<Map?> _loadPubspecMap(String root) async {
