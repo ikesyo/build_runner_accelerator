@@ -22,6 +22,8 @@ pub struct WorkspaceReadMetrics {
 }
 
 type FindAssetsCache = BTreeMap<(String, String), Vec<String>>;
+type PackageManifestFiles = [Option<Vec<u8>>; 2];
+type PackageManifestResults = Vec<io::Result<PackageManifestFiles>>;
 
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -214,15 +216,10 @@ impl Workspace {
                 .collect();
             let chunk_size = packages.len().div_ceil(workers);
             let chunks: Vec<&[(&str, &Path)]> = packages.chunks(chunk_size).collect();
-            let results: Vec<Vec<io::Result<[Option<Vec<u8>>; 2]>>> = std::thread::scope(|scope| {
+            let results: Vec<PackageManifestResults> = std::thread::scope(|scope| {
                 enum ChunkOutcome<'scope> {
-                    Spawned(
-                        std::thread::ScopedJoinHandle<
-                            'scope,
-                            Vec<io::Result<[Option<Vec<u8>>; 2]>>,
-                        >,
-                    ),
-                    Inline(Vec<io::Result<[Option<Vec<u8>>; 2]>>),
+                    Spawned(std::thread::ScopedJoinHandle<'scope, PackageManifestResults>),
+                    Inline(PackageManifestResults),
                 }
                 let mut outcomes = Vec::with_capacity(chunks.len());
                 for chunk in chunks {
@@ -769,7 +766,7 @@ fn stable_package_config_identity(config: &PackageConfigFile) -> String {
     digest_bytes(&bytes)
 }
 
-fn read_package_manifests(root: &Path) -> io::Result<[Option<Vec<u8>>; 2]> {
+fn read_package_manifests(root: &Path) -> io::Result<PackageManifestFiles> {
     // Pubspecs determine direct dependencies, including each output
     // package's dev dependencies. They can change before pub writes
     // an updated package graph or lockfile.
@@ -784,7 +781,7 @@ fn read_package_manifests(root: &Path) -> io::Result<[Option<Vec<u8>>; 2]> {
 fn hash_package_manifest_entry(
     hasher: &mut blake3::Hasher,
     package: &str,
-    files: &[Option<Vec<u8>>; 2],
+    files: &PackageManifestFiles,
 ) {
     hasher.update(package.as_bytes());
     hasher.update(&[0]);
