@@ -331,14 +331,17 @@ pub(super) fn backfill_source_fingerprints(
     let Some(digests) = pool.asset_digests() else {
         return;
     };
-    let missing = super::cutoff::missing_source_fingerprints(
-        state,
-        &plan.specs,
-        transaction,
-        expected_outputs,
-        digests,
-        || workspace.external_packages(),
-    );
+    let missing = {
+        let _scan = crate::wall::Span::new("cutoff_backfill_scan");
+        super::cutoff::missing_source_fingerprints(
+            state,
+            &plan.specs,
+            transaction,
+            expected_outputs,
+            digests,
+            || workspace.external_packages(),
+        )
+    };
     if missing.is_empty() {
         return;
     }

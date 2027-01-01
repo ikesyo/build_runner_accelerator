@@ -44,6 +44,7 @@ use crate::protocol::ApiFingerprintRecord;
 use crate::snapshot::Snapshot;
 use crate::worker::ApiUnitEvidence;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 
 /// The outcome of a stage 4 preflight: the actions whose resolver
 /// observations are proven unchanged, plus the fingerprints and edges the
@@ -97,6 +98,80 @@ pub(super) fn boundary_outcome(
     }
 }
 
+/// Lazy or pre-populated allowlist of pub-cache external package names.
+#[derive(Default)]
+pub(super) enum ExternalPackages<'a> {
+    #[default]
+    Empty,
+    #[cfg(test)]
+    Fixed(Arc<BTreeSet<String>>),
+    Lazy(&'a dyn Fn() -> Arc<BTreeSet<String>>),
+}
+
+impl ExternalPackages<'_> {
+    fn resolve(&self) -> Arc<BTreeSet<String>> {
+        match self {
+            Self::Empty => Arc::new(BTreeSet::new()),
+            #[cfg(test)]
+            Self::Fixed(packages) => Arc::clone(packages),
+            Self::Lazy(load) => load(),
+        }
+    }
+}
+
+/// Reusable assessment sets across an initial pass and a schedule-rescue
+/// retry so expensive generated-asset sets are built at most once.
+#[derive(Default)]
+pub(super) struct AssessScratch<'a> {
+    recorded_generated: Option<HashSet<&'a str>>,
+    combined_generated: Option<BTreeSet<String>>,
+}
+
+impl<'a> AssessScratch<'a> {
+    fn recorded_generated(&mut self, state: &'a GraphState) -> &HashSet<&'a str> {
+        self.recorded_generated.get_or_insert_with(|| {
+            state
+                .output_locations
+                .keys()
+                .map(String::as_str)
+                .chain(
+                    state
+                        .actions
+                        .values()
+                        .flat_map(|action| action.outputs.iter().map(String::as_str)),
+                )
+                .collect()
+        })
+    }
+
+    fn ensure_combined_generated(
+        &mut self,
+        state: &'a GraphState,
+        specs: &[BuildSpec],
+    ) -> &BTreeSet<String> {
+        if self.combined_generated.is_none() {
+            let recorded = self.recorded_generated(state);
+            let combined = recorded
+                .iter()
+                .map(|asset| (*asset).to_owned())
+                .chain(specs.iter().flat_map(|spec| spec.outputs.iter().cloned()))
+                .collect();
+            self.combined_generated = Some(combined);
+        }
+        self.combined_generated
+            .as_ref()
+            .expect("combined generated populated")
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_recorded_generated(generated: &'a BTreeSet<String>) -> Self {
+        Self {
+            recorded_generated: Some(generated.iter().map(String::as_str).collect()),
+            combined_generated: None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DeferralScope<'a> {
     pub(super) builders: &'a [ConfiguredBuilder],
@@ -107,7 +182,7 @@ pub(super) struct DeferralScope<'a> {
     /// Only units belonging to these packages are eligible for external
     /// constant folding; mutable path/local dependencies stay outside
     /// this set even when absent from the snapshot.
-    pub(super) external_packages: BTreeSet<String>,
+    pub(super) external_packages: ExternalPackages<'a>,
 }
 
 /// A preflight plan: the units to ask a worker about, and the
@@ -146,7 +221,7 @@ pub(super) struct Assessment {
     /// not the previous snapshot tracked them.
     external_units: BTreeSet<String>,
     /// The same package allowlist applies when baseline answers reveal more units.
-    external_packages: BTreeSet<String>,
+    external_packages: Arc<BTreeSet<String>>,
     /// Metrics-only blocker metadata (producer builder/phase, shared-part role).
     /// Populated only when diagnostics are enabled; empty when disabled.
     blocker_metadata: BTreeMap<String, BlockerAssetInfo>,
@@ -205,14 +280,15 @@ pub(super) fn assess(
     diagnostics: &mut CutoffDiagnostics,
 ) -> Option<Assessment> {
     let mut cycle_relevant = false;
+    let mut scratch = AssessScratch::with_recorded_generated(generated);
     assess_scheduled(
         state,
         specs,
         context,
         current_snapshot,
-        generated,
         scope,
         None,
+        &mut scratch,
         &mut cycle_relevant,
         diagnostics,
     )
@@ -224,14 +300,14 @@ pub(super) fn assess(
 /// so the caller can decide whether computing schedule evidence
 /// and re-running with it could change the outcome.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assess_scheduled(
-    state: &GraphState,
+pub(super) fn assess_scheduled<'a>(
+    state: &'a GraphState,
     specs: &[BuildSpec],
     context: &DirtyContext<'_>,
     current_snapshot: &Snapshot,
-    generated: &BTreeSet<String>,
     scope: &DeferralScope<'_>,
     schedule: Option<&BTreeSet<String>>,
+    scratch: &mut AssessScratch<'a>,
     cycle_relevant: &mut bool,
     diagnostics: &mut CutoffDiagnostics,
 ) -> Option<Assessment> {
@@ -240,9 +316,9 @@ pub(super) fn assess_scheduled(
         specs,
         context,
         current_snapshot,
-        generated,
         scope,
         schedule,
+        scratch,
         cycle_relevant,
         diagnostics,
         gate::gate_enabled(),
@@ -250,22 +326,24 @@ pub(super) fn assess_scheduled(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn assess_scheduled_with_gate(
-    state: &GraphState,
+pub(super) fn assess_scheduled_with_gate<'a>(
+    state: &'a GraphState,
     specs: &[BuildSpec],
     context: &DirtyContext<'_>,
     current_snapshot: &Snapshot,
-    generated: &BTreeSet<String>,
     scope: &DeferralScope<'_>,
     schedule: Option<&BTreeSet<String>>,
+    scratch: &mut AssessScratch<'a>,
     cycle_relevant: &mut bool,
     diagnostics: &mut CutoffDiagnostics,
     gate_enabled: bool,
 ) -> Option<Assessment> {
     let changed = context.changed();
     diagnostics.changed_units = changed.len();
-    diagnostics.generated_assets = generated.len();
     if changed.is_empty() || state.actions.is_empty() {
+        if diagnostics.enabled {
+            diagnostics.generated_assets = scratch.recorded_generated(state).len();
+        }
         return None;
     }
     let tainted = context.tainted();
@@ -367,9 +445,14 @@ pub(super) fn assess_scheduled_with_gate(
     }
     drop(candidates_span);
     if candidates.is_empty() {
+        if diagnostics.enabled {
+            diagnostics.generated_assets = scratch.recorded_generated(state).len();
+        }
         return None;
     }
     diagnostics.total_candidates = candidates.len();
+    let recorded_generated = scratch.recorded_generated(state);
+    diagnostics.generated_assets = recorded_generated.len();
     let closure_span = crate::wall::Span::new("cutoff_assess_closure");
     // Every changed unit in the candidates' recorded closures needs
     // a current fingerprint and refreshed edges for the comparison.
@@ -380,7 +463,6 @@ pub(super) fn assess_scheduled_with_gate(
         .flat_map(|candidate| candidate.roots.iter().map(String::as_str))
         .collect();
     let closure = forward_closure(&recorded, &all_roots);
-    let recorded_generated = generated;
     let mut declared_outputs: Option<HashSet<&str>> = None;
     let mut is_known_generated = |asset: &str| -> bool {
         if recorded_generated.contains(asset) {
@@ -458,12 +540,12 @@ pub(super) fn assess_scheduled_with_gate(
     let generated_in_closure = if recorded_generated.len() <= closure.len() {
         recorded_generated
             .iter()
-            .filter(|asset| closure.contains(*asset))
+            .filter(|asset| closure.contains(**asset))
             .count()
     } else {
         closure
             .iter()
-            .filter(|asset| recorded_generated.contains(*asset))
+            .filter(|asset| recorded_generated.contains(**asset))
             .count()
     };
     let builder_count = candidates
@@ -487,11 +569,7 @@ pub(super) fn assess_scheduled_with_gate(
     if withdrew {
         return None;
     }
-    let generated: BTreeSet<_> = recorded_generated
-        .iter()
-        .cloned()
-        .chain(specs.iter().flat_map(|spec| spec.outputs.iter().cloned()))
-        .collect();
+    let generated = scratch.ensure_combined_generated(state, specs);
     let deleted: BTreeSet<String> = changed
         .iter()
         .filter(|asset| {
@@ -522,17 +600,20 @@ pub(super) fn assess_scheduled_with_gate(
     let stability_inputs = StabilityInputs {
         changed: &changed_set,
         tainted,
-        generated: &generated,
+        generated,
         current_snapshot,
         conflicts: &scope.conflicts,
         schedule,
     };
-    let mut reachability =
-        if !state.was_filtered && generated.iter().any(|asset| closure.contains(asset)) {
-            Reachability::build(&recorded, &generated)
-        } else {
-            Reachability::cached(&recorded, &generated)
-        };
+    let mut reachability = if !state.was_filtered
+        && generated
+            .iter()
+            .any(|asset| closure.contains(asset.as_str()))
+    {
+        Reachability::build(&recorded, generated)
+    } else {
+        Reachability::cached(&recorded, generated)
+    };
     // Early exit: when the recorded graph alone proves every
     // candidate reaches a certainly blocked generated asset or a
     // deleted/appeared unit, the full stability proof below would
@@ -604,13 +685,12 @@ pub(super) fn assess_scheduled_with_gate(
                     // still unblock it, and the caller retries with
                     // the bound when it can.
                     let blocked: Vec<&String> = certainly_blocked.iter().collect();
-                    if any_producer_on_cycle(state, specs, &generated, &mut reachability, &blocked)
-                    {
+                    if any_producer_on_cycle(state, specs, generated, &mut reachability, &blocked) {
                         *cycle_relevant = true;
                     }
                 }
                 let early_blocker_metadata = diagnostics.enabled.then(|| {
-                    build_blocker_metadata(state, specs, &generated, scope.shared_libraries)
+                    build_blocker_metadata(state, specs, generated, scope.shared_libraries)
                 });
                 // Metrics-only reachability over `certainly_blocked`; uses SCC
                 // bitsets under the word limit, falling back to bounded cached
@@ -725,26 +805,35 @@ pub(super) fn assess_scheduled_with_gate(
             query.insert(asset.clone(), obligation.digest.clone());
         }
     }
-    if !blocked_targets.is_empty() || !conditional_targets.is_empty() || !lifecycle.is_empty() {
-        let [
+    let reverse_sets =
+        (!blocked_targets.is_empty() || !conditional_targets.is_empty() || !lifecycle.is_empty())
+            .then(|| {
+                let _reverse_span = crate::wall::Span::new("cutoff_assess_reverse");
+                reverse_reachable_sets(
+                    &recorded,
+                    &all_roots,
+                    &closure,
+                    [
+                        &blocked_targets,
+                        &lifecycle,
+                        &conditional_targets,
+                        &shared_assets,
+                    ],
+                )
+            });
+    // Convert borrowed closure to owned membership after the gate proceeds
+    // and before mutating `candidates`, which `all_roots` and `closure` borrow.
+    let recorded_closure: BTreeSet<String> = closure.into_iter().map(str::to_owned).collect();
+    drop(all_roots);
+    if let Some(
+        [
             generated_roots,
             lifecycle_roots,
             conditional_roots,
             shared_roots,
-        ] = {
-            let _reverse_span = crate::wall::Span::new("cutoff_assess_reverse");
-            reverse_reachable_sets(
-                &recorded,
-                &all_roots,
-                &closure,
-                [
-                    &blocked_targets,
-                    &lifecycle,
-                    &conditional_targets,
-                    &shared_assets,
-                ],
-            )
-        };
+        ],
+    ) = reverse_sets
+    {
         let _deferred_span = crate::wall::Span::new("cutoff_assess_deferred");
         let specs_by_key: BTreeMap<_, _> =
             specs.iter().map(|spec| (spec.action_key(), spec)).collect();
@@ -896,7 +985,7 @@ pub(super) fn assess_scheduled_with_gate(
             }
             let skipped_blocker_metadata = diagnostics
                 .enabled
-                .then(|| build_blocker_metadata(state, specs, &generated, scope.shared_libraries));
+                .then(|| build_blocker_metadata(state, specs, generated, scope.shared_libraries));
             let skipped_blocker_universe: BTreeSet<String> = if diagnostics.enabled {
                 stability
                     .blocked
@@ -1014,14 +1103,16 @@ pub(super) fn assess_scheduled_with_gate(
     // supplies both folds without an obligation. Pub-cache sources
     // use a constant even when a recorded read put them in the snapshot.
     let mut external_units = BTreeSet::new();
-    for asset in &closure {
+    let mut external_packages: Option<Arc<BTreeSet<String>>> = None;
+    for asset in &recorded_closure {
         if generated.contains(asset)
             || changed.contains(asset.as_str())
             || stability::fingerprint_bound(state, asset)
         {
             continue;
         }
-        if is_external(asset, &scope.external_packages) {
+        let packages = external_packages.get_or_insert_with(|| scope.external_packages.resolve());
+        if is_external(asset, packages) {
             external_units.insert(asset.clone());
         } else if let Some(previous) = state.assets.get(asset)
             && previous.exists
@@ -1030,12 +1121,25 @@ pub(super) fn assess_scheduled_with_gate(
             query.insert(asset.clone(), previous.digest.clone());
         }
     }
+    let external_packages = external_packages.unwrap_or_else(|| scope.external_packages.resolve());
     diagnostics.baseline_units = baseline.len();
     diagnostics.query_units = query.len();
     let blocker_metadata = if diagnostics.enabled {
-        build_blocker_metadata(state, specs, &generated, scope.shared_libraries)
+        build_blocker_metadata(state, specs, generated, scope.shared_libraries)
     } else {
         BTreeMap::new()
+    };
+    let owned_generated = if schedule.is_none() && *cycle_relevant {
+        scratch
+            .combined_generated
+            .as_ref()
+            .expect("combined generated populated")
+            .clone()
+    } else {
+        scratch
+            .combined_generated
+            .take()
+            .expect("combined generated populated")
     };
     Some(Assessment {
         query: query.into_iter().collect(),
@@ -1045,13 +1149,13 @@ pub(super) fn assess_scheduled_with_gate(
         appeared,
         unstable_generated: stability.blocked,
         conditional_assets: stability.may_run.into_keys().collect(),
-        generated,
+        generated: owned_generated,
         changed: changed_set.into_iter().map(str::to_owned).collect(),
         baseline,
         shared_assets: shared_assets.into_iter().map(str::to_owned).collect(),
-        recorded_closure: closure,
+        recorded_closure,
         external_units,
-        external_packages: scope.external_packages.clone(),
+        external_packages,
         blocker_metadata,
     })
 }
@@ -1143,25 +1247,32 @@ pub(super) fn evaluate(
         base: &state.resolver_dep_graph,
         overrides: Some(&learned_edges),
     };
-    let expanded = (!learned_edges.is_empty()).then(|| forward_closure(&old_graph, &all_roots));
-    let old_closure = expanded.as_ref().unwrap_or(&assessment.recorded_closure);
+    let old_closure: HashSet<&str> = if !learned_edges.is_empty() {
+        forward_closure(&old_graph, &all_roots)
+    } else {
+        assessment
+            .recorded_closure
+            .iter()
+            .map(String::as_str)
+            .collect()
+    };
     // Adopted baseline edges describe the same committed bytes in both
     // views. Apply the same pub-cache rule to their newly reachable units,
     // never to units introduced only by refreshed imports.
     let mut external_units = assessment.external_units.len();
     let mut unbound_adopted = BTreeSet::new();
-    for asset in old_closure.difference(&assessment.recorded_closure) {
-        if bound_fingerprints.contains_key(asset) {
+    for &asset in &old_closure {
+        if assessment.recorded_closure.contains(asset) || bound_fingerprints.contains_key(asset) {
             continue;
         }
         if !assessment.generated.contains(asset)
             && !assessment.changed.contains(asset)
             && is_external(asset, &assessment.external_packages)
         {
-            bound_fingerprints.insert(asset.clone(), external_unit_fingerprint(seed, asset));
+            bound_fingerprints.insert(asset.to_owned(), external_unit_fingerprint(seed, asset));
             external_units += 1;
         } else {
-            unbound_adopted.insert(asset.as_str());
+            unbound_adopted.insert(asset);
         }
     }
     if diagnostics.enabled {
@@ -1170,7 +1281,7 @@ pub(super) fn evaluate(
             external_units,
             ..Default::default()
         };
-        for asset in old_closure {
+        for &asset in &old_closure {
             if !bound_fingerprints.contains_key(asset) {
                 counts.missing_units += 1;
                 if assessment.generated.contains(asset) {
@@ -1211,31 +1322,24 @@ pub(super) fn evaluate(
     let (old_folds, new_folds) = {
         let _fold_span = crate::wall::Span::new("cutoff_evaluate_fold");
         (
-            fold_map(old_closure, &old_graph, &old_fingerprints, seed),
+            fold_map(&old_closure, &old_graph, &old_fingerprints, seed),
             fold_map(&new_closure, &new_graph, &new_fingerprints, seed),
         )
     };
     let reverse_span = crate::wall::Span::new("cutoff_evaluate_reverse");
     let unclassified = || {
         new_closure
-            .union(old_closure)
+            .union(&old_closure)
+            .copied()
             .filter(|asset| !assessment.recorded_closure.contains(*asset))
     };
     let generated_targets = assessment
         .unstable_generated
         .iter()
         .map(String::as_str)
-        .chain(
-            unclassified()
-                .filter(|asset| assessment.generated.contains(*asset))
-                .map(String::as_str),
-        )
+        .chain(unclassified().filter(|asset| assessment.generated.contains(*asset)))
         .collect();
-    unanswered_targets.extend(
-        unclassified()
-            .filter(|asset| assessment.changed.contains(*asset))
-            .map(String::as_str),
-    );
+    unanswered_targets.extend(unclassified().filter(|asset| assessment.changed.contains(*asset)));
     let lifecycle_targets = assessment
         .deleted
         .iter()
@@ -1262,7 +1366,7 @@ pub(super) fn evaluate(
     ] = reverse_reachable_sets(
         &old_graph,
         &all_roots,
-        old_closure,
+        &old_closure,
         [
             &unbound_adopted,
             &generated_targets,
@@ -1337,7 +1441,7 @@ pub(super) fn evaluate(
                 assessment.generated.contains(*asset)
                     && !assessment.unstable_generated.contains(*asset)
             })
-            .cloned()
+            .map(str::to_owned)
             .collect()
     } else {
         BTreeSet::new()
@@ -1349,7 +1453,7 @@ pub(super) fn evaluate(
             .chain(&unclassified_generated)
             .chain(&assessment.conditional_assets)
             .chain(&assessment.shared_assets)
-            .filter(|asset| old_closure.contains(*asset))
+            .filter(|asset| old_closure.contains(asset.as_str()))
             .cloned()
             .collect()
     } else {
@@ -1362,7 +1466,7 @@ pub(super) fn evaluate(
             .chain(&unclassified_generated)
             .chain(&assessment.conditional_assets)
             .chain(&assessment.shared_assets)
-            .filter(|asset| new_closure.contains(*asset))
+            .filter(|asset| new_closure.contains(asset.as_str()))
             .cloned()
             .collect()
     } else {
@@ -1668,7 +1772,7 @@ pub(super) fn evaluate(
                 let roots: Vec<_> = candidate.roots.iter().map(String::as_str).collect();
                 let old = forward_closure(&old_graph, &roots);
                 let new = forward_closure(&new_graph, &roots);
-                if new.difference(&old).any(|asset| {
+                if new.difference(&old).any(|&asset| {
                     assessment.changed.contains(asset)
                         || assessment.generated.contains(asset)
                         || !bound_fingerprints.contains_key(asset)
@@ -1782,9 +1886,10 @@ pub(super) fn missing_source_fingerprints(
     transaction: &super::transaction::PendingTransaction,
     expected_outputs: &BTreeSet<String>,
     asset_digests: &BTreeMap<String, String>,
-    load_external_packages: impl FnOnce() -> BTreeSet<String>,
+    load_external_packages: impl FnOnce() -> Arc<BTreeSet<String>>,
 ) -> Vec<(String, String)> {
-    let mut roots = BTreeSet::new();
+    let mut roots: HashSet<&str> = HashSet::new();
+    let mut direct: HashSet<&str> = HashSet::new();
     for spec in specs {
         if !spec.instance.api_cutoff {
             continue;
@@ -1798,21 +1903,32 @@ pub(super) fn missing_source_fingerprints(
         {
             continue;
         }
-        roots.extend(action_resolver_roots(action));
+        // Always include entrypoints; exclude direct reads from resolver_reads
+        // (matching `action_resolver_roots`).
+        roots.extend(action.resolver_entrypoints.iter().map(String::as_str));
+        if !action.resolver_reads.is_empty() {
+            direct.clear();
+            direct.extend(action.reads.iter().map(String::as_str));
+            for asset in &action.resolver_reads {
+                if !direct.contains(asset.as_str()) {
+                    roots.insert(asset.as_str());
+                }
+            }
+        }
     }
     if roots.is_empty() {
         return Vec::new();
     }
-    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let root_refs: Vec<&str> = roots.into_iter().collect();
     let recorded = GraphView {
         base: &state.resolver_dep_graph,
         overrides: None,
     };
     let closure = forward_closure(&recorded, &root_refs);
     let mut load_external = Some(load_external_packages);
-    let mut external_packages: Option<BTreeSet<String>> = None;
+    let mut external_packages: Option<Arc<BTreeSet<String>>> = None;
     let mut missing = Vec::new();
-    for asset in &closure {
+    for &asset in &closure {
         if expected_outputs.contains(asset)
             || transaction.overlay.contains_key(asset)
             || transaction.deleted_overlay.contains(asset)
@@ -1837,8 +1953,9 @@ pub(super) fn missing_source_fingerprints(
         if is_external(asset, external) {
             continue;
         }
-        missing.push((asset.clone(), digest.clone()));
+        missing.push((asset.to_owned(), digest.clone()));
     }
+    missing.sort_by(|a, b| a.0.cmp(&b.0));
     missing
 }
 

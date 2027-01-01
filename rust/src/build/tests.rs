@@ -2445,6 +2445,153 @@ fn api_cutoff_evidence_waives_resolver_only_dirtiness() -> io::Result<()> {
 }
 
 #[test]
+fn digest_observation_matches_sequence_duplicates_and_options() {
+    use super::dirty;
+    let recorded = vec![
+        ("app|lib/a.g.dart", Some("d1".to_owned())),
+        ("app|lib/b.g.dart", None),
+    ];
+    let declared = vec![
+        vec![("app|lib/a.g.dart", Some("d1".to_owned()))],
+        vec![("app|lib/c.g.dart", Some("d2".to_owned()))],
+    ];
+    let obs = dirty::DigestObservation::from_digests(&recorded, &declared);
+    assert!(obs.matches(&recorded, &declared));
+
+    // Length mismatch (shorter or longer) must not match.
+    assert!(!obs.matches(&recorded, &declared[..1]));
+    let extra = vec![
+        vec![("app|lib/a.g.dart", Some("d1".to_owned()))],
+        vec![
+            ("app|lib/c.g.dart", Some("d2".to_owned())),
+            ("app|lib/d.g.dart", None),
+        ],
+    ];
+    assert!(!obs.matches(&recorded, &extra));
+
+    // Asset mismatch must not match.
+    let wrong_asset = vec![
+        ("app|lib/x.g.dart", Some("d1".to_owned())),
+        ("app|lib/b.g.dart", None),
+    ];
+    assert!(!obs.matches(&wrong_asset, &declared));
+
+    // Option/digest mismatch on a duplicate entry must not match.
+    let wrong_dup = vec![
+        vec![("app|lib/a.g.dart", Some("d-other".to_owned()))],
+        vec![("app|lib/c.g.dart", Some("d2".to_owned()))],
+    ];
+    assert!(!obs.matches(&recorded, &wrong_dup));
+    let none_vs_some = vec![
+        ("app|lib/a.g.dart", Some("d1".to_owned())),
+        ("app|lib/b.g.dart", Some("d0".to_owned())),
+    ];
+    assert!(!obs.matches(&none_vs_some, &declared));
+}
+
+#[test]
+fn digest_observation_rejects_physical_change_under_retained_output_rewriting() -> io::Result<()> {
+    use super::cutoff::CutoffEvidence;
+    use super::dirty;
+    use crate::metrics::FilesystemMetrics;
+    use crate::snapshot::AssetSnapshot;
+    let entry = "app|lib/entry.dart";
+    let dep = "app|lib/dep.dart";
+    let mut case = CutoffCase::new(entry, &[dep], &[dep])?;
+    let recorded_digest = crate::digest::digest_bytes(b"recorded-v1");
+    let output = case.spec.outputs[0].clone();
+    let output_rel = output.split('|').nth(1).expect("asset path");
+    let output_file = case.temporary.0.join(output_rel);
+    fs::create_dir_all(output_file.parent().expect("output parent"))?;
+    fs::write(&output_file, b"physical-v2")?;
+    case.old_snapshot.insert(
+        output.clone(),
+        AssetSnapshot {
+            stamp: None,
+            exists: true,
+            digest: recorded_digest.clone(),
+            size: b"recorded-v1".len() as u64,
+        },
+    );
+    case.state.assets.clone_from(&case.old_snapshot);
+    case.state
+        .actions
+        .get_mut(&case.key)
+        .unwrap()
+        .output_digests = BTreeMap::from([(output.clone(), recorded_digest.clone())]);
+
+    let mut current_snapshot = case.old_snapshot.clone();
+    current_snapshot.get_mut(dep).expect("dep recorded").digest = "v2".into();
+    let retained_outputs = BTreeSet::from([output.clone()]);
+    let context = case.state.dirty_context(&current_snapshot);
+
+    // Build schedule observation while disk holds physical-v2.
+    let (_, observation) = dirty::conservative_schedule(
+        &case.workspace,
+        &case.state,
+        &case.config,
+        "config",
+        &current_snapshot,
+        &case.plan,
+        &retained_outputs,
+        &context,
+        None,
+    )?;
+
+    let evidence = CutoffEvidence {
+        deferred: BTreeMap::new(),
+        clean_actions: BTreeSet::from([case.key.clone()]),
+        learned_edges: BTreeMap::new(),
+        learned: BTreeMap::new(),
+    };
+
+    // Control: while disk still holds physical-v2, observation matches and
+    // retained-output rewriting allows cutoff evidence to waive the action.
+    let matching = dirty::analyze_with_metrics(
+        &case.workspace,
+        &case.state,
+        &case.config,
+        "config",
+        &current_snapshot,
+        &case.plan,
+        &retained_outputs,
+        &mut FilesystemMetrics::default(),
+        Some(&evidence),
+        &context,
+        false,
+        Some(&observation),
+    )?;
+    assert!(
+        matching.dirty.iter().all(|d| d.action_key() != case.key),
+        "matching physical observation must preserve cutoff evidence"
+    );
+
+    // Change disk to different physical bytes (physical-v3). Retained-output
+    // rewriting would map both physical-v2 and physical-v3 to recorded-v1,
+    // but observation comparison precedes rewriting and must drop cutoff evidence.
+    fs::write(&output_file, b"physical-v3")?;
+    let diverged = dirty::analyze_with_metrics(
+        &case.workspace,
+        &case.state,
+        &case.config,
+        "config",
+        &current_snapshot,
+        &case.plan,
+        &retained_outputs,
+        &mut FilesystemMetrics::default(),
+        Some(&evidence),
+        &context,
+        false,
+        Some(&observation),
+    )?;
+    assert!(
+        diverged.dirty.iter().any(|d| d.action_key() == case.key),
+        "different physical digests under retained-output rewriting must not match"
+    );
+    Ok(())
+}
+
+#[test]
 fn api_cutoff_assess_excludes_actions_with_recorded_ast_access() -> io::Result<()> {
     use super::cutoff;
     let entry = "app|lib/entry.dart";

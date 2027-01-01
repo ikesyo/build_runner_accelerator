@@ -165,7 +165,7 @@ fn analyze_with_metrics_and_policy(
             deleted_actions: Vec::new(),
         });
     }
-    let (recorded_digests, spec_digests, observation) = sample_output_digests(
+    let (recorded_digests, spec_digests) = sample_output_digests(
         workspace,
         state,
         build_config,
@@ -178,7 +178,7 @@ fn analyze_with_metrics_and_policy(
     // observe the same files. If the outputs changed between the
     // samples, drop the evidence and plan exactly as without cutoff.
     let cutoff = match schedule_observation {
-        Some(expected) if *expected != observation => None,
+        Some(expected) if !expected.matches(&recorded_digests, &spec_digests) => None,
         _ => cutoff,
     };
     let roots = roots_from_sample(
@@ -268,8 +268,36 @@ struct DirtyRoots {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct DigestObservation(pub(super) Vec<(String, Option<String>)>);
 
-/// Samples the current output digests once and records the
-/// observation for later comparison.
+impl DigestObservation {
+    pub(super) fn from_digests(
+        recorded: &OutputDigests<'_>,
+        declared: &[OutputDigests<'_>],
+    ) -> Self {
+        Self(
+            recorded
+                .iter()
+                .chain(declared.iter().flatten())
+                .map(|(asset, digest)| ((*asset).to_owned(), digest.clone()))
+                .collect(),
+        )
+    }
+
+    pub(super) fn matches(
+        &self,
+        recorded: &OutputDigests<'_>,
+        declared: &[OutputDigests<'_>],
+    ) -> bool {
+        self.0
+            .iter()
+            .map(|(asset, digest)| (asset.as_str(), digest.as_deref()))
+            .eq(recorded
+                .iter()
+                .chain(declared.iter().flatten())
+                .map(|(asset, digest)| (*asset, digest.as_deref())))
+    }
+}
+
+/// Samples the current output digests once.
 fn sample_output_digests<'a>(
     workspace: &Workspace,
     state: &'a GraphState,
@@ -277,7 +305,7 @@ fn sample_output_digests<'a>(
     current_snapshot: &BTreeMap<String, crate::snapshot::AssetSnapshot>,
     specs: &'a [BuildSpec],
     scan_policy: Option<&crate::snapshot::ScanPolicy>,
-) -> io::Result<(OutputDigests<'a>, Vec<OutputDigests<'a>>, DigestObservation)> {
+) -> io::Result<(OutputDigests<'a>, Vec<OutputDigests<'a>>)> {
     let physical = match scan_policy {
         Some(policy) => crate::snapshot::PhysicalScan::with_policy(policy, Some(current_snapshot)),
         None => crate::snapshot::PhysicalScan::new(workspace, Some(current_snapshot)),
@@ -291,8 +319,8 @@ pub(super) fn sample_output_digests_with<'a>(
     build_config: &RustBuildConfig,
     specs: &'a [BuildSpec],
     physical: &crate::snapshot::PhysicalScan<'_>,
-) -> io::Result<(OutputDigests<'a>, Vec<OutputDigests<'a>>, DigestObservation)> {
-    let (recorded, declared) = collect_output_digests_with(
+) -> io::Result<(OutputDigests<'a>, Vec<OutputDigests<'a>>)> {
+    collect_output_digests_with(
         workspace,
         state,
         build_config,
@@ -302,15 +330,7 @@ pub(super) fn sample_output_digests_with<'a>(
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         },
-    )?;
-    let observation = DigestObservation(
-        recorded
-            .iter()
-            .chain(declared.iter().flatten())
-            .map(|(asset, digest)| (asset.to_string(), digest.clone()))
-            .collect(),
-    );
-    Ok((recorded, declared, observation))
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,7 +477,7 @@ pub(super) fn conservative_schedule(
             DigestObservation(Vec::new()),
         ));
     }
-    let (recorded_digests, spec_digests, observation) = sample_output_digests(
+    let (recorded_digests, spec_digests) = sample_output_digests(
         workspace,
         state,
         build_config,
@@ -465,6 +485,7 @@ pub(super) fn conservative_schedule(
         specs,
         scan_policy,
     )?;
+    let observation = DigestObservation::from_digests(&recorded_digests, &spec_digests);
     let roots = roots_from_sample(
         state,
         build_config,

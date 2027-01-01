@@ -401,7 +401,9 @@ impl Driver for CutoffDriver {
                 let specs = self.active_specs();
                 let generated = self.state.recorded_generated_assets();
                 let scope = DeferralScope {
-                    external_packages: BTreeSet::from(["ext".to_string()]),
+                    external_packages: ExternalPackages::Fixed(std::sync::Arc::new(
+                        BTreeSet::from(["ext".to_string()]),
+                    )),
                     ..DeferralScope::default()
                 };
                 let mut diag = CutoffDiagnostics::default();

@@ -1,4 +1,6 @@
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:analyzer/dart/analysis/utilities.dart';
 import 'package:build_runner_accelerator/src/api_fingerprint.dart';
@@ -460,8 +462,212 @@ int typed() {
       const source = 'int f() => 1;';
       final digest = blake3Hex(source.codeUnits);
       expect(cache.fingerprintFor(digest, source, package: 'app'), isNull);
+      cache.store(digest, null, package: 'app');
+
+      // Reopen the gate before asserting absence so the check is not vacuous
+      // (contains/lookupEntry always report absent while the gate is closed).
+      debugSetAstModelSupported(null);
       expect(cache.contains(digest, package: 'app'), isFalse);
+      expect(cache.lookupEntry(digest, package: 'app'), isNull);
     });
+
+    test('lookupEntry reports tri-state miss, unavailable, and hit', () {
+      final digest = blake3Hex(base.codeUnits);
+      expect(cache.lookupEntry(digest, package: 'app'), isNull);
+      expect(cache.lookupEntry(digest, package: 'unknown'), isNull);
+
+      final fp = cache.fingerprintFor(digest, base, package: 'app');
+      expect(fp, isNotNull);
+      expect(cache.lookupEntry(digest, package: 'app'), (fingerprint: fp));
+
+      const broken = 'class {';
+      final brokenDigest = blake3Hex(broken.codeUnits);
+      expect(
+        cache.fingerprintFor(brokenDigest, broken, package: 'app'),
+        isNull,
+      );
+      final marker = cache.lookupEntry(brokenDigest, package: 'app');
+      expect(marker, isNotNull);
+      expect(marker!.fingerprint, isNull);
+    });
+
+    test('malformed stored entries are treated as misses and repairable', () {
+      final storePath = '${dir.path}/malformed.bin';
+      final store = IndexedBlobStore(storePath);
+      final digestInvalidUtf8 = blake3Hex(utf8.encode('invalid-utf8'));
+      final digestShortHex = blake3Hex(utf8.encode('short-hex'));
+      final digestUpperHex = blake3Hex(utf8.encode('upper-hex'));
+      final digestBomOnly = blake3Hex(utf8.encode('bom-only'));
+
+      expect(
+        store.put('$digestInvalidUtf8@3.13', Uint8List.fromList([0xff, 0xfe])),
+        isTrue,
+      );
+      expect(
+        store.put(
+          '$digestShortHex@3.13',
+          Uint8List.fromList(utf8.encode('abc')),
+        ),
+        isTrue,
+      );
+      expect(
+        store.put(
+          '$digestUpperHex@3.13',
+          Uint8List.fromList(utf8.encode('A' * 64)),
+        ),
+        isTrue,
+      );
+
+      expect(
+        store.put(
+          '$digestBomOnly@3.13',
+          Uint8List.fromList([0xef, 0xbb, 0xbf]),
+        ),
+        isTrue,
+      );
+
+      final localCache = ApiFingerprintCache(store: store);
+      for (final d in [
+        digestInvalidUtf8,
+        digestShortHex,
+        digestUpperHex,
+        digestBomOnly,
+      ]) {
+        expect(localCache.lookupEntry(d, package: 'app'), isNull);
+        expect(localCache.contains(d, package: 'app'), isFalse);
+        expect(localCache.lookup(d, package: 'app'), isNull);
+      }
+
+      // Malformed entries must not have been cached as unavailable; a later
+      // computation repairs them.
+      final repaired = localCache.fingerprintFor(
+        digestInvalidUtf8,
+        base,
+        package: 'app',
+      );
+      expect(repaired, fingerprintOf(base));
+      expect(localCache.lookupEntry(digestInvalidUtf8, package: 'app'), (
+        fingerprint: repaired,
+      ));
+
+      // store() refuses values lookupEntry would reject, so they are
+      // neither persisted nor remembered as resident entries.
+      localCache.store(digestShortHex, 'not-a-fingerprint', package: 'app');
+      expect(localCache.lookupEntry(digestShortHex, package: 'app'), isNull);
+    });
+
+    test(
+      'resident LRU promotes hits, evicts oldest batch, and respects cap 0',
+      () {
+        final storePath = '${dir.path}/lru.bin';
+        final store = IndexedBlobStore(storePath);
+        final bounded = ApiFingerprintCache(store: store, maxEntries: 4);
+
+        final digests = <String>[
+          for (var i = 0; i < 5; i++) blake3Hex(utf8.encode('entry-$i')),
+        ];
+        final fps = <String>[
+          for (var i = 0; i < 5; i++) blake3Hex(utf8.encode('fp-$i')),
+        ];
+
+        for (var i = 0; i < 4; i++) {
+          bounded.store(digests[i], fps[i], package: 'app');
+        }
+        // Promote digests[0] so digests[1] becomes the oldest entry.
+        expect(bounded.lookupEntry(digests[0], package: 'app'), (
+          fingerprint: fps[0],
+        ));
+        // Inserting the 5th entry triggers a quarter-batch eviction (1 entry),
+        // evicting digests[1] while keeping digests[0], [2], [3], [4] resident.
+        bounded.store(digests[4], fps[4], package: 'app');
+
+        // Remove the backing store so only resident entries can answer.
+        store.close();
+        Directory('$storePath.generations').deleteSync(recursive: true);
+
+        expect(bounded.lookupEntry(digests[0], package: 'app'), (
+          fingerprint: fps[0],
+        ));
+        expect(bounded.lookupEntry(digests[1], package: 'app'), isNull);
+        expect(bounded.lookupEntry(digests[2], package: 'app'), (
+          fingerprint: fps[2],
+        ));
+        expect(bounded.lookupEntry(digests[3], package: 'app'), (
+          fingerprint: fps[3],
+        ));
+        expect(bounded.lookupEntry(digests[4], package: 'app'), (
+          fingerprint: fps[4],
+        ));
+
+        // Zero capacity disables resident caching entirely.
+        final zeroStorePath = '${dir.path}/zero.bin';
+        final zeroStore = IndexedBlobStore(zeroStorePath);
+        final zeroCap = ApiFingerprintCache(store: zeroStore, maxEntries: 0);
+        zeroCap.store(digests[0], fps[0], package: 'app');
+        expect(zeroCap.lookupEntry(digests[0], package: 'app'), (
+          fingerprint: fps[0],
+        ));
+        zeroStore.close();
+        Directory('$zeroStorePath.generations').deleteSync(recursive: true);
+        expect(zeroCap.lookupEntry(digests[0], package: 'app'), isNull);
+      },
+    );
+
+    test('closed AST model gate does not serve resident entries', () {
+      final storePath = '${dir.path}/gate.bin';
+      final store = IndexedBlobStore(storePath);
+      final localCache = ApiFingerprintCache(store: store);
+      final digest = blake3Hex(base.codeUnits);
+      final fp = localCache.fingerprintFor(digest, base, package: 'app');
+      expect(fp, isNotNull);
+
+      // Remove backing store so lookups can only come from resident memory.
+      store.close();
+      Directory('$storePath.generations').deleteSync(recursive: true);
+      expect(localCache.lookupEntry(digest, package: 'app'), (fingerprint: fp));
+
+      debugSetAstModelSupported(false);
+      addTearDown(() => debugSetAstModelSupported(null));
+      expect(localCache.lookupEntry(digest, package: 'app'), isNull);
+      expect(localCache.contains(digest, package: 'app'), isFalse);
+      expect(localCache.lookup(digest, package: 'app'), isNull);
+
+      debugSetAstModelSupported(null);
+      expect(localCache.lookupEntry(digest, package: 'app'), (fingerprint: fp));
+    });
+
+    test(
+      'failed persistent store put does not remember and invalidates resident',
+      () {
+        final digest = blake3Hex(base.codeUnits);
+        final fp = fingerprintOf(base);
+
+        // Store that rejects all puts must not remember the new value.
+        final rejectingStore = IndexedBlobStore(
+          '${dir.path}/reject.bin',
+          maxRecords: 0,
+        );
+        final rejectingCache = ApiFingerprintCache(store: rejectingStore);
+        rejectingCache.store(digest, fp, package: 'app');
+        expect(rejectingCache.lookupEntry(digest, package: 'app'), isNull);
+
+        // Store that fits an empty unavailable marker (85 bytes) but rejects a
+        // 64-byte fingerprint (149 bytes) must invalidate the resident marker
+        // when the larger put fails.
+        final tightPath = '${dir.path}/tight.bin';
+        final tightStore = IndexedBlobStore(tightPath, maxDataBytes: 100);
+        final tightCache = ApiFingerprintCache(store: tightStore);
+        tightCache.store(digest, null, package: 'app');
+        tightStore.close();
+        Directory('$tightPath.generations').deleteSync(recursive: true);
+        expect(tightCache.lookupEntry(digest, package: 'app'), (
+          fingerprint: null,
+        ));
+
+        tightCache.store(digest, fp, package: 'app');
+        expect(tightCache.lookupEntry(digest, package: 'app'), isNull);
+      },
+    );
   });
 
   group('shared store namespace', () {

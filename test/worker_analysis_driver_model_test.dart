@@ -28,6 +28,7 @@ import 'package:build_runner_accelerator/src/protocol.dart';
 import 'package:build_runner_accelerator/src/remote_build_step.dart';
 import 'package:build_runner_accelerator/src/resolver_host.dart'
     show ResolverInitializationProfile;
+import 'package:build_runner_accelerator/src/resolver_metrics.dart';
 import 'package:build_runner_accelerator/src/worker_action_runner.dart';
 import 'package:build_runner_accelerator/src/worker_analysis_driver_model.dart';
 import 'package:build_runner_accelerator/src/worker_resolvers.dart';
@@ -2729,6 +2730,326 @@ void main() {
         );
       },
     );
+
+    test(
+      'loader digestHit fast path populates cachedContentDigest when learning is enabled and respects BOM',
+      () async {
+        final previousVersions = ApiFingerprintCache.packageLanguageVersions;
+        addTearDown(
+          () => ApiFingerprintCache.packageLanguageVersions = previousVersions,
+        );
+        ApiFingerprintCache.packageLanguageVersions = {'app': '3.13'};
+
+        final packages = buildPackagesFor(
+          PackageConfig([Package('app', Uri.file('/app/'))]),
+          'app',
+        );
+        final plainId = AssetId('app', 'lib/digest_hit_plain.dart');
+        final bomId = AssetId('app', 'lib/digest_hit_bom.dart');
+        const plainSrc = 'int digestHitPlain() => 42;\n';
+        const bomBody = 'int digestHitBom() => 7;\n';
+        final plainBytes = utf8.encode(plainSrc);
+        final bomBytes = <int>[0xef, 0xbb, 0xbf, ...utf8.encode(bomBody)];
+        final plainDigest = blake3Hex(plainBytes);
+        final bomDigest = blake3Hex(bomBytes);
+        final bomTextDigest = blake3Hex(utf8.encode(bomBody));
+
+        Future<void> runLoad(
+          AssetId id,
+          List<int> bytes,
+          String frontendDigest, {
+          required bool learningEnabled,
+          required void Function(
+            WorkerAnalysisDriverModel model,
+            AssetReadCache readCache,
+          )
+          check,
+        }) async {
+          final model = WorkerAnalysisDriverModel();
+          model.setFingerprintLearningEnabled(learningEnabled);
+          final readCache = AssetReadCache({id: bytes});
+          final readableCache = <AssetId>{id};
+          final io = RemoteAssetReaderWriter(
+            readCache: readCache,
+            readableCache: readableCache,
+          );
+          final fs = RemoteBuilderFilesystem(
+            buildPackages: packages,
+            buildState: RemoteBuildState({'app'}, phaseCount: 4),
+            readerWriter: io,
+            inputRestrictions: const {},
+            assetDigests: {id.toString(): frontendDigest},
+          );
+          await model.takeLockAndStartBuild(
+            builderFilesystem: fs,
+            buildInputs: cleanBuildInputs(),
+          );
+          try {
+            io.beginAction(
+              rpc: _missingRpc(),
+              package: 'app',
+              primaryInput: null,
+              blockedAssets: const {},
+            );
+            try {
+              final step = BuildStepImpl(
+                inputId: id,
+                expectedOutputs: const [],
+                inputTracker: InputTracker(
+                  io.filesystem,
+                  primaryInput: id,
+                  builderLabel: 'test:builder',
+                ),
+                buildFilesystem: fs,
+                phase: 0,
+                resolvers: _UnusedResolvers(),
+                resourceManager: ResourceManager(),
+              );
+              await model.resolverClosureOf(step, id);
+            } finally {
+              io.endAction();
+            }
+            check(model, readCache);
+          } finally {
+            model.endBuildAndUnlock(clearGraph: true);
+          }
+        }
+
+        // First load warms AssetDepsCache under keyForDigest for both assets.
+        await runLoad(
+          plainId,
+          plainBytes,
+          plainDigest,
+          learningEnabled: false,
+          check: (_, _) {},
+        );
+        await runLoad(
+          bomId,
+          bomBytes,
+          bomDigest,
+          learningEnabled: false,
+          check: (_, _) {},
+        );
+
+        // Warm digestHit with learning disabled must not hash bytes eagerly.
+        await runLoad(
+          plainId,
+          plainBytes,
+          plainDigest,
+          learningEnabled: false,
+          check: (model, readCache) {
+            expect(readCache.contentFor(plainId)!.cachedContentDigest, isNull);
+            expect(model.learnedApiFingerprints(), isEmpty);
+          },
+        );
+
+        // Warm digestHit with learning enabled populates cachedContentDigest
+        // via digestOfAnalyzerText and learns the fingerprint under that digest.
+        await runLoad(
+          plainId,
+          plainBytes,
+          plainDigest,
+          learningEnabled: true,
+          check: (model, readCache) {
+            expect(
+              readCache.contentFor(plainId)!.cachedContentDigest,
+              plainDigest,
+            );
+            expect(model.learnedApiFingerprints()[plainId.toString()], (
+              digest: plainDigest,
+              fingerprint: apiFingerprintForContent(plainSrc, package: 'app'),
+            ));
+          },
+        );
+
+        // BOM bytes make digestOfAnalyzerText return null so the ledger hashes
+        // the decoded BOM-stripped text instead of binding to the raw BOM digest.
+        await runLoad(
+          bomId,
+          bomBytes,
+          bomDigest,
+          learningEnabled: true,
+          check: (model, readCache) {
+            expect(readCache.contentFor(bomId)!.cachedContentDigest, isNull);
+            expect(model.learnedApiFingerprints()[bomId.toString()], (
+              digest: bomTextDigest,
+              fingerprint: apiFingerprintForContent(bomBody, package: 'app'),
+            ));
+          },
+        );
+      },
+    );
+
+    test(
+      'WorkerRuntime apiFingerprintQuery handles BOM, rolls back caches on match/mismatch, hits keyForDigest cache, and batches via resolve_assets',
+      () async {
+        final previousVersions = ApiFingerprintCache.packageLanguageVersions;
+        addTearDown(
+          () => ApiFingerprintCache.packageLanguageVersions = previousVersions,
+        );
+        final packageConfig = await loadPackageConfig(
+          File('.dart_tool/package_config.json').absolute,
+        );
+        final runtime = WorkerRuntime(
+          packageConfig,
+          ResolverInitializationProfile(enabled: false),
+        );
+        addTearDown(runtime.close);
+        await runtime.startBuild(
+          'build_runner_accelerator',
+          phaseCount: 4,
+          inputRestrictions: const {},
+        );
+
+        final tmpDir = Directory.systemTemp.createTempSync('fp-query-batch-');
+        addTearDown(() => tmpDir.deleteSync(recursive: true));
+
+        final asset1 = AssetId(
+          'build_runner_accelerator',
+          'lib/_query_unit_1.dart',
+        );
+        final asset2 = AssetId(
+          'build_runner_accelerator',
+          'lib/_query_unit_2.dart',
+        );
+        final bomAsset = AssetId(
+          'build_runner_accelerator',
+          'lib/_query_bom.dart',
+        );
+        const src1 = "import '_query_unit_2.dart';\nint unit1() => 1;\n";
+        const src2 = 'int unit2() => 2;\n';
+        const bomBody = "import '_query_unit_2.dart';\nint bomFn() => 3;\n";
+        final bytes1 = utf8.encode(src1);
+        final bytes2 = utf8.encode(src2);
+        final bomBytes = <int>[0xef, 0xbb, 0xbf, ...utf8.encode(bomBody)];
+        final digest1 = blake3Hex(bytes1);
+        final digest2 = blake3Hex(bytes2);
+        final bomDigest = blake3Hex(bomBytes);
+
+        final file1 = File('${tmpDir.path}/u1.dart')..writeAsBytesSync(bytes1);
+        final file2 = File('${tmpDir.path}/u2.dart')..writeAsBytesSync(bytes2);
+        final fileBom = File('${tmpDir.path}/bom.dart')
+          ..writeAsBytesSync(bomBytes);
+        final pathsByAsset = <String, String>{
+          asset1.toString(): file1.path,
+          asset2.toString(): file2.path,
+          bomAsset.toString(): fileBom.path,
+        };
+
+        final ops = <String>[];
+        RpcSession makeRpc() => _pathServingRpc(pathsByAsset, ops);
+
+        // 1. >=2 valid entries batch through resolve_assets while isolating a
+        // malformed entry; all caches and ledger roll back completely.
+        runtime.io.beginAction(
+          rpc: makeRpc(),
+          package: 'build_runner_accelerator',
+          primaryInput: null,
+          blockedAssets: const {},
+        );
+        try {
+          final results = await runtime.apiFingerprintQuery([
+            (asset: asset1.toString(), digest: 'b3-$digest1'),
+            (asset: 'not-an-asset-id', digest: 'b3-$digest1'),
+            (asset: asset2.toString(), digest: 'b3-$digest2'),
+          ]);
+          expect(ops, ['resolve_assets']);
+          final r1 = results[asset1.toString()] as Map<String, Object?>;
+          final r2 = results[asset2.toString()] as Map<String, Object?>;
+          final rBad = results['not-an-asset-id'] as Map<String, Object?>;
+          expect(
+            r1['fingerprint'],
+            apiFingerprintForContent(src1, package: 'build_runner_accelerator'),
+          );
+          expect(r1['deps'], [asset2.toString()]);
+          expect(
+            r2['fingerprint'],
+            apiFingerprintForContent(src2, package: 'build_runner_accelerator'),
+          );
+          expect(r2['deps'], isEmpty);
+          expect(rBad, {'fingerprint': null, 'deps': null});
+        } finally {
+          runtime.io.endAction();
+        }
+        expect(runtime.readCache.containsKey(asset1), isFalse);
+        expect(runtime.readCache.containsKey(asset2), isFalse);
+        expect(runtime.pathCache.containsKey(asset1), isFalse);
+        expect(runtime.pathCache.containsKey(asset2), isFalse);
+        expect(runtime.readableCache.contains(asset1), isFalse);
+        expect(runtime.readableCache.contains(asset2), isFalse);
+        expect(runtime.encodeApiFingerprintsDelta(), isEmpty);
+
+        // 2. Second query for asset1 hits AssetDepsCache via keyForDigest
+        // without re-parsing (depParseCacheHits == 1, depParseCacheMisses == 0).
+        ops.clear();
+        resolverActionMetrics.beginAction();
+        runtime.io.beginAction(
+          rpc: makeRpc(),
+          package: 'build_runner_accelerator',
+          primaryInput: null,
+          blockedAssets: const {},
+        );
+        try {
+          final results = await runtime.apiFingerprintQuery([
+            (asset: asset1.toString(), digest: 'b3-$digest1'),
+          ]);
+          final r1 = results[asset1.toString()] as Map<String, Object?>;
+          expect(r1['deps'], [asset2.toString()]);
+          expect(
+            r1['fingerprint'],
+            apiFingerprintForContent(src1, package: 'build_runner_accelerator'),
+          );
+        } finally {
+          runtime.io.endAction();
+        }
+        expect(resolverActionMetrics[ActionMetric.depParseCacheHits], 1);
+        expect(resolverActionMetrics[ActionMetric.depParseCacheMisses], 0);
+        expect(runtime.readCache.containsKey(asset1), isFalse);
+
+        // 3. BOM query returns deps, null fingerprint, and rolls back caches.
+        runtime.io.beginAction(
+          rpc: makeRpc(),
+          package: 'build_runner_accelerator',
+          primaryInput: null,
+          blockedAssets: const {},
+        );
+        try {
+          final results = await runtime.apiFingerprintQuery([
+            (asset: bomAsset.toString(), digest: 'b3-$bomDigest'),
+          ]);
+          final rBom = results[bomAsset.toString()] as Map<String, Object?>;
+          expect(rBom['deps'], [asset2.toString()]);
+          expect(rBom['fingerprint'], isNull);
+        } finally {
+          runtime.io.endAction();
+        }
+        expect(runtime.readCache.containsKey(bomAsset), isFalse);
+        expect(runtime.pathCache.containsKey(bomAsset), isFalse);
+        expect(runtime.readableCache.contains(bomAsset), isFalse);
+
+        // 4. Mismatched digest returns null deps/fingerprint and evicts caches.
+        runtime.io.beginAction(
+          rpc: makeRpc(),
+          package: 'build_runner_accelerator',
+          primaryInput: null,
+          blockedAssets: const {},
+        );
+        try {
+          final results = await runtime.apiFingerprintQuery([
+            (asset: asset1.toString(), digest: 'b3-${'0' * 64}'),
+          ]);
+          expect(results[asset1.toString()], {
+            'fingerprint': null,
+            'deps': null,
+          });
+        } finally {
+          runtime.io.endAction();
+        }
+        expect(runtime.readCache.containsKey(asset1), isFalse);
+        expect(runtime.pathCache.containsKey(asset1), isFalse);
+        expect(runtime.readableCache.contains(asset1), isFalse);
+      },
+    );
   });
 }
 
@@ -2796,6 +3117,103 @@ RpcSession _missingRpc() {
   final reader = FrameReader(responses.stream);
   final writer = FrameWriter(IOSink(_CanReadFalseConsumer(responses)));
   return RpcSession(reader, writer, buildId: 1, phase: 0, postProcess: false);
+}
+
+RpcSession _pathServingRpc(
+  Map<String, String> pathsByAsset,
+  List<String> recordedOps,
+) {
+  final responses = StreamController<List<int>>();
+  final reader = FrameReader(responses.stream);
+  final writer = FrameWriter(
+    IOSink(_PathServingConsumer(responses, pathsByAsset, recordedOps)),
+  );
+  return RpcSession(reader, writer, buildId: 1, phase: 0, postProcess: false);
+}
+
+class _PathServingConsumer implements StreamConsumer<List<int>> {
+  _PathServingConsumer(this._responses, this._pathsByAsset, this._recordedOps);
+
+  final StreamController<List<int>> _responses;
+  final Map<String, String> _pathsByAsset;
+  final List<String> _recordedOps;
+
+  @override
+  Future<void> addStream(Stream<List<int>> stream) async {
+    final buffer = <int>[];
+    await for (final chunk in stream) {
+      buffer.addAll(chunk);
+      while (buffer.length >= 4) {
+        final len =
+            (buffer[0] << 24) |
+            (buffer[1] << 16) |
+            (buffer[2] << 8) |
+            buffer[3];
+        if (buffer.length < 4 + len) break;
+        final payloadBytes = buffer.sublist(4, 4 + len);
+        buffer.removeRange(0, 4 + len);
+        final message = jsonDecode(utf8.decode(payloadBytes)) as Map;
+        final op = message['op'] as String;
+        _recordedOps.add(op);
+        Map<String, dynamic> body;
+        if (op == 'resolve_assets') {
+          final assets = (message['assets'] as List).cast<String>();
+          body = <String, dynamic>{
+            'v': 1,
+            'type': 'asset_response',
+            'id': message['id'],
+            'ok': true,
+            'assets': [
+              for (final asset in assets)
+                if (_pathsByAsset.containsKey(asset))
+                  {'status': 'path', 'path': _pathsByAsset[asset]}
+                else
+                  {'status': 'missing'},
+            ],
+          };
+        } else if (op == 'read') {
+          final asset = message['asset'] as String;
+          final path = _pathsByAsset[asset];
+          body = path != null
+              ? <String, dynamic>{
+                  'v': 1,
+                  'type': 'asset_response',
+                  'id': message['id'],
+                  'ok': true,
+                  'path': path,
+                }
+              : <String, dynamic>{
+                  'v': 1,
+                  'type': 'asset_response',
+                  'id': message['id'],
+                  'ok': false,
+                  'error': 'not found',
+                };
+        } else {
+          body = <String, dynamic>{
+            'v': 1,
+            'type': 'asset_response',
+            'id': message['id'],
+            'ok': true,
+            'value': false,
+          };
+        }
+        final response = utf8.encode(jsonEncode(body));
+        _responses.add([
+          (response.length >> 24) & 0xff,
+          (response.length >> 16) & 0xff,
+          (response.length >> 8) & 0xff,
+          response.length & 0xff,
+          ...response,
+        ]);
+      }
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    await _responses.close();
+  }
 }
 
 class _CanReadFalseConsumer implements StreamConsumer<List<int>> {

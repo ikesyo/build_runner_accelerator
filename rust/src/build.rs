@@ -664,7 +664,7 @@ fn prepare_cutoff(
     plan: &planning::PlannedActions,
     current_snapshot: &crate::snapshot::Snapshot,
     context: &crate::graph::DirtyContext<'_>,
-    mut scope: cutoff::DeferralScope<'_>,
+    scope: cutoff::DeferralScope<'_>,
     retained_outputs: &std::collections::BTreeSet<String>,
     has_shared_parts: bool,
     retained_output_guard: bool,
@@ -687,8 +687,12 @@ fn prepare_cutoff(
         return Ok((None, None));
     }
     let _preflight_span = crate::wall::Span::new("cutoff_preflight");
-    scope.external_packages = workspace.external_packages();
-    let generated = state.recorded_generated_assets();
+    let load_external_packages = || workspace.external_packages();
+    let scope = cutoff::DeferralScope {
+        external_packages: cutoff::ExternalPackages::Lazy(&load_external_packages),
+        ..scope
+    };
+    let mut scratch = cutoff::AssessScratch::default();
     let mut diagnostics = cutoff::CutoffDiagnostics {
         enabled: crate::metrics::full_enabled(),
         ..Default::default()
@@ -699,9 +703,9 @@ fn prepare_cutoff(
         &plan.specs,
         context,
         current_snapshot,
-        &generated,
         &scope,
         None,
+        &mut scratch,
         &mut cycle_relevant,
         &mut diagnostics,
     );
@@ -743,9 +747,9 @@ fn prepare_cutoff(
             &plan.specs,
             context,
             current_snapshot,
-            &generated,
             &scope,
             Some(&schedule),
+            &mut scratch,
             &mut still_relevant,
             &mut rescue_diagnostics,
         );

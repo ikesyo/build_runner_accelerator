@@ -247,5 +247,20 @@ void main() {
       expect(identical(cache.lookup('k0'), first), isTrue);
       expect(identical(cache.lookup('k${count - 1}'), last), isTrue);
     });
+
+    test('resident entry survives a failed packed write', () {
+      final dir = Directory.systemTemp.createTempSync('asset-deps-put-fail-');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      // maxRecords 0 makes every packed put fail.
+      final cache = AssetDepsCache.forTesting(
+        IndexedBlobStore('${dir.path}/store.bin', maxRecords: 0),
+      );
+      final deps = AssetDeps([AssetId('app', 'lib/b.dart')]);
+      // Open the pack first so the store is available; only the write
+      // itself fails.
+      expect(cache.lookup('k'), isNull);
+      cache.store('k', deps);
+      expect(identical(cache.lookup('k'), deps), isTrue);
+    });
   });
 }

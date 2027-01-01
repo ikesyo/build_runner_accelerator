@@ -14,7 +14,6 @@ import 'package:package_config/package_config.dart';
 
 import 'api_fingerprint.dart' show LearnedApiFingerprint;
 import 'asset_read_cache.dart';
-import 'blake3.dart';
 import 'current_build_runtime.dart';
 import 'protocol.dart';
 import 'remote_build_step.dart';
@@ -338,30 +337,69 @@ class WorkerRuntime {
     }
   }
 
+  static const int _apiFingerprintPrefetchChunkSize = 512;
+
   Future<Map<String, Object?>> _apiFingerprintQuery(
     List<ApiFingerprintQueryEntry> entries,
   ) async {
     final results = <String, Object?>{};
-    for (final entry in entries) {
+    final parsedIds = List<AssetId?>.filled(entries.length, null);
+    if (_buildStarted) {
+      final prefetchIds = <AssetId>[];
+      for (var i = 0; i < entries.length; i++) {
+        try {
+          final id = AssetId.parse(entries[i].asset);
+          parsedIds[i] = id;
+          prefetchIds.add(id);
+        } catch (_) {
+          // Preserve per-entry error isolation: malformed asset IDs fail only
+          // their own entry in the loop below.
+        }
+      }
+      if (prefetchIds.length >= 2) {
+        for (
+          var start = 0;
+          start < prefetchIds.length;
+          start += _apiFingerprintPrefetchChunkSize
+        ) {
+          final end =
+              start + _apiFingerprintPrefetchChunkSize < prefetchIds.length
+              ? start + _apiFingerprintPrefetchChunkSize
+              : prefetchIds.length;
+          await buildFilesystem.readerWriter.prefetchAssets(
+            prefetchIds.sublist(start, end),
+          );
+        }
+      }
+    }
+    for (var i = 0; i < entries.length; i++) {
+      final entry = entries[i];
       String? fingerprint;
       List<String>? deps;
       if (_buildStarted) {
         try {
-          final id = AssetId.parse(entry.asset);
-          final bytes = await buildFilesystem.readerWriter.readAsBytes(id);
-          final content = utf8.decode(bytes);
+          final id = parsedIds[i] ?? AssetId.parse(entry.asset);
+          final read = await buildFilesystem.readerWriter.readContent(id);
           // Snapshot digests are algorithm-tagged (`b3-<hex>`); the
           // fingerprint cache keys on the bare hex.
           final expectedDigest = entry.digest.startsWith('b3-')
               ? entry.digest.substring(3)
               : entry.digest;
-          if (blake3Hex(bytes) == expectedDigest) {
+          if (read.contentDigest == expectedDigest) {
+            final bytes = read.bytes;
+            final content = utf8.decode(bytes);
+            final hasBom =
+                bytes.length >= 3 &&
+                bytes[0] == 0xef &&
+                bytes[1] == 0xbb &&
+                bytes[2] == 0xbf;
             deps = resolver.model
                 .preflightUnitDeps(
                   id,
                   content,
                   builderFilesystem: buildFilesystem,
                   phase: _phaseCount,
+                  contentDigest: hasBom ? null : expectedDigest,
                 )
                 .map((dep) => dep.toString())
                 .toList();

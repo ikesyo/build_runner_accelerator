@@ -22,6 +22,7 @@ CATEGORY_PRIORITY = (
     'initial_snapshot', 'planning',
     'cutoff_assess_candidates', 'cutoff_assess_closure',
     'cutoff_assess_stability', 'cutoff_assess_reverse',
+    'cutoff_assess_early_exit',
     'cutoff_assess_deferred', 'cutoff_pool_setup', 'cutoff_fingerprint_query',
     'cutoff_evaluate_evidence', 'cutoff_evaluate_closure',
     'cutoff_evaluate_fold', 'cutoff_evaluate_reverse',
@@ -29,7 +30,8 @@ CATEGORY_PRIORITY = (
     'cache_source_conflicts', 'dirty_check', 'transaction_setup',
     'worker_prepare', 'cutoff_boundary_check', 'phase_select',
     'phase_requests', 'phase_reset',
-    'phase_dispatch', 'dep_graph_merge', 'results_record', 'output_commit',
+    'phase_dispatch', 'dep_graph_merge', 'results_record',
+    'cutoff_backfill_scan', 'cutoff_fingerprint_backfill', 'output_commit',
     'commit_metadata', 'post_snapshot', 'graph_update_assets', 'graph_save',
     'no_work_metadata',
 )

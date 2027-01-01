@@ -654,7 +654,7 @@ fn dirty_output_sampling_reuses_settled_stamps_and_detects_edits_retention_and_c
         )
     };
 
-    let (recorded_digests, declared_digests, _) = sample(&current)?;
+    let (recorded_digests, declared_digests) = sample(&current)?;
     let expected_src = if expected_stamp(&src_path)?.is_some() {
         "sentinel".to_owned()
     } else {
@@ -684,7 +684,7 @@ fn dirty_output_sampling_reuses_settled_stamps_and_detects_edits_retention_and_c
 
     // Unrecorded declared output appears on disk and must be detected.
     fs::write(&unrecorded_path, b"unexpected")?;
-    let (_, declared_digests, _) = sample(&current)?;
+    let (_, declared_digests) = sample(&current)?;
     assert_eq!(
         declared_digests[0][2],
         (unrecorded, Some(digest_bytes(b"unexpected")))
@@ -710,7 +710,7 @@ fn dirty_output_sampling_reuses_settled_stamps_and_detects_edits_retention_and_c
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    let (_, declared_digests, _) = sample(&current)?;
+    let (_, declared_digests) = sample(&current)?;
     assert_eq!(
         declared_digests[0][0],
         (src_out, Some(digest_bytes(b"source-v2")))
@@ -731,13 +731,13 @@ fn dirty_output_sampling_reuses_settled_stamps_and_detects_edits_retention_and_c
     assert!(retained.contains(src_out));
     assert_eq!(retained_current[src_out].digest, digest_bytes(b"source-v1"));
     assert_eq!(retained_current[src_out].stamp, None);
-    let (_, declared_digests, _) = sample(&retained_current)?;
+    let (_, declared_digests) = sample(&retained_current)?;
     assert_eq!(
         declared_digests[0][0],
         (src_out, Some(digest_bytes(b"source-v2")))
     );
     fs::remove_file(&src_path)?;
-    let (_, declared_digests, _) = sample(&retained_current)?;
+    let (_, declared_digests) = sample(&retained_current)?;
     assert_eq!(declared_digests[0][0], (src_out, None));
 
     // A matching stamp cannot hide an unreadable output file.

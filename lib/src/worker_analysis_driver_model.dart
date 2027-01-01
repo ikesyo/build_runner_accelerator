@@ -264,7 +264,8 @@ class ApiFingerprintLedger {
           _learnedContents[key] == content) {
         return;
       }
-      if (cache.contains(frontendDigest, package: id.package)) {
+      final entry = cache.lookupEntry(frontendDigest, package: id.package);
+      if (entry != null && digestOfContent() == frontendDigest) {
         // Bind the cached fingerprint only to bytes that hash to the
         // frontend digest: a phased read can serve content newer than
         // the snapshot the digest describes (a mid-build edit), and
@@ -272,15 +273,13 @@ class ApiFingerprintLedger {
         // preflight treat the fingerprint as evidence about content
         // it was never computed from. The verification runs once
         // per asset per build; the memo above covers later visits.
-        if (digestOfContent() == frontendDigest) {
-          _learnedContents[key] = content;
-          _learnedDigests[key] = frontendDigest;
-          _setLearned(key, (
-            digest: frontendDigest,
-            fingerprint: cache.lookup(frontendDigest, package: id.package),
-          ));
-          return;
-        }
+        _learnedContents[key] = content;
+        _learnedDigests[key] = frontendDigest;
+        _setLearned(key, (
+          digest: frontendDigest,
+          fingerprint: entry.fingerprint,
+        ));
+        return;
       }
     }
     final digest = digestOfContent();
@@ -635,12 +634,15 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
   /// for an ADR 0056 preflight query. The caller read the content
   /// itself, so no build filesystem state is consulted for the unit;
   /// the loader records the unit's API fingerprint as a side effect,
-  /// exactly as a dep-walk load would.
+  /// exactly as a dep-walk load would. When [contentDigest] is given, it
+  /// must be the bare BLAKE3 hex of this exact [content], allowing the
+  /// deps cache and fingerprint ledger to reuse the normal digest key.
   List<AssetId> preflightUnitDeps(
     AssetId id,
     String content, {
     required BuilderFilesystem builderFilesystem,
     required int phase,
+    String? contentDigest,
   }) {
     final loader = _CachingAssetDepsLoader(
       builderFilesystem,
@@ -648,7 +650,7 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
       filesystem,
       _fingerprintLedger,
     );
-    return loader.depsForContent(id, content);
+    return loader.depsForContent(id, content, contentDigest: contentDigest);
   }
 
   /// The transitive library closure of [entrypoint] at [buildStep]'s phase,
@@ -1184,10 +1186,18 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       // fed to the Analyzer, and a source asset's deps never change
       // during a build, so the value is fixed. Prefetching the revealed
       // deps mirrors the slow path below.
+      final text = content.values.last.value;
+      final contentDigest =
+          _fingerprintLedger.learningEnabled &&
+              _fingerprintCache != null &&
+              filesystem is RemoteBuilderFilesystem
+          ? filesystem.readerWriter.digestOfAnalyzerText(id, text)
+          : null;
       _learnApiFingerprint(
         id,
-        content.values.last.value,
+        text,
         frontendDigest: frontendDigest,
+        contentDigest: contentDigest,
       );
       if (filesystem is RemoteBuilderFilesystem) {
         await filesystem.prefetchDepReads(digestHit.deps);
@@ -1262,8 +1272,11 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
   /// Runs the content-keyed deps computation for explicit [content]
   /// (ADR 0056 preflight); see
   /// [WorkerAnalysisDriverModel.preflightUnitDeps].
-  List<AssetId> depsForContent(AssetId id, String content) =>
-      _depsFor(id, content).deps.toList();
+  List<AssetId> depsForContent(
+    AssetId id,
+    String content, {
+    String? contentDigest,
+  }) => _depsFor(id, content, contentDigest: contentDigest).deps.toList();
 
   AssetDeps _depsFor(
     AssetId id,

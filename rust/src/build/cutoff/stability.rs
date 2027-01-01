@@ -5,7 +5,7 @@ use crate::graph::{ActionState, GraphState};
 use crate::plan::BuildSpec;
 use crate::snapshot::Snapshot;
 use crate::workspace::asset_matches_glob;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Inputs to the byte-stability proof over the producer graph.
 pub(super) struct StabilityInputs<'a> {
@@ -59,7 +59,7 @@ pub(super) fn unstable_generated_assets(
     state: &GraphState,
     specs: &[BuildSpec],
     inputs: &StabilityInputs<'_>,
-    closure: &BTreeSet<String>,
+    closure: &HashSet<&str>,
     reachability: &mut Reachability<'_>,
 ) -> GeneratedStability {
     #[cfg(test)]
@@ -68,7 +68,7 @@ pub(super) fn unstable_generated_assets(
     // The universe contains recorded outputs and current declarations.
     let relevant: Vec<&String> = generated
         .iter()
-        .filter(|asset| closure.contains(*asset))
+        .filter(|asset| closure.contains(asset.as_str()))
         .collect();
     if relevant.is_empty() {
         return GeneratedStability::default();
@@ -170,13 +170,13 @@ pub(super) fn certainly_blocked_assets(
     state: &GraphState,
     specs: &[BuildSpec],
     inputs: &StabilityInputs<'_>,
-    closure: &BTreeSet<String>,
+    closure: &HashSet<&str>,
     reachability: &mut Reachability<'_>,
 ) -> BTreeSet<String> {
     let relevant: Vec<&String> = inputs
         .generated
         .iter()
-        .filter(|asset| closure.contains(*asset))
+        .filter(|asset| closure.contains(asset.as_str()))
         .collect();
     if relevant.is_empty() {
         return BTreeSet::new();
