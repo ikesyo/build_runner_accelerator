@@ -40,7 +40,11 @@ Future<LoadedManifestCatalog> loadManifestCatalog(
   final definitionConfigs = await loadBuildConfigs(graph);
   final configs = settings.config == null
       ? definitionConfigs
-      : await loadBuildConfigs(graph, configKey: settings.config);
+      : applyRootBuildConfigOverride(
+          graph,
+          definitionConfigs,
+          settings.config!,
+        );
   onStage?.call('load-inputs');
   final resolved = resolveBuilderCatalog(
     graph,

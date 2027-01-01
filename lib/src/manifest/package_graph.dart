@@ -144,15 +144,18 @@ Future<Map<String, BuildConfig>> loadBuildConfigs(
   PackageGraph packageGraph, {
   String? configKey,
 }) async {
-  final configs = <String, BuildConfig>{};
-  for (final package in packageGraph.allPackages.values) {
-    if (package.name == r'$sdk') continue;
-    configs[package.name] = await BuildConfig.fromBuildConfigDir(
+  final packages = [
+    for (final package in packageGraph.allPackages.values)
+      if (package.name != r'$sdk') package,
+  ];
+  final configs = await loadPackageConfigsBounded(
+    packages,
+    (package) => BuildConfig.fromBuildConfigDir(
       package.name,
       package.dependencies.map((dependency) => dependency.name),
       package.path,
-    );
-  }
+    ),
+  );
   // Stock loads root-level <package>.build.yaml overrides before the
   // selected root build.<config>.yaml. These replace whole BuildConfigs.
   final overrides =
@@ -183,22 +186,74 @@ Future<Map<String, BuildConfig>> loadBuildConfigs(
     );
   }
   if (configKey != null) {
-    final package = packageGraph.root;
-    final file = File(
-      p.join(package.path, BuildSettings.configPath(configKey)),
-    );
-    if (!file.existsSync())
-      throw StateError(
-        'Cannot find build.$configKey.yaml for specified config.',
-      );
-    configs[package.name] = BuildConfig.parse(
+    return applyRootBuildConfigOverride(packageGraph, configs, configKey);
+  }
+  return configs;
+}
+
+/// Returns a shallow copy of [configs] with the graph root replaced by
+/// `build.<configKey>.yaml`.
+Map<String, BuildConfig> applyRootBuildConfigOverride(
+  PackageGraph packageGraph,
+  Map<String, BuildConfig> configs,
+  String configKey,
+) {
+  final package = packageGraph.root;
+  final file = File(p.join(package.path, BuildSettings.configPath(configKey)));
+  if (!file.existsSync()) {
+    throw StateError('Cannot find build.$configKey.yaml for specified config.');
+  }
+  return {
+    ...configs,
+    package.name: BuildConfig.parse(
       package.name,
       package.dependencies.map((dependency) => dependency.name),
       file.readAsStringSync(),
       configYamlPath: file.path,
-    );
+    ),
+  };
+}
+
+// Cap concurrent build.yaml reads to overlap filesystem latency without
+// exhausting file descriptors on large dependency graphs.
+const _maxBuildConfigLoadConcurrency = 8;
+
+/// Loads per-package configs with bounded concurrency while preserving
+/// [packages] iteration order and rethrowing the earliest error in that order
+/// with its original stack trace.
+Future<Map<String, BuildConfig>> loadPackageConfigsBounded(
+  List<PackageInfo> packages,
+  Future<BuildConfig> Function(PackageInfo package) loader,
+) async {
+  if (packages.isEmpty) return <String, BuildConfig>{};
+  final results = List<BuildConfig?>.filled(packages.length, null);
+  final errors = List<(Object, StackTrace)?>.filled(packages.length, null);
+  var nextIndex = 0;
+  final workerCount = packages.length < _maxBuildConfigLoadConcurrency
+      ? packages.length
+      : _maxBuildConfigLoadConcurrency;
+  Future<void> worker() async {
+    while (true) {
+      final index = nextIndex++;
+      if (index >= packages.length) return;
+      try {
+        results[index] = await loader(packages[index]);
+      } catch (error, stackTrace) {
+        errors[index] = (error, stackTrace);
+      }
+    }
   }
-  return configs;
+
+  await Future.wait([for (var i = 0; i < workerCount; i++) worker()]);
+  for (var i = 0; i < packages.length; i++) {
+    final failure = errors[i];
+    if (failure != null) {
+      Error.throwWithStackTrace(failure.$1, failure.$2);
+    }
+  }
+  return <String, BuildConfig>{
+    for (var i = 0; i < packages.length; i++) packages[i].name: results[i]!,
+  };
 }
 
 YamlMap _pubspecForPath(String packagePath) {
