@@ -65,6 +65,6 @@ pub use request::BuildRequest;
 pub use scheduling::InputQueue;
 pub use wire::ApiUnitEvidence;
 pub use workspace::{
-    WorkspaceBaseline, WorkspaceCompletion, WorkspaceDispatch, WorkspaceLease,
+    WorkspaceBaseline, WorkspaceCompletion, WorkspaceDispatch, WorkspaceEvent, WorkspaceLease,
     WorkspaceResetMetrics,
 };

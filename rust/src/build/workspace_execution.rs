@@ -20,8 +20,8 @@ use crate::metrics::{SchedulerMetrics, summary_enabled};
 use crate::plan::BuildSpec;
 use crate::protocol::BuildResult;
 use crate::worker::{
-    BuildRequest, InputQueue, WorkerPool, WorkspaceBaseline, WorkspaceDispatch, WorkspaceLease,
-    shared_analysis_cache_enabled,
+    BuildRequest, InputQueue, WorkerPool, WorkspaceBaseline, WorkspaceDispatch, WorkspaceEvent,
+    WorkspaceLease, shared_analysis_cache_enabled,
 };
 use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
 use std::collections::btree_map::Entry;
@@ -817,11 +817,43 @@ struct PreparedApplication {
     baseline_capture: Option<u64>,
 }
 
+const NORMAL_INPUTS_PER_SLOT: usize = 8;
+const POST_PROCESS_INPUTS_PER_SLOT: usize = 128;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ActivationDemand {
+    ready_normal: usize,
+    ready_pp: usize,
+    unstaffed_normal: usize,
+}
+
+/// Computes the monotonic target number of activated workspace slots from the
+/// currently ready backlog. Activation never shrinks within a dispatch and
+/// always respects the seeded-slot floor.
+fn target_activated_slots(
+    slot_count: usize,
+    seeded_count: usize,
+    activated_count: usize,
+    demand: ActivationDemand,
+) -> usize {
+    if slot_count == 0 {
+        return 0;
+    }
+    let mut target = seeded_count.max(1).max(activated_count);
+    target = target.max(demand.ready_normal.div_ceil(NORMAL_INPUTS_PER_SLOT));
+    target = target.max(demand.ready_pp.div_ceil(POST_PROCESS_INPUTS_PER_SLOT));
+    if demand.unstaffed_normal > activated_count {
+        target = target.max(activated_count.saturating_add(1));
+    }
+    target.min(slot_count)
+}
+
 #[derive(Default)]
 struct Application {
     prepared: Option<PreparedApplication>,
     inputs: InputQueue,
     in_flight: usize,
+    in_flight_inputs: usize,
     completed: usize,
     owner: Option<usize>,
 }
@@ -918,7 +950,24 @@ impl Schedule<'_> {
         let mut applications = (0..builders.len())
             .map(|_| Application::default())
             .collect::<Vec<_>>();
-        let mut running = vec![None; dispatch.worker_count()];
+        let slot_count = dispatch.worker_count();
+        let seeded = dispatch.seeded_slots();
+        debug_assert_eq!(seeded.len(), slot_count);
+        let adaptive_expansion = dispatch.adaptive_expansion();
+        let seeded_count = seeded.iter().filter(|&&is_seeded| is_seeded).count();
+        let mut started = seeded.to_vec();
+        let mut activated = if !adaptive_expansion {
+            vec![true; slot_count]
+        } else if seeded_count > 0 {
+            seeded.to_vec()
+        } else {
+            let mut flags = vec![false; slot_count];
+            if let Some(first) = flags.first_mut() {
+                *first = true;
+            }
+            flags
+        };
+        let mut running = vec![None; slot_count];
         let mut packages = dispatch.initial_packages();
         let shared_analysis = shared_analysis_cache_enabled();
         let mut dirty_by_application: BTreeMap<BuilderSlot<'_>, Vec<&BuildSpec>> = BTreeMap::new();
@@ -1003,6 +1052,7 @@ impl Schedule<'_> {
                         ready.finish(index);
                     } else {
                         applications[index].completed = 0;
+                        applications[index].in_flight_inputs = 0;
                         applications[index].inputs = InputQueue::new(prepared.requests.len());
                         applications[index].prepared = Some(prepared);
                         ready.inputs.insert(
@@ -1017,84 +1067,139 @@ impl Schedule<'_> {
                 if remaining == 0 {
                     break;
                 }
-                for pass in 0..2 {
-                    for worker in 0..running.len() {
-                        if running[worker].is_some() {
+                if adaptive_expansion {
+                    let mut demand = ActivationDemand::default();
+                    for &index in &group {
+                        let app = &applications[index];
+                        let remaining_inputs = app.inputs.remaining();
+                        if app.prepared.is_none() || remaining_inputs == 0 {
                             continue;
                         }
-                        let package = packages[worker].as_deref();
-                        let selection = if pass == 0 {
-                            ready.inputs.choose_matching(worker, package)
-                        } else {
-                            ready.inputs.choose(worker, package)
-                        };
-                        let Some(index) = selection else {
-                            continue;
-                        };
-                        ready.inputs.remove(index);
-                        let app = &mut applications[index];
-                        let prepared = app.prepared.as_mut().unwrap();
-                        if prepared.baseline.is_none() {
-                            let builder = &self.builders[index];
-                            let cache = phase_baselines.entry(builder.phase).or_insert_with(|| {
-                                PhaseBaselineCache::new(self.plan.visibility.blocked_assets_cached(
-                                    builder.phase,
-                                    builder.definition.kind,
-                                    &BTreeSet::new(),
-                                ))
-                            });
-                            let capture_started = summary_metrics.then(std::time::Instant::now);
-                            let (baseline, kind) =
-                                cache.capture(self.transaction, &self.plan.visibility);
-                            if let Some(capture_started) = capture_started {
-                                metrics.baseline_capture_ns +=
-                                    capture_started.elapsed().as_nanos() as u64;
-                                metrics.baseline_captures += 1;
-                                match kind {
-                                    BaselineCaptureKind::Reused => metrics.baseline_reused += 1,
-                                    BaselineCaptureKind::Derived => metrics.baseline_derived += 1,
-                                    BaselineCaptureKind::Rebuilt => metrics.baseline_rebuilt += 1,
+                        let backlog = remaining_inputs + app.in_flight_inputs;
+                        match builders[index].definition.kind {
+                            BuilderKind::Normal => {
+                                demand.ready_normal += backlog;
+                                if app.in_flight == 0 {
+                                    demand.unstaffed_normal += 1;
                                 }
                             }
-                            prepared.baseline = Some(baseline);
-                            prepared.baseline_capture = if is_normal_group
-                                && let Some(guard) = guard.as_ref()
-                                && phase_remaining
-                                    .keys()
-                                    .next()
-                                    .is_some_and(|&min_phase| min_phase < builder.phase)
-                            {
-                                Some(guard.capture_marker())
-                            } else {
-                                None
-                            };
+                            BuilderKind::PostProcess => {
+                                demand.ready_pp += backlog;
+                            }
                         }
-                        let width = if shared_analysis { running.len() } else { 1 };
-                        let range = app.inputs.take(width).expect("ready input queue");
-                        dispatch.send(
-                            worker,
-                            WorkspaceLease {
-                                trace_context: crate::telemetry::capture(),
-                                queued: None,
-                                application: index,
-                                package: self.builders[index].package.clone(),
-                                requests: prepared.requests.clone(),
-                                range: range.clone(),
-                                baseline: prepared.baseline.as_ref().unwrap().clone(),
-                            },
-                        )?;
-                        ready.inputs.mark_started(index);
-                        app.owner.get_or_insert(worker);
-                        app.in_flight += 1;
-                        ready.inputs.insert(
-                            index,
-                            &self.builders[index].package,
-                            app.inputs.remaining(),
-                            app.in_flight,
-                            if shared_analysis { None } else { app.owner },
-                        );
-                        packages[worker] = Some(self.builders[index].package.clone());
-                        running[worker] = Some((index, range));
+                    }
+                    let mut activated_count = activated.iter().filter(|&&active| active).count();
+                    let target =
+                        target_activated_slots(slot_count, seeded_count, activated_count, demand);
+                    if target > activated_count {
+                        for active in &mut activated {
+                            if !*active {
+                                *active = true;
+                                activated_count += 1;
+                                if activated_count == target {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                let activated_count = activated.iter().filter(|&&active| active).count();
+                for want_started in [true, false] {
+                    for pass in 0..2 {
+                        for worker in 0..slot_count {
+                            if !activated[worker]
+                                || running[worker].is_some()
+                                || started[worker] != want_started
+                            {
+                                continue;
+                            }
+                            let package = packages[worker].as_deref();
+                            let selection = if pass == 0 {
+                                ready.inputs.choose_matching(worker, package)
+                            } else {
+                                ready.inputs.choose(worker, package)
+                            };
+                            let Some(index) = selection else {
+                                continue;
+                            };
+                            ready.inputs.remove(index);
+                            let app = &mut applications[index];
+                            let prepared = app.prepared.as_mut().unwrap();
+                            if prepared.baseline.is_none() {
+                                let builder = &self.builders[index];
+                                let cache =
+                                    phase_baselines.entry(builder.phase).or_insert_with(|| {
+                                        PhaseBaselineCache::new(
+                                            self.plan.visibility.blocked_assets_cached(
+                                                builder.phase,
+                                                builder.definition.kind,
+                                                &BTreeSet::new(),
+                                            ),
+                                        )
+                                    });
+                                let capture_started = summary_metrics.then(std::time::Instant::now);
+                                let (baseline, kind) =
+                                    cache.capture(self.transaction, &self.plan.visibility);
+                                if let Some(capture_started) = capture_started {
+                                    metrics.baseline_capture_ns +=
+                                        capture_started.elapsed().as_nanos() as u64;
+                                    metrics.baseline_captures += 1;
+                                    match kind {
+                                        BaselineCaptureKind::Reused => metrics.baseline_reused += 1,
+                                        BaselineCaptureKind::Derived => {
+                                            metrics.baseline_derived += 1
+                                        }
+                                        BaselineCaptureKind::Rebuilt => {
+                                            metrics.baseline_rebuilt += 1
+                                        }
+                                    }
+                                }
+                                prepared.baseline = Some(baseline);
+                                prepared.baseline_capture = if is_normal_group
+                                    && let Some(guard) = guard.as_ref()
+                                    && phase_remaining
+                                        .keys()
+                                        .next()
+                                        .is_some_and(|&min_phase| min_phase < builder.phase)
+                                {
+                                    Some(guard.capture_marker())
+                                } else {
+                                    None
+                                };
+                            }
+                            let width = if shared_analysis {
+                                activated_count.max(1)
+                            } else {
+                                1
+                            };
+                            let range = app.inputs.take(width).expect("ready input queue");
+                            dispatch.send(
+                                worker,
+                                WorkspaceLease {
+                                    trace_context: crate::telemetry::capture(),
+                                    queued: None,
+                                    application: index,
+                                    package: self.builders[index].package.clone(),
+                                    requests: prepared.requests.clone(),
+                                    range: range.clone(),
+                                    baseline: prepared.baseline.as_ref().unwrap().clone(),
+                                },
+                            )?;
+                            ready.inputs.mark_started(index);
+                            app.owner.get_or_insert(worker);
+                            app.in_flight += 1;
+                            app.in_flight_inputs += range.len();
+                            ready.inputs.insert(
+                                index,
+                                &self.builders[index].package,
+                                app.inputs.remaining(),
+                                app.in_flight,
+                                if shared_analysis { None } else { app.owner },
+                            );
+                            packages[worker] = Some(self.builders[index].package.clone());
+                            started[worker] = true;
+                            running[worker] = Some((index, range));
+                        }
                     }
                 }
                 if running.iter().all(Option::is_none) {
@@ -1110,10 +1215,21 @@ impl Schedule<'_> {
                     last_dirty_normal.is_some_and(|last| group_index < last)
                 };
                 let wait = measure_wait_idle.then(|| {
-                    let idle_slots = running.iter().filter(|slot| slot.is_none()).count() as u64;
+                    let idle_slots = running
+                        .iter()
+                        .zip(&activated)
+                        .filter(|(slot, active)| **active && slot.is_none())
+                        .count() as u64;
                     (idle_slots, std::time::Instant::now())
                 });
-                let completed = dispatch.receive()?;
+                let completed = match dispatch.receive()? {
+                    WorkspaceEvent::Completed(completed) => completed,
+                    WorkspaceEvent::Failed { worker, error } => {
+                        return Err(io::Error::other(format!(
+                            "workspace worker {worker} failed: {error}"
+                        )));
+                    }
+                };
                 if let Some((idle_slots, start)) = wait {
                     metrics.normal_barrier_idle_slot_us +=
                         idle_slots * start.elapsed().as_micros() as u64;
@@ -1177,6 +1293,7 @@ impl Schedule<'_> {
                 }
                 app.completed += completed.range.len();
                 app.in_flight -= 1;
+                app.in_flight_inputs -= completed.range.len();
                 ready.inputs.insert(
                     completed.application,
                     &self.builders[completed.application].package,
@@ -2780,5 +2897,170 @@ mod tests {
             assert_eq!(decision(&cache, &transaction), (false, false));
         }
         Ok(())
+    }
+
+    #[test]
+    fn target_activated_slots_gates_expansion_on_demand() {
+        // Clean-scale normal backlog activates all slots immediately.
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 500,
+                    ready_pp: 0,
+                    unstaffed_normal: 10,
+                }
+            ),
+            8
+        );
+
+        // 1-file-scale stays at 1-2 slots.
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 1,
+                    ready_pp: 0,
+                    unstaffed_normal: 1,
+                }
+            ),
+            1
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 2,
+                    ready_pp: 0,
+                    unstaffed_normal: 2,
+                }
+            ),
+            2
+        );
+
+        // Post-process-only cheap backlog samples on 1 slot first before scaling.
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 0,
+                    ready_pp: 128,
+                    unstaffed_normal: 0,
+                }
+            ),
+            1
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 0,
+                    ready_pp: 129,
+                    unstaffed_normal: 0,
+                }
+            ),
+            2
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 0,
+                    ready_pp: 2048,
+                    unstaffed_normal: 0,
+                }
+            ),
+            8
+        );
+
+        // Unstaffed frontier grows by at most one slot per assignment round.
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: 6,
+                    ready_pp: 0,
+                    unstaffed_normal: 6,
+                }
+            ),
+            2
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                2,
+                ActivationDemand {
+                    ready_normal: 6,
+                    ready_pp: 0,
+                    unstaffed_normal: 5,
+                }
+            ),
+            3
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                3,
+                ActivationDemand {
+                    ready_normal: 6,
+                    ready_pp: 0,
+                    unstaffed_normal: 3,
+                }
+            ),
+            3
+        );
+
+        // Seeded floor and monotonic activation never shrink activated slots.
+        assert_eq!(
+            target_activated_slots(8, 4, 4, ActivationDemand::default()),
+            4
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                2,
+                5,
+                ActivationDemand {
+                    ready_normal: 1,
+                    ready_pp: 0,
+                    unstaffed_normal: 1,
+                }
+            ),
+            5
+        );
+        // Target clamps to slot_count.
+        assert_eq!(
+            target_activated_slots(
+                3,
+                4,
+                1,
+                ActivationDemand {
+                    ready_normal: 100,
+                    ready_pp: 0,
+                    unstaffed_normal: 10,
+                }
+            ),
+            3
+        );
+        assert_eq!(
+            target_activated_slots(0, 0, 0, ActivationDemand::default()),
+            0
+        );
     }
 }

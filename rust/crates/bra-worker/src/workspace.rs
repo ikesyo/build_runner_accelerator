@@ -681,12 +681,21 @@ pub struct WorkspaceCompletion {
     pub dep_graph: BTreeMap<String, Vec<String>>,
     pub api_fingerprints: BTreeMap<String, Option<bra_model::protocol::ApiFingerprintRecord>>,
     pub elapsed: Duration,
+    pub startup: Duration,
+}
+
+pub enum WorkspaceEvent {
+    Completed(WorkspaceCompletion),
+    Failed { worker: usize, error: String },
 }
 
 pub struct WorkspaceDispatch {
     pub(super) leases: Vec<mpsc::SyncSender<WorkspaceLease>>,
-    pub(super) completions: mpsc::Receiver<WorkspaceCompletion>,
+    pub(super) completions: mpsc::Receiver<WorkspaceEvent>,
     pub(super) initial_packages: Vec<Option<String>>,
+    pub(super) seeded: Vec<bool>,
+    pub(super) adaptive_expansion: bool,
+    pub(super) resolver_cap: Option<usize>,
 }
 
 impl WorkspaceDispatch {
@@ -698,6 +707,18 @@ impl WorkspaceDispatch {
         self.initial_packages.clone()
     }
 
+    pub fn seeded_slots(&self) -> &[bool] {
+        &self.seeded
+    }
+
+    pub fn adaptive_expansion(&self) -> bool {
+        self.adaptive_expansion
+    }
+
+    pub fn resolver_cap(&self) -> Option<usize> {
+        self.resolver_cap
+    }
+
     pub fn send(&self, worker: usize, mut lease: WorkspaceLease) -> io::Result<()> {
         lease.queued = bra_telemetry::enabled().then(std::time::Instant::now);
         self.leases[worker]
@@ -705,7 +726,7 @@ impl WorkspaceDispatch {
             .map_err(|_| io::Error::other("workspace worker disconnected"))
     }
 
-    pub fn receive(&self) -> io::Result<WorkspaceCompletion> {
+    pub fn receive(&self) -> io::Result<WorkspaceEvent> {
         let _wait = bra_telemetry::wall::Span::new("controller_wait");
         self.completions
             .recv()
@@ -810,6 +831,17 @@ pub(super) struct WorkspaceWorkerOutcome {
     pub(super) resets: u64,
     pub(super) reset_metrics: WorkspaceResetMetrics,
     pub(super) retired_metrics: WorkerClientMetrics,
+    pub(super) error: Option<String>,
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        format!("workspace worker thread panicked: {message}")
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        format!("workspace worker thread panicked: {message}")
+    } else {
+        "workspace worker thread panicked".to_owned()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -834,13 +866,13 @@ fn resolver_baseline_action(
 }
 
 /// Lazily starts a process on its first lease. Artifact compilation is shared
-/// once across the whole session. Every error/panic reports a completion so
-/// the controller never waits for a lease whose thread disappeared silently.
+/// once across the whole session. Every error/panic reports an event so the
+/// controller never waits for a slot whose thread disappeared silently.
 pub(super) fn run_worker(
     index: usize,
     factory: &WorkspaceWorkerFactory<'_>,
     leases: mpsc::Receiver<WorkspaceLease>,
-    completions: mpsc::Sender<WorkspaceCompletion>,
+    completions: mpsc::Sender<WorkspaceEvent>,
     seed: Option<ParkedWorkspaceWorker>,
 ) -> WorkspaceWorkerOutcome {
     let mut outcome = WorkspaceWorkerOutcome::default();
@@ -863,257 +895,289 @@ pub(super) fn run_worker(
         ),
         None => (None, None, Arc::clone(&empty_baseline), None, false, false),
     };
-    let mut retire_worker = false;
-    let mut ran_lease = false;
-    while let Ok(lease) = leases.recv() {
-        let _context = bra_telemetry::attach(lease.trace_context.clone());
-        let interval = super::request::annotate_batch(
-            bra_telemetry::wall::Span::new("worker_lease"),
-            lease.requests.get(lease.range.clone()).unwrap_or_default(),
-            Some(&lease.package),
-        );
-        if let Some(queued) = lease.queued {
-            interval.attribute("queue.wait.us", queued.elapsed().as_micros() as u64);
-        }
-        let mut elapsed = Duration::ZERO;
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            if worker.is_none() {
-                let artifact = factory
-                    .artifact
-                    .get_or_init(|| {
-                        factory.workspace.resolve_worker_artifact(
+    let body = catch_unwind(AssertUnwindSafe(|| {
+        let mut retire_worker = false;
+        let mut ran_lease = false;
+        while let Ok(lease) = leases.recv() {
+            let _context = bra_telemetry::attach(lease.trace_context.clone());
+            let interval = super::request::annotate_batch(
+                bra_telemetry::wall::Span::new("worker_lease"),
+                lease.requests.get(lease.range.clone()).unwrap_or_default(),
+                Some(&lease.package),
+            );
+            if let Some(queued) = lease.queued {
+                interval.attribute("queue.wait.us", queued.elapsed().as_micros() as u64);
+            }
+            let mut elapsed = Duration::ZERO;
+            let mut startup = Duration::ZERO;
+            let result: io::Result<Vec<BuildResult>> = (|| {
+                if worker.is_none() {
+                    let phase_started = Instant::now();
+                    let start_result = (|| -> io::Result<()> {
+                        let artifact = factory
+                            .artifact
+                            .get_or_init(|| {
+                                factory.workspace.resolve_worker_artifact(
+                                    factory.dart_binary,
+                                    factory.worker_executable,
+                                    factory.auto_worker_artifact,
+                                )
+                            })
+                            .as_ref()
+                            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+                        let mut client = WorkerClient::start(
+                            factory.workspace,
                             factory.dart_binary,
                             factory.worker_executable,
-                            factory.auto_worker_artifact,
-                        )
-                    })
-                    .as_ref()
-                    .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
-                let mut client = WorkerClient::start(
-                    factory.workspace,
-                    factory.dart_binary,
-                    factory.worker_executable,
-                    artifact,
-                )?;
-                client.stage_asset_digests(factory.asset_digests.clone());
-                worker = Some(client);
-                outcome.starts += 1;
-            }
-            let client = worker.as_mut().expect("started worker");
-            ran_lease = true;
-            let package_changed = package.as_ref() != Some(&lease.package);
-            if package_changed || needs_build_boundary {
-                let preserved = if package.is_some() {
-                    // Cross-build boundary: ordinary source edits and Dart-side
-                    // per-build caches/report ledgers are not described by the
-                    // parked overlay baseline. A non-preserving switch (even
-                    // to the same package) clears that state and advances the
-                    // epoch; the lease baseline is then sent from empty.
-                    let preserved = match client.set_package(&lease.package, !needs_build_boundary)
-                    {
-                        Ok(preserved) => preserved,
-                        Err(error) => {
-                            // A failed switch leaves the worker's package state
-                            // unknown; retire it instead of returning it for reuse.
-                            retire_worker = true;
-                            return Err(error);
-                        }
-                    };
-                    outcome.package_switches += 1;
-                    preserved
-                } else {
-                    if let Err(error) = client.initialize(
-                        factory.workspace.root(),
-                        &lease.package,
-                        factory.phase_count,
-                        &factory.restrictions,
-                        factory.retained_output_guard,
-                    ) {
-                        retire_worker = true;
-                        return Err(error);
-                    }
-                    outcome.initializes += 1;
-                    false
-                };
-                package = Some(lease.package.clone());
-                if !preserved {
-                    acked_baseline = Arc::clone(&empty_baseline);
-                    synchronized_empty = None;
-                    fresh_empty_context = true;
-                }
-                needs_build_boundary = false;
-            }
-            let unchanged = Arc::ptr_eq(&acked_baseline, &lease.baseline)
-                || synchronized_empty
-                    .as_ref()
-                    .is_some_and(|empty| Arc::ptr_eq(empty, &lease.baseline));
-            let requests = &lease.requests[lease.range.clone()];
-            let prepared_batch = match resolver_baseline_action(
-                requests,
-                unchanged,
-                fresh_empty_context && lease.baseline.is_empty(),
-            ) {
-                ResolverBaselineAction::Reuse => {
-                    if fresh_empty_context && lease.baseline.is_empty() {
-                        synchronized_empty = Some(Arc::clone(&lease.baseline));
-                        fresh_empty_context = false;
-                    }
-                    None
-                }
-                ResolverBaselineAction::Reset => {
-                    let target = &lease.baseline;
-                    let diff = acked_baseline.diff(target);
-                    let put_keys: BTreeSet<String> = diff
-                        .put_sources
-                        .iter()
-                        .chain(diff.put_cache.iter())
-                        .cloned()
-                        .collect();
-                    let mut created_blob_file = false;
-                    let blob = if put_keys.is_empty() {
-                        None
-                    } else {
-                        let (blob, created) = factory.reset_blobs.get_or_create(
-                            (diff.base_id, diff.target_id),
-                            || {
-                                OverlayBlob::create(
-                                    factory.workspace.root(),
-                                    &target.overlay,
-                                    &put_keys,
-                                )
-                            },
+                            artifact,
                         )?;
-                        created_blob_file = created;
-                        Some(blob)
-                    };
-                    let empty_blob_metadata;
-                    let overlay_blob = match &blob {
-                        Some(blob) => &blob.metadata,
-                        None => {
-                            empty_blob_metadata = empty_overlay_blob_metadata();
-                            &empty_blob_metadata
-                        }
-                    };
-                    let reset_result = client
-                        .send_reset_resolver_delta(&WorkspaceResetDeltaRequest {
-                            epoch: client.reset_epoch,
-                            base: diff.base_id,
-                            target: diff.target_id,
-                            updated_sources: &diff.put_sources,
-                            deleted_sources: &diff.delete_sources,
-                            updated_cache: &diff.put_cache,
-                            deleted_cache: &diff.delete_cache,
-                            released_sources: &diff.release_sources,
-                            released_cache: &diff.release_cache,
-                            incremental: true,
-                            overlay_blob,
-                        })
-                        .and_then(|pending| {
-                            let prepared = client.prepare_batch_frame(
-                                requests,
-                                factory.visibility,
-                                &lease.baseline.deleted,
-                            )?;
-                            if let Err(error) = client.receive_reset_resolver_delta(pending) {
-                                client.discard_prepared_batch_frame(prepared);
+                        client.stage_asset_digests(factory.asset_digests.clone());
+                        worker = Some(client);
+                        outcome.starts += 1;
+                        Ok(())
+                    })();
+                    startup += phase_started.elapsed();
+                    start_result?;
+                }
+                let client = worker.as_mut().expect("started worker");
+                ran_lease = true;
+                let package_changed = package.as_ref() != Some(&lease.package);
+                if package_changed || needs_build_boundary {
+                    let phase_started = Instant::now();
+                    let switch_result = (|| -> io::Result<()> {
+                        let preserved = if package.is_some() {
+                            // Cross-build boundary: ordinary source edits and Dart-side
+                            // per-build caches/report ledgers are not described by the
+                            // parked overlay baseline. A non-preserving switch (even
+                            // to the same package) clears that state and advances the
+                            // epoch; the lease baseline is then sent from empty.
+                            let preserved =
+                                match client.set_package(&lease.package, !needs_build_boundary) {
+                                    Ok(preserved) => preserved,
+                                    Err(error) => {
+                                        // A failed switch leaves the worker's package state
+                                        // unknown; retire it instead of returning it for reuse.
+                                        retire_worker = true;
+                                        return Err(error);
+                                    }
+                                };
+                            outcome.package_switches += 1;
+                            preserved
+                        } else {
+                            if let Err(error) = client.initialize(
+                                factory.workspace.root(),
+                                &lease.package,
+                                factory.phase_count,
+                                &factory.restrictions,
+                                factory.retained_output_guard,
+                            ) {
+                                retire_worker = true;
                                 return Err(error);
                             }
-                            Ok(prepared)
-                        });
-                    drop(blob);
-                    let prepared = match reset_result {
-                        Ok(prepared) => prepared,
-                        Err(error) => {
-                            // A failed or mismatched reset leaves the worker's
-                            // baseline unknown; retire it instead of reusing it.
-                            retire_worker = true;
-                            return Err(error);
+                            outcome.initializes += 1;
+                            false
+                        };
+                        package = Some(lease.package.clone());
+                        if !preserved {
+                            acked_baseline = Arc::clone(&empty_baseline);
+                            synchronized_empty = None;
+                            fresh_empty_context = true;
                         }
-                    };
-                    outcome.resets += 1;
-                    outcome
-                        .reset_metrics
-                        .record(target, &diff, created_blob_file);
-                    acked_baseline = Arc::clone(target);
-                    synchronized_empty = None;
-                    fresh_empty_context = false;
-                    Some(prepared)
+                        needs_build_boundary = false;
+                        Ok(())
+                    })();
+                    startup += phase_started.elapsed();
+                    switch_result?;
                 }
-                // Keep the last ACKed baseline unchanged so the next normal
-                // lease sends diff(acked, lease) directly across skipped ones.
-                ResolverBaselineAction::Skip => {
-                    synchronized_empty = None;
-                    fresh_empty_context = false;
-                    None
-                }
-            };
-            let started = Instant::now();
-            let result = match prepared_batch {
-                Some(prepared) => client.build_batch_prepared(
-                    factory.workspace,
+                let unchanged = Arc::ptr_eq(&acked_baseline, &lease.baseline)
+                    || synchronized_empty
+                        .as_ref()
+                        .is_some_and(|empty| Arc::ptr_eq(empty, &lease.baseline));
+                let requests = &lease.requests[lease.range.clone()];
+                let prepared_batch = match resolver_baseline_action(
                     requests,
-                    &lease.baseline.overlay,
-                    &lease.baseline.deleted,
-                    factory.visibility,
-                    prepared,
-                ),
-                None => client.build_batch(
-                    factory.workspace,
-                    requests,
-                    &lease.baseline.overlay,
-                    &lease.baseline.deleted,
-                    factory.visibility,
-                ),
-            };
-            elapsed = started.elapsed();
-            result
-        }))
-        .unwrap_or_else(|_| {
-            retire_worker = true;
-            Err(io::Error::other("workspace worker thread panicked"))
-        });
-        let failed = result.is_err();
-        if failed {
-            // Any worker-side error (init, switch, reset, blob, batch RPC, or
-            // panic) leaves the worker's stream or baseline state unknown;
-            // retire it instead of parking it for a later dispatch.
-            retire_worker = true;
+                    unchanged,
+                    fresh_empty_context && lease.baseline.is_empty(),
+                ) {
+                    ResolverBaselineAction::Reuse => {
+                        if fresh_empty_context && lease.baseline.is_empty() {
+                            synchronized_empty = Some(Arc::clone(&lease.baseline));
+                            fresh_empty_context = false;
+                        }
+                        None
+                    }
+                    ResolverBaselineAction::Reset => {
+                        let phase_started = Instant::now();
+                        let reset_outcome = (|| -> io::Result<_> {
+                            let target = &lease.baseline;
+                            let diff = acked_baseline.diff(target);
+                            let put_keys: BTreeSet<String> = diff
+                                .put_sources
+                                .iter()
+                                .chain(diff.put_cache.iter())
+                                .cloned()
+                                .collect();
+                            let mut created_blob_file = false;
+                            let blob = if put_keys.is_empty() {
+                                None
+                            } else {
+                                let (blob, created) = factory.reset_blobs.get_or_create(
+                                    (diff.base_id, diff.target_id),
+                                    || {
+                                        OverlayBlob::create(
+                                            factory.workspace.root(),
+                                            &target.overlay,
+                                            &put_keys,
+                                        )
+                                    },
+                                )?;
+                                created_blob_file = created;
+                                Some(blob)
+                            };
+                            let empty_blob_metadata;
+                            let overlay_blob = match &blob {
+                                Some(blob) => &blob.metadata,
+                                None => {
+                                    empty_blob_metadata = empty_overlay_blob_metadata();
+                                    &empty_blob_metadata
+                                }
+                            };
+                            let reset_result = client
+                                .send_reset_resolver_delta(&WorkspaceResetDeltaRequest {
+                                    epoch: client.reset_epoch,
+                                    base: diff.base_id,
+                                    target: diff.target_id,
+                                    updated_sources: &diff.put_sources,
+                                    deleted_sources: &diff.delete_sources,
+                                    updated_cache: &diff.put_cache,
+                                    deleted_cache: &diff.delete_cache,
+                                    released_sources: &diff.release_sources,
+                                    released_cache: &diff.release_cache,
+                                    incremental: true,
+                                    overlay_blob,
+                                })
+                                .and_then(|pending| {
+                                    let prepared = client.prepare_batch_frame(
+                                        requests,
+                                        factory.visibility,
+                                        &lease.baseline.deleted,
+                                    )?;
+                                    if let Err(error) = client.receive_reset_resolver_delta(pending)
+                                    {
+                                        client.discard_prepared_batch_frame(prepared);
+                                        return Err(error);
+                                    }
+                                    Ok(prepared)
+                                });
+                            drop(blob);
+                            let prepared = match reset_result {
+                                Ok(prepared) => prepared,
+                                Err(error) => {
+                                    // A failed or mismatched reset leaves the worker's
+                                    // baseline unknown; retire it instead of reusing it.
+                                    retire_worker = true;
+                                    return Err(error);
+                                }
+                            };
+                            outcome.resets += 1;
+                            outcome
+                                .reset_metrics
+                                .record(target, &diff, created_blob_file);
+                            acked_baseline = Arc::clone(target);
+                            synchronized_empty = None;
+                            fresh_empty_context = false;
+                            Ok(prepared)
+                        })();
+                        startup += phase_started.elapsed();
+                        Some(reset_outcome?)
+                    }
+                    // Keep the last ACKed baseline unchanged so the next normal
+                    // lease sends diff(acked, lease) directly across skipped ones.
+                    ResolverBaselineAction::Skip => {
+                        synchronized_empty = None;
+                        fresh_empty_context = false;
+                        None
+                    }
+                };
+                let started = Instant::now();
+                let result = match prepared_batch {
+                    Some(prepared) => client.build_batch_prepared(
+                        factory.workspace,
+                        requests,
+                        &lease.baseline.overlay,
+                        &lease.baseline.deleted,
+                        factory.visibility,
+                        prepared,
+                    ),
+                    None => client.build_batch(
+                        factory.workspace,
+                        requests,
+                        &lease.baseline.overlay,
+                        &lease.baseline.deleted,
+                        factory.visibility,
+                    ),
+                };
+                elapsed = started.elapsed();
+                result
+            })();
+            let failed = result.is_err();
+            if failed {
+                // Any worker-side error (init, switch, reset, blob, or batch
+                // RPC) leaves the worker's stream or baseline state unknown;
+                // retire it instead of parking it for a later dispatch.
+                retire_worker = true;
+            }
+            if retire_worker && let Some(retired) = worker.take() {
+                outcome.retired_metrics.add(retired.metrics());
+            }
+            let dep_graph = worker
+                .as_mut()
+                .map(|client| std::mem::take(&mut client.dep_graph))
+                .unwrap_or_default();
+            let api_fingerprints = worker
+                .as_mut()
+                .map(|client| std::mem::take(&mut client.api_fingerprints))
+                .unwrap_or_default();
+            if completions
+                .send(WorkspaceEvent::Completed(WorkspaceCompletion {
+                    worker: index,
+                    application: lease.application,
+                    range: lease.range,
+                    results: result,
+                    dep_graph,
+                    api_fingerprints,
+                    elapsed,
+                    startup,
+                }))
+                .is_err()
+                || failed
+            {
+                break;
+            }
         }
-        if retire_worker && let Some(retired) = worker.take() {
+        if !retire_worker && let Some(client) = worker.take() {
+            outcome.parked = Some(ParkedWorkspaceWorker {
+                worker: client,
+                package,
+                acked_baseline,
+                synchronized_empty,
+                fresh_empty_context,
+                needs_build_boundary: needs_build_boundary || ran_lease,
+            });
+        }
+    }));
+    if let Err(payload) = body {
+        if let Some(retired) = worker.take() {
             outcome.retired_metrics.add(retired.metrics());
         }
-        let dep_graph = worker
-            .as_mut()
-            .map(|client| std::mem::take(&mut client.dep_graph))
-            .unwrap_or_default();
-        let api_fingerprints = worker
-            .as_mut()
-            .map(|client| std::mem::take(&mut client.api_fingerprints))
-            .unwrap_or_default();
-        if completions
-            .send(WorkspaceCompletion {
-                worker: index,
-                application: lease.application,
-                range: lease.range,
-                results: result,
-                dep_graph,
-                api_fingerprints,
-                elapsed,
-            })
-            .is_err()
-            || failed
-        {
-            break;
+        if let Some(parked) = outcome.parked.take() {
+            outcome.retired_metrics.add(parked.worker.metrics());
         }
-    }
-    if !retire_worker && let Some(client) = worker {
-        outcome.parked = Some(ParkedWorkspaceWorker {
-            worker: client,
-            package,
-            acked_baseline,
-            synchronized_empty,
-            fresh_empty_context,
-            needs_build_boundary: needs_build_boundary || ran_lease,
+        let error = panic_message(payload);
+        outcome.error = Some(error.clone());
+        let _ = completions.send(WorkspaceEvent::Failed {
+            worker: index,
+            error,
         });
     }
     outcome

@@ -1438,6 +1438,11 @@ impl WorkerPool {
             .iter()
             .map(|seed| seed.as_ref().and_then(|parked| parked.package.clone()))
             .collect::<Vec<_>>();
+        let seeded = slot_seeds.iter().map(Option::is_some).collect::<Vec<_>>();
+        let probe_env = env::var("BUILD_RUNNER_ACCELERATOR_POOL_PROBE").ok();
+        let adaptive_expansion = adaptive_pool_enabled(probe_env.as_deref());
+        let resolver_cap_env = env::var("BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP").ok();
+        let resolver_cap = workspace_resolver_cap(resolver_cap_env.as_deref(), self.max_jobs);
         let artifact = match self.worker_artifact.clone() {
             Some(artifact) => OnceLock::from(Ok(artifact)),
             None => OnceLock::new(),
@@ -1475,6 +1480,9 @@ impl WorkerPool {
                 leases: senders,
                 completions,
                 initial_packages,
+                seeded,
+                adaptive_expansion,
+                resolver_cap,
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&dispatch)))
                 .unwrap_or_else(|_| Err(io::Error::other("workspace controller panicked")));
@@ -1502,6 +1510,9 @@ impl WorkerPool {
                     self.resolver_resets += outcome.resets;
                     self.workspace_reset_metrics.add(outcome.reset_metrics);
                     self.retired_metrics.add(outcome.retired_metrics);
+                    if let Some(error) = outcome.error {
+                        worker_error.get_or_insert_with(|| io::Error::other(error));
+                    }
                     if let Some(parked) = outcome.parked {
                         returned_parked.push(parked);
                     }
@@ -1979,8 +1990,8 @@ pub use bra_core::flags::shared_analysis_cache_enabled;
 /// the cap entirely (every worker joins). Unset keeps the `max(jobs/2, 2)`
 /// default. This exists to measure how per-worker analysis warm-up trades
 /// against intra-builder parallelism on machines of different sizes.
-fn resolver_worker_cap() -> Option<usize> {
-    let value = env::var("BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP").ok()?;
+fn parse_resolver_worker_cap(raw: Option<&str>) -> Option<usize> {
+    let value = raw?;
     match value.parse::<usize>() {
         Ok(0) => Some(usize::MAX),
         Ok(cap) => Some(cap),
@@ -1988,6 +1999,23 @@ fn resolver_worker_cap() -> Option<usize> {
             eprintln!("BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP must be an integer; ignoring {value}");
             None
         }
+    }
+}
+
+fn resolver_worker_cap() -> Option<usize> {
+    parse_resolver_worker_cap(
+        env::var("BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn workspace_resolver_cap(raw: Option<&str>, max_jobs: usize) -> Option<usize> {
+    let cap = parse_resolver_worker_cap(raw)?;
+    if cap >= max_jobs {
+        None
+    } else {
+        Some(cap.clamp(1, max_jobs))
     }
 }
 
@@ -2162,6 +2190,18 @@ mod tests {
         // Very large or expensive post-process phase expands to 4 in parallel.
         assert_eq!(adaptive_demand(999, 2, 4, false, 100, 13_000, 2), 4);
         assert_eq!(adaptive_demand(20, 2, 4, false, 5_000, 13_000, 2), 4);
+    }
+
+    #[test]
+    fn workspace_resolver_cap_parses_explicit_limits_and_treats_zero_or_max_as_uncapped() {
+        assert_eq!(workspace_resolver_cap(None, 8), None);
+        assert_eq!(workspace_resolver_cap(Some("0"), 8), None);
+        assert_eq!(workspace_resolver_cap(Some("8"), 8), None);
+        assert_eq!(workspace_resolver_cap(Some("16"), 8), None);
+        assert_eq!(workspace_resolver_cap(Some("1"), 1), None);
+        assert_eq!(workspace_resolver_cap(Some("1"), 8), Some(1));
+        assert_eq!(workspace_resolver_cap(Some("3"), 8), Some(3));
+        assert_eq!(workspace_resolver_cap(Some("invalid"), 8), None);
     }
 
     #[test]
@@ -2588,7 +2628,9 @@ done
     #[cfg(unix)]
     mod workspace_residency_tests {
         use super::*;
-        use crate::workspace::{WorkspaceBaseline, WorkspaceDispatch, WorkspaceLease};
+        use crate::workspace::{
+            WorkspaceBaseline, WorkspaceDispatch, WorkspaceEvent, WorkspaceLease,
+        };
         use bra_model::protocol::{
             BINARY_BUILD_RESULT_MAGIC, write_binary_frame_with_magic, write_frame,
         };
@@ -2839,7 +2881,12 @@ done
                     baseline: Arc::clone(baseline),
                 },
             )?;
-            dispatch.receive()
+            match dispatch.receive()? {
+                WorkspaceEvent::Completed(completion) => Ok(completion),
+                WorkspaceEvent::Failed { worker, error } => Err(io::Error::other(format!(
+                    "workspace worker {worker} failed: {error}"
+                ))),
+            }
         }
 
         #[test]
@@ -4376,6 +4423,121 @@ done
             let request = read_request(&root_c, 1, 1)?;
             assert_eq!(request["type"], "initialize");
             assert_eq!(request["root"], root_c.to_string_lossy().as_ref());
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_seeded_slots_startup_duration_and_worker_panic_handling()
+        -> io::Result<()> {
+            let (root, workspace) =
+                crate::test_support::TempDir::workspace("ws-seeded-startup-panic", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            write_spawn_replies(
+                &root.0,
+                1,
+                &[
+                    MockReply::Init,
+                    MockReply::empty_batch(),
+                    MockReply::empty_batch(),
+                    MockReply::boundary("pkg_a"),
+                    MockReply::empty_batch(),
+                ],
+            )?;
+            write_spawn_replies(&root.0, 2, &[MockReply::Init])?;
+
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+            let empty = source_baseline(&[]);
+
+            // Dispatch 1: neither slot seeded. First lease on slot 0 pays start+init;
+            // second lease on same package and baseline pays zero startup.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                1,
+                2,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(dispatch.seeded_slots(), &[false, false]);
+                    let first = run_lease(dispatch, 0, "pkg_a", &empty)?;
+                    assert!(first.results.is_ok());
+                    assert!(!first.startup.is_zero());
+                    let second = run_lease(dispatch, 0, "pkg_a", &empty)?;
+                    assert!(second.results.is_ok());
+                    assert_eq!(second.startup, std::time::Duration::ZERO);
+                    Ok(())
+                },
+            )?;
+
+            // Dispatch 2: slot 0 is seeded, slot 1 is not. Trigger a panic on slot 1
+            // and verify Failed event + outcome.error fails dispatch even when controller returns Ok.
+            let err = pool
+                .with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.seeded_slots(), &[true, false]);
+                        dispatch.send(
+                            1,
+                            WorkspaceLease {
+                                trace_context: None,
+                                queued: None,
+                                application: 1,
+                                package: "pkg_b".to_owned(),
+                                requests: single_request("pkg_b", 0),
+                                range: 0..5,
+                                baseline: Arc::clone(&empty),
+                            },
+                        )?;
+                        match dispatch.receive()? {
+                            WorkspaceEvent::Failed { worker, error } => {
+                                assert_eq!(worker, 1);
+                                assert!(error.contains("panicked"), "{error}");
+                            }
+                            WorkspaceEvent::Completed(_) => {
+                                panic!("expected WorkspaceEvent::Failed on worker panic")
+                            }
+                        }
+                        // Return Ok to prove outcome.error still fails the dispatch.
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("panicked"), "{err}");
+
+            // Dispatch 3: controller error keeps precedence over worker outcome.error.
+            write_spawn_replies(&root.0, 3, &[MockReply::Init])?;
+            let err = pool
+                .with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert_eq!(dispatch.seeded_slots(), &[true, false]);
+                        dispatch.send(
+                            1,
+                            WorkspaceLease {
+                                trace_context: None,
+                                queued: None,
+                                application: 1,
+                                package: "pkg_b".to_owned(),
+                                requests: single_request("pkg_b", 0),
+                                range: 0..5,
+                                baseline: Arc::clone(&empty),
+                            },
+                        )?;
+                        let _ = dispatch.receive()?;
+                        Err::<(), _>(io::Error::other("controller error wins"))
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.to_string(), "controller error wins");
             Ok(())
         }
     }
