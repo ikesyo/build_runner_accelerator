@@ -1,3 +1,4 @@
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
@@ -302,4 +303,165 @@ void main() {
       }
     },
   );
+
+  group('target detection', () {
+    Future<String> unexpectedFallback() =>
+        throw StateError('unexpected uname fallback');
+
+    test('uses Abi fast path on supported Linux and macOS ABIs', () async {
+      expect(
+        await FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'linux',
+          environment: const {},
+          abi: Abi.linuxX64,
+          readFallbackArchitecture: unexpectedFallback,
+        ),
+        'linux-x64',
+      );
+      expect(
+        await FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'linux',
+          environment: const {},
+          abi: Abi.linuxArm64,
+          readFallbackArchitecture: unexpectedFallback,
+        ),
+        'linux-arm64',
+      );
+      expect(
+        await FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'macos',
+          environment: const {},
+          abi: Abi.macosArm64,
+          readFallbackArchitecture: unexpectedFallback,
+        ),
+        'macos-arm64',
+      );
+      await expectLater(
+        FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'macos',
+          environment: const {},
+          abi: Abi.macosX64,
+          readFallbackArchitecture: unexpectedFallback,
+        ),
+        throwsA(
+          isA<UnsupportedError>().having(
+            (e) => e.message,
+            'message',
+            contains('macOS Intel (x86_64) is not supported'),
+          ),
+        ),
+      );
+    });
+
+    test('preserves environment precedence over Abi and fallback', () async {
+      expect(
+        await FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'linux',
+          environment: const {'PROCESSOR_ARCHITECTURE': 'aarch64'},
+          abi: Abi.linuxX64,
+          readFallbackArchitecture: unexpectedFallback,
+        ),
+        'linux-arm64',
+      );
+      expect(
+        await FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'windows',
+          environment: const {
+            'PROCESSOR_ARCHITECTURE': 'x86',
+            'PROCESSOR_ARCHITEW6432': 'AMD64',
+          },
+          abi: Abi.windowsArm64,
+          readFallbackArchitecture: unexpectedFallback,
+        ),
+        'windows-x64',
+      );
+      expect(
+        await FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'windows',
+          environment: const {'PROCESSOR_ARCHITECTURE': 'ARM64'},
+          abi: Abi.windowsX64,
+          readFallbackArchitecture: unexpectedFallback,
+        ),
+        'windows-arm64',
+      );
+    });
+
+    test('falls back for unrecognized, cross-OS, or missing ABI', () async {
+      var calls = 0;
+      Future<String> fallback(String value) async {
+        calls++;
+        return value;
+      }
+
+      expect(
+        await FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'linux',
+          environment: const {},
+          abi: Abi.linuxRiscv64,
+          readFallbackArchitecture: () => fallback('x86_64'),
+        ),
+        'linux-x64',
+      );
+      expect(
+        await FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'linux',
+          environment: const {},
+          abi: Abi.macosArm64,
+          readFallbackArchitecture: () => fallback('armv8'),
+        ),
+        'linux-arm64',
+      );
+      expect(
+        await FrontendBinaryResolver.resolveTarget(
+          operatingSystem: 'linux',
+          environment: const {},
+          abi: null,
+          readFallbackArchitecture: () => fallback('amd64'),
+        ),
+        'linux-x64',
+      );
+      expect(calls, 3);
+    });
+
+    test(
+      'never maps arm or armv7 to arm64 and rejects unsupported OS',
+      () async {
+        expect(
+          FrontendBinaryResolver.architectureFromAbi('linux', Abi.linuxArm),
+          isNull,
+        );
+        for (final arch in ['arm', 'armv7', 'armv7l', '']) {
+          await expectLater(
+            FrontendBinaryResolver.resolveTarget(
+              operatingSystem: 'linux',
+              environment: const {},
+              abi: Abi.linuxArm,
+              readFallbackArchitecture: () async => arch,
+            ),
+            throwsA(
+              isA<UnsupportedError>().having(
+                (e) => e.message,
+                'message',
+                contains('Unsupported CPU architecture: $arch'),
+              ),
+            ),
+          );
+        }
+        await expectLater(
+          FrontendBinaryResolver.resolveTarget(
+            operatingSystem: 'freebsd',
+            environment: const {},
+            abi: Abi.linuxX64,
+          ),
+          throwsA(
+            isA<UnsupportedError>().having(
+              (e) => e.message,
+              'message',
+              contains('Unsupported operating system: freebsd'),
+            ),
+          ),
+        );
+      },
+    );
+  });
 }
