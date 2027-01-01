@@ -256,6 +256,9 @@ void main() {
         IndexedBlobStore('${dir.path}/store.bin', maxRecords: 0),
       );
       final deps = AssetDeps([AssetId('app', 'lib/b.dart')]);
+      // Open the pack first so the store is available; only the write
+      // itself fails.
+      expect(cache.lookup('k'), isNull);
       cache.store('k', deps);
       expect(identical(cache.lookup('k'), deps), isTrue);
     });

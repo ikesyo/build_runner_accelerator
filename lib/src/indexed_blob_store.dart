@@ -42,6 +42,14 @@ final class IndexedBlobStore {
     return _pack?.entryCount ?? 0;
   }
 
+  /// Whether a pack generation is open. False after a failed open
+  /// (unavailable cache directory); callers use this to tell an
+  /// unavailable store apart from a transient write failure.
+  bool get isAvailable {
+    _ensureOpen();
+    return _pack != null;
+  }
+
   Uint8List? get(String key) {
     _ensureOpen();
     return _pack?.get(key);
