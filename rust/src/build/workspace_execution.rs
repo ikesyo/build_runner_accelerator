@@ -25,7 +25,7 @@ use crate::worker::{
 };
 use crate::workspace::{Workspace, asset_matches_glob, glob_candidates};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 
@@ -848,6 +848,24 @@ fn target_activated_slots(
     target.min(slot_count)
 }
 
+/// Returns an updated post-process batch hint when every completed result
+/// succeeded (or was not triggered) and reported action execution timing.
+/// Normal builders never carry estimates across applications.
+fn post_process_hint_update(
+    kind: BuilderKind,
+    results: &[BuildResult],
+    estimate: Option<u128>,
+) -> Option<u128> {
+    if kind != BuilderKind::PostProcess || results.is_empty() {
+        return None;
+    }
+    let valid = results.iter().all(|result| {
+        (result.status == "success" || result.status == "not_triggered")
+            && result.execution_us.is_some()
+    });
+    valid.then_some(estimate).flatten()
+}
+
 #[derive(Default)]
 struct Application {
     prepared: Option<PreparedApplication>,
@@ -1002,6 +1020,7 @@ impl Schedule<'_> {
             None
         };
         let mut dep_graph_phases: BTreeMap<String, (u8, u32)> = BTreeMap::new();
+        let mut post_process_hints: HashMap<String, u128> = HashMap::new();
         let mut guard =
             normal_phase_dag.then(|| SpeculativeGuard::new(builders, self.dirty, self.pending));
         for (group_index, group) in groups.into_iter().enumerate() {
@@ -1051,9 +1070,13 @@ impl Schedule<'_> {
                         }
                         ready.finish(index);
                     } else {
+                        let hint = (builder.definition.kind == BuilderKind::PostProcess)
+                            .then(|| post_process_hints.get(&builder.definition.id).copied())
+                            .flatten();
                         applications[index].completed = 0;
                         applications[index].in_flight_inputs = 0;
-                        applications[index].inputs = InputQueue::new(prepared.requests.len());
+                        applications[index].inputs =
+                            InputQueue::seeded(prepared.requests.len(), hint);
                         applications[index].prepared = Some(prepared);
                         ready.inputs.insert(
                             index,
@@ -1281,6 +1304,12 @@ impl Schedule<'_> {
                 ready.inputs.remove(completed.application);
                 let app = &mut applications[completed.application];
                 app.inputs.observe_results(completed.elapsed, &results);
+                let builder = &builders[completed.application];
+                let updated_hint = post_process_hint_update(
+                    builder.definition.kind,
+                    &results,
+                    app.inputs.estimate(),
+                );
                 let prepared = app.prepared.as_ref().unwrap();
                 for (spec, result) in prepared.specs[completed.range.clone()].iter().zip(results) {
                     record_build_result(
@@ -1290,6 +1319,9 @@ impl Schedule<'_> {
                         result,
                         self.transaction,
                     )?;
+                }
+                if let Some(estimate) = updated_hint {
+                    post_process_hints.insert(builder.definition.id.clone(), estimate);
                 }
                 app.completed += completed.range.len();
                 app.in_flight -= 1;
@@ -3061,6 +3093,57 @@ mod tests {
         assert_eq!(
             target_activated_slots(0, 0, 0, ActivationDemand::default()),
             0
+        );
+    }
+
+    #[test]
+    fn post_process_hint_update_accepts_only_timed_successful_post_process_results() {
+        let timed = |status: &str, micros: Option<u64>| {
+            let mut result = build_result(status);
+            result.execution_us = micros;
+            result
+        };
+
+        assert_eq!(
+            post_process_hint_update(
+                BuilderKind::PostProcess,
+                &[
+                    timed("success", Some(250)),
+                    timed("not_triggered", Some(10))
+                ],
+                Some(250)
+            ),
+            Some(250)
+        );
+        // Normal builders never record hints.
+        assert_eq!(
+            post_process_hint_update(
+                BuilderKind::Normal,
+                &[timed("success", Some(250))],
+                Some(250)
+            ),
+            None
+        );
+        // Missing execution_us or failing status suppresses hint update.
+        assert_eq!(
+            post_process_hint_update(
+                BuilderKind::PostProcess,
+                &[timed("success", Some(250)), timed("success", None)],
+                Some(250)
+            ),
+            None
+        );
+        assert_eq!(
+            post_process_hint_update(
+                BuilderKind::PostProcess,
+                &[timed("success", Some(250)), timed("error", Some(100))],
+                Some(250)
+            ),
+            None
+        );
+        assert_eq!(
+            post_process_hint_update(BuilderKind::PostProcess, &[], Some(250)),
+            None
         );
     }
 }

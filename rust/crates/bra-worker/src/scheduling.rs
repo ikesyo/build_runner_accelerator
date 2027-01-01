@@ -4,20 +4,33 @@ use std::time::Duration;
 
 // Limit estimated input work, never IPC or batch setup, to protect stragglers.
 const LEASE_WORK_TARGET: Duration = Duration::from_secs(2);
+// Cap a seeded queue's leases until the application observes its own timing.
+const SEEDED_FIRST_LEASE_CAP: usize = 16;
 
 #[derive(Default)]
 pub struct InputQueue {
     next: usize,
     total: usize,
     batch: AdaptiveBatch,
+    seeded_unobserved: bool,
 }
 
 impl InputQueue {
     pub fn new(total: usize) -> Self {
+        Self::seeded(total, None)
+    }
+
+    pub fn seeded(total: usize, micros_per_input: Option<u128>) -> Self {
         Self {
+            next: 0,
             total,
-            ..Self::default()
+            batch: AdaptiveBatch { micros_per_input },
+            seeded_unobserved: micros_per_input.is_some(),
         }
+    }
+
+    pub fn estimate(&self) -> Option<u128> {
+        self.batch.micros_per_input
     }
 
     pub fn remaining(&self) -> usize {
@@ -25,7 +38,10 @@ impl InputQueue {
     }
 
     pub fn take(&mut self, workers: usize) -> Option<Range<usize>> {
-        let size = self.batch.size(self.remaining(), workers);
+        let mut size = self.batch.size(self.remaining(), workers);
+        if self.seeded_unobserved {
+            size = size.min(SEEDED_FIRST_LEASE_CAP);
+        }
         if size == 0 {
             return None;
         }
@@ -35,6 +51,7 @@ impl InputQueue {
     }
 
     pub fn observe(&mut self, elapsed: Duration, inputs: usize) {
+        self.seeded_unobserved = false;
         self.batch.observe(elapsed, inputs);
     }
 
@@ -176,5 +193,34 @@ mod tests {
         let mut queue = InputQueue::new(1000);
         queue.observe_results(Duration::from_secs(16), &[result(None)]);
         assert_eq!(queue.take(2), Some(0..1));
+    }
+
+    #[test]
+    fn seeded_queue_caps_initial_leases_lifts_after_observe_and_shrinks_on_slow_work() {
+        // Seeded queue with a cheap hint caps leases at 16 until observed.
+        let mut seeded = InputQueue::seeded(1000, Some(100));
+        assert_eq!(seeded.estimate(), Some(100));
+        assert_eq!(seeded.take(2), Some(0..16));
+        // Concurrent leases before any observation remain capped at 16.
+        assert_eq!(seeded.take(2), Some(16..32));
+
+        // Observing a cheap action lifts the 16-input cap to the normal formula.
+        seeded.observe_results(Duration::from_millis(5), &[result(Some(100))]);
+        assert_eq!(seeded.estimate(), Some(100));
+        let next = seeded.take(2).expect("next lease");
+        assert_eq!(next, 32..274);
+
+        // An expensive observation immediately shrinks the next lease.
+        seeded.observe_results(Duration::from_secs(3), &[result(Some(2_000_000))]);
+        assert_eq!(seeded.estimate(), Some(2_000_000));
+        assert_eq!(seeded.take(2), Some(274..275));
+
+        // Seeded with None matches unseeded behavior.
+        let mut unseeded = InputQueue::seeded(1000, None);
+        assert_eq!(unseeded.estimate(), None);
+        assert_eq!(unseeded.take(2), Some(0..1));
+        unseeded.observe_results(Duration::from_millis(5), &[result(Some(100))]);
+        assert_eq!(unseeded.estimate(), Some(100));
+        assert_eq!(unseeded.take(2), Some(1..250));
     }
 }
