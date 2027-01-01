@@ -860,6 +860,26 @@ fn normal_application_demand(backlog: usize, resolver_cap: Option<usize>) -> usi
     }
 }
 
+/// Width for proportional lease splitting: only workers that can actually
+/// join the application count, so a resolver-capped normal application does
+/// not reserve tail work for ineligible slots. Post-process applications
+/// are uncapped.
+fn lease_width(
+    shared_analysis: bool,
+    activated_count: usize,
+    resolver_cap: Option<usize>,
+    kind: BuilderKind,
+) -> usize {
+    if !shared_analysis {
+        return 1;
+    }
+    let activated = activated_count.max(1);
+    match (kind, resolver_cap) {
+        (BuilderKind::Normal, Some(cap)) => activated.min(cap.max(1)),
+        _ => activated,
+    }
+}
+
 /// Computes the monotonic target number of activated workspace slots from the
 /// currently ready backlog. Activation never shrinks within a dispatch and
 /// always respects the seeded-slot floor.
@@ -1238,11 +1258,12 @@ impl Schedule<'_> {
                                     None
                                 };
                             }
-                            let width = if shared_analysis {
-                                activated_count.max(1)
-                            } else {
-                                1
-                            };
+                            let width = lease_width(
+                                shared_analysis,
+                                activated_count,
+                                resolver_cap,
+                                self.builders[index].definition.kind,
+                            );
                             let range = app.inputs.take(width).expect("ready input queue");
                             dispatch.send(
                                 worker,
@@ -2981,6 +3002,21 @@ mod tests {
             assert_eq!(decision(&cache, &transaction), (false, false));
         }
         Ok(())
+    }
+
+    #[test]
+    fn lease_width_counts_only_eligible_workers() {
+        // Capped normal applications split leases across participating
+        // workers only, even when more slots are activated.
+        assert_eq!(lease_width(true, 16, Some(1), BuilderKind::Normal), 1);
+        assert_eq!(lease_width(true, 16, Some(2), BuilderKind::Normal), 2);
+        assert_eq!(lease_width(true, 2, Some(8), BuilderKind::Normal), 2);
+        assert_eq!(lease_width(true, 16, None, BuilderKind::Normal), 16);
+        // Post-process applications stay uncapped.
+        assert_eq!(lease_width(true, 16, Some(1), BuilderKind::PostProcess), 16);
+        // Shared-cache-disabled dispatch keeps width one.
+        assert_eq!(lease_width(false, 16, Some(2), BuilderKind::Normal), 1);
+        assert_eq!(lease_width(true, 0, Some(2), BuilderKind::Normal), 1);
     }
 
     #[test]
