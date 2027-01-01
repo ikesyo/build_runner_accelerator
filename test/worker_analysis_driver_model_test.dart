@@ -18,8 +18,11 @@ import 'package:build_runner/src/build/build_step_impl.dart' show BuildStepImpl;
 import 'package:build_runner/src/build/input_tracker.dart' show InputTracker;
 import 'package:build_runner/src/build/resolver/analysis_driver_filesystem.dart'
     show AssetIdExtensions;
+import 'package:build_runner/src/build/library_cycle_graph/asset_deps.dart'
+    show AssetDeps;
 import 'package:build_runner/src/build_plan/build_inputs.dart' show BuildInputs;
 import 'package:build_runner_accelerator/src/api_fingerprint.dart';
+import 'package:build_runner_accelerator/src/asset_deps_cache.dart';
 import 'package:build_runner_accelerator/src/asset_read_cache.dart';
 import 'package:build_runner_accelerator/src/blake3.dart';
 import 'package:build_runner_accelerator/src/current_build_runtime.dart';
@@ -2938,6 +2941,35 @@ void main() {
 
         final ops = <String>[];
         RpcSession makeRpc() => _pathServingRpc(pathsByAsset, ops);
+
+        // 0. An entry stored under the normal-build digest key
+        // (keyForDigest, as the dep loader writes it) answers the query
+        // without a parse: the query must form the same key.
+        final depsCache = AssetDepsCache.shared();
+        expect(depsCache, isNotNull);
+        depsCache!.store(
+          depsCache.keyForDigest(asset1, digest1),
+          AssetDeps([asset2]),
+        );
+        resolverActionMetrics.beginAction();
+        runtime.io.beginAction(
+          rpc: makeRpc(),
+          package: 'build_runner_accelerator',
+          primaryInput: null,
+          blockedAssets: const {},
+        );
+        try {
+          final results = await runtime.apiFingerprintQuery([
+            (asset: asset1.toString(), digest: 'b3-$digest1'),
+          ]);
+          final r1 = results[asset1.toString()] as Map<String, Object?>;
+          expect(r1['deps'], [asset2.toString()]);
+        } finally {
+          runtime.io.endAction();
+        }
+        expect(resolverActionMetrics[ActionMetric.depParseCacheHits], 1);
+        expect(resolverActionMetrics[ActionMetric.depParseCacheMisses], 0);
+        ops.clear();
 
         // 1. >=2 valid entries batch through resolve_assets while isolating a
         // malformed entry; all caches and ledger roll back completely.

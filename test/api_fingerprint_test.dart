@@ -497,6 +497,7 @@ int typed() {
       final digestInvalidUtf8 = blake3Hex(utf8.encode('invalid-utf8'));
       final digestShortHex = blake3Hex(utf8.encode('short-hex'));
       final digestUpperHex = blake3Hex(utf8.encode('upper-hex'));
+      final digestBomOnly = blake3Hex(utf8.encode('bom-only'));
 
       expect(
         store.put('$digestInvalidUtf8@3.13', Uint8List.fromList([0xff, 0xfe])),
@@ -517,8 +518,21 @@ int typed() {
         isTrue,
       );
 
+      expect(
+        store.put(
+          '$digestBomOnly@3.13',
+          Uint8List.fromList([0xef, 0xbb, 0xbf]),
+        ),
+        isTrue,
+      );
+
       final localCache = ApiFingerprintCache(store: store);
-      for (final d in [digestInvalidUtf8, digestShortHex, digestUpperHex]) {
+      for (final d in [
+        digestInvalidUtf8,
+        digestShortHex,
+        digestUpperHex,
+        digestBomOnly,
+      ]) {
         expect(localCache.lookupEntry(d, package: 'app'), isNull);
         expect(localCache.contains(d, package: 'app'), isFalse);
         expect(localCache.lookup(d, package: 'app'), isNull);
@@ -535,6 +549,11 @@ int typed() {
       expect(localCache.lookupEntry(digestInvalidUtf8, package: 'app'), (
         fingerprint: repaired,
       ));
+
+      // store() refuses values lookupEntry would reject, so they are
+      // neither persisted nor remembered as resident entries.
+      localCache.store(digestShortHex, 'not-a-fingerprint', package: 'app');
+      expect(localCache.lookupEntry(digestShortHex, package: 'app'), isNull);
     });
 
     test(

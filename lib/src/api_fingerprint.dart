@@ -661,6 +661,10 @@ final class ApiFingerprintCache {
     }
     final bytes = _entry(key);
     if (bytes == null) return null;
+    // Valid payloads are exactly the empty unavailable marker or a
+    // 64-byte ASCII fingerprint; anything else (including a BOM-only
+    // payload, which UTF-8 decoding would strip to empty) is malformed.
+    if (bytes.isNotEmpty && bytes.length != 64) return null;
     final String decoded;
     try {
       decoded = utf8.decode(bytes);
@@ -709,6 +713,8 @@ final class ApiFingerprintCache {
     final key = _key(contentDigest, package);
     if (key == null) return;
     if (fingerprint == null && !_astModelSupported) return;
+    // Never persist or remember a value lookupEntry would reject.
+    if (fingerprint != null && !_isValidFingerprint(fingerprint)) return;
     final value = fingerprint ?? '';
     final store = _store;
     if (store == null) {
