@@ -435,7 +435,7 @@ pub(crate) fn run_with_config_session(
 
     let executing = crate::wall::Span::new("execution");
     let asset_digests = cached_asset_digests.unwrap_or_else(|| {
-        crate::snapshot::asset_digests(&current_snapshot, &plan.expected_outputs())
+        crate::snapshot::asset_digests(&current_snapshot, plan.expected_outputs())
     });
     let execution_pool: Option<&mut WorkerPool> = match (pool, cutoff_pool.as_mut()) {
         (Some(existing), _) => Some(existing),
@@ -597,7 +597,7 @@ fn reclassify_watch_generated_sources(
         &previous_sources,
         api_cutoff,
     )?
-    .expected_outputs();
+    .expected_outputs;
     state.watch_generated_sources.retain(|asset| {
         let path = workspace
             .path_for_asset(asset)
@@ -779,7 +779,7 @@ fn prepare_cutoff(
     // and execution may reuse this initialization as-is.
     let asset_digests = cached_asset_digests
         .get_or_insert_with(|| {
-            crate::snapshot::asset_digests(current_snapshot, &plan.expected_outputs())
+            crate::snapshot::asset_digests(current_snapshot, plan.expected_outputs())
         })
         .clone();
     execution::configure_and_initialize_pool(

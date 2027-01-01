@@ -3,15 +3,18 @@ use crate::builder::{
     RustBuildConfig,
 };
 use crate::pattern::{expand_capture_template, match_capture_pattern};
-use crate::snapshot::Snapshot;
 use crate::workspace::{Workspace, matches_glob};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub(crate) use bra_core::digest::output_digest;
 pub(crate) use bra_model::plan::{BuildAction, BuildSpec, BuilderInstance};
+
+/// Lightweight snapshot view used while planning actions: asset key -> exists.
+pub(crate) type PlanningSnapshot = BTreeMap<Arc<str>, bool>;
 
 fn primary_input_for<'a>(asset: &'a str, primary_inputs: &'a BTreeMap<String, String>) -> &'a str {
     let mut current = asset;
@@ -29,26 +32,26 @@ fn primary_input_for<'a>(asset: &'a str, primary_inputs: &'a BTreeMap<String, St
 
 pub(crate) fn input_candidates_with_primary_inputs(
     _workspace: &Workspace,
-    snapshot: &Snapshot,
+    snapshot: &PlanningSnapshot,
     builder: &ConfiguredBuilder,
     primary_inputs: &BTreeMap<String, String>,
 ) -> BTreeSet<String> {
     let prefix = format!("{}|", builder.package);
     let definition = builder.effective_definition();
     snapshot
-        .range(prefix.clone()..)
+        .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
         .take_while(|(asset, _)| asset.starts_with(&prefix))
-        .filter(|(asset, entry)| {
+        .filter(|(asset, exists)| {
             is_input_candidate(
                 builder,
                 &definition,
                 &prefix,
                 asset,
-                entry.exists,
+                **exists,
                 primary_inputs,
             )
         })
-        .map(|(asset, _)| asset.clone())
+        .map(|(asset, _)| asset.to_string())
         .collect()
 }
 
@@ -131,7 +134,7 @@ fn matches_primary_scope(
 
 pub(crate) fn build_specs_for_kind_with_primary_inputs(
     workspace: &Workspace,
-    snapshot: &Snapshot,
+    snapshot: &PlanningSnapshot,
     config: &RustBuildConfig,
     kind: Option<BuilderKind>,
     primary_inputs: &BTreeMap<String, String>,
@@ -154,7 +157,7 @@ pub(crate) fn build_specs_for_kind_with_primary_inputs(
 /// phase completes.
 pub(crate) fn build_specs_for_phase_with_primary_inputs(
     workspace: &Workspace,
-    snapshot: &Snapshot,
+    snapshot: &PlanningSnapshot,
     config: &RustBuildConfig,
     kind: BuilderKind,
     phase: u32,
@@ -176,7 +179,7 @@ pub(crate) fn build_specs_for_phase_with_primary_inputs(
 /// phases and separately for post-process actions.
 fn build_specs(
     workspace: &Workspace,
-    snapshot: &Snapshot,
+    snapshot: &PlanningSnapshot,
     config: &RustBuildConfig,
     kind: Option<BuilderKind>,
     phase: Option<u32>,
@@ -419,11 +422,12 @@ pub(crate) fn output_path(
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildAction, BuilderInstance, outputs_for, validate_unique_outputs};
+    use super::{
+        BuildAction, BuilderInstance, PlanningSnapshot, outputs_for, validate_unique_outputs,
+    };
     use crate::builder::{
         BuildTo, BuilderDefinition, BuilderExtension, BuilderKind, ConfiguredBuilder, InputMatch,
     };
-    use crate::snapshot::AssetSnapshot;
     use crate::test_support::TempDir;
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -490,7 +494,7 @@ mod tests {
             runtime_post_process_input_extensions: None,
             part_directive_suffix: None,
         };
-        let snapshot = [
+        let snapshot: PlanningSnapshot = [
             ("app2|lib/a.txt", true),
             ("app_hub|lib/a.txt", true),
             ("app|lib/z.txt", true),
@@ -500,17 +504,7 @@ mod tests {
             ("other|lib/a.txt", true),
         ]
         .into_iter()
-        .map(|(asset, exists)| {
-            (
-                asset.to_owned(),
-                AssetSnapshot {
-                    stamp: None,
-                    exists,
-                    digest: String::new(),
-                    size: 0,
-                },
-            )
-        })
+        .map(|(asset, exists)| (Arc::from(asset), exists))
         .collect();
         let candidates = super::input_candidates_with_primary_inputs(
             &workspace,

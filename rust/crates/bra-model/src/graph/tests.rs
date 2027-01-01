@@ -593,3 +593,56 @@ fn graph_publication_preserves_taint_through_untracked_drain_library() {
     };
     assert!(state.changed_since_previous(&consumer, &snapshot, &BTreeMap::new()));
 }
+
+#[test]
+fn encode_matches_header_plus_postcard_stdvec() {
+    let reference = |state: &GraphState| {
+        let payload = postcard::to_stdvec(state).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(GRAPH_MAGIC);
+        expected.push(GRAPH_FORMAT_VERSION);
+        expected.extend_from_slice(&state.schema_version.to_be_bytes());
+        expected.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+        expected.extend_from_slice(&payload);
+        expected
+    };
+
+    let empty = GraphState {
+        schema_version: super::GRAPH_SCHEMA_VERSION,
+        ..GraphState::default()
+    };
+    assert_eq!(empty.encode().unwrap(), reference(&empty));
+
+    let populated = GraphState {
+        schema_version: super::GRAPH_SCHEMA_VERSION,
+        config_digest: "cfg-123".to_owned(),
+        assets: Snapshot::from([
+            ("app|lib/a.dart".to_owned(), present_asset("b3-aaa")),
+            ("app|lib/b.dart".to_owned(), present_asset("b3-bbb")),
+        ]),
+        resolver_dep_graph: BTreeMap::from([(
+            "app|lib/a.dart".to_owned(),
+            vec!["app|lib/b.dart".to_owned()],
+        )]),
+        asset_fingerprints: BTreeMap::from([(
+            "app|lib/b.dart".to_owned(),
+            fp_record("b3-bbb", "fp-1"),
+        )]),
+        actions: BTreeMap::from([(
+            "action-1".to_owned(),
+            ActionState {
+                builder: "app:copy".to_owned(),
+                input: "app|lib/a.dart".to_owned(),
+                outputs: vec!["app|lib/a.out".to_owned()],
+                output_digests: BTreeMap::from([("app|lib/a.out".to_owned(), "b3-out".to_owned())]),
+                glob_reads: vec![GlobRead {
+                    package: "app".to_owned(),
+                    pattern: "lib/*.dart".to_owned(),
+                }],
+                ..ActionState::default()
+            },
+        )]),
+        ..GraphState::default()
+    };
+    assert_eq!(populated.encode().unwrap(), reference(&populated));
+}
