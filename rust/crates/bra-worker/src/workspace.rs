@@ -834,7 +834,7 @@ pub(super) struct WorkspaceWorkerOutcome {
     pub(super) error: Option<String>,
 }
 
-fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+pub(super) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         format!("workspace worker thread panicked: {message}")
     } else if let Some(message) = payload.downcast_ref::<String>() {
@@ -1120,13 +1120,18 @@ pub(super) fn run_worker(
                 elapsed = started.elapsed();
                 result
             })();
-            let failed = result.is_err();
-            if failed {
-                // Any worker-side error (init, switch, reset, blob, or batch
-                // RPC) leaves the worker's stream or baseline state unknown;
-                // retire it instead of parking it for a later dispatch.
+            let failed = if let Err(error) = &result {
+                // Any worker-side error (artifact resolution, startup, init,
+                // switch, reset, blob, or batch RPC) leaves the worker's
+                // stream or baseline state unknown; record it on the joined
+                // outcome before transferring the result and retire the worker
+                // instead of parking it for a later dispatch.
+                outcome.error.get_or_insert_with(|| error.to_string());
                 retire_worker = true;
-            }
+                true
+            } else {
+                false
+            };
             if retire_worker && let Some(retired) = worker.take() {
                 outcome.retired_metrics.add(retired.metrics());
             }
@@ -1167,18 +1172,18 @@ pub(super) fn run_worker(
         }
     }));
     if let Err(payload) = body {
-        if let Some(retired) = worker.take() {
-            outcome.retired_metrics.add(retired.metrics());
-        }
-        if let Some(parked) = outcome.parked.take() {
-            outcome.retired_metrics.add(parked.worker.metrics());
-        }
         let error = panic_message(payload);
         outcome.error = Some(error.clone());
         let _ = completions.send(WorkspaceEvent::Failed {
             worker: index,
             error,
         });
+        if let Some(retired) = worker.take() {
+            outcome.retired_metrics.add(retired.metrics());
+        }
+        if let Some(parked) = outcome.parked.take() {
+            outcome.retired_metrics.add(parked.worker.metrics());
+        }
     }
     outcome
 }

@@ -1348,7 +1348,8 @@ impl WorkerPool {
         run: impl FnOnce(&super::workspace::WorkspaceDispatch) -> io::Result<R>,
     ) -> io::Result<R> {
         use super::workspace::{
-            ResetBlobCache, WorkspaceDispatch, WorkspaceWorkerFactory, run_worker,
+            ResetBlobCache, WorkspaceDispatch, WorkspaceEvent, WorkspaceWorkerFactory,
+            WorkspaceWorkerOutcome, panic_message, run_worker,
         };
         use std::sync::{OnceLock, mpsc};
         self.workspace_query_phase_count = None;
@@ -1468,11 +1469,27 @@ impl WorkerPool {
                 let (sender, receiver) = mpsc::sync_channel(1);
                 senders.push(sender);
                 let completed = completed.clone();
+                let failed_sender = completed.clone();
                 let factory = &factory;
                 let context = bra_telemetry::capture();
                 handles.push(scope.spawn(move || {
-                    let _context = bra_telemetry::attach(context);
-                    run_worker(index, factory, receiver, completed, seed)
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        let _context = bra_telemetry::attach(context);
+                        run_worker(index, factory, receiver, completed, seed)
+                    })) {
+                        Ok(outcome) => outcome,
+                        Err(payload) => {
+                            let error = panic_message(payload);
+                            let _ = failed_sender.send(WorkspaceEvent::Failed {
+                                worker: index,
+                                error: error.clone(),
+                            });
+                            WorkspaceWorkerOutcome {
+                                error: Some(error),
+                                ..WorkspaceWorkerOutcome::default()
+                            }
+                        }
+                    }
                 }));
             }
             drop(completed);
@@ -4470,8 +4487,11 @@ done
                 },
             )?;
 
-            // Dispatch 2: slot 0 is seeded, slot 1 is not. Trigger a panic on slot 1
-            // and verify Failed event + outcome.error fails dispatch even when controller returns Ok.
+            // Dispatch 2: slot 0 is seeded, slot 1 is not. Trigger a panic on slot 1,
+            // capture the Failed event outside the callback, and verify outcome.error
+            // still fails the dispatch even when the controller returns Ok.
+            let mut observed_seeded = None;
+            let mut observed_event = None;
             let err = pool
                 .with_workspace_dispatch(
                     &workspace,
@@ -4480,7 +4500,7 @@ done
                     2,
                     &AssetVisibility::default(),
                     |dispatch| {
-                        assert_eq!(dispatch.seeded_slots(), &[true, false]);
+                        observed_seeded = Some(dispatch.seeded_slots().to_vec());
                         dispatch.send(
                             1,
                             WorkspaceLease {
@@ -4493,24 +4513,42 @@ done
                                 baseline: Arc::clone(&empty),
                             },
                         )?;
-                        match dispatch.receive()? {
-                            WorkspaceEvent::Failed { worker, error } => {
-                                assert_eq!(worker, 1);
-                                assert!(error.contains("panicked"), "{error}");
-                            }
-                            WorkspaceEvent::Completed(_) => {
-                                panic!("expected WorkspaceEvent::Failed on worker panic")
-                            }
-                        }
+                        observed_event = Some(dispatch.receive()?);
                         // Return Ok to prove outcome.error still fails the dispatch.
                         Ok(())
                     },
                 )
                 .unwrap_err();
-            assert!(err.to_string().contains("panicked"), "{err}");
+            assert_eq!(observed_seeded.as_deref(), Some(&[true, false][..]));
+            match observed_event {
+                Some(WorkspaceEvent::Failed { worker, error }) => {
+                    assert_eq!(worker, 1);
+                    assert!(
+                        error.contains("workspace worker thread panicked"),
+                        "{error}"
+                    );
+                    assert!(!error.contains("workspace controller panicked"), "{error}");
+                }
+                Some(WorkspaceEvent::Completed(_)) => {
+                    panic!("expected WorkspaceEvent::Failed on worker panic")
+                }
+                None => panic!("expected dispatch callback to receive WorkspaceEvent::Failed"),
+            }
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("workspace worker thread panicked"),
+                "{err_msg}"
+            );
+            assert!(
+                !err_msg.contains("workspace controller panicked"),
+                "{err_msg}"
+            );
+            assert_eq!(pool.metrics().active_workers, 1);
 
-            // Dispatch 3: controller error keeps precedence over worker outcome.error.
+            // Dispatch 2b: callback returns Ok without receiving the Failed event;
+            // the joined worker outcome must still fail dispatch and keep slot 0 parked.
             write_spawn_replies(&root.0, 3, &[MockReply::Init])?;
+            let mut observed_seeded = None;
             let err = pool
                 .with_workspace_dispatch(
                     &workspace,
@@ -4519,7 +4557,47 @@ done
                     2,
                     &AssetVisibility::default(),
                     |dispatch| {
-                        assert_eq!(dispatch.seeded_slots(), &[true, false]);
+                        observed_seeded = Some(dispatch.seeded_slots().to_vec());
+                        dispatch.send(
+                            1,
+                            WorkspaceLease {
+                                trace_context: None,
+                                queued: None,
+                                application: 1,
+                                package: "pkg_b".to_owned(),
+                                requests: single_request("pkg_b", 0),
+                                range: 0..5,
+                                baseline: Arc::clone(&empty),
+                            },
+                        )?;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(observed_seeded.as_deref(), Some(&[true, false][..]));
+            let err_msg = err.to_string();
+            assert!(
+                err_msg.contains("workspace worker thread panicked"),
+                "{err_msg}"
+            );
+            assert!(
+                !err_msg.contains("workspace controller panicked"),
+                "{err_msg}"
+            );
+            assert_eq!(pool.metrics().active_workers, 1);
+
+            // Dispatch 3: controller error keeps precedence over worker outcome.error.
+            write_spawn_replies(&root.0, 4, &[MockReply::Init])?;
+            let mut observed_seeded = None;
+            let err = pool
+                .with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        observed_seeded = Some(dispatch.seeded_slots().to_vec());
                         dispatch.send(
                             1,
                             WorkspaceLease {
@@ -4537,7 +4615,91 @@ done
                     },
                 )
                 .unwrap_err();
+            assert_eq!(observed_seeded.as_deref(), Some(&[true, false][..]));
             assert_eq!(err.to_string(), "controller error wins");
+            assert_eq!(pool.metrics().active_workers, 1);
+            Ok(())
+        }
+
+        #[test]
+        fn workspace_dispatch_first_lease_init_failure_fails_even_if_unconsumed() -> io::Result<()>
+        {
+            let (root, workspace) =
+                crate::test_support::TempDir::workspace("ws-init-fail-unconsumed", "pkg_a")?;
+            let executable = root.0.join("worker.sh");
+            write_mock_worker_script(&executable)?;
+            // Spawn 1 (slot 0): healthy across dispatch 1 and reused in dispatch 2.
+            write_spawn_replies(
+                &root.0,
+                1,
+                &[
+                    MockReply::Init,
+                    MockReply::empty_batch(),
+                    MockReply::boundary("pkg_a"),
+                    MockReply::empty_batch(),
+                ],
+            )?;
+            // Spawn 2 (slot 1): rejects initialize on its first lease.
+            write_spawn_replies(&root.0, 2, &[MockReply::Error("init rejected")])?;
+
+            let mut pool = WorkerPool::start_deferred(&workspace, "unused", "unused", 2, false)?;
+            pool.worker_artifact = Some(WorkerArtifact::Aot(executable));
+            let empty = source_baseline(&[]);
+
+            let err = pool
+                .with_workspace_dispatch(
+                    &workspace,
+                    "cfg-1",
+                    1,
+                    2,
+                    &AssetVisibility::default(),
+                    |dispatch| {
+                        assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                        // Dispatch a first lease to slot 1 whose initialize fails, then
+                        // return Ok without consuming its completion.
+                        dispatch.send(
+                            1,
+                            WorkspaceLease {
+                                trace_context: None,
+                                queued: None,
+                                application: 1,
+                                package: "pkg_b".to_owned(),
+                                requests: single_request("pkg_b", 0),
+                                range: 0..1,
+                                baseline: Arc::clone(&empty),
+                            },
+                        )?;
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+            let err_msg = err.to_string();
+            assert!(err_msg.contains("init rejected"), "{err_msg}");
+            assert!(
+                !err_msg.contains("workspace controller panicked"),
+                "{err_msg}"
+            );
+            assert_eq!(pool.workspace_query_phase_count, None);
+            assert_eq!(pool.metrics().active_workers, 1);
+
+            // Healthy slot 0 remained parked and serves the next dispatch without restart.
+            pool.with_workspace_dispatch(
+                &workspace,
+                "cfg-1",
+                1,
+                2,
+                &AssetVisibility::default(),
+                |dispatch| {
+                    assert_eq!(dispatch.seeded_slots(), &[true, false]);
+                    assert_eq!(
+                        dispatch.initial_packages(),
+                        vec![Some("pkg_a".to_owned()), None]
+                    );
+                    assert!(run_lease(dispatch, 0, "pkg_a", &empty)?.results.is_ok());
+                    Ok(())
+                },
+            )?;
+            assert_eq!(pool.metrics().worker_starts, 2);
             Ok(())
         }
     }

@@ -51,7 +51,6 @@ impl InputQueue {
     }
 
     pub fn observe(&mut self, elapsed: Duration, inputs: usize) {
-        self.seeded_unobserved = false;
         self.batch.observe(elapsed, inputs);
     }
 
@@ -62,13 +61,22 @@ impl InputQueue {
     ) {
         // Use the slowest action, rather than hiding an outlier in a batch
         // average. Legacy diagnostic workers may omit timing; remain
-        // conservative by falling back to their whole round-trip duration.
-        let slowest = results.iter().try_fold(0_u64, |maximum, result| {
-            result.execution_us.map(|micros| maximum.max(micros))
-        });
+        // conservative by falling back to their whole round-trip duration,
+        // and keep any seeded lease cap in place until every result reports
+        // per-action execution timing.
+        let slowest = (!results.is_empty())
+            .then(|| {
+                results.iter().try_fold(0_u64, |maximum, result| {
+                    result.execution_us.map(|micros| maximum.max(micros))
+                })
+            })
+            .flatten();
         match slowest {
-            Some(micros) => self.observe(Duration::from_micros(micros), 1),
-            None => self.observe(elapsed, results.len()),
+            Some(micros) => {
+                self.seeded_unobserved = false;
+                self.batch.observe(Duration::from_micros(micros), 1);
+            }
+            None => self.batch.observe(elapsed, results.len()),
         }
     }
 }
@@ -204,16 +212,34 @@ mod tests {
         // Concurrent leases before any observation remain capped at 16.
         assert_eq!(seeded.take(2), Some(16..32));
 
-        // Observing a cheap action lifts the 16-input cap to the normal formula.
-        seeded.observe_results(Duration::from_millis(5), &[result(Some(100))]);
+        // Fallback elapsed timing (missing or partial execution_us, empty
+        // results, or direct observe) must not lift the 16-input seeded cap.
+        seeded.observe_results(Duration::from_micros(100), &[result(None)]);
+        assert_eq!(seeded.take(2), Some(32..48));
+        seeded.observe_results(
+            Duration::from_micros(200),
+            &[result(Some(100)), result(None)],
+        );
+        assert_eq!(seeded.take(2), Some(48..64));
+        seeded.observe_results(Duration::from_micros(100), &[]);
+        assert_eq!(seeded.take(2), Some(64..80));
+        seeded.observe(Duration::from_micros(100), 1);
+        assert_eq!(seeded.take(2), Some(80..96));
+
+        // Observing a batch where every result reports execution_us lifts the
+        // 16-input cap to the normal formula.
+        seeded.observe_results(
+            Duration::from_millis(5),
+            &[result(Some(100)), result(Some(100))],
+        );
         assert_eq!(seeded.estimate(), Some(100));
         let next = seeded.take(2).expect("next lease");
-        assert_eq!(next, 32..274);
+        assert_eq!(next, 96..322);
 
         // An expensive observation immediately shrinks the next lease.
         seeded.observe_results(Duration::from_secs(3), &[result(Some(2_000_000))]);
         assert_eq!(seeded.estimate(), Some(2_000_000));
-        assert_eq!(seeded.take(2), Some(274..275));
+        assert_eq!(seeded.take(2), Some(322..323));
 
         // Seeded with None matches unseeded behavior.
         let mut unseeded = InputQueue::seeded(1000, None);

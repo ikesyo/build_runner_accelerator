@@ -827,6 +827,39 @@ struct ActivationDemand {
     unstaffed_normal: usize,
 }
 
+/// Computes initial slot activation for a workspace dispatch. Adaptive
+/// expansion starts from seeded slots (or slot 0 when none are seeded) only
+/// when the shared analysis cache is enabled; otherwise (including the
+/// owner-pinned shared-cache-disabled path) all slots start active.
+fn initial_activated_slots(
+    slot_count: usize,
+    seeded: &[bool],
+    adaptive_expansion: bool,
+    shared_analysis: bool,
+) -> Vec<bool> {
+    if !adaptive_expansion || !shared_analysis {
+        vec![true; slot_count]
+    } else if seeded.iter().any(|&is_seeded| is_seeded) {
+        seeded.to_vec()
+    } else {
+        let mut flags = vec![false; slot_count];
+        if let Some(first) = flags.first_mut() {
+            *first = true;
+        }
+        flags
+    }
+}
+
+/// Bounds a single normal application's contribution to activation demand by
+/// its resolver participation cap so one large capped application cannot
+/// activate slots that are ineligible to join it.
+fn normal_application_demand(backlog: usize, resolver_cap: Option<usize>) -> usize {
+    match resolver_cap {
+        Some(cap) => backlog.min(cap.saturating_mul(NORMAL_INPUTS_PER_SLOT)),
+        None => backlog,
+    }
+}
+
 /// Computes the monotonic target number of activated workspace slots from the
 /// currently ready backlog. Activation never shrinks within a dispatch and
 /// always respects the seeded-slot floor.
@@ -996,20 +1029,12 @@ impl Schedule<'_> {
         let resolver_cap = dispatch.resolver_cap();
         let seeded_count = seeded.iter().filter(|&&is_seeded| is_seeded).count();
         let mut started = seeded.to_vec();
-        let mut activated = if !adaptive_expansion {
-            vec![true; slot_count]
-        } else if seeded_count > 0 {
-            seeded.to_vec()
-        } else {
-            let mut flags = vec![false; slot_count];
-            if let Some(first) = flags.first_mut() {
-                *first = true;
-            }
-            flags
-        };
+        let shared_analysis = shared_analysis_cache_enabled();
+        let mut activated =
+            initial_activated_slots(slot_count, seeded, adaptive_expansion, shared_analysis);
+        let mut activated_count = activated.iter().filter(|&&active| active).count();
         let mut running = vec![None; slot_count];
         let mut packages = dispatch.initial_packages();
-        let shared_analysis = shared_analysis_cache_enabled();
         let mut dirty_by_application: BTreeMap<BuilderSlot<'_>, Vec<&BuildSpec>> = BTreeMap::new();
         for spec in self.dirty {
             dirty_by_application
@@ -1114,7 +1139,7 @@ impl Schedule<'_> {
                 if remaining == 0 {
                     break;
                 }
-                if adaptive_expansion {
+                if adaptive_expansion && activated_count < slot_count {
                     let mut demand = ActivationDemand::default();
                     for &index in &group {
                         let app = &applications[index];
@@ -1125,7 +1150,8 @@ impl Schedule<'_> {
                         let backlog = remaining_inputs + app.in_flight_inputs;
                         match builders[index].definition.kind {
                             BuilderKind::Normal => {
-                                demand.ready_normal += backlog;
+                                demand.ready_normal +=
+                                    normal_application_demand(backlog, resolver_cap);
                                 if app.in_flight == 0 {
                                     demand.unstaffed_normal += 1;
                                 }
@@ -1135,7 +1161,6 @@ impl Schedule<'_> {
                             }
                         }
                     }
-                    let mut activated_count = activated.iter().filter(|&&active| active).count();
                     let target =
                         target_activated_slots(slot_count, seeded_count, activated_count, demand);
                     if target > activated_count {
@@ -1150,7 +1175,6 @@ impl Schedule<'_> {
                         }
                     }
                 }
-                let activated_count = activated.iter().filter(|&&active| active).count();
                 for want_started in [true, false] {
                     for pass in 0..2 {
                         for worker in 0..slot_count {
@@ -3121,6 +3145,55 @@ mod tests {
         assert_eq!(
             target_activated_slots(0, 0, 0, ActivationDemand::default()),
             0
+        );
+
+        // Normal application demand is capped by resolver participation.
+        assert_eq!(normal_application_demand(500, None), 500);
+        assert_eq!(normal_application_demand(500, Some(2)), 16);
+        assert_eq!(normal_application_demand(5, Some(2)), 5);
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: normal_application_demand(500, Some(2)),
+                    ready_pp: 0,
+                    unstaffed_normal: 1,
+                }
+            ),
+            2
+        );
+        assert_eq!(
+            target_activated_slots(
+                8,
+                0,
+                1,
+                ActivationDemand {
+                    ready_normal: normal_application_demand(500, Some(2)) * 2,
+                    ready_pp: 0,
+                    unstaffed_normal: 2,
+                }
+            ),
+            4
+        );
+
+        // Shared-cache-disabled path activates all slots immediately.
+        assert_eq!(
+            initial_activated_slots(4, &[false, false, false, false], true, false),
+            vec![true, true, true, true]
+        );
+        assert_eq!(
+            initial_activated_slots(4, &[false, false, false, false], true, true),
+            vec![true, false, false, false]
+        );
+        assert_eq!(
+            initial_activated_slots(4, &[true, false, true, false], true, true),
+            vec![true, false, true, false]
+        );
+        assert_eq!(
+            initial_activated_slots(4, &[false, false, false, false], false, true),
+            vec![true, true, true, true]
         );
     }
 
