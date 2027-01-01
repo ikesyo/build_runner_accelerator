@@ -523,45 +523,124 @@ fn list_visible_assets_response_fits<T: Serialize>(
     Ok(serialized_json_len(response)? <= frame_limit)
 }
 
-fn collect_glob_member_parts(
+/// Zero-allocation 3-way merge of strictly ascending `&str` iterators with
+/// inline deduplication.
+struct SortedMerge3<A, B, C>
+where
+    A: Iterator,
+    B: Iterator<Item = A::Item>,
+    C: Iterator<Item = A::Item>,
+{
+    a: std::iter::Peekable<A>,
+    b: std::iter::Peekable<B>,
+    c: std::iter::Peekable<C>,
+}
+
+impl<A, B, C> SortedMerge3<A, B, C>
+where
+    A: Iterator,
+    B: Iterator<Item = A::Item>,
+    C: Iterator<Item = A::Item>,
+{
+    fn new(a: A, b: B, c: C) -> Self {
+        Self {
+            a: a.peekable(),
+            b: b.peekable(),
+            c: c.peekable(),
+        }
+    }
+}
+
+impl<'a, A, B, C> Iterator for SortedMerge3<A, B, C>
+where
+    A: Iterator<Item = &'a str>,
+    B: Iterator<Item = &'a str>,
+    C: Iterator<Item = &'a str>,
+{
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let min = [
+            self.a.peek().copied(),
+            self.b.peek().copied(),
+            self.c.peek().copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()?;
+        while self.a.peek().copied() == Some(min) {
+            self.a.next();
+        }
+        while self.b.peek().copied() == Some(min) {
+            self.b.next();
+        }
+        while self.c.peek().copied() == Some(min) {
+            self.c.next();
+        }
+        Some(min)
+    }
+}
+
+fn cmp_utf16(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.as_bytes().cmp(b.as_bytes())
+    } else {
+        a.encode_utf16().cmp(b.encode_utf16())
+    }
+}
+
+fn collect_glob_member_parts_mapped(
     context: &AssetRpcContext<'_>,
     package: &str,
     pattern: &str,
     is_generated: impl Fn(&str) -> bool,
     exists: impl Fn(&str) -> io::Result<bool>,
+    map_output: impl Fn(&str) -> Option<String>,
 ) -> io::Result<(Vec<String>, Vec<String>)> {
-    let mut candidates: BTreeSet<String> = context
-        .workspace
-        .find_assets(package, pattern)?
-        .iter()
-        .cloned()
-        .chain(
-            context
-                .visibility
-                .generated_assets(package, pattern)
-                .cloned(),
-        )
-        .collect();
-    candidates.extend(
+    let disk = context.workspace.find_assets(package, pattern)?;
+    debug_assert!(disk.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let merged = SortedMerge3::new(
+        disk.iter().map(String::as_str),
+        context
+            .visibility
+            .generated_assets(package, pattern)
+            .map(String::as_str),
         glob_candidates(context.overlay, package, pattern)
             .filter(|asset| asset_matches_glob(asset, package, pattern))
-            .cloned(),
+            .map(String::as_str),
     );
+
     let mut sources = Vec::new();
     let mut generated = Vec::new();
-    for asset in candidates {
-        if context.is_blocked(&asset) || !exists(&asset)? {
+    let mut sources_all_ascii = true;
+    let mut generated_all_ascii = true;
+
+    for asset in merged {
+        if context.is_blocked(asset) || !exists(asset)? {
             continue;
         }
-        if is_generated(&asset) {
-            generated.push(asset);
+        let Some(output) = map_output(asset) else {
+            continue;
+        };
+        if is_generated(asset) {
+            generated_all_ascii &= output.is_ascii();
+            generated.push(output);
         } else {
-            sources.push(asset);
+            sources_all_ascii &= output.is_ascii();
+            sources.push(output);
         }
     }
+
     // AssetId.compareTo uses Dart String ordering (UTF-16 code units).
-    sources.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    generated.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    // Merged inputs are already in strictly ascending UTF-8 order, which is
+    // identical to UTF-16 order whenever every element is ASCII.
+    if !sources_all_ascii {
+        sources.sort_unstable_by(|a, b| cmp_utf16(a, b));
+    }
+    if !generated_all_ascii {
+        generated.sort_unstable_by(|a, b| cmp_utf16(a, b));
+    }
     Ok((sources, generated))
 }
 
@@ -572,8 +651,14 @@ pub(super) fn collect_glob_members(
     is_generated: impl Fn(&str) -> bool,
     exists: impl Fn(&str) -> io::Result<bool>,
 ) -> io::Result<Vec<String>> {
-    let (mut sources, generated) =
-        collect_glob_member_parts(context, package, pattern, is_generated, exists)?;
+    let (mut sources, generated) = collect_glob_member_parts_mapped(
+        context,
+        package,
+        pattern,
+        is_generated,
+        exists,
+        |asset| Some(asset.to_owned()),
+    )?;
     sources.extend(generated);
     Ok(sources)
 }
@@ -582,7 +667,8 @@ fn collect_visible_package_paths(
     context: &AssetRpcContext<'_>,
     package: &str,
 ) -> io::Result<(Vec<String>, Vec<String>)> {
-    let (sources, generated) = collect_glob_member_parts(
+    let prefix = format!("{package}|");
+    collect_glob_member_parts_mapped(
         context,
         package,
         "**",
@@ -595,15 +681,8 @@ fn collect_visible_package_paths(
                 context.visibility,
             )
         },
-    )?;
-    let prefix = format!("{package}|");
-    let strip = |assets: Vec<String>| -> Vec<String> {
-        assets
-            .into_iter()
-            .filter_map(|asset| asset.strip_prefix(&prefix).map(str::to_owned))
-            .collect()
-    };
-    Ok((strip(sources), strip(generated)))
+        |asset| asset.strip_prefix(&prefix).map(str::to_owned),
+    )
 }
 
 fn asset_exists(
@@ -1422,6 +1501,109 @@ mod batch_response_tests {
         assert_eq!(
             p2_generated,
             vec!["lib/a.g.dart", "lib/a.g.part", "lib/b.freezed.dart"]
+        );
+    }
+
+    #[test]
+    fn collect_visible_package_paths_preserves_utf16_order_dedup_and_disk_existence_checks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = TempWorkspace::new("glob-merge-utf16-exists");
+        // Mix ASCII, BMP PUA (U+E000), and supplementary (U+10000) across disk,
+        // visibility.locations, and overlay to exercise all 3 merge inputs.
+        let src_ascii = "app|lib/a.txt";
+        let src_pua = "app|lib/\u{E000}.txt";
+        let src_supp = "app|lib/\u{10000}.txt";
+        let gen_cache_stale = "app|lib/stale_cache.txt";
+        let gen_pua = "app|lib/g_\u{E000}.txt";
+        let gen_supp = "app|lib/g_\u{10000}.txt";
+        let gen_both = "app|lib/g_both.txt";
+
+        fs::write(temp.root.join("lib/a.txt"), b"a").unwrap();
+        fs::write(temp.root.join("lib/\u{E000}.txt"), b"pua").unwrap();
+        fs::write(temp.root.join("lib/\u{10000}.txt"), b"supp").unwrap();
+        // Stale file at source path whose declared location is BuildTo::Cache
+        // (with no cache file on disk) must be filtered by existence check.
+        fs::write(temp.root.join("lib/stale_cache.txt"), b"stale").unwrap();
+        fs::write(temp.root.join("lib/g_both.txt"), b"disk copy").unwrap();
+
+        let specs = [
+            test_build_spec("app:cache", BuildTo::Cache, 0, gen_cache_stale),
+            test_build_spec("app:gen_pua", BuildTo::Source, 0, gen_pua),
+            test_build_spec("app:gen_supp", BuildTo::Source, 0, gen_supp),
+            test_build_spec("app:gen_both", BuildTo::Source, 0, gen_both),
+        ];
+        let config = bra_model::builder::RustBuildConfig {
+            asset_sources: None,
+            builders: Vec::new(),
+            worker_entrypoint: None,
+            manifest_signature: None,
+            trigger_digest: None,
+            definitions: BTreeMap::new(),
+        };
+        let visibility =
+            AssetVisibility::from_specs(&specs, &bra_model::graph::GraphState::default(), &config);
+        // gen_both appears in all 3 streams (disk, visibility.locations, overlay).
+        let overlay = BTreeMap::from([
+            (gen_pua.to_owned(), Arc::from(&b"gen-pua"[..])),
+            (gen_supp.to_owned(), Arc::from(&b"gen-supp"[..])),
+            (gen_both.to_owned(), Arc::from(&b"overlay copy"[..])),
+        ]);
+        let deleted = BTreeSet::new();
+        let context = AssetRpcContext {
+            workspace: &temp.workspace,
+            overlay: &overlay,
+            deleted_overlay: &deleted,
+            visibility: &visibility,
+            phase: 1,
+            kind: BuilderKind::Normal,
+        };
+
+        // Verify disk existence checks are still invoked for every non-blocked candidate.
+        let exists_calls = AtomicUsize::new(0);
+        let members = collect_glob_members(
+            &context,
+            "app",
+            "lib/*.txt",
+            |asset| visibility.location(asset).is_some(),
+            |asset| {
+                exists_calls.fetch_add(1, Ordering::Relaxed);
+                asset_exists(&temp.workspace, asset, &overlay, &visibility)
+            },
+        )
+        .unwrap();
+        // 7 distinct candidates (src_ascii, src_pua, src_supp, gen_cache_stale,
+        // gen_pua, gen_supp, gen_both) with gen_both deduplicated across 3 streams.
+        assert_eq!(exists_calls.load(Ordering::Relaxed), 7);
+        assert_eq!(
+            members,
+            vec![
+                src_ascii.to_owned(),
+                src_supp.to_owned(),
+                src_pua.to_owned(),
+                gen_both.to_owned(),
+                gen_supp.to_owned(),
+                gen_pua.to_owned(),
+            ]
+        );
+
+        let (sources, generated) = collect_visible_package_paths(&context, "app").unwrap();
+        let txt_sources: Vec<&str> = sources
+            .iter()
+            .map(String::as_str)
+            .filter(|p| p.ends_with(".txt"))
+            .collect();
+        assert_eq!(
+            txt_sources,
+            vec!["lib/a.txt", "lib/\u{10000}.txt", "lib/\u{E000}.txt"]
+        );
+        assert_eq!(
+            generated,
+            vec![
+                "lib/g_both.txt",
+                "lib/g_\u{10000}.txt",
+                "lib/g_\u{E000}.txt",
+            ]
         );
     }
 }
