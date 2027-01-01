@@ -11,7 +11,7 @@ use crate::WorkerWorkspace;
 use bra_core::glob::{asset_matches_glob, glob_candidates};
 use bra_model::builder::{BuildTo, BuilderKind};
 use bra_model::plan::BuildSpec;
-use bra_model::protocol::{BuildResult, decode_build_result_frame};
+use bra_model::protocol::{BuildResult, decode_build_result_frame_with_evidence};
 use bra_model::validation::{
     ResultValidationError, validate_allowed_output, validate_deleted, validate_status,
 };
@@ -211,27 +211,13 @@ impl WorkerClient {
                     _ => return Err(protocol_error("unexpected worker message", &response)),
                 },
                 AssetRpcFrame::Binary(frame) => {
-                    if let Some(graph) = frame.metadata.get("dep_graph") {
-                        let edges: BTreeMap<String, Vec<String>> =
-                            serde_json::from_value(graph.clone()).map_err(io::Error::other)?;
-                        self.dep_graph.extend(edges);
-                    } else if ctx.lazy.is_filtered() {
+                    let decoded = decode_build_result_frame_with_evidence(frame)?;
+                    let result = decoded.result;
+                    if ctx.lazy.is_filtered() && decoded.dep_graph.is_none() {
                         return Err(io::Error::other(
                             "filtered demand requires single-result resolver dependency metadata",
                         ));
                     }
-                    if let Some(fingerprints) = frame.metadata.get("api_fingerprints") {
-                        let learned: BTreeMap<
-                            String,
-                            Option<bra_model::protocol::ApiFingerprintRecord>,
-                        > = serde_json::from_value(fingerprints.clone())
-                            .map_err(io::Error::other)?;
-                        bra_model::protocol::merge_fingerprint_reports(
-                            &mut self.api_fingerprints,
-                            learned,
-                        );
-                    }
-                    let result = decode_build_result_frame(frame)?;
                     if ctx.lazy.is_filtered() && result.stock_inputs.is_none() {
                         return Err(io::Error::other(
                             "filtered demand requires ordered stock inputs",
@@ -245,6 +231,15 @@ impl WorkerClient {
                     self.record_json_build_result_size(&result)?;
                     if result.id != id {
                         return Err(io::Error::other("worker response id mismatch"));
+                    }
+                    if let Some(edges) = decoded.dep_graph {
+                        self.dep_graph.extend(edges);
+                    }
+                    if let Some(learned) = decoded.api_fingerprints {
+                        bra_model::protocol::merge_fingerprint_reports(
+                            &mut self.api_fingerprints,
+                            learned,
+                        );
                     }
                     self.metrics.build_us += started.elapsed().as_micros() as u64;
                     self.trace_metrics(&_wall, metrics_before);

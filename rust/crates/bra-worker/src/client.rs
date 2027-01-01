@@ -1095,12 +1095,7 @@ impl WorkerClient {
                     result.map_err(io::Error::other)?
                 }
             };
-            let metadata = match &message {
-                AssetRpcFrame::AssetRequest(_) => None,
-                AssetRpcFrame::Json(value) => Some(value),
-                AssetRpcFrame::Binary(frame) => Some(&frame.metadata),
-            };
-            if let Some(metadata) = metadata {
+            if let AssetRpcFrame::Json(metadata) = &message {
                 if metadata.get("v").and_then(Value::as_u64) != Some(1) {
                     return Err(protocol_error(
                         "unsupported or missing IPC protocol version",
