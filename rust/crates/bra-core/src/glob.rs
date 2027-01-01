@@ -43,9 +43,7 @@ pub fn matches_glob(pattern: &str, path: &str) -> bool {
     if !pattern.contains("**") {
         return matches_non_recursive_glob(pattern, path);
     }
-    let pattern_segments: Vec<&str> = pattern.split('/').collect();
-    let path_segments: Vec<&str> = path.split('/').collect();
-    glob_segments(&pattern_segments, &path_segments)
+    glob_segments(Some(pattern), Some(path))
 }
 
 fn matches_recursive_glob(pattern: &str, path: &str) -> bool {
@@ -138,17 +136,33 @@ fn matches_non_recursive_glob(pattern: &str, path: &str) -> bool {
     }
 }
 
-fn glob_segments(pattern: &[&str], path: &[&str]) -> bool {
-    if pattern.is_empty() {
-        return path.is_empty();
+fn next_segment(segments: &str) -> (&str, Option<&str>) {
+    match segments.split_once('/') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (segments, None),
     }
-    if pattern[0] == "**" {
-        return glob_segments(&pattern[1..], path)
-            || (!path.is_empty() && glob_segments(pattern, &path[1..]));
+}
+
+fn glob_segments(pattern: Option<&str>, path: Option<&str>) -> bool {
+    let Some(pattern_rest) = pattern else {
+        return path.is_none();
+    };
+    let (pattern_head, pattern_tail) = next_segment(pattern_rest);
+    if pattern_head == "**" {
+        if glob_segments(pattern_tail, path) {
+            return true;
+        }
+        if let Some(path_rest) = path {
+            let (_, path_tail) = next_segment(path_rest);
+            return glob_segments(pattern, path_tail);
+        }
+        return false;
     }
-    !path.is_empty()
-        && segment_matches(pattern[0], path[0])
-        && glob_segments(&pattern[1..], &path[1..])
+    let Some(path_rest) = path else {
+        return false;
+    };
+    let (path_head, path_tail) = next_segment(path_rest);
+    segment_matches(pattern_head, path_head) && glob_segments(pattern_tail, path_tail)
 }
 
 fn segment_matches(pattern: &str, value: &str) -> bool {
@@ -333,5 +347,93 @@ mod tests {
         assert_eq!(lower_bound(&values, "a|one"), 0);
         assert_eq!(lower_bound(&values, "b|two"), 1);
         assert_eq!(lower_bound(&values, "c|none"), 3);
+    }
+
+    #[test]
+    fn glob_segments_match_reference_split_semantics() {
+        fn ref_glob_segments(pattern: &[&str], path: &[&str]) -> bool {
+            if pattern.is_empty() {
+                return path.is_empty();
+            }
+            if pattern[0] == "**" {
+                return ref_glob_segments(&pattern[1..], path)
+                    || (!path.is_empty() && ref_glob_segments(pattern, &path[1..]));
+            }
+            !path.is_empty()
+                && super::segment_matches(pattern[0], path[0])
+                && ref_glob_segments(&pattern[1..], &path[1..])
+        }
+
+        let patterns = [
+            "",
+            "/",
+            "a/",
+            "a//b",
+            "**/",
+            "**/**",
+            "**/**/**",
+            "**",
+            "lib/**",
+            "**/*.dart",
+            "lib/**/*.dart",
+            "**/a/",
+            "/**/",
+            "a/**/b",
+            "a/**/**/b",
+        ];
+        let paths = [
+            "",
+            "/",
+            "//",
+            "a",
+            "a/",
+            "a/b",
+            "a//b",
+            "a/c/b",
+            "lib",
+            "lib/",
+            "lib/a.dart",
+            "lib/src/a.dart",
+            "lib/src//a.dart",
+            "model.dart",
+            "x/a/",
+            "/x/",
+        ];
+        for pattern in patterns {
+            let pattern_segments: Vec<&str> = pattern.split('/').collect();
+            for path in paths {
+                let path_segments: Vec<&str> = path.split('/').collect();
+                let expected = ref_glob_segments(&pattern_segments, &path_segments);
+                assert_eq!(
+                    super::glob_segments(Some(pattern), Some(path)),
+                    expected,
+                    "pattern={pattern:?} path={path:?}"
+                );
+            }
+        }
+        // Explicit edge checks via matches_glob.
+        assert!(matches_glob("", ""));
+        assert!(!matches_glob("", "/"));
+        assert!(matches_glob("/", "/"));
+        assert!(!matches_glob("/", ""));
+        assert!(matches_glob("a/", "a/"));
+        assert!(!matches_glob("a/", "a"));
+        assert!(matches_glob("a//b", "a//b"));
+        assert!(!matches_glob("a//b", "a/b"));
+        assert!(matches_glob("**/", ""));
+        assert!(matches_glob("**/", "/"));
+        assert!(matches_glob("**/", "a/"));
+        assert!(!matches_glob("**/", "a"));
+        assert!(matches_glob("**/**", ""));
+        assert!(matches_glob("**/**", "a/b/c"));
+        assert!(matches_glob("**", ""));
+        assert!(matches_glob("**", "a/b"));
+        assert!(matches_glob("lib/**", "lib/"));
+        assert!(matches_glob("lib/**", "lib/a/b"));
+        assert!(!matches_glob("lib/**", "lib"));
+        assert!(matches_glob("**/*.dart", "model.dart"));
+        assert!(matches_glob("**/*.dart", "lib/model.dart"));
+        assert!(matches_glob("lib/**/*.dart", "lib/model.dart"));
+        assert!(matches_glob("lib/**/*.dart", "lib/src/model.dart"));
     }
 }
