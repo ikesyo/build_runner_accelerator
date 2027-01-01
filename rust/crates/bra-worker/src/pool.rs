@@ -1443,7 +1443,11 @@ impl WorkerPool {
         let probe_env = env::var("BUILD_RUNNER_ACCELERATOR_POOL_PROBE").ok();
         let adaptive_expansion = adaptive_pool_enabled(probe_env.as_deref());
         let resolver_cap_env = env::var("BUILD_RUNNER_ACCELERATOR_RESOLVER_CAP").ok();
-        let resolver_cap = workspace_resolver_cap(resolver_cap_env.as_deref(), self.max_jobs);
+        let resolver_cap = workspace_resolver_cap(
+            resolver_cap_env.as_deref(),
+            self.max_jobs,
+            shared_analysis_cache_enabled(),
+        );
         let artifact = match self.worker_artifact.clone() {
             Some(artifact) => OnceLock::from(Ok(artifact)),
             None => OnceLock::new(),
@@ -2027,8 +2031,23 @@ fn resolver_worker_cap() -> Option<usize> {
     )
 }
 
-fn workspace_resolver_cap(raw: Option<&str>, max_jobs: usize) -> Option<usize> {
-    let cap = parse_resolver_worker_cap(raw)?;
+/// Resolves the workspace normal-application participation cap. Extra
+/// participants duplicate per-worker analysis warm-up; measured on the
+/// synthetic workspace, capping participation at `max(ceil(max_jobs / 2), 2)`
+/// (clamped to `max_jobs`, mirroring the single-package default) reduces wall
+/// time, CPU, and RSS when the shared analysis cache is enabled. Explicit env
+/// overrides the default, `0` lifts the cap (`None`), invalid values warn and
+/// fall back to the default, and the shared-cache-disabled path stays uncapped.
+fn workspace_resolver_cap(
+    raw: Option<&str>,
+    max_jobs: usize,
+    shared_analysis_cache: bool,
+) -> Option<usize> {
+    if !shared_analysis_cache {
+        return None;
+    }
+    let cap =
+        parse_resolver_worker_cap(raw).unwrap_or_else(|| max_jobs.div_ceil(2).max(2.min(max_jobs)));
     if cap >= max_jobs {
         None
     } else {
@@ -2210,15 +2229,33 @@ mod tests {
     }
 
     #[test]
-    fn workspace_resolver_cap_parses_explicit_limits_and_treats_zero_or_max_as_uncapped() {
-        assert_eq!(workspace_resolver_cap(None, 8), None);
-        assert_eq!(workspace_resolver_cap(Some("0"), 8), None);
-        assert_eq!(workspace_resolver_cap(Some("8"), 8), None);
-        assert_eq!(workspace_resolver_cap(Some("16"), 8), None);
-        assert_eq!(workspace_resolver_cap(Some("1"), 1), None);
-        assert_eq!(workspace_resolver_cap(Some("1"), 8), Some(1));
-        assert_eq!(workspace_resolver_cap(Some("3"), 8), Some(3));
-        assert_eq!(workspace_resolver_cap(Some("invalid"), 8), None);
+    fn workspace_resolver_cap_defaults_when_shared_cache_enabled_and_honors_overrides() {
+        // Default mirrors single-package max(ceil(max_jobs / 2), 2) clamped to max_jobs.
+        assert_eq!(workspace_resolver_cap(None, 1, true), None);
+        assert_eq!(workspace_resolver_cap(None, 2, true), None);
+        assert_eq!(workspace_resolver_cap(None, 3, true), Some(2));
+        assert_eq!(workspace_resolver_cap(None, 4, true), Some(2));
+        assert_eq!(workspace_resolver_cap(None, 5, true), Some(3));
+        assert_eq!(workspace_resolver_cap(None, 8, true), Some(4));
+
+        // Explicit env overrides; 0 or >= max_jobs lifts the cap.
+        assert_eq!(workspace_resolver_cap(Some("0"), 8, true), None);
+        assert_eq!(workspace_resolver_cap(Some("8"), 8, true), None);
+        assert_eq!(workspace_resolver_cap(Some("16"), 8, true), None);
+        assert_eq!(workspace_resolver_cap(Some("1"), 1, true), None);
+        assert_eq!(workspace_resolver_cap(Some("1"), 2, true), Some(1));
+        assert_eq!(workspace_resolver_cap(Some("1"), 8, true), Some(1));
+        assert_eq!(workspace_resolver_cap(Some("3"), 8, true), Some(3));
+
+        // Invalid env warns and falls back to the default.
+        assert_eq!(workspace_resolver_cap(Some("invalid"), 8, true), Some(4));
+        assert_eq!(workspace_resolver_cap(Some("invalid"), 4, true), Some(2));
+        assert_eq!(workspace_resolver_cap(Some("invalid"), 2, true), None);
+
+        // Shared-cache-disabled path stays uncapped.
+        assert_eq!(workspace_resolver_cap(None, 8, false), None);
+        assert_eq!(workspace_resolver_cap(Some("2"), 8, false), None);
+        assert_eq!(workspace_resolver_cap(Some("invalid"), 8, false), None);
     }
 
     #[test]

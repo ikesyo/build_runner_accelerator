@@ -900,7 +900,7 @@ fn post_process_hint_update(
 }
 
 /// Inserts an application into `ready_inputs` unless it is a normal-kind
-/// application currently saturated at an explicit resolver cap. Post-process
+/// application currently saturated at the resolver cap. Post-process
 /// applications and uncapped dispatches are always inserted.
 fn insert_ready_input(
     ready_inputs: &mut ReadyInputs,
