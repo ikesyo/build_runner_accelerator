@@ -264,7 +264,8 @@ class ApiFingerprintLedger {
           _learnedContents[key] == content) {
         return;
       }
-      if (cache.contains(frontendDigest, package: id.package)) {
+      final entry = cache.lookupEntry(frontendDigest, package: id.package);
+      if (entry != null && digestOfContent() == frontendDigest) {
         // Bind the cached fingerprint only to bytes that hash to the
         // frontend digest: a phased read can serve content newer than
         // the snapshot the digest describes (a mid-build edit), and
@@ -272,15 +273,13 @@ class ApiFingerprintLedger {
         // preflight treat the fingerprint as evidence about content
         // it was never computed from. The verification runs once
         // per asset per build; the memo above covers later visits.
-        if (digestOfContent() == frontendDigest) {
-          _learnedContents[key] = content;
-          _learnedDigests[key] = frontendDigest;
-          _setLearned(key, (
-            digest: frontendDigest,
-            fingerprint: cache.lookup(frontendDigest, package: id.package),
-          ));
-          return;
-        }
+        _learnedContents[key] = content;
+        _learnedDigests[key] = frontendDigest;
+        _setLearned(key, (
+          digest: frontendDigest,
+          fingerprint: entry.fingerprint,
+        ));
+        return;
       }
     }
     final digest = digestOfContent();
@@ -1184,10 +1183,18 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
       // fed to the Analyzer, and a source asset's deps never change
       // during a build, so the value is fixed. Prefetching the revealed
       // deps mirrors the slow path below.
+      final text = content.values.last.value;
+      final contentDigest =
+          _fingerprintLedger.learningEnabled &&
+              _fingerprintCache != null &&
+              filesystem is RemoteBuilderFilesystem
+          ? filesystem.readerWriter.digestOfAnalyzerText(id, text)
+          : null;
       _learnApiFingerprint(
         id,
-        content.values.last.value,
+        text,
         frontendDigest: frontendDigest,
+        contentDigest: contentDigest,
       );
       if (filesystem is RemoteBuilderFilesystem) {
         await filesystem.prefetchDepReads(digestHit.deps);

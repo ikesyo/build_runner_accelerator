@@ -2729,6 +2729,155 @@ void main() {
         );
       },
     );
+
+    test(
+      'loader digestHit fast path populates cachedContentDigest when learning is enabled and respects BOM',
+      () async {
+        final previousVersions = ApiFingerprintCache.packageLanguageVersions;
+        addTearDown(
+          () => ApiFingerprintCache.packageLanguageVersions = previousVersions,
+        );
+        ApiFingerprintCache.packageLanguageVersions = {'app': '3.13'};
+
+        final packages = buildPackagesFor(
+          PackageConfig([Package('app', Uri.file('/app/'))]),
+          'app',
+        );
+        final plainId = AssetId('app', 'lib/digest_hit_plain.dart');
+        final bomId = AssetId('app', 'lib/digest_hit_bom.dart');
+        const plainSrc = 'int digestHitPlain() => 42;\n';
+        const bomBody = 'int digestHitBom() => 7;\n';
+        final plainBytes = utf8.encode(plainSrc);
+        final bomBytes = <int>[0xef, 0xbb, 0xbf, ...utf8.encode(bomBody)];
+        final plainDigest = blake3Hex(plainBytes);
+        final bomDigest = blake3Hex(bomBytes);
+        final bomTextDigest = blake3Hex(utf8.encode(bomBody));
+
+        Future<void> runLoad(
+          AssetId id,
+          List<int> bytes,
+          String frontendDigest, {
+          required bool learningEnabled,
+          required void Function(
+            WorkerAnalysisDriverModel model,
+            AssetReadCache readCache,
+          )
+          check,
+        }) async {
+          final model = WorkerAnalysisDriverModel();
+          model.setFingerprintLearningEnabled(learningEnabled);
+          final readCache = AssetReadCache({id: bytes});
+          final readableCache = <AssetId>{id};
+          final io = RemoteAssetReaderWriter(
+            readCache: readCache,
+            readableCache: readableCache,
+          );
+          final fs = RemoteBuilderFilesystem(
+            buildPackages: packages,
+            buildState: RemoteBuildState({'app'}, phaseCount: 4),
+            readerWriter: io,
+            inputRestrictions: const {},
+            assetDigests: {id.toString(): frontendDigest},
+          );
+          await model.takeLockAndStartBuild(
+            builderFilesystem: fs,
+            buildInputs: cleanBuildInputs(),
+          );
+          try {
+            io.beginAction(
+              rpc: _missingRpc(),
+              package: 'app',
+              primaryInput: null,
+              blockedAssets: const {},
+            );
+            try {
+              final step = BuildStepImpl(
+                inputId: id,
+                expectedOutputs: const [],
+                inputTracker: InputTracker(
+                  io.filesystem,
+                  primaryInput: id,
+                  builderLabel: 'test:builder',
+                ),
+                buildFilesystem: fs,
+                phase: 0,
+                resolvers: _UnusedResolvers(),
+                resourceManager: ResourceManager(),
+              );
+              await model.resolverClosureOf(step, id);
+            } finally {
+              io.endAction();
+            }
+            check(model, readCache);
+          } finally {
+            model.endBuildAndUnlock(clearGraph: true);
+          }
+        }
+
+        // First load warms AssetDepsCache under keyForDigest for both assets.
+        await runLoad(
+          plainId,
+          plainBytes,
+          plainDigest,
+          learningEnabled: false,
+          check: (_, _) {},
+        );
+        await runLoad(
+          bomId,
+          bomBytes,
+          bomDigest,
+          learningEnabled: false,
+          check: (_, _) {},
+        );
+
+        // Warm digestHit with learning disabled must not hash bytes eagerly.
+        await runLoad(
+          plainId,
+          plainBytes,
+          plainDigest,
+          learningEnabled: false,
+          check: (model, readCache) {
+            expect(readCache.contentFor(plainId)!.cachedContentDigest, isNull);
+            expect(model.learnedApiFingerprints(), isEmpty);
+          },
+        );
+
+        // Warm digestHit with learning enabled populates cachedContentDigest
+        // via digestOfAnalyzerText and learns the fingerprint under that digest.
+        await runLoad(
+          plainId,
+          plainBytes,
+          plainDigest,
+          learningEnabled: true,
+          check: (model, readCache) {
+            expect(
+              readCache.contentFor(plainId)!.cachedContentDigest,
+              plainDigest,
+            );
+            expect(model.learnedApiFingerprints()[plainId.toString()], (
+              digest: plainDigest,
+              fingerprint: apiFingerprintForContent(plainSrc, package: 'app'),
+            ));
+          },
+        );
+
+        // BOM bytes make digestOfAnalyzerText return null so the ledger hashes
+        // the decoded BOM-stripped text instead of binding to the raw BOM digest.
+        await runLoad(
+          bomId,
+          bomBytes,
+          bomDigest,
+          learningEnabled: true,
+          check: (model, readCache) {
+            expect(readCache.contentFor(bomId)!.cachedContentDigest, isNull);
+            expect(model.learnedApiFingerprints()[bomId.toString()], (
+              digest: bomTextDigest,
+              fingerprint: apiFingerprintForContent(bomBody, package: 'app'),
+            ));
+          },
+        );
+      },
+    );
   });
 }
 

@@ -496,6 +496,15 @@ String _hex(Uint8List bytes) {
 /// unavailable for that content.
 typedef LearnedApiFingerprint = ({String digest, String? fingerprint});
 
+/// Result of a single-read [ApiFingerprintCache.lookupEntry] call.
+///
+/// A `null` return value means no valid cached entry was found (miss,
+/// unknown package language version, closed AST-model gate, or malformed
+/// stored bytes). A non-null record represents a valid cached entry:
+/// `fingerprint: null` is a cached unavailable marker, and a non-null
+/// `fingerprint` is the 64-character lowercase hex digest.
+typedef ApiFingerprintLookup = ({String? fingerprint});
+
 final class ApiFingerprintCache {
   /// Whether the AST-model gate currently trusts fingerprinting in
   /// this process. The gate can close mid-process: fingerprinting a
@@ -505,8 +514,14 @@ final class ApiFingerprintCache {
   /// this instead of serving a value learned before the gate closed.
   bool get modelSupported => _astModelSupported;
 
-  ApiFingerprintCache({IndexedBlobStore? store})
-    : _store = store ?? _sharedStore();
+  /// Default cap on in-memory resident entries per cache instance.
+  static const int maxResidentEntries = 16384;
+
+  ApiFingerprintCache({
+    IndexedBlobStore? store,
+    int maxEntries = maxResidentEntries,
+  }) : _store = store ?? _sharedStore(),
+       _maxEntries = maxEntries;
 
   /// Store format version, bumped whenever the fingerprint
   /// algorithm or packed store format changes (v2: the language
@@ -577,6 +592,39 @@ final class ApiFingerprintCache {
   }
 
   final IndexedBlobStore? _store;
+  final int _maxEntries;
+
+  // Bounded LRU resident cache keyed by `_key(contentDigest, package)`.
+  // An empty string '' is the sentinel for a cached unavailable marker;
+  // valid fingerprints are always 64 lowercase hex characters.
+  final _resident = <String, String>{};
+
+  static bool _isValidFingerprint(String value) {
+    if (value.length != 64) return false;
+    for (var i = 0; i < 64; i++) {
+      final c = value.codeUnitAt(i);
+      final isDigit = c >= 0x30 && c <= 0x39;
+      final isLowerHex = c >= 0x61 && c <= 0x66;
+      if (!isDigit && !isLowerHex) return false;
+    }
+    return true;
+  }
+
+  void _remember(String key, String value) {
+    if (_maxEntries <= 0) return;
+    _resident.remove(key);
+    while (_resident.isNotEmpty && _resident.length >= _maxEntries) {
+      // Evict a quarter batch of oldest entries in one pass to avoid
+      // repeated LinkedHashMap tombstones scanning under overflow.
+      final batch = _resident.length ~/ 4;
+      final oldestKeys = _resident.keys.take(batch < 1 ? 1 : batch).toList();
+      for (final oldestKey in oldestKeys) {
+        _resident.remove(oldestKey);
+      }
+    }
+    if (_resident.length >= _maxEntries) return;
+    _resident[key] = value;
+  }
 
   /// The store key for a unit: its content digest qualified by its
   /// package's language version. Null when the version was not
@@ -587,32 +635,72 @@ final class ApiFingerprintCache {
     return '$contentDigest@$version';
   }
 
+  /// Performs a single-read lookup for the unit of [package] with content
+  /// digest [contentDigest].
+  ///
+  /// Returns `null` on a miss, an unknown package language version, a closed
+  /// AST-model gate ([modelSupported] is `false`), or a malformed stored
+  /// entry (invalid UTF-8 or a non-empty value that is not 64 lowercase hex
+  /// characters). Malformed entries are treated as misses without being
+  /// cached as unavailable so a later [store] can repair them.
+  ///
+  /// Returns `(fingerprint: null)` for a cached unavailable marker, or
+  /// `(fingerprint: value)` for a cached fingerprint.
+  ApiFingerprintLookup? lookupEntry(
+    String contentDigest, {
+    required String package,
+  }) {
+    if (!_astModelSupported) return null;
+    final key = _key(contentDigest, package);
+    if (key == null) return null;
+    final cached = _resident.remove(key);
+    if (cached != null) {
+      // Promote hit to the newest end of the LinkedHashMap (LRU).
+      _resident[key] = cached;
+      return (fingerprint: cached.isEmpty ? null : cached);
+    }
+    final bytes = _entry(key);
+    if (bytes == null) return null;
+    final String decoded;
+    try {
+      decoded = utf8.decode(bytes);
+    } on FormatException {
+      return null;
+    }
+    if (decoded.isNotEmpty && !_isValidFingerprint(decoded)) {
+      return null;
+    }
+    _remember(key, decoded);
+    return (fingerprint: decoded.isEmpty ? null : decoded);
+  }
+
   /// The cached fingerprint for the unit of [package] with content
   /// digest [contentDigest].
   ///
-  /// Returns `null` both on a miss and for a stored unavailable marker
-  /// (augmentations, parse errors); use [contains] to tell them apart.
-  String? lookup(String contentDigest, {required String package}) {
-    final key = _key(contentDigest, package);
-    if (key == null) return null;
-    final bytes = _entry(key);
-    if (bytes == null || bytes.isEmpty) return null;
-    try {
-      return utf8.decode(bytes);
-    } on Object {
-      return null;
-    }
-  }
+  /// Returns `null` on a miss, for a stored unavailable marker
+  /// (augmentations, parse errors), when the AST-model gate is closed, or
+  /// when the stored entry is malformed; use [contains] or [lookupEntry] to
+  /// tell a miss apart from an unavailable marker.
+  String? lookup(String contentDigest, {required String package}) =>
+      lookupEntry(contentDigest, package: package)?.fingerprint;
 
-  /// Whether any entry (fingerprint or unavailable marker) is stored
+  /// Whether a valid entry (fingerprint or unavailable marker) is available
   /// for the unit of [package] with content digest [contentDigest].
-  bool contains(String contentDigest, {required String package}) {
-    final key = _key(contentDigest, package);
-    return key != null && _entry(key) != null;
-  }
+  ///
+  /// Reports `false` when the AST-model gate is closed or when the stored
+  /// entry is malformed, matching [lookupEntry].
+  bool contains(String contentDigest, {required String package}) =>
+      lookupEntry(contentDigest, package: package) != null;
 
   /// Records [fingerprint] for the unit of [package] with content
   /// digest [contentDigest]; `null` records the unavailable marker.
+  ///
+  /// When the AST-model gate is closed (`!modelSupported`), a `null`
+  /// fingerprint is environmental and is neither persisted nor remembered.
+  /// When backed by a persistent store and writing fails, the new value is
+  /// not remembered and any resident entry for the key is invalidated. When
+  /// constructed without a persistent store (memory-only), valid entries are
+  /// remembered in the resident LRU.
   void store(
     String contentDigest,
     String? fingerprint, {
@@ -620,7 +708,18 @@ final class ApiFingerprintCache {
   }) {
     final key = _key(contentDigest, package);
     if (key == null) return;
-    _store?.put(key, utf8.encode(fingerprint ?? ''));
+    if (fingerprint == null && !_astModelSupported) return;
+    final value = fingerprint ?? '';
+    final store = _store;
+    if (store == null) {
+      _remember(key, value);
+      return;
+    }
+    if (store.put(key, utf8.encode(value))) {
+      _remember(key, value);
+    } else {
+      _resident.remove(key);
+    }
   }
 
   /// The fingerprint for the unit of [package] with content digest
@@ -636,9 +735,9 @@ final class ApiFingerprintCache {
     required String package,
   }) {
     if (!_astModelSupported) return null;
-    final key = _key(contentDigest, package);
-    if (key == null) return null;
-    if (_entry(key) != null) return lookup(contentDigest, package: package);
+    if (_key(contentDigest, package) == null) return null;
+    final cached = lookupEntry(contentDigest, package: package);
+    if (cached != null) return cached.fingerprint;
     final fingerprint = apiFingerprintForContent(content, package: package);
     // A null fingerprint is only worth persisting when the content
     // caused it (parse errors, augmentations). A null caused by the
@@ -664,12 +763,13 @@ final class ApiFingerprintCache {
     required String package,
   }) {
     if (!_astModelSupported) return null;
-    final key = _key(contentDigest, package);
-    if (key == null) return null;
-    if (_entry(key) != null) return lookup(contentDigest, package: package);
+    final packageLanguageVersion = packageLanguageVersions[package];
+    if (packageLanguageVersion == null) return null;
+    final cached = lookupEntry(contentDigest, package: package);
+    if (cached != null) return cached.fingerprint;
     final fingerprint = computeApiFingerprint(
       result,
-      packageLanguageVersion: packageLanguageVersions[package]!,
+      packageLanguageVersion: packageLanguageVersion,
     );
     if (fingerprint != null || _astModelSupported) {
       store(contentDigest, fingerprint, package: package);
