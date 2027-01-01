@@ -58,8 +58,8 @@ fn prepare_native_frontend_with_lock(
         return unsupported("watch after retained output state is unsupported");
     }
 
-    let manifest = prepare_manifest(options, workspace, owned_lock)?;
-    let config = validate_native_manifest(options, workspace, manifest, retained_output_state)?;
+    let config = prepare_manifest(options, workspace, owned_lock)?;
+    let config = validate_native_manifest(options, workspace, config, retained_output_state)?;
     // Validate cutoff keys up front: watch prepares its worker pool
     // before the first planning pass, so a bad key must fail here
     // rather than being masked by a recoverable worker startup error.
@@ -76,7 +76,7 @@ fn prepare_manifest(
     options: &Options,
     workspace: &Workspace,
     owned_lock: Option<&Path>,
-) -> io::Result<BuilderManifestFile> {
+) -> io::Result<RustBuildConfig> {
     if let Some(name) = options.settings.config_path()?
         && !workspace.root.join(name.clone()).is_file()
     {
@@ -86,8 +86,8 @@ fn prepare_manifest(
         .map_err(|error| contextual_error("cannot read configuration inputs", error))?;
     let manifest_path = workspace.root.join(MANIFEST_PATH);
     let worker_entrypoint = workspace.root.join(WORKER_ENTRYPOINT_PATH);
-    let manifest = match read_manifest(&manifest_path, &fingerprint, &worker_entrypoint)? {
-        Some(manifest) => manifest,
+    let config = match read_manifest(&manifest_path, &fingerprint, &worker_entrypoint)? {
+        Some(config) => config,
         None => {
             // The first PackageGraph load can normalize package_config.json.
             // Recompute the fingerprint after generation and regenerate once
@@ -113,7 +113,7 @@ fn prepare_manifest(
                 manifest_fingerprint = refreshed;
             }
             match read_manifest(&manifest_path, &manifest_fingerprint, &worker_entrypoint)? {
-                Some(manifest) => manifest,
+                Some(config) => config,
                 None => {
                     return unsupported("dynamic builder manifest was not written");
                 }
@@ -121,7 +121,7 @@ fn prepare_manifest(
         }
     };
 
-    Ok(manifest)
+    Ok(config)
 }
 
 /// Keep the original I/O error in the source chain as well as the user message.
@@ -156,118 +156,111 @@ pub(crate) fn is_terminal_frontend_error(error: &io::Error) -> bool {
 fn validate_native_manifest(
     options: &Options,
     workspace: &Workspace,
-    manifest: BuilderManifestFile,
+    config: RustBuildConfig,
     retained_output_state: bool,
 ) -> io::Result<RustBuildConfig> {
-    match rust_build_config_from_manifest(manifest) {
-        Ok(config) => {
-            for (name, locked_root) in &options.workspace_output_packages {
-                if crate::workspace::canonicalize(workspace.package_root(name)?)? != *locked_root {
-                    return unsupported(
-                        "workspace package paths changed after locks were acquired; retry",
-                    );
-                }
-            }
-            if config.builders.iter().any(|builder| {
-                let is_output = if options.settings.workspace {
-                    options
-                        .workspace_output_packages
-                        .contains_key(&builder.package)
-                } else {
-                    builder.package == workspace.root_package
-                };
-                builder.is_root != is_output
-            }) {
-                return unsupported(
-                    "manifest output-package markers disagree with the locked build scope",
-                );
-            }
-            if config.builders.iter().any(|builder| {
-                !builder.is_root
-                    && builder.definition.kind == crate::builder::BuilderKind::Normal
-                    && builder.definition.build_to == crate::builder::BuildTo::Source
-            }) {
-                return unsupported("source builders cannot write into non-output packages");
-            }
-            workspace.configure_sources(config.asset_sources.as_ref());
-            if workspace.includes_build_implementation_sources() {
-                return unsupported(
-                    "target sources include build implementation directories under .dart_tool; native cannot model stock artifact-tree inputs",
-                );
-            }
-            let settings = &options.settings;
-            if settings.workspace {
-                if config.builders.iter().any(|builder| {
-                    builder.definition.is_optional || builder.definition.adds_to_library
-                }) {
-                    return unsupported(
-                        "--workspace currently supports non-optional builders without shared parts",
-                    );
-                }
-                if workspace.overlapping_watch_sources()?.is_some() {
-                    return unsupported(
-                        "--workspace source sets may overlap nested packages; narrow target sources first",
-                    );
-                }
-            }
-            if config.builders.iter().any(|builder| {
-                builder.definition.adds_to_library && builder.runs_only_if_triggered()
-            }) {
-                return unsupported(
-                    "shared-library trigger-only builders are outside the supported subset",
-                );
-            }
-            let shared_phase_bounds = config
-                .builders
-                .iter()
-                .filter(|builder| builder.definition.adds_to_library)
-                .map(|builder| builder.phase)
-                .fold(None, |bounds, phase| {
-                    Some(match bounds {
-                        Some((min, max)) => (std::cmp::min(min, phase), std::cmp::max(max, phase)),
-                        None => (phase, phase),
-                    })
-                });
-            if shared_phase_bounds.is_some_and(|(min_phase, max_phase)| {
-                config.builders.iter().any(|builder| {
-                    builder.definition.is_optional
-                        && builder.phase > min_phase
-                        && builder.phase <= max_phase
-                })
-            }) {
-                return unsupported(
-                    "optional builders between the first and last shared-library contributor phases are outside the supported subset",
-                );
-            }
-            let demand_policy = (settings.only_check
-                && !config
-                    .builders
-                    .iter()
-                    .any(|builder| builder.definition.adds_to_library))
-                || settings.keep_modified_outputs
-                || retained_output_state;
-            let filters = &settings.build_filters;
-            if (demand_policy || !filters.is_empty())
-                && config.builders.iter().any(|b| {
-                    b.definition.is_optional
-                        || b.runs_only_if_triggered()
-                        || b.definition.kind == crate::builder::BuilderKind::PostProcess
-                        || b.effective_definition()
-                            .extensions
-                            .iter()
-                            .any(|e| e.output_suffixes.is_empty())
-                })
-            {
-                return unsupported(
-                    "output policies/build filters with optional, post-process, trigger-only or zero-output builders are outside the supported subset",
-                );
-            }
-            Ok(config)
+    for (name, locked_root) in &options.workspace_output_packages {
+        if crate::workspace::canonicalize(workspace.package_root(name)?)? != *locked_root {
+            return unsupported("workspace package paths changed after locks were acquired; retry");
         }
-        Err(error) => unsupported(&format!(
-            "dynamic builder manifest is outside the supported subset: {error}"
-        )),
     }
+    if config.builders.iter().any(|builder| {
+        let is_output = if options.settings.workspace {
+            options
+                .workspace_output_packages
+                .contains_key(&builder.package)
+        } else {
+            builder.package == workspace.root_package
+        };
+        builder.is_root != is_output
+    }) {
+        return unsupported("manifest output-package markers disagree with the locked build scope");
+    }
+    if config.builders.iter().any(|builder| {
+        !builder.is_root
+            && builder.definition.kind == crate::builder::BuilderKind::Normal
+            && builder.definition.build_to == crate::builder::BuildTo::Source
+    }) {
+        return unsupported("source builders cannot write into non-output packages");
+    }
+    workspace.configure_sources(config.asset_sources.as_ref());
+    if workspace.includes_build_implementation_sources() {
+        return unsupported(
+            "target sources include build implementation directories under .dart_tool; native cannot model stock artifact-tree inputs",
+        );
+    }
+    let settings = &options.settings;
+    if settings.workspace {
+        if config
+            .builders
+            .iter()
+            .any(|builder| builder.definition.is_optional || builder.definition.adds_to_library)
+        {
+            return unsupported(
+                "--workspace currently supports non-optional builders without shared parts",
+            );
+        }
+        if workspace.overlapping_watch_sources()?.is_some() {
+            return unsupported(
+                "--workspace source sets may overlap nested packages; narrow target sources first",
+            );
+        }
+    }
+    if config
+        .builders
+        .iter()
+        .any(|builder| builder.definition.adds_to_library && builder.runs_only_if_triggered())
+    {
+        return unsupported(
+            "shared-library trigger-only builders are outside the supported subset",
+        );
+    }
+    let shared_phase_bounds = config
+        .builders
+        .iter()
+        .filter(|builder| builder.definition.adds_to_library)
+        .map(|builder| builder.phase)
+        .fold(None, |bounds, phase| {
+            Some(match bounds {
+                Some((min, max)) => (std::cmp::min(min, phase), std::cmp::max(max, phase)),
+                None => (phase, phase),
+            })
+        });
+    if shared_phase_bounds.is_some_and(|(min_phase, max_phase)| {
+        config.builders.iter().any(|builder| {
+            builder.definition.is_optional
+                && builder.phase > min_phase
+                && builder.phase <= max_phase
+        })
+    }) {
+        return unsupported(
+            "optional builders between the first and last shared-library contributor phases are outside the supported subset",
+        );
+    }
+    let demand_policy = (settings.only_check
+        && !config
+            .builders
+            .iter()
+            .any(|builder| builder.definition.adds_to_library))
+        || settings.keep_modified_outputs
+        || retained_output_state;
+    let filters = &settings.build_filters;
+    if (demand_policy || !filters.is_empty())
+        && config.builders.iter().any(|b| {
+            b.definition.is_optional
+                || b.runs_only_if_triggered()
+                || b.definition.kind == crate::builder::BuilderKind::PostProcess
+                || b.effective_definition()
+                    .extensions
+                    .iter()
+                    .any(|e| e.output_suffixes.is_empty())
+        })
+    {
+        return unsupported(
+            "output policies/build filters with optional, post-process, trigger-only or zero-output builders are outside the supported subset",
+        );
+    }
+    Ok(config)
 }
 
 fn preflight_native_state(
@@ -363,7 +356,7 @@ fn read_manifest(
     path: &Path,
     fingerprint: &str,
     expected_worker_entrypoint: &Path,
-) -> io::Result<Option<BuilderManifestFile>> {
+) -> io::Result<Option<RustBuildConfig>> {
     let contents = match fs::read(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -402,10 +395,10 @@ fn read_manifest(
     // Rebase a restored cache to this workspace. Never run a worker from a
     // stale absolute manifest path when the local generated worker is missing.
     manifest.worker_entrypoint = expected_worker_entrypoint.to_string_lossy().into_owned();
-    if rust_build_config_from_manifest(manifest.clone()).is_err() {
-        return Ok(None);
+    match rust_build_config_from_manifest(manifest) {
+        Ok(config) => Ok(Some(config)),
+        Err(_) => Ok(None),
     }
-    Ok(Some(manifest))
 }
 
 fn generate_manifest(
@@ -1207,7 +1200,7 @@ mod tests {
         let hit = super::read_manifest(&path, "same", &local)
             .unwrap()
             .unwrap();
-        assert_eq!(hit.worker_entrypoint, local.to_string_lossy());
+        assert_eq!(hit.worker_entrypoint.as_deref(), Some(local.as_path()));
         fs::write(&local, "a different catalog").unwrap();
         assert!(
             super::read_manifest(&path, "same", &local)
@@ -1230,13 +1223,11 @@ mod tests {
         empty["builders"] = serde_json::json!([]);
         empty["definitions"] = serde_json::json!([]);
         fs::write(&path, empty.to_string()).unwrap();
-        let hit = super::read_manifest(&path, "same", &local)
+        let config = super::read_manifest(&path, "same", &local)
             .unwrap()
             .unwrap();
-        assert!(hit.builders.is_empty());
-        assert!(hit.definitions.is_empty());
-        let config = crate::builder::rust_build_config_from_manifest(hit).unwrap();
         assert!(config.builders.is_empty());
+        assert!(config.definitions.is_empty());
         let mut dangling = valid.clone();
         dangling["definitions"] = serde_json::json!([]);
         fs::write(&path, dangling.to_string()).unwrap();
@@ -1454,6 +1445,15 @@ mod tests {
                 });
                 serde_json::from_value::<crate::builder::BuilderManifestFile>(raw).unwrap()
             };
+        let make_config =
+            |is_optional: bool, adds_to_library: bool, run_only_if_triggered: bool| {
+                crate::builder::rust_build_config_from_manifest(make_manifest(
+                    is_optional,
+                    adds_to_library,
+                    run_only_if_triggered,
+                ))
+                .unwrap()
+            };
 
         let mut ws_options = crate::cli::Options::parse(
             [
@@ -1474,7 +1474,7 @@ mod tests {
             super::validate_native_manifest(
                 &ws_options,
                 &workspace,
-                make_manifest(false, false, true),
+                make_config(false, false, true),
                 false,
             )
             .is_ok()
@@ -1484,7 +1484,7 @@ mod tests {
         let optional_err = super::validate_native_manifest(
             &ws_options,
             &workspace,
-            make_manifest(true, false, false),
+            make_config(true, false, false),
             false,
         )
         .unwrap_err();
@@ -1499,7 +1499,7 @@ mod tests {
         let shared_err = super::validate_native_manifest(
             &ws_options,
             &workspace,
-            make_manifest(false, true, false),
+            make_config(false, true, false),
             false,
         )
         .unwrap_err();
@@ -1523,7 +1523,7 @@ mod tests {
         let shared_trigger_err = super::validate_native_manifest(
             &single_options,
             &workspace,
-            make_manifest(false, true, true),
+            make_config(false, true, true),
             false,
         )
         .unwrap_err();
@@ -1548,7 +1548,7 @@ mod tests {
         let filter_err = super::validate_native_manifest(
             &filtered_options,
             &workspace,
-            make_manifest(false, false, true),
+            make_config(false, false, true),
             false,
         )
         .unwrap_err();
@@ -1676,7 +1676,10 @@ mod tests {
         )
         .unwrap();
 
-        let err = super::validate_native_manifest(&options, &workspace, make_manifest(1), false)
+        let make_config = |optional_phase: usize| {
+            crate::builder::rust_build_config_from_manifest(make_manifest(optional_phase)).unwrap()
+        };
+        let err = super::validate_native_manifest(&options, &workspace, make_config(1), false)
             .unwrap_err();
         assert!(
             err.to_string().contains(
@@ -1686,10 +1689,10 @@ mod tests {
         );
 
         assert!(
-            super::validate_native_manifest(&options, &workspace, make_manifest(3), false).is_ok()
+            super::validate_native_manifest(&options, &workspace, make_config(3), false).is_ok()
         );
         assert!(
-            super::validate_native_manifest(&options, &workspace, make_manifest(0), false).is_ok()
+            super::validate_native_manifest(&options, &workspace, make_config(0), false).is_ok()
         );
 
         fs::remove_dir_all(root).unwrap();
