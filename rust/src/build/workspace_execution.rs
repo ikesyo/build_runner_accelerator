@@ -13,7 +13,7 @@ use super::planning::PlannedActions;
 use super::prefilter::Prefilters;
 use super::results::record_build_result;
 use super::transaction::PendingTransaction;
-use super::workspace_ready::{ReadyApplications, ReadyPriority};
+use super::workspace_ready::{ReadyApplications, ReadyInputs, ReadyPriority};
 use crate::builder::{BuilderKind, ConfiguredBuilder};
 use crate::graph::GraphState;
 use crate::metrics::{SchedulerMetrics, summary_enabled};
@@ -866,6 +866,27 @@ fn post_process_hint_update(
     valid.then_some(estimate).flatten()
 }
 
+/// Inserts an application into `ready_inputs` unless it is a normal-kind
+/// application currently saturated at an explicit resolver cap. Post-process
+/// applications and uncapped dispatches are always inserted.
+fn insert_ready_input(
+    ready_inputs: &mut ReadyInputs,
+    index: usize,
+    builder: &ConfiguredBuilder,
+    remaining: usize,
+    in_flight: usize,
+    owner: Option<usize>,
+    resolver_cap: Option<usize>,
+) {
+    if builder.definition.kind == BuilderKind::Normal
+        && resolver_cap.is_some_and(|cap| in_flight >= cap)
+    {
+        ready_inputs.remove(index);
+        return;
+    }
+    ready_inputs.insert(index, &builder.package, remaining, in_flight, owner);
+}
+
 #[derive(Default)]
 struct Application {
     prepared: Option<PreparedApplication>,
@@ -972,6 +993,7 @@ impl Schedule<'_> {
         let seeded = dispatch.seeded_slots();
         debug_assert_eq!(seeded.len(), slot_count);
         let adaptive_expansion = dispatch.adaptive_expansion();
+        let resolver_cap = dispatch.resolver_cap();
         let seeded_count = seeded.iter().filter(|&&is_seeded| is_seeded).count();
         let mut started = seeded.to_vec();
         let mut activated = if !adaptive_expansion {
@@ -1078,12 +1100,14 @@ impl Schedule<'_> {
                         applications[index].inputs =
                             InputQueue::seeded(prepared.requests.len(), hint);
                         applications[index].prepared = Some(prepared);
-                        ready.inputs.insert(
+                        insert_ready_input(
+                            &mut ready.inputs,
                             index,
-                            &self.builders[index].package,
+                            &self.builders[index],
                             applications[index].inputs.remaining(),
                             0,
                             None,
+                            resolver_cap,
                         );
                     }
                 }
@@ -1212,12 +1236,14 @@ impl Schedule<'_> {
                             app.owner.get_or_insert(worker);
                             app.in_flight += 1;
                             app.in_flight_inputs += range.len();
-                            ready.inputs.insert(
+                            insert_ready_input(
+                                &mut ready.inputs,
                                 index,
-                                &self.builders[index].package,
+                                &self.builders[index],
                                 app.inputs.remaining(),
                                 app.in_flight,
                                 if shared_analysis { None } else { app.owner },
+                                resolver_cap,
                             );
                             packages[worker] = Some(self.builders[index].package.clone());
                             started[worker] = true;
@@ -1326,12 +1352,14 @@ impl Schedule<'_> {
                 app.completed += completed.range.len();
                 app.in_flight -= 1;
                 app.in_flight_inputs -= completed.range.len();
-                ready.inputs.insert(
+                insert_ready_input(
+                    &mut ready.inputs,
                     completed.application,
-                    &self.builders[completed.application].package,
+                    &self.builders[completed.application],
                     app.inputs.remaining(),
                     app.in_flight,
                     if shared_analysis { None } else { app.owner },
+                    resolver_cap,
                 );
                 if app.completed == prepared.requests.len() {
                     let slot = builder_slot(&builders[completed.application]);
@@ -3145,5 +3173,38 @@ mod tests {
             post_process_hint_update(BuilderKind::PostProcess, &[], Some(250)),
             None
         );
+    }
+
+    #[test]
+    fn insert_ready_input_honors_explicit_resolver_cap_for_normal_apps_only() {
+        let normal_a = builder("a", 0, 0);
+        let normal_b = builder("b", 1, 0);
+        let mut post = builder("c", 2, 0);
+        Arc::make_mut(&mut post.definition).kind = BuilderKind::PostProcess;
+
+        // With cap = Some(2), normal app 0 stays selectable at in_flight = 1,
+        // is withheld at in_flight = 2 while app 1 remains selectable, and
+        // becomes selectable again once a completion drops in_flight to 1.
+        let mut ready = ReadyInputs::default();
+        insert_ready_input(&mut ready, 0, &normal_a, 20, 1, None, Some(2));
+        insert_ready_input(&mut ready, 1, &normal_b, 10, 1, None, Some(2));
+        assert_eq!(ready.choose(0, Some("a")), Some(0));
+
+        ready.remove(0);
+        insert_ready_input(&mut ready, 0, &normal_a, 15, 2, None, Some(2));
+        assert_eq!(ready.choose(0, Some("a")), Some(1));
+
+        insert_ready_input(&mut ready, 0, &normal_a, 15, 1, None, Some(2));
+        assert_eq!(ready.choose(0, Some("a")), Some(0));
+
+        // Post-process applications are never capped.
+        let mut post_ready = ReadyInputs::default();
+        insert_ready_input(&mut post_ready, 2, &post, 100, 4, None, Some(1));
+        assert_eq!(post_ready.choose(0, Some("c")), Some(2));
+
+        // Uncapped (None) keeps normal applications selectable regardless of in_flight.
+        let mut uncapped = ReadyInputs::default();
+        insert_ready_input(&mut uncapped, 0, &normal_a, 15, 4, None, None);
+        assert_eq!(uncapped.choose(0, Some("a")), Some(0));
     }
 }
