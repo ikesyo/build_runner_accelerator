@@ -33,6 +33,7 @@ pub struct Workspace {
     packages: BTreeMap<String, PathBuf>,
     compiler_packages: BTreeMap<String, PathBuf>,
     sources: Arc<OnceLock<Arc<AssetSources>>>,
+    external_packages: Arc<OnceLock<Arc<BTreeSet<String>>>>,
     package_config_identity: String,
     package_config_contents: Arc<String>,
     compiler_config_path: PathBuf,
@@ -129,6 +130,7 @@ impl Workspace {
             packages,
             compiler_packages,
             sources: Arc::new(OnceLock::new()),
+            external_packages: Arc::new(OnceLock::new()),
             package_config_identity,
             package_config_contents: original_contents,
             compiler_config_path: prepared.path,
@@ -333,8 +335,10 @@ impl Workspace {
     /// checkout that merely sits inside the cache directory (a `path:`
     /// override, a workspace under a custom `PUB_CACHE`) does not qualify:
     /// only the hosted/git layout is evidence of pub resolution.
-    pub(crate) fn external_packages(&self) -> BTreeSet<String> {
-        self.packages_within_pub_cache(pub_cache_directory().as_deref())
+    pub(crate) fn external_packages(&self) -> Arc<BTreeSet<String>> {
+        Arc::clone(self.external_packages.get_or_init(|| {
+            Arc::new(self.packages_within_pub_cache(pub_cache_directory().as_deref()))
+        }))
     }
 
     fn packages_within_pub_cache(&self, pub_cache: Option<&Path>) -> BTreeSet<String> {
@@ -1374,5 +1378,12 @@ mod tests {
                 .packages_within_pub_cache(Some(&temp.path().join("missing-cache")))
                 .is_empty()
         );
+
+        // Cached external_packages shares the same Arc across repeated calls
+        // and cloned Workspace handles.
+        let first = workspace.external_packages();
+        let cloned = workspace.clone();
+        let second = cloned.external_packages();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
     }
 }

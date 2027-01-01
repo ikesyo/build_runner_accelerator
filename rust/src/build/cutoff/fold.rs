@@ -1,6 +1,6 @@
 use super::stability::fingerprint_bound;
 use crate::graph::GraphState;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The recorded fingerprints that are baseline evidence for this
 /// build: a record counts only when it is bound to the previous
@@ -23,23 +23,20 @@ pub(super) fn bound_fingerprints(state: &GraphState) -> BTreeMap<String, String>
 /// calls; the reverse map is built once and shared by every target
 /// set, which then walks the reverse graph from its own targets
 /// within `reachable`.
-pub(super) fn reverse_reachable_sets<const N: usize>(
-    graph: &GraphView<'_>,
+pub(super) fn reverse_reachable_sets<'a, const N: usize>(
+    graph: &GraphView<'a>,
     roots: &[&str],
-    reachable: &BTreeSet<String>,
+    reachable: &HashSet<&'a str>,
     target_sets: [&BTreeSet<&str>; N],
 ) -> [BTreeSet<String>; N] {
     if target_sets.iter().all(|targets| targets.is_empty()) {
         return std::array::from_fn(|_| BTreeSet::new());
     }
     let mut reverse: HashMap<&str, Vec<&str>> = HashMap::new();
-    for asset in reachable {
+    for &asset in reachable {
         for dep in graph.deps(asset) {
             if reachable.contains(dep.as_str()) {
-                reverse
-                    .entry(dep.as_str())
-                    .or_default()
-                    .push(asset.as_str());
+                reverse.entry(dep.as_str()).or_default().push(asset);
             }
         }
     }
@@ -72,13 +69,19 @@ pub(super) fn reverse_reachable_sets<const N: usize>(
 }
 
 /// The forward closure of `roots` over the dep graph, roots included.
-pub(super) fn forward_closure(graph: &GraphView<'_>, roots: &[&str]) -> BTreeSet<String> {
-    let mut seen: BTreeSet<String> = roots.iter().map(|root| (*root).to_owned()).collect();
-    let mut stack: Vec<String> = seen.iter().cloned().collect();
+pub(super) fn forward_closure<'a>(graph: &GraphView<'a>, roots: &[&'a str]) -> HashSet<&'a str> {
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(roots.len());
+    let mut stack: Vec<&'a str> = Vec::with_capacity(roots.len());
+    for &root in roots {
+        if seen.insert(root) {
+            stack.push(root);
+        }
+    }
     while let Some(asset) = stack.pop() {
-        for dep in graph.deps(&asset) {
-            if seen.insert(dep.clone()) {
-                stack.push(dep.clone());
+        for dep in graph.deps(asset) {
+            let dep = dep.as_str();
+            if seen.insert(dep) {
+                stack.push(dep);
             }
         }
     }
@@ -409,7 +412,8 @@ impl<'a> Reachability<'a> {
                     }
                     let members: BTreeSet<String> = forward_closure(graph, &[root])
                         .into_iter()
-                        .filter(|asset| universe.contains(asset))
+                        .filter(|asset| universe.contains(*asset))
+                        .map(str::to_owned)
                         .collect();
                     for asset in &members {
                         visit(asset.as_str());
@@ -541,14 +545,14 @@ pub(super) fn strongly_connected_components<'a>(
     sccs
 }
 
-pub(super) fn fold_map(
-    reachable: &BTreeSet<String>,
-    graph: &GraphView<'_>,
+pub(super) fn fold_map<'a>(
+    reachable: &HashSet<&'a str>,
+    graph: &GraphView<'a>,
     fingerprints: &FingerprintView<'_>,
     seed: &str,
 ) -> BTreeMap<String, String> {
     let sccs = strongly_connected_components(
-        reachable.iter().map(String::as_str),
+        reachable.iter().copied(),
         |node| graph.deps(node),
         |dep| reachable.contains(dep),
     );

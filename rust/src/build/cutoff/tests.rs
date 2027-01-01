@@ -131,6 +131,9 @@ fn recorded_closure(state: &GraphState, candidates: &[Candidate]) -> BTreeSet<St
         },
         &roots,
     )
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 #[test]
@@ -407,7 +410,8 @@ fn naive_reachable_universe(
 ) -> BTreeSet<String> {
     forward_closure(graph, roots)
         .into_iter()
-        .filter(|asset| universe.contains(asset))
+        .filter(|asset| universe.contains(*asset))
+        .map(str::to_owned)
         .collect()
 }
 
@@ -2232,7 +2236,7 @@ fn assess_deferral_obligations_include_conditional_via_non_conditional_intermedi
         ..Default::default()
     };
     let scope = DeferralScope {
-        external_packages: BTreeSet::from(["ext".into()]),
+        external_packages: ExternalPackages::Fixed(Arc::new(BTreeSet::from(["ext".into()]))),
         ..Default::default()
     };
     let assessment = assess(
@@ -2376,7 +2380,7 @@ fn evaluate_folds_only_unchanged_external_sources_reached_by_adopted_edges() {
         query: vec![(baseline.into(), "b3-g1".into())],
         baseline: BTreeSet::from([baseline.into()]),
         recorded_closure: BTreeSet::from([baseline.into()]),
-        external_packages: BTreeSet::from(["ext".into()]),
+        external_packages: Arc::new(BTreeSet::from(["ext".into()])),
         candidates: vec![Candidate {
             key: key.clone(),
             roots: vec![baseline.into()],
@@ -2489,7 +2493,7 @@ fn evaluate_constant_folds_external_units_and_queries_unbound_snapshot_units() {
         ..Default::default()
     };
     let external_scope = DeferralScope {
-        external_packages: BTreeSet::from(["ext".to_string()]),
+        external_packages: ExternalPackages::Fixed(Arc::new(BTreeSet::from(["ext".to_string()]))),
         ..Default::default()
     };
     let assessment = assess(
@@ -5653,14 +5657,15 @@ fn cost_gate_assess_withdraws_before_stability_and_keeps_totals_coherent() {
             enabled: metrics_enabled,
             ..Default::default()
         };
+        let mut scratch = AssessScratch::with_recorded_generated(&generated);
         let assessment = assess_scheduled_with_gate(
             &state,
             &specs,
             &context,
             &current,
-            &generated,
             &scope,
             None,
+            &mut scratch,
             &mut cycle_relevant,
             &mut diag,
             true,
@@ -5705,14 +5710,15 @@ fn cost_gate_assess_withdraws_before_stability_and_keeps_totals_coherent() {
         enabled: true,
         ..Default::default()
     };
+    let mut rescue_scratch = AssessScratch::with_recorded_generated(&generated);
     let rescued = assess_scheduled_with_gate(
         &state,
         &specs,
         &context,
         &current,
-        &generated,
         &scope,
         Some(&empty_schedule),
+        &mut rescue_scratch,
         &mut cycle_relevant,
         &mut rescue_diag,
         true,
@@ -5728,14 +5734,15 @@ fn cost_gate_assess_withdraws_before_stability_and_keeps_totals_coherent() {
         enabled: true,
         ..Default::default()
     };
+    let mut disabled_scratch = AssessScratch::with_recorded_generated(&generated);
     let assessment = assess_scheduled_with_gate(
         &state,
         &specs,
         &context,
         &current,
-        &generated,
         &scope,
         None,
+        &mut disabled_scratch,
         &mut cycle_relevant,
         &mut disabled_diag,
         false,
@@ -5816,14 +5823,15 @@ fn is_known_generated_tracks_unrecorded_declared_outputs_across_scan_and_hashset
             enabled: true,
             ..Default::default()
         };
+        let mut scratch = AssessScratch::with_recorded_generated(&generated);
         let assessment = assess_scheduled_with_gate(
             &state,
             &specs,
             &context,
             &current,
-            &generated,
             &scope,
             None,
+            &mut scratch,
             &mut cycle_relevant,
             &mut diag,
             true,
@@ -6032,7 +6040,7 @@ fn missing_source_fingerprints_selects_only_unbound_unreported_sources_in_cutoff
         &asset_digests,
         || {
             external_loads += 1;
-            BTreeSet::from(["ext".to_owned()])
+            Arc::new(BTreeSet::from(["ext".to_owned()]))
         },
     );
     assert_eq!(external_loads, 1);
@@ -6083,9 +6091,177 @@ fn missing_source_fingerprints_selects_only_unbound_unreported_sources_in_cutoff
         &local_digests,
         || {
             second_external_loads += 1;
-            BTreeSet::from(["ext".to_owned()])
+            Arc::new(BTreeSet::from(["ext".to_owned()]))
         },
     );
     assert!(after.is_empty());
     assert_eq!(second_external_loads, 0);
+}
+
+#[test]
+fn assess_defers_external_packages_and_preserves_generated_count_on_empty_candidates() {
+    use std::cell::Cell;
+
+    // 1. Empty candidates exit: lazy external_packages is never called, and
+    // diagnostics.generated_assets matches state.recorded_generated_assets()
+    // when diagnostics are enabled.
+    let mut state = GraphState::default();
+    let mut current = Snapshot::new();
+    insert_snapshot(
+        &mut state,
+        &mut current,
+        "app|lib/unrelated.dart",
+        "v1",
+        "v2",
+        None,
+    );
+    state
+        .output_locations
+        .insert("app|lib/from_locations.g.dart".into(), false);
+    state.actions.insert(
+        "app|target:app:prod".into(),
+        ActionState {
+            builder: "app:prod".into(),
+            input: "app|lib/a.dart".into(),
+            outputs: vec![
+                "app|lib/from_locations.g.dart".into(),
+                "app|lib/from_action.g.dart".into(),
+            ],
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    let context = state.dirty_context(&current);
+    let external_calls = Cell::new(0usize);
+    let load_external = || {
+        external_calls.set(external_calls.get() + 1);
+        Arc::new(BTreeSet::from(["ext".to_owned()]))
+    };
+    let scope = DeferralScope {
+        external_packages: ExternalPackages::Lazy(&load_external),
+        ..Default::default()
+    };
+    let mut scratch = AssessScratch::default();
+    let mut cycle_relevant = false;
+    let mut diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let result = assess_scheduled_with_gate(
+        &state,
+        &[],
+        &context,
+        &current,
+        &scope,
+        None,
+        &mut scratch,
+        &mut cycle_relevant,
+        &mut diag,
+        true,
+    );
+    assert!(result.is_none());
+    assert_eq!(external_calls.get(), 0);
+    assert_eq!(
+        diag.generated_assets,
+        state.recorded_generated_assets().len()
+    );
+    assert_eq!(diag.generated_assets, 2);
+
+    // 2. Gate withdrawal does not invoke lazy external_packages.
+    let (dense_state, dense_specs, dense_current, _dense_generated) =
+        dense_generated_assess_fixture();
+    let dense_context = dense_state.dirty_context(&dense_current);
+    let mut dense_scratch = AssessScratch::default();
+    let mut dense_diag = CutoffDiagnostics {
+        enabled: true,
+        ..Default::default()
+    };
+    let withdrawn = assess_scheduled_with_gate(
+        &dense_state,
+        &dense_specs,
+        &dense_context,
+        &dense_current,
+        &scope,
+        None,
+        &mut dense_scratch,
+        &mut cycle_relevant,
+        &mut dense_diag,
+        true,
+    );
+    assert!(withdrawn.is_none());
+    assert!(dense_diag.gate_withdrawn());
+    assert_eq!(external_calls.get(), 0);
+    assert_eq!(
+        dense_diag.generated_assets,
+        dense_state.recorded_generated_assets().len()
+    );
+}
+
+#[test]
+fn missing_source_fingerprints_excludes_direct_reads_from_resolver_reads_but_keeps_entrypoints() {
+    let mut state = GraphState {
+        resolver_dep_graph: graph(&[
+            (
+                "app|lib/entry.dart",
+                &["app|lib/z_dep.dart", "app|lib/a_dep.dart"],
+            ),
+            ("app|lib/z_dep.dart", &[]),
+            ("app|lib/a_dep.dart", &[]),
+            (
+                "app|lib/direct_only.dart",
+                &["app|lib/hidden_via_direct.dart"],
+            ),
+            ("app|lib/hidden_via_direct.dart", &[]),
+        ]),
+        ..GraphState::default()
+    };
+    let spec = make_test_spec("optin", 0, "app|lib/entry.dart", "app|lib/entry.out", true);
+    let specs = vec![spec.clone()];
+    let mut transaction =
+        crate::build::transaction::PendingTransaction::new(&[], &state, Vec::new());
+    transaction.pending_actions.insert(
+        spec.action_key(),
+        ActionState {
+            builder: spec.instance.builder.id.clone(),
+            input: spec.input.clone(),
+            outputs: spec.outputs.clone(),
+            // Both entry.dart and direct_only.dart are in reads: entry.dart
+            // must STILL be included because it is in resolver_entrypoints,
+            // while direct_only.dart must be excluded from resolver_reads.
+            reads: vec![
+                "app|lib/entry.dart".into(),
+                "app|lib/direct_only.dart".into(),
+            ],
+            resolver_entrypoints: vec!["app|lib/entry.dart".into()],
+            resolver_reads: vec!["app|lib/direct_only.dart".into()],
+            status: "success".into(),
+            ..ActionState::default()
+        },
+    );
+    let expected_outputs = BTreeSet::new();
+    let asset_digests = BTreeMap::from([
+        ("app|lib/entry.dart".into(), "b3-e".into()),
+        ("app|lib/z_dep.dart".into(), "b3-z".into()),
+        ("app|lib/a_dep.dart".into(), "b3-a".into()),
+        ("app|lib/direct_only.dart".into(), "b3-d".into()),
+        ("app|lib/hidden_via_direct.dart".into(), "b3-h".into()),
+    ]);
+    let missing = missing_source_fingerprints(
+        &state,
+        &specs,
+        &transaction,
+        &expected_outputs,
+        &asset_digests,
+        || Arc::new(BTreeSet::new()),
+    );
+    // Must be sorted by asset ID and exclude direct_only.dart + its closure.
+    assert_eq!(
+        missing,
+        vec![
+            ("app|lib/a_dep.dart".to_owned(), "b3-a".to_owned()),
+            ("app|lib/entry.dart".to_owned(), "b3-e".to_owned()),
+            ("app|lib/z_dep.dart".to_owned(), "b3-z".to_owned()),
+        ]
+    );
+    state.asset_fingerprints.clear();
 }
