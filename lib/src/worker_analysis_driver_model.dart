@@ -634,12 +634,15 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
   /// for an ADR 0056 preflight query. The caller read the content
   /// itself, so no build filesystem state is consulted for the unit;
   /// the loader records the unit's API fingerprint as a side effect,
-  /// exactly as a dep-walk load would.
+  /// exactly as a dep-walk load would. When [contentDigest] is given, it
+  /// must be the bare BLAKE3 hex of this exact [content], allowing the
+  /// deps cache and fingerprint ledger to reuse the normal digest key.
   List<AssetId> preflightUnitDeps(
     AssetId id,
     String content, {
     required BuilderFilesystem builderFilesystem,
     required int phase,
+    String? contentDigest,
   }) {
     final loader = _CachingAssetDepsLoader(
       builderFilesystem,
@@ -647,7 +650,7 @@ class WorkerAnalysisDriverModel extends AnalysisDriverModel {
       filesystem,
       _fingerprintLedger,
     );
-    return loader.depsForContent(id, content);
+    return loader.depsForContent(id, content, contentDigest: contentDigest);
   }
 
   /// The transitive library closure of [entrypoint] at [buildStep]'s phase,
@@ -1269,8 +1272,11 @@ class _CachingAssetDepsLoader extends AssetDepsLoader {
   /// Runs the content-keyed deps computation for explicit [content]
   /// (ADR 0056 preflight); see
   /// [WorkerAnalysisDriverModel.preflightUnitDeps].
-  List<AssetId> depsForContent(AssetId id, String content) =>
-      _depsFor(id, content).deps.toList();
+  List<AssetId> depsForContent(
+    AssetId id,
+    String content, {
+    String? contentDigest,
+  }) => _depsFor(id, content, contentDigest: contentDigest).deps.toList();
 
   AssetDeps _depsFor(
     AssetId id,
