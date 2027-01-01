@@ -165,13 +165,14 @@ impl Workspace {
     }
 
     pub fn builder_manifest_fingerprint(&self) -> io::Result<String> {
-        let mut bytes = b"build-runner-accelerator-manifest-v4\0".to_vec();
-        bytes.extend_from_slice(self.package_config_identity.as_bytes());
-        bytes.push(0);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"build-runner-accelerator-manifest-v4\0");
+        hasher.update(self.package_config_identity.as_bytes());
+        hasher.update(&[0]);
         match fs::read(self.pub_root.join("pubspec.lock")) {
             Ok(contents) => {
-                bytes.extend_from_slice(&normalize_text_bytes(&contents));
-                bytes.push(0xfe);
+                hasher.update(&normalize_text_bytes(&contents));
+                hasher.update(&[0xfe]);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -181,32 +182,82 @@ impl Workspace {
         // roots determine the workspace output packages and builder scope.
         match fs::read(self.pub_root.join(".dart_tool/package_graph.json")) {
             Ok(contents) => {
-                bytes.push(1);
-                bytes.extend_from_slice(&normalize_text_bytes(&contents));
+                hasher.update(&[1]);
+                hasher.update(&normalize_text_bytes(&contents));
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => bytes.push(0),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                hasher.update(&[0]);
+            }
             Err(error) => return Err(error),
         }
-        bytes.push(0xfd);
-        for (package, root) in &self.packages {
-            bytes.extend_from_slice(package.as_bytes());
-            bytes.push(0);
-            // Pubspecs determine direct dependencies, including each output
-            // package's dev dependencies. They can change before pub writes
-            // an updated package graph or lockfile.
-            for name in ["build.yaml", "pubspec.yaml"] {
-                match fs::read(root.join(name)) {
-                    Ok(contents) => {
-                        bytes.push(1);
-                        bytes.extend_from_slice(&normalize_text_bytes(&contents));
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => bytes.push(0),
-                    Err(error) => return Err(error),
+        hasher.update(&[0xfd]);
+        const PARALLEL_THRESHOLD: usize = 16;
+        const MAX_WORKERS: usize = 8;
+        let workers = if self.packages.len() < PARALLEL_THRESHOLD {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map(|count| count.get())
+                .unwrap_or(1)
+                .clamp(1, MAX_WORKERS)
+                .min(self.packages.len())
+        };
+        if workers <= 1 {
+            for (package, root) in &self.packages {
+                hash_package_manifest_entry(&mut hasher, package, &read_package_manifests(root)?);
+            }
+        } else {
+            let packages: Vec<(&str, &Path)> = self
+                .packages
+                .iter()
+                .map(|(package, root)| (package.as_str(), root.as_path()))
+                .collect();
+            let chunk_size = packages.len().div_ceil(workers);
+            let chunks: Vec<&[(&str, &Path)]> = packages.chunks(chunk_size).collect();
+            let results: Vec<Vec<io::Result<[Option<Vec<u8>>; 2]>>> = std::thread::scope(|scope| {
+                enum ChunkOutcome<'scope> {
+                    Spawned(
+                        std::thread::ScopedJoinHandle<
+                            'scope,
+                            Vec<io::Result<[Option<Vec<u8>>; 2]>>,
+                        >,
+                    ),
+                    Inline(Vec<io::Result<[Option<Vec<u8>>; 2]>>),
                 }
-                bytes.push(0xff);
+                let mut outcomes = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let spawned = std::thread::Builder::new().spawn_scoped(scope, move || {
+                        chunk
+                            .iter()
+                            .map(|(_, root)| read_package_manifests(root))
+                            .collect()
+                    });
+                    match spawned {
+                        Ok(handle) => outcomes.push(ChunkOutcome::Spawned(handle)),
+                        Err(_) => {
+                            let inline = chunk
+                                .iter()
+                                .map(|(_, root)| read_package_manifests(root))
+                                .collect();
+                            outcomes.push(ChunkOutcome::Inline(inline));
+                        }
+                    }
+                }
+                outcomes
+                    .into_iter()
+                    .map(|outcome| match outcome {
+                        ChunkOutcome::Spawned(handle) => {
+                            handle.join().expect("manifest fingerprint worker panicked")
+                        }
+                        ChunkOutcome::Inline(entries) => entries,
+                    })
+                    .collect()
+            });
+            for ((package, _), files) in packages.iter().zip(results.into_iter().flatten()) {
+                hash_package_manifest_entry(&mut hasher, package, &files?);
             }
         }
-        Ok(digest_bytes(&bytes))
+        Ok(crate::digest::format_blake3(&hasher.finalize()))
     }
 
     pub(crate) fn package_config_identity(&self) -> &str {
@@ -718,7 +769,43 @@ fn stable_package_config_identity(config: &PackageConfigFile) -> String {
     digest_bytes(&bytes)
 }
 
-fn normalize_text_bytes(contents: &[u8]) -> Vec<u8> {
+fn read_package_manifests(root: &Path) -> io::Result<[Option<Vec<u8>>; 2]> {
+    // Pubspecs determine direct dependencies, including each output
+    // package's dev dependencies. They can change before pub writes
+    // an updated package graph or lockfile.
+    let read_one = |name: &str| match fs::read(root.join(name)) {
+        Ok(contents) => Ok(Some(normalize_text_bytes(&contents).into_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    };
+    Ok([read_one("build.yaml")?, read_one("pubspec.yaml")?])
+}
+
+fn hash_package_manifest_entry(
+    hasher: &mut blake3::Hasher,
+    package: &str,
+    files: &[Option<Vec<u8>>; 2],
+) {
+    hasher.update(package.as_bytes());
+    hasher.update(&[0]);
+    for contents in files {
+        match contents {
+            Some(contents) => {
+                hasher.update(&[1]);
+                hasher.update(contents);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        hasher.update(&[0xff]);
+    }
+}
+
+fn normalize_text_bytes(contents: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !contents.contains(&b'\r') {
+        return std::borrow::Cow::Borrowed(contents);
+    }
     let mut normalized = Vec::with_capacity(contents.len());
     let mut index = 0;
     while index < contents.len() {
@@ -732,7 +819,7 @@ fn normalize_text_bytes(contents: &[u8]) -> Vec<u8> {
         }
         index += 1;
     }
-    normalized
+    std::borrow::Cow::Owned(normalized)
 }
 
 fn normalized_relative_path(path: &Path) -> String {
@@ -1051,6 +1138,85 @@ mod tests {
             changed_root,
             workspace.builder_manifest_fingerprint().unwrap()
         );
+    }
+
+    #[test]
+    fn manifest_fingerprint_parallel_matches_serial_oracle() {
+        let temp = temp_dir();
+        let tool = temp.path().join(".dart_tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(temp.path().join("pubspec.lock"), "packages:\r\n  app:\r").unwrap();
+        fs::write(tool.join("package_graph.json"), r#"{"roots":["app"]}"#).unwrap();
+
+        let mut packages_json = Vec::new();
+        for index in 0..24 {
+            let name = format!("pkg_{index:02}");
+            let dir = if index == 0 {
+                temp.path().to_path_buf()
+            } else {
+                let path = temp.path().join(&name);
+                fs::create_dir_all(&path).unwrap();
+                path
+            };
+            // Mix present/missing build.yaml and pubspec.yaml, CRLF, and lone CR.
+            if index == 0 || index % 3 != 0 {
+                fs::write(
+                    dir.join("pubspec.yaml"),
+                    format!("name: {name}\r\nversion: 1.0.{index}\r"),
+                )
+                .unwrap();
+            }
+            if index % 2 == 0 {
+                fs::write(dir.join("build.yaml"), "targets:\n  $default: {}\n").unwrap();
+            }
+            let root_uri = if index == 0 {
+                "../".to_owned()
+            } else {
+                format!("../{name}/")
+            };
+            packages_json.push(format!(r#"{{"name":"{name}","rootUri":"{root_uri}"}}"#));
+        }
+        fs::write(
+            tool.join("package_config.json"),
+            format!(
+                r#"{{"configVersion":2,"packages":[{}]}}"#,
+                packages_json.join(",")
+            ),
+        )
+        .unwrap();
+
+        let workspace = super::Workspace::load(temp.path().to_path_buf()).unwrap();
+        assert!(workspace.packages.len() >= 16);
+
+        let mut expected = b"build-runner-accelerator-manifest-v4\0".to_vec();
+        expected.extend_from_slice(workspace.package_config_identity.as_bytes());
+        expected.push(0);
+        expected.extend_from_slice(&super::normalize_text_bytes(
+            &fs::read(workspace.pub_root.join("pubspec.lock")).unwrap(),
+        ));
+        expected.push(0xfe);
+        expected.push(1);
+        expected.extend_from_slice(&super::normalize_text_bytes(
+            &fs::read(workspace.pub_root.join(".dart_tool/package_graph.json")).unwrap(),
+        ));
+        expected.push(0xfd);
+        for (package, root) in &workspace.packages {
+            expected.extend_from_slice(package.as_bytes());
+            expected.push(0);
+            for name in ["build.yaml", "pubspec.yaml"] {
+                match fs::read(root.join(name)) {
+                    Ok(contents) => {
+                        expected.push(1);
+                        expected.extend_from_slice(&super::normalize_text_bytes(&contents));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => expected.push(0),
+                    Err(error) => panic!("unexpected error reading {name}: {error}"),
+                }
+                expected.push(0xff);
+            }
+        }
+        let oracle = crate::digest::digest_bytes(&expected);
+        assert_eq!(workspace.builder_manifest_fingerprint().unwrap(), oracle);
     }
 
     #[test]
