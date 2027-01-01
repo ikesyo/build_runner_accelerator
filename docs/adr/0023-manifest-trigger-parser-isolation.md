@@ -1,5 +1,10 @@
 # ADR 0023: Run the official trigger parser outside the manifest generator
 
+Worker-side configuration loading and the `--manifest-triggers` command below
+are superseded by [ADR 0079](0079-manifest-trigger-input-transport.md).
+Isolation, official parser execution, response validation, and retry
+guarantees remain.
+
 - Status: Accepted
 - Date: 2026-10-02
 

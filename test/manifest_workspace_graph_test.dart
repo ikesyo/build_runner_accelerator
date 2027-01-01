@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'package:build_runner_accelerator/src/manifest/package_graph.dart';
 import 'package:build_runner_accelerator/src/manifest/catalog.dart';
 import 'package:build_runner_accelerator/src/manifest/settings.dart';
+import 'package:build_runner_accelerator/src/manifest/trigger_input_codec.dart';
 import 'package:build_runner_accelerator/src/worker.dart' show runWorker;
 import 'package:build_runner/src/build_plan/build_packages.dart' as stock;
 import 'package:build_runner/src/build_plan/build_paths.dart' as stock;
@@ -212,50 +213,81 @@ builders:
     expect(File(p.join(root.path, 'worker.dart')).existsSync(), isFalse);
   });
 
-  test('trigger helper loads workspace member dev dependencies', () async {
-    await File(p.join(root.path, 'member', 'pubspec.yaml')).writeAsString('''
+  test(
+    'workspace graph validation runs on the parent and trigger paths consume encoded inputs',
+    () async {
+      await File(p.join(root.path, 'member', 'pubspec.yaml')).writeAsString('''
 name: member
 resolution: workspace
 dev_dependencies:
   missing: any
 ''');
-    final helper = await Isolate.resolvePackageUri(
-      Uri.parse(
-        'package:build_runner_accelerator/src/manifest/trigger_worker.dart',
-      ),
-    );
-    final packageConfig = File('.dart_tool/package_config.json').absolute.path;
-    final result = p.join(root.path, 'triggers.json');
-    Future<ProcessResult> run(String workspace) =>
-        Process.run(Platform.resolvedExecutable, [
-          '--packages=$packageConfig',
-          helper!.toFilePath(),
-          root.path,
-          result,
-          'null',
-          workspace,
-        ]);
-    final single = await run('false');
-    expect(single.exitCode, 0, reason: '${single.stderr}');
-    final workspace = await run('true');
-    expect(workspace.exitCode, isNot(0));
-    expect(workspace.stderr, contains('Dependency missing of member'));
-    await runWorker(
-      catalog: {},
-      arguments: ['--manifest-triggers', root.path, result, 'null'],
-    );
-    await expectLater(
-      runWorker(
-        catalog: {},
-        arguments: ['--manifest-triggers', root.path, result, 'null', 'true'],
-      ),
-      throwsA(
-        isA<StateError>().having(
-          (error) => error.message,
-          'message',
-          contains('Dependency missing of member'),
+      final singleCatalog = await loadManifestCatalog(root.path);
+      expect(singleCatalog.buildWorkspace, isFalse);
+      await expectLater(
+        loadManifestCatalog(root.path, buildWorkspace: true),
+        throwsA(
+          isA<StateError>().having(
+            (error) => error.message,
+            'message',
+            contains('Dependency missing of member'),
+          ),
         ),
-      ),
-    );
-  }, timeout: const Timeout(Duration(minutes: 2)));
+      );
+
+      final inputFile = File(p.join(root.path, 'triggers-input.json'))
+        ..writeAsStringSync(
+          encodeManifestTriggerInputs({
+            'root': {
+              'sample:builder': ['annotation Marker'],
+            },
+          }),
+        );
+      final helper = await Isolate.resolvePackageUri(
+        Uri.parse(
+          'package:build_runner_accelerator/src/manifest/trigger_worker.dart',
+        ),
+      );
+      final packageConfig = File(
+        '.dart_tool/package_config.json',
+      ).absolute.path;
+      final helperResult = p.join(root.path, 'helper-triggers.json');
+      final process = await Process.run(Platform.resolvedExecutable, [
+        '--packages=$packageConfig',
+        helper!.toFilePath(),
+        inputFile.path,
+        helperResult,
+      ]);
+      expect(process.exitCode, 0, reason: '${process.stderr}');
+      final helperPayload =
+          jsonDecode(await File(helperResult).readAsString()) as Map;
+
+      final workerResult = p.join(root.path, 'worker-triggers.json');
+      await runWorker(
+        catalog: {},
+        arguments: ['--manifest-triggers-input', inputFile.path, workerResult],
+      );
+      final workerPayload =
+          jsonDecode(await File(workerResult).readAsString()) as Map;
+      expect(workerPayload, helperPayload);
+      expect(workerPayload['triggers'], {
+        'sample:builder': [
+          {'kind': 'annotation', 'value': 'Marker'},
+        ],
+      });
+
+      final previousExitCode = exitCode;
+      try {
+        exitCode = 0;
+        await runWorker(
+          catalog: {},
+          arguments: ['--manifest-triggers', root.path, workerResult],
+        );
+        expect(exitCode, 64);
+      } finally {
+        exitCode = previousExitCode;
+      }
+    },
+    timeout: const Timeout(Duration(minutes: 2)),
+  );
 }

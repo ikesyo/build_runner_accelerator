@@ -8,40 +8,31 @@ import 'package:build_runner/src/build_plan/build_triggers.dart';
 import 'package:built_collection/built_collection.dart';
 
 import 'model.dart';
-import 'package_graph.dart';
+import 'trigger_input_codec.dart';
 
 Future<void> main(List<String> arguments) async {
-  if (arguments.length < 2 || arguments.length > 4) {
-    stderr.writeln(
-      'usage: trigger_worker <root> <result> [config-json] [workspace-json]',
-    );
+  if (arguments.length != 2) {
+    stderr.writeln('usage: trigger_worker <input> <result>');
     exitCode = 64;
     return;
   }
-  await writeManifestTriggers(
-    arguments[0],
-    arguments[1],
-    configKey: arguments.length >= 3
-        ? jsonDecode(arguments[2]) as String?
-        : null,
-    buildWorkspace: arguments.length == 4
-        ? jsonDecode(arguments[3]) as bool
-        : false,
-  );
+  await writeManifestTriggers(arguments[0], arguments[1]);
 }
 
-Future<void> writeManifestTriggers(
-  String root,
-  String resultPath, {
-  String? configKey,
-  bool buildWorkspace = false,
-}) async {
+Future<void> writeManifestTriggers(String inputPath, String resultPath) async {
   Map<String, Object> response;
   try {
-    final configs = await loadBuildConfigs(
-      await loadPackageGraph(root, buildWorkspace: buildWorkspace),
-      configKey: configKey,
+    final decoded = decodeManifestTriggerInputs(
+      await File(inputPath).readAsString(),
     );
+    final configs = <String, BuildConfig>{
+      for (final entry in decoded.entries)
+        entry.key: BuildConfig(
+          packageName: entry.key,
+          buildTargets: const {},
+          triggersByBuilder: entry.value,
+        ),
+    };
     response = manifestTriggerData(configs);
   } on StateError catch (error) {
     if (!error.message.startsWith('Unsupported build trigger')) rethrow;

@@ -31,25 +31,15 @@ Future<void> runWorker({
   Map<String, PostProcessBuilderFactory> postProcessCatalog =
       const <String, PostProcessBuilderFactory>{},
 }) async {
-  if ((arguments.length >= 3 && arguments.length <= 5) &&
-      arguments.first == '--manifest-triggers') {
-    await writeManifestTriggers(
-      arguments[1],
-      arguments[2],
-      configKey: arguments.length >= 4
-          ? jsonDecode(arguments[3]) as String?
-          : null,
-      buildWorkspace: arguments.length == 5
-          ? jsonDecode(arguments[4]) as bool
-          : false,
-    );
+  if (arguments.length == 3 && arguments.first == '--manifest-triggers-input') {
+    await writeManifestTriggers(arguments[1], arguments[2]);
     return;
   }
   if (arguments.isNotEmpty) {
     if (arguments.length != 3 || arguments.first != '--factory-probe') {
       stderr.writeln(
         'usage: worker [--factory-probe <requests> <result> | '
-        '--manifest-triggers <root> <result> [config-json] [workspace-json]]',
+        '--manifest-triggers-input <input> <result>]',
       );
       exitCode = 64;
       return;
