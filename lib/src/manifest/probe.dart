@@ -14,6 +14,7 @@ import '../cache_directory.dart';
 import '../compiler_package_config.dart';
 import 'model.dart';
 import 'source.dart';
+import 'trigger_input_codec.dart';
 
 part 'probe_cache.dart';
 part 'probe_helper.dart';
@@ -47,14 +48,22 @@ Future<Map<String, List<FactoryMapping>>> probeFactoryMappings(
     );
   }
 
-  File? cacheFile;
-  if (cacheKey != null) {
-    final scopedKey = await _implementationScopedCacheKey(
+  // Memoize lazily per invocation so package_config.json, pubspecs, and
+  // dependency lib/ sources are walked at most once. Inputs are assumed stable
+  // for the duration of a single probeFactoryMappings call.
+  Future<String?>? scopedSuffixFuture;
+  Future<String?> scopedCacheKey(String baseKey) async {
+    final suffix = await (scopedSuffixFuture ??= implementationCacheKeySuffix(
       root,
       packageConfig,
-      cacheKey,
       probeRequests,
-    );
+    ));
+    return combineScopedCacheKey(baseKey, suffix);
+  }
+
+  File? cacheFile;
+  if (cacheKey != null) {
+    final scopedKey = await scopedCacheKey(cacheKey);
     if (scopedKey != null) {
       cacheFile = File(
         p.join(
@@ -99,9 +108,7 @@ Future<Map<String, List<FactoryMapping>>> probeFactoryMappings(
       await probeFile.writeAsString(source);
       // This artifact identity is separate from the settings/response key.
       // Include resolution paths: a kernel embeds absolute package URIs.
-      final helperKey = await _implementationScopedCacheKey(
-        root,
-        packageConfig,
+      final helperKey = await scopedCacheKey(
         sha256
             .convert(
               utf8.encode(
@@ -110,7 +117,6 @@ Future<Map<String, List<FactoryMapping>>> probeFactoryMappings(
               ),
             )
             .toString(),
-        probeRequests,
       );
       final kernel = File(p.join(temporary.path, 'probe.dill'));
       final helperCache = helperKey == null
