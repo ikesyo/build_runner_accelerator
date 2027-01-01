@@ -113,21 +113,22 @@ impl GraphState {
     }
 
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
-        let payload = postcard::to_stdvec(self)
+        let mut contents = Vec::with_capacity(GRAPH_HEADER_LENGTH);
+        contents.extend_from_slice(GRAPH_MAGIC);
+        contents.push(GRAPH_FORMAT_VERSION);
+        contents.extend_from_slice(&self.schema_version.to_be_bytes());
+        contents.extend_from_slice(&[0; 4]);
+        let mut contents = postcard::to_extend(self, contents)
             .map_err(|error| invalid_graph(format!("graph encode failed: {error}")))?;
-        if payload.len() > GRAPH_MAX_BYTES {
+        let payload_len = contents.len() - GRAPH_HEADER_LENGTH;
+        if payload_len > GRAPH_MAX_BYTES {
             return Err(invalid_graph(
                 "graph payload exceeds the 256 MiB safety limit",
             ));
         }
-        let payload_length = u32::try_from(payload.len())
+        let payload_length = u32::try_from(payload_len)
             .map_err(|_| invalid_graph("graph payload exceeds the 4 GiB format limit"))?;
-        let mut contents = Vec::with_capacity(GRAPH_HEADER_LENGTH + payload.len());
-        contents.extend_from_slice(GRAPH_MAGIC);
-        contents.push(GRAPH_FORMAT_VERSION);
-        contents.extend_from_slice(&self.schema_version.to_be_bytes());
-        contents.extend_from_slice(&payload_length.to_be_bytes());
-        contents.extend_from_slice(&payload);
+        contents[9..13].copy_from_slice(&payload_length.to_be_bytes());
         Ok(contents)
     }
 
