@@ -1480,7 +1480,7 @@ pub(super) fn run(
     let metrics_enabled = crate::metrics::full_enabled();
     let mut boundary_metrics = init_boundary_metrics(metrics_enabled, other_dirty);
     let mut dispatch_metrics = BTreeMap::<String, (usize, usize)>::new();
-    let expected_outputs = plan.expected_outputs();
+    let expected_outputs = plan.expected_outputs().clone();
     if !dirty.is_empty() || !pending.is_empty() {
         let mut active_pool = PoolHandle::start_deferred_or_reuse(
             pool,

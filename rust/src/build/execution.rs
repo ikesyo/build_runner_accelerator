@@ -391,7 +391,7 @@ pub(super) fn run(
     let mut part_filtered_actions: usize = 0;
     let mut trigger_filtered_actions: usize = 0;
     let setup = crate::wall::Span::new("transaction_setup");
-    let expected_outputs = plan.expected_outputs();
+    let expected_outputs = plan.expected_outputs().clone();
     let mut transaction = PendingTransaction::new(&dirty, state, deleted_actions);
     let lazy_specs_by_output = optional_specs_by_output(specs);
     let mut lazy_demand_possible = !lazy_force_keys.is_empty() && !lazy_specs_by_output.is_empty();

@@ -1,34 +1,33 @@
 use crate::builder::{BuildTo, BuilderKind, RustBuildConfig};
-use crate::digest::digest_bytes;
 use crate::graph::GraphState;
 use crate::metrics::{
     plan_metrics_enabled, plan_only_enabled, print_graph_action_metrics, print_plan_spec_metrics,
     print_plan_stage,
 };
 use crate::plan::{
-    BuildSpec, build_specs_for_kind_with_primary_inputs, build_specs_for_phase_with_primary_inputs,
-    resolve_api_cutoff_keys, validate_api_cutoff, validate_unique_outputs,
+    BuildSpec, PlanningSnapshot, build_specs_for_kind_with_primary_inputs,
+    build_specs_for_phase_with_primary_inputs, resolve_api_cutoff_keys, validate_api_cutoff,
+    validate_unique_outputs,
 };
 use crate::visibility::AssetVisibility;
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::sync::Arc;
 
 use super::prefilter::{PrefilterDecision, Prefilters};
 
 pub(super) struct PlannedActions {
     pub(super) specs: Vec<BuildSpec>,
+    pub(super) expected_outputs: BTreeSet<String>,
     pub(super) shared_libraries: super::shared_parts::SharedLibraryPlan,
     pub(super) generated_output_locations: BTreeMap<String, (BuildTo, bool)>,
     pub(super) visibility: AssetVisibility,
 }
 
 impl PlannedActions {
-    pub(super) fn expected_outputs(&self) -> BTreeSet<String> {
-        self.specs
-            .iter()
-            .flat_map(|spec| spec.outputs.iter().cloned())
-            .collect()
+    pub(super) fn expected_outputs(&self) -> &BTreeSet<String> {
+        &self.expected_outputs
     }
 }
 
@@ -45,7 +44,10 @@ pub(super) fn create(
     // Post-process outputs are hidden from all normal Builder phases. Keep
     // them in the persisted snapshot for their own action bookkeeping, but
     // remove them from the candidate snapshot used by normal builders.
-    let mut normal_snapshot = current_snapshot.clone();
+    let mut normal_snapshot: PlanningSnapshot = current_snapshot
+        .iter()
+        .map(|(asset, entry)| (Arc::from(asset.as_str()), entry.exists))
+        .collect();
     if build_config
         .builders
         .iter()
@@ -64,7 +66,7 @@ pub(super) fn create(
             .is_some_and(|builder| builder.kind == BuilderKind::PostProcess)
         {
             for output in &action.outputs {
-                normal_snapshot.remove(output);
+                normal_snapshot.remove(output.as_str());
             }
         }
     }
@@ -73,16 +75,7 @@ pub(super) fn create(
     // a post-process input (or a normal input for a later phase) while
     // planning this build. Recompute until removing one stale output exposes
     // another stale action.
-    // Reuse the fixed marker across phases and stale-output retries. Existing
-    // present entries need no marker allocation; missing entries still become
-    // visible when an earlier phase declares their output.
-    let planned = crate::snapshot::AssetSnapshot {
-        stamp: None,
-        exists: true,
-        digest: digest_bytes(b"<planned>"),
-        size: 0,
-    };
-    let (normal_specs, normal_planning_snapshot, normal_primary_inputs) = loop {
+    let (normal_specs, normal_planning_snapshot, normal_primary_inputs, normal_expected_outputs) = loop {
         let normal_phases = build_config
             .builders
             .iter()
@@ -110,17 +103,14 @@ pub(super) fn create(
                     primary_inputs
                         .entry(output.clone())
                         .or_insert_with(|| spec.input.clone());
-                    planning_snapshot
-                        .entry(output.clone())
-                        .and_modify(|entry| {
-                            // A previous action may have tracked this path as
-                            // missing. Once an earlier phase declares it, the
-                            // planned output must become visible again.
-                            if !entry.exists {
-                                *entry = planned.clone();
-                            }
-                        })
-                        .or_insert_with(|| planned.clone());
+                    // A previous action may have tracked this path as
+                    // missing. Once an earlier phase declares it, the
+                    // planned output must become visible again.
+                    if let Some(exists) = planning_snapshot.get_mut(output.as_str()) {
+                        *exists = true;
+                    } else {
+                        planning_snapshot.insert(Arc::from(output.as_str()), true);
+                    }
                 }
             }
             specs.extend(phase_specs);
@@ -145,13 +135,15 @@ pub(super) fn create(
                 continue;
             }
             for output in &action.outputs {
-                if !expected_outputs.contains(output) && normal_snapshot.remove(output).is_some() {
+                if !expected_outputs.contains(output)
+                    && normal_snapshot.remove(output.as_str()).is_some()
+                {
                     removed = true;
                 }
             }
         }
         if !removed {
-            break (specs, planning_snapshot, primary_inputs);
+            break (specs, planning_snapshot, primary_inputs, expected_outputs);
         }
     };
     // A post-process action may consume an output that is created during this
@@ -182,6 +174,10 @@ pub(super) fn create(
             })
         })
         .collect::<BTreeMap<String, (BuildTo, bool)>>();
+    let mut expected_outputs = normal_expected_outputs;
+    for spec in &post_specs {
+        expected_outputs.extend(spec.outputs.iter().cloned());
+    }
     let mut specs = normal_specs;
     specs.extend(post_specs);
 
@@ -191,6 +187,7 @@ pub(super) fn create(
     Ok(PlannedActions {
         shared_libraries,
         specs,
+        expected_outputs,
         generated_output_locations,
         visibility,
     })

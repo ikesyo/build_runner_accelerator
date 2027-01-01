@@ -1679,9 +1679,14 @@ fn removing_target_with_shared_builder_invalidates_glob_consumer() -> io::Result
             .collect(),
         ..GraphState::default()
     };
+    let specs = vec![first.clone(), second.clone(), consumer.clone()];
     let mut plan = PlannedActions {
         shared_libraries: Default::default(),
-        specs: vec![first.clone(), second.clone(), consumer.clone()],
+        expected_outputs: specs
+            .iter()
+            .flat_map(|spec| spec.outputs.iter().cloned())
+            .collect(),
+        specs,
         generated_output_locations: BTreeMap::new(),
         visibility: AssetVisibility::default(),
     };
@@ -1709,6 +1714,11 @@ fn removing_target_with_shared_builder_invalidates_glob_consumer() -> io::Result
             .is_empty()
     );
     plan.specs.remove(0);
+    plan.expected_outputs = plan
+        .specs
+        .iter()
+        .flat_map(|spec| spec.outputs.iter().cloned())
+        .collect();
     let changed = check(&new_config, &new_digest, &snapshot, &plan)?;
     assert_eq!(
         changed
@@ -1970,13 +1980,18 @@ fn dirty_analysis_preserves_logical_id_replay_and_recorded_outputs() -> io::Resu
         ]),
         ..GraphState::default()
     };
+    let specs = vec![
+        source_spec.clone(),
+        cache_spec.clone(),
+        optional_spec.clone(),
+    ];
     let plan = PlannedActions {
         shared_libraries: Default::default(),
-        specs: vec![
-            source_spec.clone(),
-            cache_spec.clone(),
-            optional_spec.clone(),
-        ],
+        expected_outputs: specs
+            .iter()
+            .flat_map(|spec| spec.outputs.iter().cloned())
+            .collect(),
+        specs,
         generated_output_locations: BTreeMap::new(),
         visibility: AssetVisibility::default(),
     };
@@ -2042,9 +2057,14 @@ fn dirty_analysis_preserves_logical_id_replay_and_recorded_outputs() -> io::Resu
         ..state.clone()
     };
     let retained_config = dirty_test_config(&[source]);
+    let retained_specs = vec![source_spec.clone()];
     let retained_plan = PlannedActions {
         shared_libraries: Default::default(),
-        specs: vec![source_spec.clone()],
+        expected_outputs: retained_specs
+            .iter()
+            .flat_map(|spec| spec.outputs.iter().cloned())
+            .collect(),
+        specs: retained_specs,
         generated_output_locations: BTreeMap::new(),
         visibility: AssetVisibility::default(),
     };
@@ -3734,6 +3754,11 @@ impl DeferredCutoffFixture {
         let config = dirty_test_config(&self.builders);
         let plan = super::planning::PlannedActions {
             specs: self.specs.clone(),
+            expected_outputs: self
+                .specs
+                .iter()
+                .flat_map(|spec| spec.outputs.iter().cloned())
+                .collect(),
             shared_libraries: super::shared_parts::SharedLibraryPlan::new(
                 &self.specs,
                 &self.builders,
@@ -5021,6 +5046,11 @@ fn api_cutoff_same_slot_settles_after_dirty_wave_in_both_schedulers() -> io::Res
             let config = dirty_test_config(&fixture.builders);
             let plan = super::planning::PlannedActions {
                 specs: fixture.specs.clone(),
+                expected_outputs: fixture
+                    .specs
+                    .iter()
+                    .flat_map(|spec| spec.outputs.iter().cloned())
+                    .collect(),
                 shared_libraries: Default::default(),
                 generated_output_locations: BTreeMap::new(),
                 visibility: crate::visibility::AssetVisibility::from_specs(
@@ -5228,6 +5258,11 @@ fn deferred_activation_missing_primary_and_prefilter_skip_match_in_both_schedule
         let config = dirty_test_config(&fixture.builders);
         let plan = super::planning::PlannedActions {
             specs: fixture.specs.clone(),
+            expected_outputs: fixture
+                .specs
+                .iter()
+                .flat_map(|spec| spec.outputs.iter().cloned())
+                .collect(),
             shared_libraries: Default::default(),
             generated_output_locations: BTreeMap::from([
                 (CUTOFF_PART.into(), (BuildTo::Source, false)),
@@ -5671,6 +5706,11 @@ fn api_cutoff_execution_settles_pending_actions_with_a_resident_pool() -> io::Re
     let config = dirty_test_config(&fixture.builders);
     let plan = super::planning::PlannedActions {
         specs: fixture.specs.clone(),
+        expected_outputs: fixture
+            .specs
+            .iter()
+            .flat_map(|spec| spec.outputs.iter().cloned())
+            .collect(),
         shared_libraries: SharedLibraryPlan::new(&fixture.specs, &fixture.builders),
         generated_output_locations: BTreeMap::new(),
         visibility: AssetVisibility::from_specs(&fixture.specs, &fixture.state, &config),
@@ -6029,6 +6069,11 @@ fn api_cutoff_execution_two_directive_replays_after_pass1_waiver() -> io::Result
     let config = dirty_test_config(&fixture.builders);
     let plan = super::planning::PlannedActions {
         specs: fixture.specs.clone(),
+        expected_outputs: fixture
+            .specs
+            .iter()
+            .flat_map(|spec| spec.outputs.iter().cloned())
+            .collect(),
         shared_libraries: SharedLibraryPlan::new(&fixture.specs, &fixture.builders),
         generated_output_locations: BTreeMap::new(),
         visibility: AssetVisibility::from_specs(&fixture.specs, &fixture.state, &config),
@@ -7562,7 +7607,7 @@ fn filtered_pool_initialization_sequence_and_stale_report_drain() -> io::Result<
         )?;
         let plan =
             super::planning::create(&workspace, &state, &config, &snapshot, &BTreeSet::new())?;
-        let expected_digests = crate::snapshot::asset_digests(&snapshot, &plan.expected_outputs());
+        let expected_digests = crate::snapshot::asset_digests(&snapshot, plan.expected_outputs());
         let stale_digest = snapshot["app|lib/stale.dart"]
             .digest
             .strip_prefix("b3-")
@@ -7893,6 +7938,7 @@ fn workspace_execution_configures_new_deferred_pool_but_preserves_borrowed_pool(
         let config = dirty_test_config(&[builder]);
         let state = GraphState::default();
         let plan = super::planning::PlannedActions {
+            expected_outputs: spec.outputs.iter().cloned().collect(),
             specs: vec![spec.clone()],
             shared_libraries: Default::default(),
             generated_output_locations: BTreeMap::new(),

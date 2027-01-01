@@ -53,7 +53,7 @@ pub(super) fn run(
     started: Instant,
 ) -> io::Result<()> {
     let settings = &options.settings;
-    let declared = plan.expected_outputs();
+    let declared = plan.expected_outputs().clone();
     // Preserve only source-state evidence from the start of a filtered build.
     // Old and current outputs are refreshed from the committed filesystem,
     // including outputs removed by this transition.
@@ -68,7 +68,7 @@ pub(super) fn run(
             sources.remove(asset);
         }
         super::planning::create(workspace, state, config, &sources, &options.api_cutoff)?
-            .expected_outputs()
+            .expected_outputs
     } else {
         BTreeSet::new()
     };
