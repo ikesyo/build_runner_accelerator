@@ -26,11 +26,16 @@ configurations before emitting the worker entrypoint.
 - The manifest generator writes the already-loaded packages'
   `triggersByBuilder` maps into an invocation-local input file inside the same
   temporary directory as the result files, using a pure `dart:convert` codec
-  (`manifest/trigger_input_codec.dart`). The codec preserves package, builder,
-  list, and map iteration order as well as arbitrary YAML values (`null`,
-  `bool`, `int`, `double` including non-finite values, `String`, `List`, and
-  `Map` including non-string keys) so official warning text and digests match
-  direct `BuildConfig` parsing.
+  (`manifest/trigger_input_codec.dart`). The codec stores unique `List` and
+  `Map` instances once in an identity-indexed flat `nodes` table referenced by
+  index, using iterative encoding and decoding with bounded JSON nesting depth.
+  It preserves package, builder, list, and map iteration order, shared
+  collection identity, and arbitrary YAML values (`null`, `bool`, `int`,
+  `double` including non-finite values and `-0.0`, `String`, `List`, and `Map`
+  including non-string keys) so official warning text and digests match direct
+  `BuildConfig` parsing. The decoder rejects duplicate package names, builder
+  names, and map keys (scalar duplicates, numeric `int`/`double` collisions,
+  `NaN`, and identical node references).
 - The trigger worker decodes the input file into minimal
   `BuildConfig(packageName, buildTargets: const {}, triggersByBuilder: ...)`
   entries keyed by package name in transmitted order and passes them to

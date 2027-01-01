@@ -251,17 +251,199 @@ void main() {
   );
 
   test('trigger input codec rejects malformed or duplicate payloads', () {
-    for (final invalid in [
-      '{',
-      '[]',
-      '{}',
-      '{"packages":[["a",[]],["a",[]]]}',
-      '{"packages":[["a",[["b",1],["b",2]]]]}',
-      '{"packages":[["a",[["b",null]]]]}',
-      '{"packages":[["a",[["b",["x",1]]]]]}',
-      '{"packages":[["a",[["b",["d","not-a-double"]]]]]}',
+    for (final (invalid, message) in <(String, String)>[
+      ('{', 'Unexpected end of input'),
+      ('[]', 'Invalid trigger input payload'),
+      ('{}', 'Invalid trigger input package list'),
+      ('{"packages":[]}', 'Invalid trigger input node table'),
+      ('{"packages":[],"nodes":{}}', 'Invalid trigger input node table'),
+      (
+        '{"packages":[["a",[]],["a",[]]],"nodes":[]}',
+        'Duplicate trigger input package: a',
+      ),
+      (
+        '{"packages":[["a",[["b",1],["b",2]]]],"nodes":[]}',
+        'Duplicate trigger input builder for a: b',
+      ),
+      (
+        '{"packages":[["a",[["b",null]]]],"nodes":[]}',
+        'Null trigger value for a:b',
+      ),
+      (
+        '{"packages":[["a",[["b",["x",1]]]]],"nodes":[]}',
+        'Unknown trigger value tag: x',
+      ),
+      (
+        '{"packages":[["a",[["b",["l",[]]]]]],"nodes":[]}',
+        'Unknown trigger value tag: l',
+      ),
+      (
+        '{"packages":[["a",[["b",["m",[]]]]]],"nodes":[]}',
+        'Unknown trigger value tag: m',
+      ),
+      (
+        '{"packages":[["a",[["b",["d","not-a-double"]]]]],"nodes":[]}',
+        'Invalid double trigger value: not-a-double',
+      ),
+      (
+        '{"packages":[["a",[["b",["d",1.0]]]]],"nodes":[]}',
+        'Invalid encoded double trigger value',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",-1]]]]],"nodes":[]}',
+        'Invalid trigger node reference: -1',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[]}',
+        'Invalid trigger node reference: 0',
+      ),
+      (
+        '{"packages":[["a",[["b",["r","0"]]]]],"nodes":[]}',
+        'Invalid trigger node reference: 0',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0.0]]]]],"nodes":[]}',
+        'Invalid trigger node reference: 0.0',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["x",[]]]}',
+        'Unknown trigger node tag: x',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["l",{}]]}',
+        'Invalid trigger input node body',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["m",[["only-one"]]]]}',
+        'Invalid encoded map trigger entry',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["m",[[1,"x"],[1,"y"]]]]}',
+        'Duplicate trigger input map key: 1',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["m",[["k","x"],["k","y"]]]]}',
+        'Duplicate trigger input map key: k',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["m",[[1,"x"],[["d","1.0"],"y"]]]]}',
+        'Duplicate trigger input map key: 1.0',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["m",[[["d","-0.0"],"x"],[["d","0.0"],"y"]]]]}',
+        'Duplicate trigger input map key: 0.0',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["m",[[["d","NaN"],"x"],[["d","NaN"],"y"]]]]}',
+        'Duplicate trigger input map key: NaN',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["m",[[["r",1],"x"],[["r",1],"y"]]],["l",[]]]}',
+        'Duplicate trigger input map key: node 1',
+      ),
+      (
+        '{"packages":[["a",[["b",["r",0]]]]],"nodes":[["m",[[["r",0],"x"],[["r",0],"y"]]]]}',
+        'Duplicate trigger input map key: node 0',
+      ),
     ]) {
-      expect(() => decodeManifestTriggerInputs(invalid), throwsFormatException);
+      expect(
+        () => decodeManifestTriggerInputs(invalid),
+        throwsA(
+          isA<FormatException>().having((e) => e.message, 'message', message),
+        ),
+        reason: 'expected FormatException("$message") for $invalid',
+      );
     }
+  });
+
+  test('trigger input codec keeps YAML alias chains compact and equal', () {
+    final yaml = StringBuffer()
+      ..writeln('triggers:')
+      ..writeln('  sample:builder:')
+      ..writeln('    - &a0 [x]');
+    for (var i = 1; i <= 15; i++) {
+      yaml.writeln('    - &a$i [*a${i - 1}, *a${i - 1}]');
+    }
+    yaml.writeln('    - annotation Marker');
+
+    final parsed = BuildConfig.parse('sample', const [], yaml.toString());
+    final encoded = encodeManifestTriggerInputs({
+      'sample': parsed.triggersByBuilder,
+    });
+    expect(encoded.length, lessThan(2048));
+
+    final decoded = decodeManifestTriggerInputs(encoded);
+    final decodedList = decoded['sample']!['sample:builder'] as List;
+    // Verify shared alias identity is preserved across decoding.
+    final a0 = decodedList[0];
+    final a1 = decodedList[1] as List;
+    expect(identical(a1[0], a0), isTrue);
+    expect(identical(a1[1], a0), isTrue);
+    final a15 = decodedList[15] as List;
+    expect(identical(a15[0], decodedList[14]), isTrue);
+    expect(identical(a15[1], decodedList[14]), isTrue);
+
+    final directConfigs = {'sample': parsed};
+    final roundTrippedConfigs = {
+      for (final entry in decoded.entries) entry.key: config(entry.value),
+    };
+    expect(
+      manifestTriggerData(roundTrippedConfigs),
+      manifestTriggerData(directConfigs),
+    );
+    expect(
+      BuildTriggers.fromConfigs(
+        BuiltMap.from(roundTrippedConfigs),
+      ).renderWarnings,
+      BuildTriggers.fromConfigs(BuiltMap.from(directConfigs)).renderWarnings,
+    );
+  });
+
+  test('trigger input codec handles deeply nested lists without overflow', () {
+    const depth = 3000;
+    final yaml =
+        'triggers:\n'
+        '  sample:builder:\n'
+        '    - ${'[' * depth}1${']' * depth}\n'
+        '    - annotation Marker\n';
+    final parsed = BuildConfig.parse('sample', const [], yaml);
+    final encoded = encodeManifestTriggerInputs({
+      'sample': parsed.triggersByBuilder,
+    });
+    final decoded = decodeManifestTriggerInputs(encoded);
+
+    final directConfigs = {'sample': parsed};
+    final roundTrippedConfigs = {
+      for (final entry in decoded.entries) entry.key: config(entry.value),
+    };
+    expect(
+      manifestTriggerData(roundTrippedConfigs),
+      manifestTriggerData(directConfigs),
+    );
+  });
+
+  test('trigger input codec preserves shared identity and cycles', () {
+    final shared = <Object?>['annotation Shared'];
+    final cyclic = <Object?>[];
+    cyclic.add(cyclic);
+    final raw = <String, Map<String, Object>>{
+      'sample': {
+        'sample:first': shared,
+        'sample:second': shared,
+        'sample:cyclic': cyclic,
+      },
+    };
+    final decoded = decodeManifestTriggerInputs(
+      encodeManifestTriggerInputs(raw),
+    );
+    expect(
+      identical(
+        decoded['sample']!['sample:first'],
+        decoded['sample']!['sample:second'],
+      ),
+      isTrue,
+    );
+    final decodedCyclic = decoded['sample']!['sample:cyclic'] as List;
+    expect(identical(decodedCyclic[0], decodedCyclic), isTrue);
   });
 }

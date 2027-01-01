@@ -7,33 +7,82 @@ import 'dart:convert';
 /// import closure.
 ///
 /// Package and builder entry order is preserved via ordered entry lists.
-/// Scalar types (`null`, `bool`, `int`, `String`) stay untagged, while
-/// `double`, `List`, and `Map` use `[tag, payload]` pairs so non-finite
-/// doubles, `int`-vs-`double` distinctions, and non-string map keys round-trip
-/// losslessly.
+/// Scalar types (`null`, `bool`, `int`, `String`) stay untagged, `double` uses
+/// `['d', text]` to preserve non-finite values, `-0.0`, and `int`-vs-`double`
+/// distinctions, and each unique `List` or `Map` (by object identity) is
+/// emitted once into a flat `nodes` table and referenced with `['r', id]`.
+///
+/// Both encoding and decoding are iterative and JSON nesting depth is bounded
+/// regardless of input depth, so YAML alias chains stay compact and deeply
+/// nested or cyclic collections do not overflow the stack.
 String encodeManifestTriggerInputs(
   Map<String, Map<String, Object>> triggersByPackage,
 ) {
-  final payload = <String, Object>{
-    'packages': [
-      for (final packageEntry in triggersByPackage.entries)
+  final nodeIds = Map<Object, int>.identity();
+  final nodes = <Object>[];
+  final worklist = <Object>[];
+
+  Object? encodeValue(Object? value) {
+    if (value == null || value is bool || value is int || value is String) {
+      return value;
+    }
+    if (value is double) {
+      return <Object>['d', value.toString()];
+    }
+    if (value is List || value is Map) {
+      final existing = nodeIds[value];
+      if (existing != null) {
+        return <Object>['r', existing];
+      }
+      final id = nodes.length;
+      nodeIds[value] = id;
+      nodes.add(const <Object>[]);
+      worklist.add(value);
+      return <Object>['r', id];
+    }
+    throw FormatException(
+      'Unsupported trigger value type: ${value.runtimeType}',
+    );
+  }
+
+  final packages = <Object>[
+    for (final packageEntry in triggersByPackage.entries)
+      <Object>[
+        packageEntry.key,
         <Object>[
-          packageEntry.key,
-          [
-            for (final builderEntry in packageEntry.value.entries)
-              <Object>[
-                builderEntry.key,
-                _encodeValue(builderEntry.value) as Object,
-              ],
-          ],
+          for (final builderEntry in packageEntry.value.entries)
+            <Object>[
+              builderEntry.key,
+              encodeValue(builderEntry.value) as Object,
+            ],
         ],
-    ],
-  };
-  return jsonEncode(payload);
+      ],
+  ];
+
+  for (var id = 0; id < worklist.length; id++) {
+    final collection = worklist[id];
+    if (collection is List) {
+      nodes[id] = <Object>[
+        'l',
+        <Object?>[for (final item in collection) encodeValue(item)],
+      ];
+    } else if (collection is Map) {
+      nodes[id] = <Object>[
+        'm',
+        <Object>[
+          for (final entry in collection.entries)
+            <Object?>[encodeValue(entry.key), encodeValue(entry.value)],
+        ],
+      ];
+    }
+  }
+
+  return jsonEncode(<String, Object>{'packages': packages, 'nodes': nodes});
 }
 
 /// Decodes the payload produced by [encodeManifestTriggerInputs], preserving
-/// package, builder, list, and map iteration order.
+/// package, builder, list, and map iteration order as well as shared
+/// collection identity.
 Map<String, Map<String, Object>> decodeManifestTriggerInputs(String encoded) {
   final decoded = jsonDecode(encoded);
   if (decoded is! Map) {
@@ -43,6 +92,96 @@ Map<String, Map<String, Object>> decodeManifestTriggerInputs(String encoded) {
   if (packages is! List) {
     throw const FormatException('Invalid trigger input package list');
   }
+  final rawNodes = decoded['nodes'];
+  if (rawNodes is! List) {
+    throw const FormatException('Invalid trigger input node table');
+  }
+
+  // Pass 1: validate node headers and allocate empty collection placeholders
+  // so shared references and cycles resolve to the same instance.
+  final decodedNodes = List<Object>.filled(rawNodes.length, const <Object>[]);
+  for (var id = 0; id < rawNodes.length; id++) {
+    final rawNode = rawNodes[id];
+    if (rawNode is! List || rawNode.length != 2 || rawNode[0] is! String) {
+      throw const FormatException('Invalid trigger input node');
+    }
+    if (rawNode[1] is! List) {
+      throw const FormatException('Invalid trigger input node body');
+    }
+    switch (rawNode[0] as String) {
+      case 'l':
+        decodedNodes[id] = <Object?>[];
+      case 'm':
+        decodedNodes[id] = <Object?, Object?>{};
+      default:
+        throw FormatException('Unknown trigger node tag: ${rawNode[0]}');
+    }
+  }
+
+  Object? decodeValue(Object? value) {
+    if (value == null || value is bool || value is int || value is String) {
+      return value;
+    }
+    if (value is! List || value.length != 2 || value[0] is! String) {
+      throw const FormatException('Invalid tagged trigger value');
+    }
+    switch (value[0] as String) {
+      case 'd':
+        final text = value[1];
+        if (text is! String) {
+          throw const FormatException('Invalid encoded double trigger value');
+        }
+        return double.tryParse(text) ??
+            (throw FormatException('Invalid double trigger value: $text'));
+      case 'r':
+        final id = value[1];
+        if (id is! int || id < 0 || id >= decodedNodes.length) {
+          throw FormatException('Invalid trigger node reference: $id');
+        }
+        return decodedNodes[id];
+      default:
+        throw FormatException('Unknown trigger value tag: ${value[0]}');
+    }
+  }
+
+  // Pass 2: populate placeholders iteratively.
+  for (var id = 0; id < rawNodes.length; id++) {
+    final rawNode = rawNodes[id] as List;
+    final tag = rawNode[0] as String;
+    final body = rawNode[1] as List;
+    if (tag == 'l') {
+      final list = decodedNodes[id] as List<Object?>;
+      for (final item in body) {
+        list.add(decodeValue(item));
+      }
+    } else {
+      final map = decodedNodes[id] as Map<Object?, Object?>;
+      var seenNaN = false;
+      // Duplicate detection uses Dart Map equality (catching scalar
+      // duplicates, numeric int/double collisions like 1 and 1.0, and
+      // identical node references) plus an explicit NaN check. Two distinct
+      // collection nodes with structurally equal contents are not compared
+      // deeply here to avoid recursive traversal and exponential work.
+      for (final entry in body) {
+        if (entry is! List || entry.length != 2) {
+          throw const FormatException('Invalid encoded map trigger entry');
+        }
+        final key = decodeValue(entry[0]);
+        final val = decodeValue(entry[1]);
+        final isNaN = key is double && key.isNaN;
+        if (isNaN ? seenNaN : map.containsKey(key)) {
+          final label = key is List || key is Map
+              ? 'node ${(entry[0] as List)[1]}'
+              : '$key';
+          throw FormatException('Duplicate trigger input map key: $label');
+        }
+        if (isNaN) seenNaN = true;
+        map[key] = val;
+      }
+    }
+  }
+
+  // Pass 3: reconstruct package and builder ordering.
   final result = <String, Map<String, Object>>{};
   for (final packageEntry in packages) {
     if (packageEntry is! List ||
@@ -68,7 +207,7 @@ Map<String, Map<String, Object>> decodeManifestTriggerInputs(String encoded) {
           'Duplicate trigger input builder for $packageName: $builderName',
         );
       }
-      final value = _decodeValue(builderEntry[1]);
+      final value = decodeValue(builderEntry[1]);
       if (value == null) {
         throw FormatException(
           'Null trigger value for $packageName:$builderName',
@@ -79,68 +218,4 @@ Map<String, Map<String, Object>> decodeManifestTriggerInputs(String encoded) {
     result[packageName] = builders;
   }
   return result;
-}
-
-Object? _encodeValue(Object? value) {
-  if (value == null || value is bool || value is int || value is String) {
-    return value;
-  }
-  if (value is double) {
-    return <Object>['d', value.toString()];
-  }
-  if (value is List) {
-    return <Object>[
-      'l',
-      [for (final item in value) _encodeValue(item)],
-    ];
-  }
-  if (value is Map) {
-    return <Object>[
-      'm',
-      [
-        for (final entry in value.entries)
-          <Object?>[_encodeValue(entry.key), _encodeValue(entry.value)],
-      ],
-    ];
-  }
-  throw FormatException('Unsupported trigger value type: ${value.runtimeType}');
-}
-
-Object? _decodeValue(Object? value) {
-  if (value == null || value is bool || value is int || value is String) {
-    return value;
-  }
-  if (value is! List || value.length != 2 || value[0] is! String) {
-    throw const FormatException('Invalid tagged trigger value');
-  }
-  switch (value[0] as String) {
-    case 'd':
-      final text = value[1];
-      if (text is! String) {
-        throw const FormatException('Invalid encoded double trigger value');
-      }
-      return double.tryParse(text) ??
-          (throw FormatException('Invalid double trigger value: $text'));
-    case 'l':
-      final items = value[1];
-      if (items is! List) {
-        throw const FormatException('Invalid encoded list trigger value');
-      }
-      return <Object?>[for (final item in items) _decodeValue(item)];
-    case 'm':
-      final entries = value[1];
-      if (entries is! List) {
-        throw const FormatException('Invalid encoded map trigger value');
-      }
-      final map = <Object?, Object?>{};
-      for (final entry in entries) {
-        if (entry is! List || entry.length != 2) {
-          throw const FormatException('Invalid encoded map trigger entry');
-        }
-        map[_decodeValue(entry[0])] = _decodeValue(entry[1]);
-      }
-      return map;
-    default:
-      throw FormatException('Unknown trigger value tag: ${value[0]}');
-  }
 }
