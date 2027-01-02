@@ -71,9 +71,77 @@ fn check_no_symlinks(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Checks ancestors of `path` (excluding the leaf itself) for symlinks,
+/// caching verified real directories for one `prepare` call under the
+/// workspace lock. Leaf paths are never served from cache, and missing or
+/// non-directory ancestors are never cached so directories created later
+/// (such as the undo directory) are verified before reuse.
+fn check_parent_dirs_cached(path: &Path, verified_dirs: &mut HashSet<PathBuf>) -> io::Result<()> {
+    let mut newly_verified = Vec::new();
+    for ancestor in path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() || verified_dirs.contains(ancestor) {
+            break;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::other(format!(
+                    "symlink at {}",
+                    ancestor.display()
+                )));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                newly_verified.push(ancestor.to_path_buf());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    verified_dirs.extend(newly_verified);
+    Ok(())
+}
+
+fn check_no_symlinks_cached(path: &Path, verified_dirs: &mut HashSet<PathBuf>) -> io::Result<()> {
+    check_parent_dirs_cached(path, verified_dirs)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(io::Error::other(format!("symlink at {}", path.display())))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     check_no_symlinks(path)?;
     match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(io::Error::other(format!(
+                "not a regular file: {}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_optional_cached(
+    path: &Path,
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> io::Result<Option<Vec<u8>>> {
+    check_parent_dirs_cached(path, verified_dirs)?;
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(io::Error::other(format!("symlink at {}", path.display())));
+        }
         Ok(metadata) if !metadata.is_file() => {
             return Err(io::Error::other(format!(
                 "not a regular file: {}",
@@ -101,12 +169,15 @@ fn temporary(path: &Path) -> io::Result<PathBuf> {
     Ok(path.with_file_name(format!(".{name}.build-runner-accelerator-commit.tmp")))
 }
 
-fn require_unreserved(path: &Path) -> io::Result<()> {
+fn require_unreserved(path: &Path, verified_dirs: &mut HashSet<PathBuf>) -> io::Result<()> {
     let path = temporary(path)?;
-    check_no_symlinks(&path)?;
+    check_parent_dirs_cached(&path, verified_dirs)?;
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(io::Error::other(format!("symlink at {}", path.display())))
+        }
         Ok(_) => Err(io::Error::other(format!(
             "cannot reserve commit temporary file {}; move the existing file aside before retrying",
             path.display()
@@ -206,7 +277,10 @@ pub(super) fn prepare(
     {
         return Err(io::Error::other("output overlaps graph recovery state"));
     }
-    require_unreserved(graph)?;
+    // Cache verified real parent directories for this prepare call under the
+    // workspace lock; leaf paths and missing directories are never cached.
+    let mut verified_dirs = HashSet::new();
+    require_unreserved(graph, &mut verified_dirs)?;
     for path in changes.keys() {
         let temp = temporary(path)?;
         if occupied.contains(temp.as_path()) || graph.starts_with(&temp) || dir.starts_with(&temp) {
@@ -214,12 +288,12 @@ pub(super) fn prepare(
                 "commit temporary path overlaps another output",
             ));
         }
-        require_unreserved(path)?;
+        require_unreserved(path, &mut verified_dirs)?;
     }
-    check_no_symlinks(&dir)?;
+    check_no_symlinks_cached(&dir, &mut verified_dirs)?;
     let mut entries = Vec::new();
     for (path, change) in changes {
-        let before = read_optional(&path)?;
+        let before = read_optional_cached(&path, &mut verified_dirs)?;
         let after = match change {
             Change::Write {
                 bytes,
@@ -239,7 +313,7 @@ pub(super) fn prepare(
         let index = entries.len();
         if let Some(bytes) = &before {
             let path = dir.join(index.to_string());
-            check_no_symlinks(&path)?;
+            check_no_symlinks_cached(&path, &mut verified_dirs)?;
             fs::write(path, bytes)?;
         }
         entries.push(Entry {
@@ -252,20 +326,22 @@ pub(super) fn prepare(
         return Ok(BTreeSet::new());
     }
     let destinations = entries.iter().map(|entry| entry.path.clone()).collect();
-    let before_graph = read_optional(graph)?;
+    let before_graph = read_optional_cached(graph, &mut verified_dirs)?;
     let (graph_digest, discard_graph_on_recovery) = match before_graph {
         Some(bytes) => {
             let hash = blake3::hash(&bytes);
             let verified = verified_graph_hash == Some(hash.as_bytes());
             if verified {
-                check_no_symlinks(&dir.join("graph"))?;
-                fs::write(dir.join("graph"), &bytes)?;
+                let graph_backup = dir.join("graph");
+                check_no_symlinks_cached(&graph_backup, &mut verified_dirs)?;
+                fs::write(graph_backup, &bytes)?;
                 (Some(crate::digest::format_blake3(&hash)), false)
             } else {
                 match GraphState::decode_checked(&bytes, false) {
                     Ok(_) => {
-                        check_no_symlinks(&dir.join("graph"))?;
-                        fs::write(dir.join("graph"), &bytes)?;
+                        let graph_backup = dir.join("graph");
+                        check_no_symlinks_cached(&graph_backup, &mut verified_dirs)?;
+                        fs::write(graph_backup, &bytes)?;
                         (Some(crate::digest::format_blake3(&hash)), false)
                     }
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => (None, true),
@@ -1120,5 +1196,170 @@ mod tests {
                 .contains("output overlaps graph recovery state")
         );
         assert!(!pending(&fixture.graph()));
+    }
+
+    #[test]
+    fn prepare_and_recover_many_outputs_sharing_parent_dirs() {
+        let fixture = Fixture::new();
+        let shared = fixture.0.path().join("lib/shared");
+        let nested = shared.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        let mut state = GraphState {
+            schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
+            config_digest: "cfg".to_owned(),
+            ..Default::default()
+        };
+        state.save(&fixture.graph()).unwrap();
+        let original_graph = fs::read(fixture.graph()).unwrap();
+
+        let mut new_paths = Vec::new();
+        let mut overwrite_paths = Vec::new();
+        let mut delete_paths = Vec::new();
+        let mut unchanged_paths = Vec::new();
+        let mut expected_destinations = BTreeSet::new();
+        let mut changes = BTreeMap::new();
+
+        for i in 0..6 {
+            let parent = if i % 2 == 0 { &shared } else { &nested };
+
+            let new_path = parent.join(format!("new_{i}.g.dart"));
+            expected_destinations.insert(new_path.clone());
+            new_paths.push(new_path);
+
+            let overwrite_path = parent.join(format!("overwrite_{i}.g.dart"));
+            fs::write(&overwrite_path, format!("old-{i}")).unwrap();
+            expected_destinations.insert(overwrite_path.clone());
+            overwrite_paths.push(overwrite_path);
+
+            let delete_path = parent.join(format!("delete_{i}.g.dart"));
+            fs::write(&delete_path, format!("delete-{i}")).unwrap();
+            expected_destinations.insert(delete_path.clone());
+            delete_paths.push(delete_path);
+
+            let unchanged_path = parent.join(format!("unchanged_{i}.g.dart"));
+            fs::write(&unchanged_path, format!("same-{i}")).unwrap();
+            unchanged_paths.push(unchanged_path);
+        }
+
+        let new_bytes: Vec<Vec<u8>> = (0..6)
+            .map(|i| format!("created-{i}").into_bytes())
+            .collect();
+        let overwrite_bytes: Vec<Vec<u8>> = (0..6)
+            .map(|i| format!("updated-{i}").into_bytes())
+            .collect();
+        let unchanged_bytes: Vec<Vec<u8>> =
+            (0..6).map(|i| format!("same-{i}").into_bytes()).collect();
+
+        for i in 0..6 {
+            changes.insert(new_paths[i].clone(), write(&new_bytes[i], false));
+            changes.insert(
+                overwrite_paths[i].clone(),
+                write(&overwrite_bytes[i], false),
+            );
+            changes.insert(delete_paths[i].clone(), Change::Delete);
+            changes.insert(
+                unchanged_paths[i].clone(),
+                write(&unchanged_bytes[i], false),
+            );
+        }
+
+        let destinations = prepare(&fixture.graph(), changes, state.verified_disk_hash()).unwrap();
+        assert_eq!(destinations, expected_destinations);
+
+        // Simulate partial publication of all journaled changes + graph, and an
+        // external edit to unjournaled unchanged files.
+        for i in 0..6 {
+            fs::write(&new_paths[i], &new_bytes[i]).unwrap();
+            fs::write(&overwrite_paths[i], &overwrite_bytes[i]).unwrap();
+            fs::remove_file(&delete_paths[i]).unwrap();
+            fs::write(&unchanged_paths[i], format!("external-{i}")).unwrap();
+        }
+        fs::write(fixture.graph(), b"partial graph").unwrap();
+
+        recover(&fixture.graph()).unwrap();
+        assert!(!directory(&fixture.graph()).exists());
+        assert_eq!(fs::read(fixture.graph()).unwrap(), original_graph);
+        for i in 0..6 {
+            assert!(!new_paths[i].exists());
+            assert_eq!(
+                fs::read(&overwrite_paths[i]).unwrap(),
+                format!("old-{i}").as_bytes()
+            );
+            assert_eq!(
+                fs::read(&delete_paths[i]).unwrap(),
+                format!("delete-{i}").as_bytes()
+            );
+            assert_eq!(
+                fs::read(&unchanged_paths[i]).unwrap(),
+                format!("external-{i}").as_bytes()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_rejects_symlinked_shared_parent_and_backup_leaf() {
+        use std::os::unix::fs::symlink;
+
+        // Symlinked shared parent directory (and nested subdir beneath it) is rejected.
+        let parent_fixture = Fixture::new();
+        let real_parent = parent_fixture.0.path().join("real_parent");
+        fs::create_dir_all(real_parent.join("sub")).unwrap();
+        let linked_parent = parent_fixture.0.path().join("linked_parent");
+        symlink(&real_parent, &linked_parent).unwrap();
+        let real_target = real_parent.join("a.out");
+        fs::write(&real_target, b"handwritten").unwrap();
+        let err = prepare(
+            &parent_fixture.graph(),
+            BTreeMap::from([
+                (linked_parent.join("a.out"), write(b"new-a", false)),
+                (linked_parent.join("b.out"), write(b"new-b", false)),
+                (linked_parent.join("sub/c.out"), write(b"new-c", false)),
+            ]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("symlink at"));
+        assert!(!pending(&parent_fixture.graph()));
+        assert_eq!(fs::read(&real_target).unwrap(), b"handwritten");
+
+        // Pre-existing symlink at backup leaf dir/0 is rejected without mutating target.
+        let backup_leaf_fixture = Fixture::new();
+        let manual = backup_leaf_fixture.0.path().join("manual");
+        fs::write(&manual, b"keep-me").unwrap();
+        fs::write(backup_leaf_fixture.output(), b"old-output").unwrap();
+        let undo_dir = directory(&backup_leaf_fixture.graph());
+        fs::create_dir_all(&undo_dir).unwrap();
+        symlink(&manual, undo_dir.join("0")).unwrap();
+        let err = prepare(
+            &backup_leaf_fixture.graph(),
+            BTreeMap::from([(backup_leaf_fixture.output(), write(b"new-output", false))]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("symlink at"));
+        assert!(!pending(&backup_leaf_fixture.graph()));
+        assert_eq!(fs::read(&manual).unwrap(), b"keep-me");
+
+        // Symlink at undo dir itself is rejected for both non-empty and empty changes.
+        let dir_fixture = Fixture::new();
+        let target_dir = dir_fixture.0.path().join("target_dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        symlink(&target_dir, directory(&dir_fixture.graph())).unwrap();
+        fs::write(dir_fixture.output(), b"old").unwrap();
+        let err = prepare(
+            &dir_fixture.graph(),
+            BTreeMap::from([(dir_fixture.output(), write(b"new", false))]),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("symlink at"));
+        assert!(!pending(&dir_fixture.graph()));
+        assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+
+        let err = prepare(&dir_fixture.graph(), BTreeMap::new(), None).unwrap_err();
+        assert!(err.to_string().contains("symlink at"));
+        assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
     }
 }
