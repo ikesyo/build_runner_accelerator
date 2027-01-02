@@ -350,6 +350,18 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
 
+      // The workers are inside the locked check, not merely past it: an
+      // exclusive probe from the parent must conflict with their shared
+      // locks.
+      final probe = File(
+        '${dir.path}/.analysis-startup.lock',
+      ).openSync(mode: FileMode.append);
+      expect(
+        () => probe.lockSync(FileLock.exclusive),
+        throwsA(isA<FileSystemException>()),
+      );
+      probe.closeSync();
+
       File(releasePath).writeAsStringSync('go');
       final results = await Future.wait([
         for (final worker in workers)

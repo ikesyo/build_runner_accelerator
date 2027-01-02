@@ -106,8 +106,14 @@ class AnalysisStartupGate {
       await current?.close();
     }
 
+    var firstIteration = true;
     try {
       while (true) {
+        if (!firstIteration && deadline.elapsed >= timeout) {
+          _ready = true;
+          return null;
+        }
+        firstIteration = false;
         // Probe under a shared lock first so warm workers pass concurrently.
         handle = await acquireSharedFileLock(file, timeout: Duration.zero);
         if (handle == null) {
@@ -144,6 +150,10 @@ class AnalysisStartupGate {
         // Cold: release the shared lock before attempting exclusive ownership
         // so this process never holds two startup-lock handles at once.
         await closeHandle();
+        if (timeout > Duration.zero && deadline.elapsed >= timeout) {
+          _ready = true;
+          return null;
+        }
         handle = await acquireExclusiveFileLock(file, timeout: Duration.zero);
         if (handle != null) {
           // Recheck under exclusive ownership in case a sibling warmed the

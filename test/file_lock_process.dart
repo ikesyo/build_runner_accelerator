@@ -28,6 +28,20 @@ Future<void> main(List<String> args) async {
           );
           stdout.writeln(held != null ? 'acquired' : 'timeout');
           await stdout.flush();
+        case 'lock-then-unlock-after':
+          await held?.close();
+          held = await acquireFileLock(
+            lockFile,
+            mode: FileLock.exclusive,
+            timeout: Duration.zero,
+          );
+          stdout.writeln(held != null ? 'acquired' : 'timeout');
+          await stdout.flush();
+          final holdMs = int.parse(parts[1]);
+          Future<void>.delayed(Duration(milliseconds: holdMs), () async {
+            await held?.close();
+            held = null;
+          });
         case 'unlock':
           await held?.close();
           held = null;

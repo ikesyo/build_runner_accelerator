@@ -25,6 +25,10 @@ Future<void> main(List<String> args) async {
   var warmChecks = 0;
   var lastWarm = false;
   var barrierTripped = false;
+  // With a closure, acquire() first checks warmth unlocked; the barrier
+  // must only trip on the locked check after the closure was computed.
+  var expectClosure = false;
+  var closureComputed = false;
   final gate = AnalysisStartupGate(
     '$dir/.analysis-startup.lock',
     isWarm: () {
@@ -33,13 +37,18 @@ Future<void> main(List<String> args) async {
       lastWarm = warm;
       if (warm &&
           !barrierTripped &&
+          (!expectClosure || closureComputed) &&
           barrierMarker != null &&
           barrierRelease != null) {
         barrierTripped = true;
         File(barrierMarker).writeAsStringSync('$pid');
+        // Longer than the parent's watchdog: expiry is a test failure,
+        // never a silent pass.
         final watchdog = Stopwatch()..start();
-        while (!File(barrierRelease).existsSync() &&
-            watchdog.elapsed < const Duration(seconds: 10)) {
+        while (!File(barrierRelease).existsSync()) {
+          if (watchdog.elapsed > const Duration(seconds: 60)) {
+            throw StateError('barrier release never arrived');
+          }
           sleep(const Duration(milliseconds: 5));
         }
       }
@@ -65,6 +74,8 @@ Future<void> main(List<String> args) async {
             lastWarm = false;
           }
           var closureRan = false;
+          expectClosure = closure != null;
+          closureComputed = false;
           stdout.writeln('waiting');
           lease = await gate.acquire(
             timeout: args.contains('timeout')
@@ -74,6 +85,7 @@ Future<void> main(List<String> args) async {
                 ? null
                 : () async {
                     closureRan = true;
+                    closureComputed = true;
                     return closure;
                   },
           );

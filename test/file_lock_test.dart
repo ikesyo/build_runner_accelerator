@@ -186,4 +186,37 @@ void main() {
       expect(await command(holder, 'unlock'), 'unlocked');
     },
   );
+
+  test('no new attempt starts after the deadline expires', () async {
+    final lockPath = '${dir.path}/expired.lock';
+    final holder = await start(lockPath);
+    // Holder releases at ~120ms, after the contender's 50ms deadline.
+    expect(await command(holder, 'lock-then-unlock-after 120'), 'acquired');
+
+    // The retry callback blocks this isolate past both the deadline and
+    // the holder's release, simulating a badly delayed wakeup. The next
+    // attempt must not start even though the lock is now free.
+    var blocked = false;
+    final handle = await acquireExclusiveFileLock(
+      File(lockPath),
+      timeout: const Duration(milliseconds: 50),
+      retryDelay: (_) {
+        if (!blocked) {
+          blocked = true;
+          sleep(const Duration(milliseconds: 300));
+        }
+        return Duration.zero;
+      },
+    );
+    expect(blocked, isTrue);
+    expect(handle, isNull);
+
+    // The lock really is free afterwards.
+    final after = await acquireExclusiveFileLock(
+      File(lockPath),
+      timeout: Duration.zero,
+    );
+    expect(after, isNotNull);
+    await after!.close();
+  });
 }

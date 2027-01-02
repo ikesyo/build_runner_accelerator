@@ -36,12 +36,23 @@ Future<RandomAccessFile?> acquireFileLock(
       'Only non-blocking FileLock.shared and FileLock.exclusive are supported',
     );
   }
-  await file.parent.create(recursive: true);
   final elapsed = Stopwatch()..start();
+  await file.parent.create(recursive: true);
   final delayFor = retryDelay ?? (_) => const Duration(milliseconds: 25);
   RandomAccessFile? handle;
+  var attempted = false;
   try {
     while (true) {
+      // The first attempt is guaranteed even for a zero timeout; later
+      // attempts must not start after the deadline, however long the
+      // clamped sleep actually took to resume.
+      if (attempted && elapsed.elapsed >= timeout) {
+        if (throwOnTimeout) {
+          throw TimeoutException('Timed out waiting for lock: ${file.path}');
+        }
+        return null;
+      }
+      attempted = true;
       handle ??= await file.open(mode: FileMode.append);
       try {
         await handle.lock(mode);
