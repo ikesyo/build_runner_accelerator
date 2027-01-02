@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use super::cutoff::{BoundaryCounts, BoundaryOutcome, DeferredAction, boundary_outcome};
+use super::dirty::ExistingOutputs;
 use super::part_directive::empty_build_result;
 use super::prefilter::{PrefilterDecision, Prefilters};
 use super::results::{record_build_result, record_missing_primary_input};
@@ -58,13 +59,14 @@ pub(super) fn ensure_generated_primary_visible(
     state: &GraphState,
     spec: &BuildSpec,
     build_to: BuildTo,
+    existing_outputs: Option<&ExistingOutputs>,
     transaction: &mut PendingTransaction,
 ) -> io::Result<bool> {
     let visible = !transaction.deleted_overlay.contains(&spec.input)
         && (transaction.overlay.contains_key(&spec.input)
             || workspace.asset_exists_at(&spec.input, build_to)?);
     if !visible {
-        record_missing_primary_input(workspace, state, spec, transaction)?;
+        record_missing_primary_input(workspace, state, spec, existing_outputs, transaction)?;
         return Ok(false);
     }
     Ok(true)
@@ -73,11 +75,13 @@ pub(super) fn ensure_generated_primary_visible(
 /// Classifies `spec` against `prefilters`. Returns `Ok(true)` when the action
 /// should be dispatched to a worker; otherwise increments the matching skip
 /// counter, records the synthetic result on `transaction`, and returns `Ok(false)`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_prefilter(
     prefilters: &Prefilters,
     workspace: &Workspace,
     state: &GraphState,
     spec: &BuildSpec,
+    existing_outputs: Option<&ExistingOutputs>,
     transaction: &mut PendingTransaction,
     part_filtered_actions: &mut usize,
     trigger_filtered_actions: &mut usize,
@@ -93,6 +97,13 @@ pub(super) fn apply_prefilter(
             not_triggered_build_result(spec)
         }
     };
-    record_build_result(workspace, state, spec, result, transaction)?;
+    record_build_result(
+        workspace,
+        state,
+        spec,
+        result,
+        existing_outputs,
+        transaction,
+    )?;
     Ok(false)
 }

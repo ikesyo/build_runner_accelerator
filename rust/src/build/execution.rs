@@ -13,7 +13,7 @@ use super::action_prep::{
     apply_prefilter, ensure_generated_primary_visible, settle_deferred_actions,
 };
 use super::cutoff::{BoundaryCounts, BoundaryOutcome, DeferredAction};
-use super::dirty::DirtyPlan;
+use super::dirty::{DirtyPlan, ExistingOutputs};
 use super::planning::PlannedActions;
 use super::prefilter::Prefilters;
 use super::results::{record_build_result, record_missing_primary_input};
@@ -380,6 +380,7 @@ pub(super) fn run(
         other_dirty,
         lazy_force_keys,
         deleted_actions,
+        existing_outputs,
     } = dirty_plan;
     let specs = &plan.specs;
     let has_shared_parts = !plan.shared_libraries.is_empty();
@@ -489,6 +490,7 @@ pub(super) fn run(
                         state,
                         specs,
                         &lazy_state,
+                        Some(&existing_outputs),
                         &mut transaction,
                     )?;
                     pruned_optional = true;
@@ -566,6 +568,7 @@ pub(super) fn run(
                                     state,
                                     &lazy_result.spec,
                                     lazy_result.result,
+                                    Some(&existing_outputs),
                                     &mut transaction,
                                 )?;
                             }
@@ -575,6 +578,7 @@ pub(super) fn run(
                             state,
                             &spec,
                             *build_to,
+                            Some(&existing_outputs),
                             &mut transaction,
                         )? {
                             continue;
@@ -593,6 +597,7 @@ pub(super) fn run(
                         workspace,
                         state,
                         &spec,
+                        Some(&existing_outputs),
                         &mut transaction,
                         &mut part_filtered_actions,
                         &mut trigger_filtered_actions,
@@ -700,6 +705,7 @@ pub(super) fn run(
                         state,
                         &lazy_result.spec,
                         lazy_result.result,
+                        Some(&existing_outputs),
                         &mut transaction,
                     )?;
                 }
@@ -708,7 +714,14 @@ pub(super) fn run(
                 }
 
                 for (spec, result) in runnable_phase_specs.into_iter().zip(results) {
-                    record_build_result(workspace, state, &spec, result, &mut transaction)?;
+                    record_build_result(
+                        workspace,
+                        state,
+                        &spec,
+                        result,
+                        Some(&existing_outputs),
+                        &mut transaction,
+                    )?;
                 }
 
                 drop(record);
@@ -775,7 +788,14 @@ pub(super) fn run(
         pool_metrics = Some(active_pool.metrics());
     }
     if !pruned_optional {
-        prune_undemanded_optional(workspace, state, specs, &lazy_state, &mut transaction)?;
+        prune_undemanded_optional(
+            workspace,
+            state,
+            specs,
+            &lazy_state,
+            Some(&existing_outputs),
+            &mut transaction,
+        )?;
     }
     print_execution_metrics(&boundary_metrics, &dispatch_metrics);
     Ok(ExecutionResult {
@@ -833,6 +853,7 @@ fn prune_undemanded_optional(
     state: &GraphState,
     specs: &[BuildSpec],
     lazy: &LazyBuildState,
+    existing_outputs: Option<&ExistingOutputs>,
     transaction: &mut PendingTransaction,
 ) -> io::Result<()> {
     for spec in specs {
@@ -840,7 +861,7 @@ fn prune_undemanded_optional(
             && spec.instance.builder.is_optional
             && lazy.is_undemanded(spec)
         {
-            record_missing_primary_input(workspace, state, spec, transaction)?;
+            record_missing_primary_input(workspace, state, spec, existing_outputs, transaction)?;
         }
     }
     Ok(())

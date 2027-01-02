@@ -763,6 +763,7 @@ fn check_post_process_deletion(retain: bool) -> io::Result<()> {
             "type": "build_result", "id": 1, "status": "success",
             "outputs": [], "deleted": [cached], "resolver_used": false,
         }))?,
+        None,
         &mut transaction,
     )?;
     let path = super::graph_path(&workspace);
@@ -1135,7 +1136,7 @@ fn equal_output_commit_updates_dependencies_without_backups() -> io::Result<()> 
         "reads": ["app|lib/new-dependency.txt"],
         "outputs": [{"asset": asset, "bytes": b"same"}],
     }))?;
-    record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+    record_build_result(&workspace, &state, &spec, result, None, &mut transaction)?;
     let expected = transaction.pending_actions[&spec.action_key()].clone();
     // With no output mutations, prepare must not even create an undo directory.
     // Also reject accidental output publication before the graph is saved.
@@ -1206,7 +1207,7 @@ fn output_registration_shares_buffers_and_releases_aborted_transaction() -> io::
                     .overlay
                     .insert(asset.into(), Arc::clone(&result.outputs[0].bytes));
             }
-            record_build_result(&workspace, &state, &spec, result, &mut pending)?;
+            record_build_result(&workspace, &state, &spec, result, None, &mut pending)?;
             let overlay = &pending.overlay[asset];
             let commit_bytes = &pending.pending_outputs[asset].bytes;
             assert!(Arc::ptr_eq(overlay, commit_bytes));
@@ -1300,13 +1301,14 @@ fn workspace_delete_notifications_keep_prior_or_existing_outputs() -> io::Result
             // Start without a seed to exercise each result's own notification logic.
             let mut pending = PendingTransaction::new(&[], &state, Vec::new());
             if missing_primary {
-                record_missing_primary_input(&workspace, &state, &spec, &mut pending)?;
+                record_missing_primary_input(&workspace, &state, &spec, None, &mut pending)?;
             } else {
                 record_build_result(
                     &workspace,
                     &state,
                     &spec,
                     empty_build_result(&spec),
+                    None,
                     &mut pending,
                 )?;
             }
@@ -1365,7 +1367,7 @@ fn workspace_delete_notifications_keep_generated_and_explicitly_deleted_assets()
             asset: generated.into(),
             bytes: Arc::from(&b"generated contents"[..]),
         });
-        record_build_result(&workspace, &state, &spec, result, &mut pending)?;
+        record_build_result(&workspace, &state, &spec, result, None, &mut pending)?;
         // The producer already holds the bytes before any baseline sees them.
         assert_eq!(pending.deleted_notify, BTreeSet::from([generated.into()]));
         assert!(!pending.deleted_overlay.contains(generated));
@@ -1375,6 +1377,7 @@ fn workspace_delete_notifications_keep_generated_and_explicitly_deleted_assets()
                 &state,
                 &spec,
                 empty_build_result(&spec),
+                None,
                 &mut pending,
             )?;
         } else {
@@ -1382,7 +1385,14 @@ fn workspace_delete_notifications_keep_generated_and_explicitly_deleted_assets()
                 let cleanup_spec = build_spec(&cleanup, primary, &[]);
                 let mut result = empty_build_result(&cleanup_spec);
                 result.deleted.push(primary.into());
-                record_build_result(&workspace, &state, &cleanup_spec, result, &mut pending)?;
+                record_build_result(
+                    &workspace,
+                    &state,
+                    &cleanup_spec,
+                    result,
+                    None,
+                    &mut pending,
+                )?;
                 assert!(pending.deleted_notify.contains(primary));
                 assert!(pending.deleted_overlay.contains(primary));
             }
@@ -1423,7 +1433,7 @@ fn virtual_primary_outputs_cannot_enter_a_normal_or_post_process_transaction() -
                 "resolver_used": false,
             }))?;
             let mut pending = PendingTransaction::new(&[], &state, Vec::new());
-            let error = record_build_result(&workspace, &state, &spec, result, &mut pending)
+            let error = record_build_result(&workspace, &state, &spec, result, None, &mut pending)
                 .expect_err("virtual ID must not become a materialized output");
             assert!(error.to_string().contains("Unsupported runtime output"));
             assert!(pending.pending_outputs.is_empty());
@@ -1457,8 +1467,9 @@ fn record_build_result_validation_boundaries() -> io::Result<()> {
         result.status = "failed".to_owned();
         result.error = None;
         let mut pending = PendingTransaction::new(&[], &state, Vec::new());
-        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
-            .expect_err("invalid status without error must fail");
+        let error =
+            record_build_result(&workspace, &state, &normal_spec, result, None, &mut pending)
+                .expect_err("invalid status without error must fail");
         assert_eq!(error.to_string(), "Builder failed");
     }
 
@@ -1468,8 +1479,9 @@ fn record_build_result_validation_boundaries() -> io::Result<()> {
         result.status = "failed".to_owned();
         result.error = Some("worker exploded".to_owned());
         let mut pending = PendingTransaction::new(&[], &state, Vec::new());
-        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
-            .expect_err("invalid status with error must fail");
+        let error =
+            record_build_result(&workspace, &state, &normal_spec, result, None, &mut pending)
+                .expect_err("invalid status with error must fail");
         assert_eq!(error.to_string(), "worker exploded");
     }
 
@@ -1481,7 +1493,7 @@ fn record_build_result_validation_boundaries() -> io::Result<()> {
         let mut result = BuildResult::empty(&post_spec);
         result.status = "not_triggered".to_owned();
         let mut pending = PendingTransaction::new(&[], &state, Vec::new());
-        let error = record_build_result(&workspace, &state, &post_spec, result, &mut pending)
+        let error = record_build_result(&workspace, &state, &post_spec, result, None, &mut pending)
             .expect_err("post-process not_triggered must fail");
         assert_eq!(
             error.to_string(),
@@ -1494,8 +1506,9 @@ fn record_build_result_validation_boundaries() -> io::Result<()> {
         let mut result = BuildResult::empty(&normal_spec);
         result.deleted = vec!["app|lib/a.txt".to_owned(), "app|lib/b.txt".to_owned()];
         let mut pending = PendingTransaction::new(&[], &state, Vec::new());
-        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
-            .expect_err("normal builder deletions must fail");
+        let error =
+            record_build_result(&workspace, &state, &normal_spec, result, None, &mut pending)
+                .expect_err("normal builder deletions must fail");
         assert_eq!(
             error.to_string(),
             "deletePrimaryInput is only supported for post-process builders: app|lib/a.txt, app|lib/b.txt"
@@ -1510,8 +1523,9 @@ fn record_build_result_validation_boundaries() -> io::Result<()> {
             bytes: Arc::from(&b"unexpected"[..]),
         }];
         let mut pending = PendingTransaction::new(&[], &state, Vec::new());
-        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
-            .expect_err("undeclared normal output must fail");
+        let error =
+            record_build_result(&workspace, &state, &normal_spec, result, None, &mut pending)
+                .expect_err("undeclared normal output must fail");
         assert_eq!(
             error.to_string(),
             "unexpected output from app:normal: app|lib/other.out"
@@ -1531,7 +1545,7 @@ fn record_build_result_validation_boundaries() -> io::Result<()> {
         );
         let result = BuildResult::empty(&lib_spec);
         let mut pending = PendingTransaction::new(&[], &state, Vec::new());
-        let error = record_build_result(&workspace, &state, &lib_spec, result, &mut pending)
+        let error = record_build_result(&workspace, &state, &lib_spec, result, None, &mut pending)
             .expect_err("missing shared-part metadata must fail");
         assert_eq!(
             error.to_string(),
@@ -1541,7 +1555,14 @@ fn record_build_result_validation_boundaries() -> io::Result<()> {
         // `not_triggered` without `shared_part` is accepted even when `adds_to_library` is true.
         let not_triggered = BuildResult::not_triggered(&lib_spec);
         let mut pending = PendingTransaction::new(&[], &state, Vec::new());
-        record_build_result(&workspace, &state, &lib_spec, not_triggered, &mut pending)?;
+        record_build_result(
+            &workspace,
+            &state,
+            &lib_spec,
+            not_triggered,
+            None,
+            &mut pending,
+        )?;
     }
 
     // Unexpected shared-part metadata when `adds_to_library` is false (checked before status).
@@ -1557,8 +1578,9 @@ fn record_build_result_validation_boundaries() -> io::Result<()> {
             without_part: None,
         });
         let mut pending = PendingTransaction::new(&[], &state, Vec::new());
-        let error = record_build_result(&workspace, &state, &normal_spec, result, &mut pending)
-            .expect_err("unexpected shared-part metadata must fail");
+        let error =
+            record_build_result(&workspace, &state, &normal_spec, result, None, &mut pending)
+                .expect_err("unexpected shared-part metadata must fail");
         assert_eq!(error.to_string(), "unexpected shared-part contribution");
     }
 
@@ -1876,12 +1898,18 @@ fn dirty_outputs_read_each_physical_path_once_per_pass() -> io::Result<()> {
     assert!(reads.lock().unwrap().values().all(|count| *count == 1));
     assert_eq!(declared[3][0].1, declared[0][0].1);
     reads.lock().unwrap().clear();
-    super::dirty::check_unrecorded_outputs(&workspace, &specs, |path| {
+    let existing = super::dirty::check_unrecorded_outputs(&workspace, &specs, |path| {
         *reads.lock().unwrap().entry(path.to_owned()).or_default() += 1;
         output_digest(path)
     })?;
     assert_eq!(reads.lock().unwrap().len(), 4);
     assert!(reads.lock().unwrap().values().all(|count| *count == 1));
+    assert!(existing.contains(BuildTo::Source, shared));
+    assert!(existing.contains(BuildTo::Source, "alias|lib/shared.out"));
+    assert!(existing.contains(BuildTo::Source, missing));
+    assert!(existing.contains(BuildTo::Source, declared_only));
+    assert!(!existing.contains(BuildTo::Cache, shared));
+    assert!(!existing.contains(BuildTo::Source, recorded_only));
     let (recorded, declared) =
         collect_output_digests(&workspace, &state, &config, &[], output_digest)?;
     assert_eq!(recorded.len(), 4);
@@ -1925,6 +1953,351 @@ fn dirty_outputs_propagate_non_not_found_errors() -> io::Result<()> {
     })
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    Ok(())
+}
+
+#[test]
+fn dirty_analyze_existing_outputs_clean_and_incremental() -> io::Result<()> {
+    use super::dirty::analyze;
+    use super::planning::PlannedActions;
+    use crate::digest::digest_bytes;
+    use crate::metrics::FilesystemMetrics;
+    use crate::plan::output_path;
+    use crate::visibility::AssetVisibility;
+
+    let temporary = TemporaryWorkspace::new()?;
+    fs::write(
+        temporary.0.join(".dart_tool/package_config.json"),
+        format!(
+            r#"{{"configVersion":2,"packages":[{{"name":"app","rootUri":"../"}},{{"name":"alias","rootUri":"{}"}}]}}"#,
+            temporary.0.display()
+        ),
+    )?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+    let source = configured_builder("source", "app:default", 0, 0);
+    let mut cache = configured_builder("cache", "app:default", 0, 1);
+    Arc::make_mut(&mut cache.definition).build_to = BuildTo::Cache;
+    let config = dirty_test_config(&[source.clone(), cache.clone()]);
+
+    let src_present = "app|lib/src_present.g.dart";
+    let src_absent = "app|lib/src_absent.g.dart";
+    let cache_present = "app|lib/cache_present.g.dart";
+    let cache_absent = "app|lib/cache_absent.g.dart";
+    let shared_app = "app|lib/shared.g.dart";
+    let shared_alias = "alias|lib/shared.g.dart";
+    let recorded_only = "app|lib/recorded_only.g.dart";
+    #[cfg(unix)]
+    let link_present = "app|lib/link_present.g.dart";
+    #[cfg(unix)]
+    let link_broken = "app|lib/link_broken.g.dart";
+
+    let src_present_path = output_path(&workspace, &source.definition, src_present)?;
+    let cache_present_path = output_path(&workspace, &cache.definition, cache_present)?;
+    let shared_path = output_path(&workspace, &source.definition, shared_app)?;
+    let recorded_only_path = output_path(&workspace, &source.definition, recorded_only)?;
+    fs::write(&src_present_path, b"source output")?;
+    fs::create_dir_all(cache_present_path.parent().unwrap())?;
+    fs::write(&cache_present_path, b"untracked cache output")?;
+    fs::write(&shared_path, b"shared alias output")?;
+    fs::write(&recorded_only_path, b"recorded only output")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let target_file = temporary.0.join("lib/symlink_target.txt");
+        fs::write(&target_file, b"linked target")?;
+        symlink(
+            &target_file,
+            output_path(&workspace, &source.definition, link_present)?,
+        )?;
+        symlink(
+            temporary.0.join("lib/does_not_exist.txt"),
+            output_path(&workspace, &source.definition, link_broken)?,
+        )?;
+    }
+
+    let mut source_outputs = vec![src_present, src_absent, shared_app];
+    #[cfg(unix)]
+    source_outputs.extend([link_present, link_broken]);
+    let specs = vec![
+        build_spec(&source, "app|lib/source_input.dart", &source_outputs),
+        build_spec(
+            &cache,
+            "app|lib/cache_input.dart",
+            &[cache_present, cache_absent],
+        ),
+        build_spec(&source, "alias|lib/alias_input.dart", &[shared_alias]),
+    ];
+    let expected_outputs = specs
+        .iter()
+        .flat_map(|spec| spec.outputs.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    let plan = PlannedActions {
+        specs: specs.clone(),
+        expected_outputs,
+        visibility: AssetVisibility::default(),
+        generated_output_locations: BTreeMap::new(),
+        shared_libraries: Default::default(),
+    };
+    let clean_state = GraphState::default();
+    let incremental_state = GraphState {
+        config_digest: "cfg".into(),
+        actions: BTreeMap::from([(
+            specs[0].action_key(),
+            ActionState {
+                builder: source.definition.id.clone(),
+                input: specs[0].input.clone(),
+                outputs: vec![src_present.into(), recorded_only.into()],
+                output_digests: BTreeMap::from([
+                    (src_present.into(), digest_bytes(b"source output")),
+                    (recorded_only.into(), digest_bytes(b"recorded only output")),
+                ]),
+                status: "success".into(),
+                ..ActionState::default()
+            },
+        )]),
+        ..GraphState::default()
+    };
+
+    let snapshot = BTreeMap::new();
+    for (label, state) in [("clean", &clean_state), ("incremental", &incremental_state)] {
+        let dirty_context = state.dirty_context(&snapshot);
+        let mut metrics = FilesystemMetrics::default();
+        let dirty_plan = analyze(
+            &workspace,
+            state,
+            &config,
+            "cfg",
+            &snapshot,
+            &plan,
+            &BTreeSet::new(),
+            &mut metrics,
+            None,
+            &dirty_context,
+            None,
+        )?;
+        let existing = &dirty_plan.existing_outputs;
+        assert!(existing.contains(BuildTo::Source, src_present), "{label}");
+        assert!(!existing.contains(BuildTo::Source, src_absent), "{label}");
+        assert!(!existing.contains(BuildTo::Cache, src_present), "{label}");
+        assert!(existing.contains(BuildTo::Cache, cache_present), "{label}");
+        assert!(!existing.contains(BuildTo::Cache, cache_absent), "{label}");
+        assert!(
+            !existing.contains(BuildTo::Source, cache_present),
+            "{label}"
+        );
+        assert!(existing.contains(BuildTo::Source, shared_app), "{label}");
+        assert!(existing.contains(BuildTo::Source, shared_alias), "{label}");
+        assert!(
+            !existing.contains(BuildTo::Source, recorded_only),
+            "{label}: recorded-only output must not enter declared existence map"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                existing.contains(BuildTo::Source, link_present),
+                "{label}: symlink to file counts present"
+            );
+            assert!(
+                !existing.contains(BuildTo::Source, link_broken),
+                "{label}: broken symlink counts absent"
+            );
+        }
+    }
+
+    // Removing the aliased physical file flips both logical aliases to absent.
+    fs::remove_file(&shared_path)?;
+    for state in [&clean_state, &incremental_state] {
+        let dirty_context = state.dirty_context(&snapshot);
+        let mut metrics = FilesystemMetrics::default();
+        let dirty_plan = analyze(
+            &workspace,
+            state,
+            &config,
+            "cfg",
+            &snapshot,
+            &plan,
+            &BTreeSet::new(),
+            &mut metrics,
+            None,
+            &dirty_context,
+            None,
+        )?;
+        assert!(
+            !dirty_plan
+                .existing_outputs
+                .contains(BuildTo::Source, shared_app)
+        );
+        assert!(
+            !dirty_plan
+                .existing_outputs
+                .contains(BuildTo::Source, shared_alias)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn record_result_existing_outputs_parity_and_previous_only_fallback() -> io::Result<()> {
+    use super::dirty::{ExistingOutputs, analyze};
+    use super::part_directive::empty_build_result;
+    use super::planning::PlannedActions;
+    use super::results::{record_build_result, record_missing_primary_input};
+    use super::transaction::PendingTransaction;
+    use crate::metrics::FilesystemMetrics;
+    use crate::plan::output_path;
+    use crate::visibility::AssetVisibility;
+
+    let temporary = TemporaryWorkspace::new()?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+    let declared_present = "app|lib/declared_present.g.dart";
+    let declared_absent = "app|lib/declared_absent.g.dart";
+    let prev_only_present = "app|lib/prev_only_present.g.dart";
+    let prev_only_absent = "app|lib/prev_only_absent.g.dart";
+
+    for build_to in [BuildTo::Source, BuildTo::Cache] {
+        let mut builder = configured_builder("producer", "app:default", 0, 0);
+        Arc::make_mut(&mut builder.definition).build_to = build_to;
+        let spec = build_spec(
+            &builder,
+            "app|lib/input.dart",
+            &[declared_present, declared_absent],
+        );
+        let config = dirty_test_config(std::slice::from_ref(&builder));
+        let declared_present_path = output_path(&workspace, &builder.definition, declared_present)?;
+        let prev_only_present_path =
+            output_path(&workspace, &builder.definition, prev_only_present)?;
+        fs::create_dir_all(declared_present_path.parent().unwrap())?;
+        fs::write(&declared_present_path, b"declared")?;
+        fs::write(&prev_only_present_path, b"previous only")?;
+
+        let state = GraphState {
+            config_digest: "cfg".into(),
+            actions: BTreeMap::from([(
+                spec.action_key(),
+                ActionState {
+                    builder: builder.definition.id.clone(),
+                    input: spec.input.clone(),
+                    outputs: vec![
+                        prev_only_present.into(),
+                        prev_only_absent.into(),
+                        declared_present.into(),
+                    ],
+                    status: "success".into(),
+                    ..ActionState::default()
+                },
+            )]),
+            ..GraphState::default()
+        };
+        let plan = PlannedActions {
+            specs: vec![spec.clone()],
+            expected_outputs: BTreeSet::from([declared_present.into(), declared_absent.into()]),
+            visibility: AssetVisibility::default(),
+            generated_output_locations: BTreeMap::new(),
+            shared_libraries: Default::default(),
+        };
+
+        let snapshot = BTreeMap::new();
+        for analyze_state in [&GraphState::default(), &state] {
+            let dirty_context = analyze_state.dirty_context(&snapshot);
+            let mut metrics = FilesystemMetrics::default();
+            let dirty_plan = analyze(
+                &workspace,
+                analyze_state,
+                &config,
+                "cfg",
+                &snapshot,
+                &plan,
+                &BTreeSet::new(),
+                &mut metrics,
+                None,
+                &dirty_context,
+                None,
+            )?;
+            let existing = &dirty_plan.existing_outputs;
+            assert!(existing.contains(build_to, declared_present));
+            assert!(!existing.contains(build_to, declared_absent));
+            assert!(!existing.contains(build_to, prev_only_present));
+
+            // Parity for record_build_result on unemitted declared outputs.
+            let mut tx_live = PendingTransaction::new(&[], &state, Vec::new());
+            let mut tx_evid = PendingTransaction::new(&[], &state, Vec::new());
+            record_build_result(
+                &workspace,
+                &state,
+                &spec,
+                empty_build_result(&spec),
+                None,
+                &mut tx_live,
+            )?;
+            record_build_result(
+                &workspace,
+                &state,
+                &spec,
+                empty_build_result(&spec),
+                Some(existing),
+                &mut tx_evid,
+            )?;
+            assert_eq!(tx_evid.pending_deletions, tx_live.pending_deletions);
+            assert_eq!(tx_evid.deleted_notify, tx_live.deleted_notify);
+            assert_eq!(tx_evid.deleted_overlay, tx_live.deleted_overlay);
+            assert!(
+                tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, declared_present.into()))
+            );
+            assert!(
+                !tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, declared_absent.into()))
+            );
+
+            // Parity + previous-only live fallback for record_missing_primary_input.
+            let mut tx_live = PendingTransaction::new(&[], &state, Vec::new());
+            let mut tx_evid = PendingTransaction::new(&[], &state, Vec::new());
+            record_missing_primary_input(&workspace, &state, &spec, None, &mut tx_live)?;
+            record_missing_primary_input(&workspace, &state, &spec, Some(existing), &mut tx_evid)?;
+            assert_eq!(tx_evid.pending_deletions, tx_live.pending_deletions);
+            assert_eq!(tx_evid.deleted_notify, tx_live.deleted_notify);
+            assert_eq!(tx_evid.deleted_overlay, tx_live.deleted_overlay);
+            assert!(
+                tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, prev_only_present.into()))
+            );
+            assert!(
+                !tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, prev_only_absent.into()))
+            );
+            assert!(
+                tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, declared_present.into()))
+            );
+            assert!(
+                !tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, declared_absent.into()))
+            );
+        }
+
+        // Previous-only existing output still deletes via live fallback even
+        // when evidence is Some(&ExistingOutputs::default()).
+        let empty = ExistingOutputs::default();
+        let mut tx = PendingTransaction::new(&[], &state, Vec::new());
+        record_missing_primary_input(&workspace, &state, &spec, Some(&empty), &mut tx)?;
+        assert!(
+            tx.pending_deletions
+                .contains(&(build_to, prev_only_present.into()))
+        );
+        assert!(
+            !tx.pending_deletions
+                .contains(&(build_to, prev_only_absent.into()))
+        );
+
+        fs::remove_file(&declared_present_path)?;
+        fs::remove_file(&prev_only_present_path)?;
+    }
     Ok(())
 }
 
@@ -5375,6 +5748,11 @@ fn deferred_activation_missing_primary_and_prefilter_skip_match_in_both_schedule
             other_dirty: Vec::new(),
             lazy_force_keys: BTreeSet::new(),
             deleted_actions: Vec::new(),
+            existing_outputs: super::dirty::check_unrecorded_outputs(
+                &fixture.workspace,
+                &fixture.specs,
+                crate::plan::output_digest,
+            )?,
         };
 
         let root = &fixture.temporary.0;
@@ -5899,6 +6277,7 @@ fn api_cutoff_execution_settles_pending_actions_with_a_resident_pool() -> io::Re
             other_dirty: Vec::new(),
             lazy_force_keys: BTreeSet::new(),
             deleted_actions: Vec::new(),
+            existing_outputs: Default::default(),
         };
         assert!(dirty_plan.has_work());
         run(
@@ -6264,6 +6643,7 @@ fn api_cutoff_execution_two_directive_replays_after_pass1_waiver() -> io::Result
                 other_dirty: Vec::new(),
                 lazy_force_keys: BTreeSet::new(),
                 deleted_actions: Vec::new(),
+                existing_outputs: Default::default(),
             },
             retained_output_guard: false,
             asset_digests: BTreeMap::new(),
@@ -7550,7 +7930,7 @@ fn trigger_preskip_spec_gating_and_result_recording() -> io::Result<()> {
         &state,
         Vec::new(),
     );
-    super::results::record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+    super::results::record_build_result(&workspace, &state, &spec, result, None, &mut transaction)?;
     let recorded = &transaction.pending_actions[&spec.action_key()];
     assert_eq!(recorded.status, "not_triggered");
     assert_eq!(recorded.reads, vec![input.to_owned()]);
@@ -8121,6 +8501,7 @@ fn workspace_execution_configures_new_deferred_pool_but_preserves_borrowed_pool(
             other_dirty: Vec::new(),
             lazy_force_keys: BTreeSet::new(),
             deleted_actions: Vec::new(),
+            existing_outputs: Default::default(),
         };
         let result = run(
             None,
@@ -8170,6 +8551,7 @@ fn workspace_execution_configures_new_deferred_pool_but_preserves_borrowed_pool(
             other_dirty: Vec::new(),
             lazy_force_keys: BTreeSet::new(),
             deleted_actions: Vec::new(),
+            existing_outputs: Default::default(),
         };
         let result = run(
             None,
@@ -8248,6 +8630,7 @@ fn workspace_execution_configures_new_deferred_pool_but_preserves_borrowed_pool(
             other_dirty: Vec::new(),
             lazy_force_keys: BTreeSet::new(),
             deleted_actions: Vec::new(),
+            existing_outputs: Default::default(),
         };
         let result = run(
             Some(&mut preflight_pool),
@@ -8358,6 +8741,7 @@ done
             other_dirty: Vec::new(),
             lazy_force_keys: BTreeSet::new(),
             deleted_actions: Vec::new(),
+            existing_outputs: Default::default(),
         };
         let fresh_digests = BTreeMap::from([("app|lib/a.dart".into(), "b3-fresh".into())]);
         let result = run(
