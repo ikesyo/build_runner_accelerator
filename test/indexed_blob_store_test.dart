@@ -589,6 +589,67 @@ void main() {
     expect(store.get('later'), [8]);
   });
 
+  test(
+    'containsKeySuffix revalidates cached candidate and falls back on corruption',
+    () {
+      expect(store.containsKeySuffix('.linked'), isFalse);
+      expect(store.put('a.linked', Uint8List.fromList([1, 2, 3])), isTrue);
+      expect(store.put('b.linked', Uint8List.fromList([4, 5, 6])), isTrue);
+      // Caches 'a.linked' as the validated candidate.
+      expect(store.containsKeySuffix('.linked'), isTrue);
+
+      final file = File('${dir.path}/store.bin');
+      final bytes = Uint8List.fromList(file.readAsBytesSync());
+      // Corrupt 'a.linked' payload in-place (same generation, no journal change):
+      // header (8) + 'a.linked' (8) = value offset 16.
+      bytes[16] ^= 0xff;
+      file.writeAsBytesSync(bytes);
+      expect(store.get('a.linked'), isNull);
+      // Revalidation detects corruption, drops 'a.linked', and finds 'b.linked'.
+      expect(store.containsKeySuffix('.linked'), isTrue);
+
+      // Corrupt 'b.linked' payload too; no valid '.linked' entry remains.
+      // Record 1 length: 8 + 8 + 3 + 8 = 27; record 2 value offset: 27 + 8 + 8 = 43.
+      bytes[43] ^= 0xff;
+      file.writeAsBytesSync(bytes);
+      expect(store.get('b.linked'), isNull);
+      expect(store.containsKeySuffix('.linked'), isFalse);
+
+      // Negative answers are never cached: a later append is seen immediately.
+      final sibling = IndexedBlobPack('${dir.path}/store.bin');
+      addTearDown(sibling.close);
+      expect(sibling.put('c.linked', Uint8List.fromList([7])), isTrue);
+      expect(store.containsKeySuffix('.linked'), isTrue);
+    },
+  );
+
+  test(
+    'containsKeySuffix clears candidate on journal reset and capacity overflow',
+    () {
+      final path = '${dir.path}/suffix-reset.bin';
+      final bounded = IndexedBlobPack(path, maxRecords: 2);
+      addTearDown(bounded.close);
+      expect(bounded.put('first.linked', Uint8List.fromList([1])), isTrue);
+      expect(bounded.containsKeySuffix('.linked'), isTrue);
+
+      // Journal generation change without a '.linked' entry clears candidate.
+      final journal = File('$path.index');
+      final bytes = Uint8List.fromList(journal.readAsBytesSync())..[4] ^= 1;
+      journal.writeAsBytesSync(bytes);
+      expect(bounded.containsKeySuffix('.linked'), isFalse);
+
+      // Rebuild valid journal, warm candidate, then exceed capacity via writer.
+      final writer = IndexedBlobPack(path, maxRecords: 10);
+      addTearDown(writer.close);
+      expect(writer.put('ok.linked', Uint8List.fromList([2])), isTrue);
+      expect(bounded.containsKeySuffix('.linked'), isTrue);
+      expect(writer.put('k2', Uint8List.fromList([3])), isTrue);
+      expect(writer.put('k3', Uint8List.fromList([4])), isTrue);
+      // Bounded pack exceeds maxRecords=2, clears index and suffix candidates.
+      expect(bounded.containsKeySuffix('.linked'), isFalse);
+    },
+  );
+
   for (final bounded in [false, true]) {
     test('four concurrent processes append safely (bounded=$bounded)', () async {
       final path = '${dir.path}/store.bin';

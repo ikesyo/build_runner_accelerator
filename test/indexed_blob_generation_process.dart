@@ -58,6 +58,20 @@ Future<void> main(List<String> args) async {
         control.lockSync(FileLock.blockingExclusive);
         stdout.writeln('true');
         await Future<void>.delayed(const Duration(days: 1));
+      case 'hold-control-ms':
+        final control = File(
+          '${args[0]}.generations/control',
+        ).openSync(mode: FileMode.append);
+        control.lockSync(FileLock.blockingExclusive);
+        final holdMs = command[1] as int;
+        stdout.writeln('true');
+        await stdout.flush();
+        sleep(Duration(milliseconds: holdMs));
+        try {
+          control.unlockSync();
+        } finally {
+          control.closeSync();
+        }
       case 'partial-seed':
         final root = '${args[0]}.generations';
         final lock = File('$root/control').openSync(mode: FileMode.append);

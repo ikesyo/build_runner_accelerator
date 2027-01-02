@@ -363,6 +363,56 @@ void main() {
     },
   );
 
+  test('containsKeySuffix invalidates candidate across generation rollover', () {
+    final reader = IndexedBlobStore(path, maxRecords: 4);
+    addTearDown(reader.close);
+    final writer = IndexedBlobStore(path, maxRecords: 4);
+    addTearDown(writer.close);
+    expect(writer.put('a.linked', Uint8List.fromList([1])), isTrue);
+    expect(reader.containsKeySuffix('.linked'), isTrue);
+    // Roll over enough times with non-linked keys that carryover drops '.linked'.
+    for (var i = 0; i < 16; i++) {
+      expect(writer.put('plain-$i', Uint8List.fromList([i])), isTrue);
+    }
+    expect(reader.containsKeySuffix('.linked'), isFalse);
+  });
+
+  test('fresh attach retries brief control contention and succeeds', () async {
+    final peer = await Peer.start(path, 65536);
+    expect(await peer.command(['put', 'a.linked', 7]), isTrue);
+    expect(await peer.command(['hold-control-ms', 10]), isTrue);
+    final fresh = IndexedBlobStore(path);
+    addTearDown(fresh.close);
+    expect(fresh.containsKeySuffix('.linked'), isTrue);
+    expect(fresh.get('a.linked'), [7]);
+    await peer.stop();
+  });
+
+  test(
+    'stuck control bounds fresh-attach retry and suppresses immediate repeat',
+    () async {
+      final peer = await Peer.start(path, 65536);
+      expect(await peer.command(['put', 'a.linked', 7]), isTrue);
+      expect(await peer.command(['hold-control']), isTrue);
+      final fresh = IndexedBlobStore(path);
+      addTearDown(fresh.close);
+      final first = Stopwatch()..start();
+      expect(fresh.containsKeySuffix('.linked'), isFalse);
+      first.stop();
+      // First call retries through the ~50ms budget.
+      expect(first.elapsedMilliseconds, greaterThanOrEqualTo(35));
+      expect(first.elapsedMilliseconds, lessThan(500));
+
+      // Immediate second call within the 200ms cooldown skips the retry budget.
+      final second = Stopwatch()..start();
+      expect(fresh.containsKeySuffix('.linked'), isFalse);
+      second.stop();
+      expect(second.elapsedMilliseconds, lessThan(25));
+
+      await peer.terminate();
+    },
+  );
+
   test(
     'four processes race rollovers and reuse a surviving generation',
     () async {

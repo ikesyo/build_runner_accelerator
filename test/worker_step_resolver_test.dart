@@ -118,13 +118,15 @@ void main() {
         case 'astNodeFor':
           await resolver.astNodeFor(_Fragment(), resolve: true);
       }
-      expect(checks, 2);
+      // Shared probe + exclusive recheck on cold acquire, plus release check.
+      expect(checks, 3);
     });
   }
 
   test('failed linking releases ownership before the step ends', () async {
     await expectLater(resolver.libraryFor(asset), throwsStateError);
-    expect(checks, 2);
+    // Shared probe + exclusive recheck on cold acquire, plus release check.
+    expect(checks, 3);
     expect(delegate.libraryCalls, 1);
     resolver.release();
     expect(delegate.releases, 1);
@@ -132,7 +134,7 @@ void main() {
     final next = await gate.acquire();
     expect(next, isNotNull);
     next!.release();
-    expect(checks, 4);
+    expect(checks, 6);
   });
 
   test('concurrent linking calls share one lease', () async {
@@ -149,15 +151,16 @@ void main() {
       expectLater(resolver.libraryFor(asset), throwsStateError),
     ]);
     await started.future;
-    expect(checks, 1);
+    // Cold acquire checks under shared lock, then rechecks under exclusive.
+    expect(checks, 2);
     finishFirst.complete();
     await Future<void>.delayed(Duration.zero);
     // The second concurrent analysis still owns the same lease.
-    expect(checks, 1);
+    expect(checks, 2);
     warm = true;
     finishSecond.complete();
     await pending;
-    expect(checks, 2);
+    expect(checks, 3);
     expect(delegate.libraryCalls, 2);
     expect(await gate.acquire(), isNull);
   });
@@ -169,21 +172,23 @@ void main() {
     await Future.wait([
       expectLater(resolver.libraryFor(asset), throwsStateError),
     ]);
-    expect(checks, 2);
+    // Shared probe + exclusive recheck on cold acquire, plus release check.
+    expect(checks, 3);
     expect(delegate.releases, 0);
     expect(await gate.acquire(), isNull);
   });
 
   test('library stream consumer does not retain cache ownership', () async {
     delegate.libraryStream = () async* {
-      expect(checks, 1, reason: 'stream analysis starts only under ownership');
+      // Cold acquire checks under shared lock, then rechecks under exclusive.
+      expect(checks, 2, reason: 'stream analysis starts only under ownership');
       warm = true;
       yield _Library();
     }();
     final iterator = StreamIterator(resolver.libraries);
     expect(await iterator.moveNext(), isTrue);
     expect(delegate.releases, 0);
-    expect(checks, 2);
+    expect(checks, 3);
     expect(await gate.acquire(), isNull);
     await iterator.cancel();
   });

@@ -91,6 +91,7 @@ Benchmarks and mechanical refactors do not need one.
 | [0077](0077-output-and-macos-file-stamp-reuse.md) | File-stamp reuse for output checks, post-commit scans, and macOS APFS |
 | [0078](0078-workspace-pool-expansion.md) | Demand-gated workspace pool expansion and Resolver participation cap |
 | [0079](0079-manifest-trigger-input-transport.md) | Pass loaded trigger inputs to the isolated trigger worker |
+| [0080](0080-shared-startup-lock-warm-pass.md) | Shared startup lock for warm worker parallelization |
 
 The worker wire contract is in [protocol v1](../../protocol/v1.md). Release
 artifacts and launcher behavior are in
