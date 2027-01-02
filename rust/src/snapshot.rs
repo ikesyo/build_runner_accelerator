@@ -5,7 +5,8 @@ use crate::digest::digest_bytes;
 use crate::workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 const PARALLEL_SCAN_THRESHOLD: usize = 64;
@@ -181,6 +182,89 @@ pub fn scan_packages(workspace: &Workspace, packages: &BTreeSet<String>) -> io::
     )
 }
 
+fn collect_listed_packages<T>(
+    mut outcomes: Vec<(usize, io::Result<Vec<T>>)>,
+    mut retry: impl FnMut(usize) -> io::Result<Vec<T>>,
+) -> io::Result<Vec<T>> {
+    // Sort by package index rather than asset key so packages like "a" and
+    // "a_b" stay in BTreeSet package order ('|' > '_' would invert them).
+    outcomes.sort_by_key(|(index, _)| *index);
+    let mut flattened = Vec::new();
+    for (index, outcome) in outcomes {
+        let files = match outcome {
+            Ok(files) => files,
+            Err(error) if is_descriptor_exhaustion(&error) => retry(index)?,
+            Err(error) => return Err(error),
+        };
+        flattened.extend(files);
+    }
+    Ok(flattened)
+}
+
+fn list_packages(
+    workspace: &Workspace,
+    packages: &[&String],
+    parallelism: usize,
+) -> io::Result<Vec<(String, PathBuf)>> {
+    let workers = if packages.len() >= 2 && parallelism > 1 {
+        parallelism.min(MAX_SCAN_WORKERS).min(packages.len())
+    } else {
+        1
+    };
+    if workers == 1 {
+        let mut files = Vec::new();
+        for package in packages {
+            files.extend(workspace.list_package_assets(package)?);
+        }
+        return Ok(files);
+    }
+
+    let next = AtomicUsize::new(0);
+    let run_worker = || {
+        let mut local = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= packages.len() {
+                break;
+            }
+            let result = workspace.list_package_assets(packages[index]);
+            local.push((index, result));
+        }
+        local
+    };
+
+    let mut outcomes = Vec::with_capacity(packages.len());
+    let panic_error = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let run_worker = &run_worker;
+        for _ in 0..workers {
+            // Thread creation failure must not fail an otherwise viable scan.
+            match thread::Builder::new().spawn_scoped(scope, run_worker) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => outcomes.extend(run_worker()),
+            }
+        }
+        // Join every worker before inspecting outcomes or reporting a panic.
+        let mut panic_error = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(worker_outcomes) => outcomes.extend(worker_outcomes),
+                Err(_) => {
+                    panic_error
+                        .get_or_insert_with(|| io::Error::other("snapshot scan thread panicked"));
+                }
+            }
+        }
+        panic_error
+    });
+    if let Some(error) = panic_error {
+        return Err(error);
+    }
+    collect_listed_packages(outcomes, |index| {
+        workspace.list_package_assets(packages[index])
+    })
+}
+
 /// `parallelism` is the host parallelism the worker count derives from;
 /// tests pass explicit values so the parallel path is exercised even on
 /// single-CPU runners.
@@ -198,29 +282,34 @@ pub(crate) fn scan_packages_with_parallelism(
         digest: digest_bytes(b"<virtual-primary>"),
         size: 0,
     });
-    for package in packages {
-        let mut files = workspace.list_package_assets(package)?;
-        if let Some(reuse) = reuse {
-            files.retain_mut(|(asset, _)| {
-                if !crate::placeholders::is_placeholder_asset(asset)
-                    && let Some(entry) = reuse(asset)
-                {
-                    snapshot.insert(std::mem::take(asset), entry.clone());
-                    return false;
-                }
-                true
-            });
-        }
-        scan_items(
-            files,
-            parallelism,
-            |(asset, path), buffer, _| scan_asset(scan, asset, path, buffer),
-            |(asset, _), entry| {
-                snapshot.insert(asset, entry);
-            },
-        )?;
-        // Stock adds these IDs to the plan independently of filesystem sources.
-        // A constant snapshot is primary-input evidence, not readable content.
+    // List all packages before scanning so directory traversal runs in parallel
+    // and small packages share one flattened scan_items call. Listing errors
+    // therefore surface before scan errors from earlier packages (previously
+    // interleaved); placeholder-vs-placeholder order across packages is kept.
+    let packages_vec: Vec<&String> = packages.iter().collect();
+    let mut files = list_packages(workspace, &packages_vec, parallelism)?;
+    if let Some(reuse) = reuse {
+        files.retain_mut(|(asset, _)| {
+            if !crate::placeholders::is_placeholder_asset(asset)
+                && let Some(entry) = reuse(asset)
+            {
+                snapshot.insert(std::mem::take(asset), entry.clone());
+                return false;
+            }
+            true
+        });
+    }
+    scan_items(
+        files,
+        parallelism,
+        |(asset, path), buffer, _| scan_asset(scan, asset, path, buffer),
+        |(asset, _), entry| {
+            snapshot.insert(asset, entry);
+        },
+    )?;
+    // Stock adds these IDs to the plan independently of filesystem sources.
+    // A constant snapshot is primary-input evidence, not readable content.
+    for package in packages_vec {
         for path in crate::placeholders::PATHS {
             snapshot.insert(format!("{package}|{path}"), (*virtual_primary).clone());
         }
@@ -257,6 +346,59 @@ mod tests {
         }
         let workspace = Workspace::load(guard.0.clone()).unwrap();
         (guard, workspace)
+    }
+
+    type OwnedFile = (String, Vec<u8>);
+    type LibFile<'a> = (&'a str, &'a [u8]);
+    type PackageFixture<'a> = (&'a str, &'a [LibFile<'a>]);
+
+    fn build_multi_package_workspace(
+        label: &str,
+        package_files: &[PackageFixture<'_>],
+    ) -> (TempDir, Workspace, BTreeSet<String>) {
+        let guard = TempDir::new(&format!("snapshot-{label}"));
+        let dir = guard.path();
+        fs::create_dir_all(dir.join(".dart_tool")).unwrap();
+        fs::write(dir.join("pubspec.yaml"), "name: a\n").unwrap();
+        let mut entries = Vec::with_capacity(package_files.len());
+        let mut packages = BTreeSet::new();
+        for (index, (name, lib_files)) in package_files.iter().enumerate() {
+            let pkg_root = if index == 0 {
+                dir.to_path_buf()
+            } else {
+                dir.join("pkgs").join(name)
+            };
+            fs::create_dir_all(pkg_root.join("lib")).unwrap();
+            if index != 0 {
+                fs::write(pkg_root.join("pubspec.yaml"), format!("name: {name}\n")).unwrap();
+            }
+            for (rel_path, contents) in *lib_files {
+                let path = pkg_root.join("lib").join(rel_path);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(path, contents).unwrap();
+            }
+            let root_uri = if index == 0 {
+                "../".to_owned()
+            } else {
+                format!("../pkgs/{name}/")
+            };
+            entries.push(format!(
+                r#"{{"name":"{name}","rootUri":"{root_uri}","packageUri":"lib/"}}"#
+            ));
+            packages.insert((*name).to_owned());
+        }
+        fs::write(
+            dir.join(".dart_tool/package_config.json"),
+            format!(
+                r#"{{"configVersion":2,"packages":[{}]}}"#,
+                entries.join(",")
+            ),
+        )
+        .unwrap();
+        let workspace = Workspace::load(guard.0.clone()).unwrap();
+        (guard, workspace, packages)
     }
 
     const _: fn() = || {
@@ -611,5 +753,233 @@ mod tests {
             digests,
             BTreeMap::from([("pkg|lib/a.dart".to_owned(), "aaaa".to_owned())])
         );
+    }
+
+    #[test]
+    fn scan_packages_multi_package_equivalence_with_and_without_reuse() {
+        let mut owned: Vec<(String, Vec<OwnedFile>)> = Vec::new();
+        // 10 small packages (<64 files each, total >=64) plus 1 larger package.
+        for pkg_index in 0..10 {
+            let name = format!("small_{pkg_index:02}");
+            let files = (0..8)
+                .map(|file_index| {
+                    (
+                        format!("file_{file_index:02}.dart"),
+                        format!("// pkg {pkg_index} file {file_index}\n").into_bytes(),
+                    )
+                })
+                .collect();
+            owned.push((name, files));
+        }
+        let large_files = (0..70)
+            .map(|file_index| {
+                (
+                    format!("sub_{}/item_{file_index:03}.dart", file_index % 4),
+                    format!("const v{file_index} = {file_index};\n").into_bytes(),
+                )
+            })
+            .collect();
+        owned.push(("large_pkg".to_owned(), large_files));
+
+        let spec: Vec<(&str, Vec<LibFile<'_>>)> = owned
+            .iter()
+            .map(|(name, files)| {
+                (
+                    name.as_str(),
+                    files
+                        .iter()
+                        .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+                        .collect(),
+                )
+            })
+            .collect();
+        let borrowed: Vec<PackageFixture<'_>> = spec
+            .iter()
+            .map(|(name, files)| (*name, files.as_slice()))
+            .collect();
+        let (_guard, workspace, packages) = build_multi_package_workspace("multi-equiv", &borrowed);
+        let scan = PhysicalScan::new(&workspace, None);
+
+        let serial = scan_packages_with_parallelism(&workspace, &packages, 1, &scan, None).unwrap();
+        let parallel =
+            scan_packages_with_parallelism(&workspace, &packages, 8, &scan, None).unwrap();
+        assert_eq!(parallel, serial);
+
+        let mut reuse_map = BTreeMap::new();
+        for asset in [
+            "small_00|lib/file_00.dart",
+            "small_05|lib/file_03.dart",
+            "large_pkg|lib/sub_0/item_000.dart",
+            "large_pkg|lib/sub_2/item_042.dart",
+        ] {
+            let mut entry = serial[asset].clone();
+            entry.digest = format!("reused-{asset}");
+            reuse_map.insert(asset.to_owned(), entry);
+        }
+        let lookup = |asset: &str| reuse_map.get(asset);
+        let serial_reused =
+            scan_packages_with_parallelism(&workspace, &packages, 1, &scan, Some(&lookup)).unwrap();
+        let parallel_reused =
+            scan_packages_with_parallelism(&workspace, &packages, 8, &scan, Some(&lookup)).unwrap();
+        assert_eq!(parallel_reused, serial_reused);
+        for (asset, expected) in &reuse_map {
+            assert_eq!(parallel_reused[asset].digest, expected.digest);
+        }
+    }
+
+    #[test]
+    fn scan_packages_preserves_cross_package_placeholder_error_order() {
+        // Package "a" sorts before "a_b" in BTreeSet order, whereas sorting by
+        // full asset key would invert them because '|' > '_'.
+        let mut a_files: Vec<(String, Vec<u8>)> = (0..40)
+            .map(|index| {
+                (
+                    format!("file_{index:03}.dart"),
+                    format!("const a{index} = {index};\n").into_bytes(),
+                )
+            })
+            .collect();
+        a_files.push(("$lib$".to_owned(), b"placeholder-a".to_vec()));
+        let mut ab_files: Vec<(String, Vec<u8>)> = (0..40)
+            .map(|index| {
+                (
+                    format!("file_{index:03}.dart"),
+                    format!("const ab{index} = {index};\n").into_bytes(),
+                )
+            })
+            .collect();
+        ab_files.push(("$lib$".to_owned(), b"placeholder-ab".to_vec()));
+
+        let a_refs: Vec<(&str, &[u8])> = a_files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .collect();
+        let ab_refs: Vec<(&str, &[u8])> = ab_files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .collect();
+        let (_guard, workspace, packages) = build_multi_package_workspace(
+            "cross-pkg-placeholder",
+            &[("a", &a_refs), ("a_b", &ab_refs)],
+        );
+
+        let packages_vec: Vec<&String> = packages.iter().collect();
+        let flattened = list_packages(&workspace, &packages_vec, 8).unwrap();
+        let worker_count = scan_worker_count(flattened.len(), 8);
+        assert!(worker_count >= 2, "test must exercise the parallel path");
+        let chunk_size = flattened.len().div_ceil(worker_count);
+        let chunk_of = |asset: &str| {
+            flattened
+                .iter()
+                .position(|(name, _)| name == asset)
+                .unwrap()
+                / chunk_size
+        };
+        assert!(
+            chunk_of("a|lib/$lib$") < chunk_of("a_b|lib/$lib$"),
+            "placeholder assets must be in ordered distinct chunks"
+        );
+
+        let error = scan_packages_with_parallelism(
+            &workspace,
+            &packages,
+            8,
+            &PhysicalScan::new(&workspace, None),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("a|lib/$lib$"),
+            "unexpected error message: {error}"
+        );
+    }
+
+    #[test]
+    fn collect_listed_packages_preserves_package_index_order() {
+        let outcomes = vec![
+            (1, Ok(vec!["a_b|lib/z.dart", "a_b|lib/y.dart"])),
+            (0, Ok(vec!["a|lib/b.dart", "a|lib/a.dart"])),
+        ];
+        let flattened = collect_listed_packages(outcomes, |_| unreachable!()).unwrap();
+        assert_eq!(
+            flattened,
+            vec![
+                "a|lib/b.dart",
+                "a|lib/a.dart",
+                "a_b|lib/z.dart",
+                "a_b|lib/y.dart",
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_listed_packages_reports_first_fatal_error_in_package_order() {
+        let outcomes: Vec<(usize, io::Result<Vec<&str>>)> = vec![
+            (2, Err(io::Error::other("late error"))),
+            (0, Ok(vec!["a|lib/ok.dart"])),
+            (1, Err(io::Error::other("first error"))),
+        ];
+        let mut retried = Vec::new();
+        let error = collect_listed_packages(outcomes, |index| {
+            retried.push(index);
+            Ok(Vec::new())
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "first error");
+        assert!(retried.is_empty());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn collect_listed_packages_retry_precedence_for_descriptor_exhaustion() {
+        let exhaustion = || {
+            #[cfg(unix)]
+            let code = libc::EMFILE;
+            #[cfg(windows)]
+            let code = 4;
+            io::Error::from_raw_os_error(code)
+        };
+
+        // Earlier exhausted package whose retry fails beats a later fatal error.
+        let mut retried = Vec::new();
+        let outcomes: Vec<(usize, io::Result<Vec<&str>>)> = vec![
+            (1, Err(io::Error::other("later fatal"))),
+            (0, Err(exhaustion())),
+        ];
+        let error = collect_listed_packages(outcomes, |index| {
+            retried.push(index);
+            Err(io::Error::other("retry failed"))
+        })
+        .unwrap_err();
+        assert_eq!(retried, vec![0]);
+        assert_eq!(error.to_string(), "retry failed");
+
+        // Earlier exhausted package whose retry succeeds exposes later fatal error.
+        let mut retried = Vec::new();
+        let outcomes: Vec<(usize, io::Result<Vec<&str>>)> = vec![
+            (1, Err(io::Error::other("later fatal"))),
+            (0, Err(exhaustion())),
+        ];
+        let error = collect_listed_packages(outcomes, |index| {
+            retried.push(index);
+            Ok(vec!["a|lib/retried.dart"])
+        })
+        .unwrap_err();
+        assert_eq!(retried, vec![0]);
+        assert_eq!(error.to_string(), "later fatal");
+
+        // Earlier fatal error prevents retrying a later exhausted package.
+        let mut retried = Vec::new();
+        let outcomes: Vec<(usize, io::Result<Vec<&str>>)> = vec![
+            (1, Err(exhaustion())),
+            (0, Err(io::Error::other("earlier fatal"))),
+        ];
+        let error = collect_listed_packages(outcomes, |index| {
+            retried.push(index);
+            Ok(Vec::new())
+        })
+        .unwrap_err();
+        assert!(retried.is_empty());
+        assert_eq!(error.to_string(), "earlier fatal");
     }
 }

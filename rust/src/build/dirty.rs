@@ -1,4 +1,4 @@
-use crate::builder::{BuilderKind, RustBuildConfig};
+use crate::builder::{BuildTo, BuilderKind, RustBuildConfig};
 use crate::graph::{ActionState, GraphState};
 use crate::metrics::FilesystemMetrics;
 use crate::plan::{BuildSpec, output_digest, output_path};
@@ -7,12 +7,51 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
 use super::cutoff::{CutoffEvidence, DeferredActions};
 use super::planning::PlannedActions;
+
+/// Positive-only existence evidence for declared outputs of the current build
+/// specs, collected during dirty analysis.
+///
+/// Presence means the asset was probed at that [`BuildTo`] location, was
+/// readable, and is a regular file (`Path::is_file()` /
+/// `Workspace::asset_exists_at` parity); absence means it was missing, not a
+/// regular file, or never probed. Callers may only consult this for assets
+/// whose probing is guaranteed (declared outputs of the current specs).
+///
+/// Soundness relies on the single-output-writer invariant of a native build:
+/// no disk writes or deletions happen between dirty analysis and commit
+/// (staged results land in the pending overlay), so existence cannot go stale
+/// within the build. Evidence is build-local and never retained across builds
+/// or watch cycles.
+#[derive(Debug, Default)]
+pub(super) struct ExistingOutputs {
+    source: HashSet<String>,
+    cache: HashSet<String>,
+}
+
+impl ExistingOutputs {
+    pub(super) fn contains(&self, build_to: BuildTo, asset: &str) -> bool {
+        match build_to {
+            BuildTo::Source => self.source.contains(asset),
+            BuildTo::Cache => self.cache.contains(asset),
+        }
+    }
+
+    fn insert(&mut self, build_to: BuildTo, asset: String) {
+        match build_to {
+            BuildTo::Source => {
+                self.source.insert(asset);
+            }
+            BuildTo::Cache => {
+                self.cache.insert(asset);
+            }
+        }
+    }
+}
 
 pub(super) struct DirtyPlan {
     pub(super) dirty: Vec<BuildSpec>,
@@ -20,6 +59,7 @@ pub(super) struct DirtyPlan {
     pub(super) other_dirty: Vec<String>,
     pub(super) lazy_force_keys: BTreeSet<String>,
     pub(super) deleted_actions: Vec<(String, ActionState)>,
+    pub(super) existing_outputs: ExistingOutputs,
 }
 
 impl DirtyPlan {
@@ -146,7 +186,7 @@ fn analyze_with_metrics_and_policy(
         // No recorded action can consume a digest or contribute a dependency
         // edge: every spec is dirty, and there can be no deleted actions.
         // Still read/hash outputs once and propagate all I/O errors.
-        check_unrecorded_outputs(workspace, specs, output_digest)?;
+        let existing_outputs = check_unrecorded_outputs(workspace, specs, output_digest)?;
         let mut dirty = Vec::new();
         let mut lazy_force_keys = BTreeSet::new();
         for spec in specs {
@@ -163,6 +203,7 @@ fn analyze_with_metrics_and_policy(
             other_dirty: Vec::new(),
             lazy_force_keys,
             deleted_actions: Vec::new(),
+            existing_outputs,
         });
     }
     let (recorded_digests, spec_digests) = sample_output_digests(
@@ -173,6 +214,11 @@ fn analyze_with_metrics_and_policy(
         specs,
         scan_policy,
     )?;
+    // Record regular-file physical existence for declared outputs before
+    // roots_from_sample consumes spec_digests. Recorded-only outputs are
+    // excluded because their location is not coverage-guaranteed against
+    // current specs.
+    let existing_outputs = existing_outputs_from_declared(workspace, specs, &spec_digests)?;
     // Cutoff evidence computed against an earlier digest sample (the
     // conservative schedule) is only sound while both computations
     // observe the same files. If the outputs changed between the
@@ -245,6 +291,7 @@ fn analyze_with_metrics_and_policy(
         other_dirty,
         lazy_force_keys,
         deleted_actions,
+        existing_outputs,
     })
 }
 
@@ -628,36 +675,118 @@ pub(super) fn collect_output_digests_with<'a>(
     Ok((recorded, declared))
 }
 
+/// Builds positive-only regular-file existence evidence for declared outputs
+/// that produced a digest during sampling. Deduplicates by `(build_to, output)`
+/// and physical path, confirming `Path::is_file()` in parallel so readable
+/// non-regular files (such as a symlink to `/dev/null`) keep their digest for
+/// dirty checks while matching `Workspace::asset_exists_at` for result
+/// recording.
+fn existing_outputs_from_declared(
+    workspace: &Workspace,
+    specs: &[BuildSpec],
+    spec_digests: &[OutputDigests<'_>],
+) -> io::Result<ExistingOutputs> {
+    let mut unique_requests = Vec::new();
+    let mut seen_requests = HashSet::new();
+    for (spec, digests) in specs.iter().zip(spec_digests) {
+        let builder = spec.instance.builder.as_ref();
+        let is_cache = builder.build_to == BuildTo::Cache;
+        for (output, digest) in digests {
+            if digest.is_some() && seen_requests.insert((is_cache, *output)) {
+                unique_requests.push((builder, *output));
+            }
+        }
+    }
+    drop(seen_requests);
+    if unique_requests.is_empty() {
+        return Ok(ExistingOutputs::default());
+    }
+    let resolved = collect_parallel(&unique_requests, |(builder, output)| {
+        output_path(workspace, builder, output)
+    })?;
+    let mut targets = Vec::<&Path>::new();
+    let mut path_indices = HashMap::with_capacity(resolved.len());
+    let unique_target_indices = resolved
+        .iter()
+        .map(|path| {
+            let next = targets.len();
+            *path_indices.entry(path.as_path()).or_insert_with(|| {
+                targets.push(path.as_path());
+                next
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut is_regular = Vec::with_capacity(targets.len());
+    crate::snapshot::scan_items(
+        targets,
+        crate::snapshot::scan_parallelism(),
+        |&path, _buffer, _| Ok(path.is_file()),
+        |_, regular| is_regular.push(regular),
+    )?;
+    let mut existing = ExistingOutputs::default();
+    for ((builder, output), target_index) in unique_requests.into_iter().zip(unique_target_indices)
+    {
+        if is_regular[target_index] {
+            existing.insert(builder.build_to, output.to_owned());
+        }
+    }
+    Ok(existing)
+}
+
 /// With no recorded actions, all declarations are dirty irrespective of their
-/// digests. Deduplicate the reads without building an unused replay table.
-/// Only path registration is locked; path resolution, I/O and hashing run in
-/// parallel. A failing read still fails the whole analysis.
+/// digests. Read/hash each unique physical output once, propagate all I/O
+/// errors, and project regular-file existence back to every logical
+/// `(build_to, output)` declaration (including cross-package physical aliases).
 pub(super) fn check_unrecorded_outputs(
     workspace: &Workspace,
     specs: &[BuildSpec],
     digest_at_path: impl Fn(&Path) -> io::Result<Option<String>> + Sync,
-) -> io::Result<()> {
-    let requests = specs
+) -> io::Result<ExistingOutputs> {
+    let mut unique_requests = Vec::new();
+    let mut seen_requests = HashSet::new();
+    for spec in specs {
+        let builder = spec.instance.builder.as_ref();
+        let is_cache = builder.build_to == BuildTo::Cache;
+        for output in &spec.outputs {
+            if seen_requests.insert((is_cache, output.as_str())) {
+                unique_requests.push((builder, output.as_str()));
+            }
+        }
+    }
+    drop(seen_requests);
+    // Deterministic stage order: all unique output paths resolve before any
+    // physical probe, so an invalid logical output can preempt an earlier read
+    // failure; both fail analysis before publication.
+    let resolved = collect_parallel(&unique_requests, |(builder, output)| {
+        output_path(workspace, builder, output)
+    })?;
+    let mut targets = Vec::<&Path>::new();
+    let mut path_indices = HashMap::with_capacity(resolved.len());
+    let unique_target_indices = resolved
         .iter()
-        .flat_map(|spec| {
-            spec.outputs
-                .iter()
-                .map(move |output| (&spec.instance.builder, output))
+        .map(|path| {
+            let next = targets.len();
+            *path_indices.entry(path.as_path()).or_insert_with(|| {
+                targets.push(path.as_path());
+                next
+            })
         })
         .collect::<Vec<_>>();
-    let seen = Mutex::new(HashSet::with_capacity(requests.len()));
-    collect_parallel(&requests, |(builder, output)| {
-        let path = output_path(workspace, builder, output)?;
-        let first = seen
-            .lock()
-            .map_err(|_| io::Error::other("output path mutex poisoned"))?
-            .insert(path.clone());
-        if first {
-            digest_at_path(&path)?;
+    let mut exists = Vec::with_capacity(targets.len());
+    crate::snapshot::scan_items(
+        targets,
+        crate::snapshot::scan_parallelism(),
+        |&path, _buffer, _| Ok(digest_at_path(path)?.is_some() && path.is_file()),
+        |_, present| exists.push(present),
+    )?;
+    let mut existing = ExistingOutputs::default();
+    for ((builder, output), target_index) in unique_requests.into_iter().zip(unique_target_indices)
+    {
+        if exists[target_index] {
+            existing.insert(builder.build_to, output.to_owned());
         }
-        Ok(())
-    })?;
-    Ok(())
+    }
+    Ok(existing)
 }
 
 fn collect_parallel<T: Sync, R: Send>(
@@ -925,6 +1054,7 @@ pub(super) fn replay_after_source_edits(
         other_dirty: Vec::new(),
         lazy_force_keys,
         deleted_actions: Vec::new(),
+        existing_outputs: ExistingOutputs::default(),
     }
 }
 

@@ -35,6 +35,19 @@ are best-effort cleanup and may be overwritten by later preparation. A process
 stopped during preparation has not changed outputs. A process stopped after
 the completion point has a complete graph and output set.
 
+Preparation may read existing outputs, compute digests, and write output undo
+backups concurrently across bounded workers. Each output backup is staged under
+a unique, exclusively created private name in the undo directory, renamed to its
+dense journal name (`0..N`) before `journal.json` is published, and cleaned up
+best-effort on failed preparation; the graph backup remains a separate serial
+direct write. Process-interrupted preparation leaves only unreferenced undo
+files that recovery ignores and later completion cleans up. Preparation error
+precedence is stage-wise deterministic: reservation and path validation first,
+then per-change preparation (ordinary per-change I/O failures are reported for
+the earliest failing change in sorted path order, whereas worker panics and
+shared-resource failures such as lazy undo-directory creation are stage-level),
+then dense backup finalization, graph backup, and journal publication.
+
 Before decoding or reusing any persisted/resident graph, build and watch check
 for unfinished publication and roll back to the old graph and output bytes.
 First validate every backup and destination; existing destination content must
@@ -98,7 +111,9 @@ this guarantee.
 A changed build adds reads and undo writes proportional to affected old output
 bytes plus the old graph, content hashing of new output bytes, and a small
 journal write/unlink. Cold cache cleanup additionally enumerates and backs up
-the private cache tree. Backups are copied one at a time. Recovery validates
+the private cache tree. Backups are copied one output at a time per worker
+(bounded concurrency, keeping preparation content buffers proportional to one
+output per worker). Recovery validates
 all backups before changing any file, then rereads and rechecks each output
 backup for restoration. This adds a second backup read only during recovery,
 while keeping content buffers proportional to the largest output plus the old graph,

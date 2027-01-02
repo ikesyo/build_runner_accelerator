@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::Arc;
 
+use super::dirty::ExistingOutputs;
 use super::transaction::{PendingOutput, PendingTransaction};
 
 fn format_validation_error(error: bra_model::validation::ResultValidationError) -> io::Error {
@@ -27,6 +28,7 @@ pub(super) fn record_missing_primary_input(
     workspace: &Workspace,
     state: &GraphState,
     spec: &BuildSpec,
+    existing_outputs: Option<&ExistingOutputs>,
     pending: &mut PendingTransaction,
 ) -> io::Result<()> {
     // Journal candidates first: replace_action_outputs discards the
@@ -53,7 +55,13 @@ pub(super) fn record_missing_primary_input(
         pending
             .resolver
             .mark_deleted(spec.instance.builder.build_to, &output);
-        if workspace.asset_exists_at(&output, spec.instance.builder.build_to)? {
+        let exists = match existing_outputs {
+            Some(existing) if spec.outputs.iter().any(|declared| declared == &output) => {
+                existing.contains(spec.instance.builder.build_to, &output)
+            }
+            _ => workspace.asset_exists_at(&output, spec.instance.builder.build_to)?,
+        };
+        if exists {
             pending.deleted_notify.insert(output.clone());
             pending
                 .pending_deletions
@@ -95,6 +103,7 @@ pub(super) fn record_build_result(
     state: &GraphState,
     spec: &BuildSpec,
     result: BuildResult,
+    existing_outputs: Option<&ExistingOutputs>,
     pending: &mut PendingTransaction,
 ) -> io::Result<()> {
     // Journal candidates first, before validation and
@@ -235,7 +244,11 @@ pub(super) fn record_build_result(
             }
             pending.deleted_overlay.insert(expected.clone());
             pending.resolver.mark_deleted(builder.build_to, expected);
-            if workspace.asset_exists_at(expected, builder.build_to)? {
+            let exists = match existing_outputs {
+                Some(existing) => existing.contains(builder.build_to, expected),
+                None => workspace.asset_exists_at(expected, builder.build_to)?,
+            };
+            if exists {
                 pending.deleted_notify.insert(expected.clone());
                 pending
                     .pending_deletions

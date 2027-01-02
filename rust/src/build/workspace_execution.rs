@@ -3,7 +3,7 @@ use super::action_prep::{
     apply_prefilter, ensure_generated_primary_visible, settle_deferred_actions,
 };
 use super::cutoff::{BoundaryCounts, DeferredAction, DeferredActions};
-use super::dirty::DirtyPlan;
+use super::dirty::{DirtyPlan, ExistingOutputs};
 use super::execution::{
     BuilderSlot, ExecutionInputs, ExecutionResult, PoolHandle, backfill_source_fingerprints,
     builder_slot, drain_stale_reports, execution_order, init_boundary_metrics,
@@ -956,6 +956,7 @@ struct Schedule<'a> {
     plan: &'a PlannedActions,
     dirty: &'a [BuildSpec],
     pending: &'a DeferredActions,
+    existing_outputs: &'a ExistingOutputs,
     builders: &'a [ConfiguredBuilder],
     transaction: &'a mut PendingTransaction,
     part_filtered_actions: &'a mut usize,
@@ -989,6 +990,7 @@ impl Schedule<'_> {
                     self.state,
                     spec,
                     build_to,
+                    Some(self.existing_outputs),
                     self.transaction,
                 )?
             {
@@ -999,6 +1001,7 @@ impl Schedule<'_> {
                 self.workspace,
                 self.state,
                 spec,
+                Some(self.existing_outputs),
                 self.transaction,
                 self.part_filtered_actions,
                 self.trigger_filtered_actions,
@@ -1388,6 +1391,7 @@ impl Schedule<'_> {
                         self.state,
                         spec,
                         result,
+                        Some(self.existing_outputs),
                         self.transaction,
                     )?;
                 }
@@ -1465,8 +1469,9 @@ pub(super) fn run(
         dirty,
         pending,
         other_dirty,
+        lazy_force_keys: _,
         deleted_actions,
-        ..
+        existing_outputs,
     } = dirty_plan;
     eprintln!("Rust frontend: {} build action(s)", dirty.len());
     let mut transaction = PendingTransaction::new(&dirty, state, deleted_actions);
@@ -1526,6 +1531,7 @@ pub(super) fn run(
                     plan,
                     dirty: &dirty,
                     pending: &pending,
+                    existing_outputs: &existing_outputs,
                     builders: &builders,
                     transaction: &mut transaction,
                     part_filtered_actions: &mut part_filtered_actions,
@@ -2622,6 +2628,7 @@ mod tests {
                             &state,
                             &normal_specs[i],
                             result,
+                            None,
                             &mut transaction,
                         )?;
                     }
@@ -2632,6 +2639,7 @@ mod tests {
                             &state,
                             &normal_specs[i],
                             empty_build_result(&normal_specs[i]),
+                            None,
                             &mut transaction,
                         )?;
                     }
@@ -2639,6 +2647,7 @@ mod tests {
                         &workspace,
                         &state,
                         &normal_specs[i],
+                        None,
                         &mut transaction,
                     )?,
                     4 => {
@@ -2660,6 +2669,7 @@ mod tests {
                             &state,
                             &post_specs[i],
                             result,
+                            None,
                             &mut transaction,
                         )?;
                     }
@@ -2848,6 +2858,7 @@ mod tests {
                 &state,
                 &spec,
                 empty_build_result(&spec),
+                None,
                 &mut transaction,
             )?;
             assert_eq!(decision(&cache, &transaction), (false, false));
@@ -2866,6 +2877,7 @@ mod tests {
                 &state,
                 &spec,
                 empty_build_result(&spec),
+                None,
                 &mut transaction,
             )?;
             let mut cache = fresh_cache(&[]);
@@ -2876,6 +2888,7 @@ mod tests {
                 &state,
                 &spec,
                 empty_build_result(&spec),
+                None,
                 &mut transaction,
             )?;
             assert_eq!(decision(&cache, &transaction), (false, false));
@@ -2895,7 +2908,7 @@ mod tests {
                 asset: "app|lib/c.txt".into(),
                 bytes: Arc::from(&b"dyn"[..]),
             });
-            record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+            record_build_result(&workspace, &state, &spec, result, None, &mut transaction)?;
             assert_eq!(decision(&cache, &transaction), (false, false));
         }
 
@@ -2921,7 +2934,7 @@ mod tests {
             cache.capture(&transaction, &visibility);
             let mut result = empty_build_result(&spec);
             result.deleted.push("app|lib/d.g.dart".into());
-            record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+            record_build_result(&workspace, &state, &spec, result, None, &mut transaction)?;
             assert_eq!(decision(&cache, &transaction), (false, false));
         }
 
@@ -2938,7 +2951,7 @@ mod tests {
                 asset: "app|lib/e1.txt".into(),
                 bytes: Arc::from(&b"one"[..]),
             });
-            record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+            record_build_result(&workspace, &state, &spec, result, None, &mut transaction)?;
             let mut cache = fresh_cache(&["app|lib/e2.txt"]);
             cache.capture(&transaction, &visibility);
             let mut result = empty_build_result(&spec);
@@ -2946,7 +2959,7 @@ mod tests {
                 asset: "app|lib/e2.txt".into(),
                 bytes: Arc::from(&b"two"[..]),
             });
-            record_build_result(&workspace, &state, &spec, result, &mut transaction)?;
+            record_build_result(&workspace, &state, &spec, result, None, &mut transaction)?;
             assert_eq!(decision(&cache, &transaction), (false, false));
         }
 
@@ -2997,6 +3010,7 @@ mod tests {
                 &state,
                 &spec,
                 empty_build_result(&spec),
+                None,
                 &mut transaction,
             )?;
             assert_eq!(decision(&cache, &transaction), (false, false));
