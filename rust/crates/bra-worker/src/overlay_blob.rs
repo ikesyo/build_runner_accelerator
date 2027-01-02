@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+const OVERLAY_BLOB_WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -40,23 +42,42 @@ impl OverlayBlob {
     /// any write error drops the partial file before a reset can be published.
     /// Drop cleanup is best effort, so abrupt process exit can leave an ignored
     /// orphan; the blob is ephemeral and is not fsynced or reused.
+    #[cfg(test)]
     pub fn create(
         root: &Path,
         overlay: &BTreeMap<String, Arc<[u8]>>,
-        updated: &BTreeSet<String>,
+        updated: &std::collections::BTreeSet<String>,
     ) -> io::Result<Self> {
-        Self::create_with(root, overlay, updated, |file, bytes| file.write_all(bytes))
+        Self::create_sorted(root, overlay, updated.iter().map(String::as_str))
     }
-    /// Allows injected write failures while preserving partial-file cleanup.
-    fn create_with(
+
+    /// Streaming variant of [`Self::create`] accepting any strictly ascending,
+    /// deduplicated iterator of asset IDs without allocating a temporary set.
+    pub fn create_sorted<'a>(
         root: &Path,
         overlay: &BTreeMap<String, Arc<[u8]>>,
-        updated: &BTreeSet<String>,
-        mut write: impl FnMut(&mut fs::File, &[u8]) -> io::Result<()>,
+        updated: impl IntoIterator<Item = &'a str>,
+    ) -> io::Result<Self> {
+        Self::create_with(
+            root,
+            overlay,
+            updated,
+            |writer, bytes| writer.write_all(bytes),
+            |writer| writer.flush(),
+        )
+    }
+
+    /// Allows injected write/flush failures while preserving partial-file cleanup.
+    fn create_with<'a>(
+        root: &Path,
+        overlay: &BTreeMap<String, Arc<[u8]>>,
+        updated: impl IntoIterator<Item = &'a str>,
+        mut write: impl FnMut(&mut BufWriter<fs::File>, &[u8]) -> io::Result<()>,
+        mut flush: impl FnMut(&mut BufWriter<fs::File>) -> io::Result<()>,
     ) -> io::Result<Self> {
         let dir = root.join(".dart_tool/build_runner_accelerator/overlay-blobs");
         fs::create_dir_all(&dir)?;
-        let (path, mut file) = loop {
+        let (path, file) = loop {
             let path = dir.join(format!(
                 "{}-{}.blob",
                 std::process::id(),
@@ -72,15 +93,22 @@ impl OverlayBlob {
             path,
             metadata: OverlayBlobMetadata::default(),
         };
+        let mut writer = BufWriter::with_capacity(OVERLAY_BLOB_WRITE_BUFFER_BYTES, file);
         let result: io::Result<OverlayBlobMetadata> = (|| {
             let mut index = BTreeMap::new();
             let mut length = 0u64;
+            let mut prev: Option<&str> = None;
             for asset in updated {
+                debug_assert!(
+                    prev.is_none_or(|p| p < asset),
+                    "overlay blob updated keys must be strictly ascending and unique"
+                );
+                prev = Some(asset);
                 if let Some(bytes) = overlay.get(asset) {
-                    write(&mut file, bytes)?;
+                    write(&mut writer, bytes)?;
                     let entry_len = bytes.len() as u64;
                     index.insert(
-                        asset.clone(),
+                        asset.to_owned(),
                         OverlayBlobEntry {
                             offset: length,
                             length: entry_len,
@@ -91,7 +119,7 @@ impl OverlayBlob {
                         .ok_or_else(|| io::Error::other("overlay blob length overflow"))?;
                 }
             }
-            file.flush()?;
+            flush(&mut writer)?;
             Ok(OverlayBlobMetadata {
                 path: Some(blob.path.clone()),
                 length,
@@ -100,7 +128,7 @@ impl OverlayBlob {
         })();
         // Close before propagating errors and unlinking the partial blob,
         // including on platforms that cannot unlink an open file.
-        drop(file);
+        drop(writer);
         blob.metadata = result?;
         Ok(blob)
     }
@@ -116,6 +144,7 @@ impl Drop for OverlayBlob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
     fn root() -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "bra-blob-test-{}-{}",
@@ -161,11 +190,17 @@ mod tests {
     fn incomplete_write_cleans_up_and_recovers() {
         let root = root();
         let overlay = BTreeMap::from([("app|a".into(), Arc::<[u8]>::from([1, 2, 3]))]);
-        let updated = overlay.keys().cloned().collect();
-        let failed = OverlayBlob::create_with(&root, &overlay, &updated, |file, bytes| {
-            file.write_all(&bytes[..1])?;
-            Err(io::Error::other("injected write failure"))
-        });
+        let updated: BTreeSet<String> = overlay.keys().cloned().collect();
+        let failed = OverlayBlob::create_with(
+            &root,
+            &overlay,
+            updated.iter().map(String::as_str),
+            |writer, bytes| {
+                writer.write_all(&bytes[..1])?;
+                Err(io::Error::other("injected write failure"))
+            },
+            |writer| writer.flush(),
+        );
         assert!(failed.is_err());
         assert_eq!(
             fs::read_dir(root.join(".dart_tool/build_runner_accelerator/overlay-blobs"))
@@ -176,6 +211,54 @@ mod tests {
         let recovered = OverlayBlob::create(&root, &overlay, &updated).unwrap();
         assert_eq!(fs::read(&recovered.path).unwrap(), [1, 2, 3]);
         drop(recovered);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn flush_failure_propagates_and_cleans_up() {
+        let root = root();
+        let overlay = BTreeMap::from([("app|a".into(), Arc::<[u8]>::from([1, 2, 3]))]);
+        let updated: BTreeSet<String> = overlay.keys().cloned().collect();
+        let failed = OverlayBlob::create_with(
+            &root,
+            &overlay,
+            updated.iter().map(String::as_str),
+            |writer, bytes| writer.write_all(bytes),
+            |_writer| Err(io::Error::other("injected flush failure")),
+        );
+        let err = failed.err().expect("flush error must propagate");
+        assert!(err.to_string().contains("injected flush failure"));
+        assert_eq!(
+            fs::read_dir(root.join(".dart_tool/build_runner_accelerator/overlay-blobs"))
+                .unwrap()
+                .count(),
+            0
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn create_sorted_matches_create_with_missing_and_empty_entries() {
+        let root = root();
+        let overlay = BTreeMap::from([
+            ("app|lib/a.dart".into(), Arc::<[u8]>::from([1, 2])),
+            ("app|lib/b.dart".into(), Arc::<[u8]>::from([])),
+            ("app|lib/d.dart".into(), Arc::<[u8]>::from([7, 8, 9])),
+        ]);
+        let keys = [
+            "app|lib/a.dart",
+            "app|lib/b.dart",
+            "app|lib/c_missing.dart",
+            "app|lib/d.dart",
+        ];
+        let set: BTreeSet<String> = keys.iter().map(|s| (*s).to_owned()).collect();
+        let from_set = OverlayBlob::create(&root, &overlay, &set).unwrap();
+        let from_iter = OverlayBlob::create_sorted(&root, &overlay, keys).unwrap();
+        assert_eq!(from_set.metadata.length, from_iter.metadata.length);
+        assert_eq!(from_set.metadata.index, from_iter.metadata.index);
+        assert_eq!(
+            fs::read(&from_set.path).unwrap(),
+            fs::read(&from_iter.path).unwrap()
+        );
+        drop((from_set, from_iter));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

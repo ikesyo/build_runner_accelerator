@@ -176,9 +176,18 @@ impl SharedPart {
 #[derive(Debug)]
 pub struct BinaryFrame {
     pub magic: [u8; 4],
-    pub metadata: Value,
     payload: Vec<u8>,
     bytes_start: usize,
+}
+
+impl BinaryFrame {
+    pub fn metadata_bytes(&self) -> &[u8] {
+        &self.payload[8..self.bytes_start]
+    }
+
+    pub fn raw_bytes(&self) -> &[u8] {
+        &self.payload[self.bytes_start..]
+    }
 }
 
 #[cfg(test)]
@@ -437,17 +446,85 @@ fn decode_binary_payload_buffered(payload: &mut Vec<u8>) -> io::Result<Option<Bi
                 "binary IPC metadata is truncated",
             ));
         }
-        let metadata = serde_json::from_slice(&payload[metadata_start..bytes_start])
-            .map_err(io::Error::other)?;
         return Ok(Some(BinaryFrame {
             magic,
-            metadata,
             payload: std::mem::take(payload),
             bytes_start,
         }));
     }
 
     Ok(None)
+}
+
+/// Rejects non-object top-level JSON metadata (such as positional JSON arrays
+/// that serde's derived struct deserializers would otherwise accept).
+fn ensure_json_object(metadata_bytes: &[u8]) -> io::Result<()> {
+    let first = metadata_bytes
+        .iter()
+        .copied()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+    if first != Some(b'{') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "binary IPC metadata must be a JSON object",
+        ));
+    }
+    Ok(())
+}
+
+/// Deserializes a present map field into `Some(map)` while rejecting explicit
+/// JSON `null` (which `#[serde(default)] Option<BTreeMap<..>>` would conflate
+/// with absence). Map values themselves retain their own nullability.
+fn deserialize_present_map<'de, D, K, V>(
+    deserializer: D,
+) -> Result<Option<std::collections::BTreeMap<K, V>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Ord + Deserialize<'de>,
+    V: Deserialize<'de>,
+{
+    std::collections::BTreeMap::<K, V>::deserialize(deserializer).map(Some)
+}
+
+fn protocol_version_error_from_value(value: &Value) -> io::Error {
+    let detail = value
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string());
+    let stack = value.get("stack").and_then(Value::as_str);
+    match stack {
+        Some(stack) if !stack.is_empty() => io::Error::other(format!(
+            "unsupported or missing IPC protocol version: {detail}\n{stack}"
+        )),
+        _ => io::Error::other(format!(
+            "unsupported or missing IPC protocol version: {detail}"
+        )),
+    }
+}
+
+fn protocol_version_error(metadata_bytes: &[u8]) -> io::Error {
+    if let Ok(value) = serde_json::from_slice::<Value>(metadata_bytes) {
+        return protocol_version_error_from_value(&value);
+    }
+    let detail = std::str::from_utf8(metadata_bytes).unwrap_or("<non-utf8 metadata>");
+    io::Error::other(format!(
+        "unsupported or missing IPC protocol version: {detail}"
+    ))
+}
+
+fn decode_binary_metadata<T: serde::de::DeserializeOwned>(metadata_bytes: &[u8]) -> io::Result<T> {
+    ensure_json_object(metadata_bytes)?;
+    serde_json::from_slice(metadata_bytes).map_err(|error| {
+        // Cold error path only: if the JSON object had a missing/mismatched
+        // top-level `v`, preserve the protocol-version diagnostic.
+        if let Ok(value) = serde_json::from_slice::<Value>(metadata_bytes)
+            && value.get("v").and_then(Value::as_u64) != Some(1)
+        {
+            return protocol_version_error_from_value(&value);
+        }
+        io::Error::other(error)
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -484,6 +561,17 @@ struct BinaryBuildResultMetadata {
     diagnostics: Vec<Diagnostic>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_map")]
+    dep_graph: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    #[serde(default, deserialize_with = "deserialize_present_map")]
+    api_fingerprints: Option<std::collections::BTreeMap<String, Option<ApiFingerprintRecord>>>,
+}
+
+#[derive(Debug)]
+pub struct DecodedBuildResult {
+    pub result: BuildResult,
+    pub dep_graph: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    pub api_fingerprints: Option<std::collections::BTreeMap<String, Option<ApiFingerprintRecord>>>,
 }
 
 impl BinaryBuildResultMetadata {
@@ -552,21 +640,26 @@ impl BinaryBuildResultMetadata {
 }
 
 pub fn decode_build_result_frame(frame: BinaryFrame) -> io::Result<BuildResult> {
+    decode_build_result_frame_with_evidence(frame).map(|decoded| decoded.result)
+}
+
+pub fn decode_build_result_frame_with_evidence(
+    frame: BinaryFrame,
+) -> io::Result<DecodedBuildResult> {
     if frame.magic != *BINARY_BUILD_RESULT_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unexpected binary frame for build result",
         ));
     }
-    let BinaryFrame {
-        metadata,
-        payload,
-        bytes_start,
-        ..
-    } = frame;
-    let metadata: BinaryBuildResultMetadata =
-        serde_json::from_value(metadata).map_err(io::Error::other)?;
-    let bytes = &payload[bytes_start..];
+    let metadata_bytes = frame.metadata_bytes();
+    let mut metadata: BinaryBuildResultMetadata = decode_binary_metadata(metadata_bytes)?;
+    if metadata.v != 1 {
+        return Err(protocol_version_error(metadata_bytes));
+    }
+    let dep_graph = metadata.dep_graph.take();
+    let api_fingerprints = metadata.api_fingerprints.take();
+    let bytes = frame.raw_bytes();
     let mut cursor = 0;
     let result = metadata.decode(bytes, &mut cursor)?;
     if cursor != bytes.len() {
@@ -575,11 +668,16 @@ pub fn decode_build_result_frame(frame: BinaryFrame) -> io::Result<BuildResult> 
             "build result contains trailing output bytes",
         ));
     }
-    Ok(result)
+    Ok(DecodedBuildResult {
+        result,
+        dep_graph,
+        api_fingerprints,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 struct BinaryBuildBatchResultMetadata {
+    v: u32,
     #[serde(rename = "type")]
     message_type: String,
     id: u64,
@@ -598,6 +696,7 @@ struct BinaryBuildBatchResultMetadata {
     api_fingerprints: std::collections::BTreeMap<String, Option<ApiFingerprintRecord>>,
 }
 
+#[derive(Debug)]
 pub struct DecodedBuildBatchResult {
     pub id: u64,
     pub more: bool,
@@ -613,14 +712,11 @@ pub fn decode_build_batch_result_frame(frame: BinaryFrame) -> io::Result<Decoded
             "unexpected binary frame for build batch result",
         ));
     }
-    let BinaryFrame {
-        metadata,
-        payload,
-        bytes_start,
-        ..
-    } = frame;
-    let metadata: BinaryBuildBatchResultMetadata =
-        serde_json::from_value(metadata).map_err(io::Error::other)?;
+    let metadata_bytes = frame.metadata_bytes();
+    let metadata: BinaryBuildBatchResultMetadata = decode_binary_metadata(metadata_bytes)?;
+    if metadata.v != 1 {
+        return Err(protocol_version_error(metadata_bytes));
+    }
     let more = match metadata.message_type.as_str() {
         "build_batch_result" => false,
         "build_batch_chunk" => true,
@@ -638,7 +734,7 @@ pub fn decode_build_batch_result_frame(frame: BinaryFrame) -> io::Result<Decoded
         ));
     }
 
-    let bytes = &payload[bytes_start..];
+    let bytes = frame.raw_bytes();
     let mut cursor = 0;
     let results = metadata
         .results
@@ -814,10 +910,10 @@ mod tests {
             panic!("expected binary frame");
         };
         assert_eq!(frame.magic, *BINARY_BUILD_RESULT_MAGIC);
-        assert_eq!(&frame.payload[frame.bytes_start..], raw_bytes);
+        assert_eq!(frame.raw_bytes(), raw_bytes);
         assert_eq!(
             frame_size,
-            4 + 4 + 4 + frame.metadata.to_string().len() + raw_bytes.len()
+            4 + 4 + 4 + frame.metadata_bytes().len() + raw_bytes.len()
         );
 
         let result = decode_build_result_frame(frame).expect("decode build result");
@@ -1240,13 +1336,282 @@ mod tests {
                 panic!("expected binary frame");
             };
             assert_eq!(frame.magic, *BINARY_ASSET_RESPONSE_MAGIC);
-            assert_eq!(frame.metadata, expected_meta);
-            assert_eq!(
-                &frame.payload[frame.bytes_start..],
-                expected_bytes.as_slice()
-            );
+            let decoded_meta: Value =
+                serde_json::from_slice(frame.metadata_bytes()).expect("parse metadata");
+            assert_eq!(decoded_meta, expected_meta);
+            assert_eq!(frame.raw_bytes(), expected_bytes.as_slice());
             // Ownership moved into BinaryFrame.
             assert_eq!(recv_buffer.capacity(), 0);
         }
+    }
+
+    fn make_raw_brar_frame(metadata_bytes: &[u8], raw_bytes: &[u8]) -> super::BinaryFrame {
+        let payload_len = 4 + 4 + metadata_bytes.len() + raw_bytes.len();
+        let mut wire = Vec::with_capacity(4 + payload_len);
+        wire.extend_from_slice(&(payload_len as u32).to_be_bytes());
+        wire.extend_from_slice(BINARY_BUILD_RESULT_MAGIC);
+        wire.extend_from_slice(&(metadata_bytes.len() as u32).to_be_bytes());
+        wire.extend_from_slice(metadata_bytes);
+        wire.extend_from_slice(raw_bytes);
+        let (IncomingFrame::Binary(frame), _) = read_message_with_size(&mut Cursor::new(wire))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected binary frame");
+        };
+        frame
+    }
+
+    #[test]
+    fn single_and_batch_brar_reject_positional_array_envelopes() {
+        let single_array = json!([
+            null,
+            null,
+            1,
+            "build_result",
+            1,
+            "success",
+            "raw",
+            [],
+            [],
+            [],
+            null,
+            null,
+            [],
+            [],
+            [],
+            false,
+            [],
+            [],
+            null,
+            null,
+            null
+        ]);
+        let single_bytes = serde_json::to_vec(&single_array).unwrap();
+        let err = decode_build_result_frame(make_raw_brar_frame(&single_bytes, b""))
+            .expect_err("array metadata must be rejected for single result");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("JSON object"));
+
+        let batch_array = json!([1, "build_batch_result", 1, "raw", [], {}, {}]);
+        let batch_bytes = serde_json::to_vec(&batch_array).unwrap();
+        let err = decode_build_batch_result_frame(make_raw_brar_frame(&batch_bytes, b""))
+            .expect_err("array metadata must be rejected for batch result");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("JSON object"));
+    }
+
+    #[test]
+    fn single_and_batch_brar_reject_explicit_null_evidence_and_preserve_null_fingerprint_values() {
+        let valid_single = json!({
+            "v": 1, "type": "build_result", "id": 1, "status": "success",
+            "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
+            "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+            "glob_reads": [], "diagnostics": []
+        });
+
+        let mut null_dep = valid_single.clone();
+        null_dep["dep_graph"] = Value::Null;
+        assert!(
+            super::decode_build_result_frame_with_evidence(make_raw_brar_frame(
+                &serde_json::to_vec(&null_dep).unwrap(),
+                b""
+            ))
+            .is_err()
+        );
+
+        let mut null_fp = valid_single.clone();
+        null_fp["api_fingerprints"] = Value::Null;
+        assert!(
+            super::decode_build_result_frame_with_evidence(make_raw_brar_frame(
+                &serde_json::to_vec(&null_fp).unwrap(),
+                b""
+            ))
+            .is_err()
+        );
+
+        let mut with_evidence = valid_single;
+        with_evidence["dep_graph"] = json!({"app|lib/a.dart": ["app|lib/b.dart"]});
+        with_evidence["api_fingerprints"] = json!({
+            "app|lib/a.dart": null,
+            "app|lib/b.dart": {"digest": "d-b", "fingerprint": "fp-b"}
+        });
+        let decoded = super::decode_build_result_frame_with_evidence(make_raw_brar_frame(
+            &serde_json::to_vec(&with_evidence).unwrap(),
+            b"",
+        ))
+        .expect("nullable fingerprint values must be preserved");
+        assert_eq!(
+            decoded.dep_graph,
+            Some(BTreeMap::from([(
+                "app|lib/a.dart".to_owned(),
+                vec!["app|lib/b.dart".to_owned()]
+            )]))
+        );
+        assert_eq!(
+            decoded.api_fingerprints,
+            Some(BTreeMap::from([
+                ("app|lib/a.dart".to_owned(), None),
+                (
+                    "app|lib/b.dart".to_owned(),
+                    Some(ApiFingerprintRecord {
+                        digest: "d-b".to_owned(),
+                        fingerprint: "fp-b".to_owned(),
+                    })
+                ),
+            ]))
+        );
+
+        // Batch-level explicit null dep_graph and api_fingerprints must also fail.
+        let valid_batch = json!({
+            "v": 1, "type": "build_batch_result", "id": 1, "encoding": "raw",
+            "results": [], "dep_graph": {}
+        });
+        let mut batch_null_dep = valid_batch.clone();
+        batch_null_dep["dep_graph"] = Value::Null;
+        assert!(
+            decode_build_batch_result_frame(make_raw_brar_frame(
+                &serde_json::to_vec(&batch_null_dep).unwrap(),
+                b""
+            ))
+            .is_err()
+        );
+        let mut batch_null_fp = valid_batch.clone();
+        batch_null_fp["api_fingerprints"] = Value::Null;
+        assert!(
+            decode_build_batch_result_frame(make_raw_brar_frame(
+                &serde_json::to_vec(&batch_null_fp).unwrap(),
+                b""
+            ))
+            .is_err()
+        );
+
+        let mut batch_nullable_entry = valid_batch;
+        batch_nullable_entry["api_fingerprints"] = json!({"app|lib/a.dart": null});
+        let decoded_batch = decode_build_batch_result_frame(make_raw_brar_frame(
+            &serde_json::to_vec(&batch_nullable_entry).unwrap(),
+            b"",
+        ))
+        .expect("nullable batch fingerprint entry must succeed");
+        assert_eq!(
+            decoded_batch.api_fingerprints,
+            BTreeMap::from([("app|lib/a.dart".to_owned(), None)])
+        );
+    }
+
+    #[test]
+    fn batch_and_single_brar_enforce_version_and_trailing_bytes() {
+        let valid_batch = json!({
+            "v": 1, "type": "build_batch_result", "id": 7, "encoding": "raw",
+            "results": [], "dep_graph": {}
+        });
+        for bad_v in [json!(2), json!("1"), Value::Null] {
+            let mut bad = valid_batch.clone();
+            bad["v"] = bad_v;
+            let err = decode_build_batch_result_frame(make_raw_brar_frame(
+                &serde_json::to_vec(&bad).unwrap(),
+                b"",
+            ))
+            .expect_err("bad version must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::Other);
+            assert!(
+                err.to_string()
+                    .contains("unsupported or missing IPC protocol version"),
+                "unexpected error: {err}"
+            );
+        }
+        let mut missing_v = valid_batch.clone();
+        missing_v.as_object_mut().unwrap().remove("v");
+        let err = decode_build_batch_result_frame(make_raw_brar_frame(
+            &serde_json::to_vec(&missing_v).unwrap(),
+            b"",
+        ))
+        .expect_err("missing version must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(
+            err.to_string()
+                .contains("unsupported or missing IPC protocol version")
+        );
+
+        // Trailing raw bytes on both batch and single frames must fail.
+        let batch_trailing = decode_build_batch_result_frame(make_raw_brar_frame(
+            &serde_json::to_vec(&valid_batch).unwrap(),
+            b"extra",
+        ))
+        .expect_err("trailing batch bytes must fail");
+        assert_eq!(batch_trailing.kind(), std::io::ErrorKind::InvalidData);
+        assert!(batch_trailing.to_string().contains("trailing output bytes"));
+
+        let valid_single = json!({
+            "v": 1, "type": "build_result", "id": 1, "status": "success",
+            "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
+            "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+            "glob_reads": [], "diagnostics": []
+        });
+        let single_trailing = decode_build_result_frame(make_raw_brar_frame(
+            &serde_json::to_vec(&valid_single).unwrap(),
+            b"extra",
+        ))
+        .expect_err("trailing single bytes must fail");
+        assert_eq!(single_trailing.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            single_trailing
+                .to_string()
+                .contains("trailing output bytes")
+        );
+
+        // Child result version mismatch inside an outer v=1 batch frame must fail.
+        let bad_child_batch = json!({
+            "v": 1, "type": "build_batch_result", "id": 7, "encoding": "raw",
+            "dep_graph": {},
+            "results": [{
+                "v": 2, "type": "build_result", "id": 0, "status": "success",
+                "encoding": "raw", "outputs": [], "deleted": [], "reads": [],
+                "resolver_reads": [], "resolver_entrypoints": [], "resolver_used": false,
+                "glob_reads": [], "diagnostics": []
+            }]
+        });
+        let child_err = decode_build_batch_result_frame(make_raw_brar_frame(
+            &serde_json::to_vec(&bad_child_batch).unwrap(),
+            b"",
+        ))
+        .expect_err("child version mismatch must fail");
+        assert_eq!(child_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            child_err
+                .to_string()
+                .contains("unsupported build result protocol version")
+        );
+    }
+
+    #[test]
+    fn batch_chunks_support_graph_only_chunks_and_reject_malformed_intermediate_chunk() {
+        // Graph-only intermediate chunk followed by terminal result chunk.
+        let mut collector = super::BuildBatchResultCollector::new(9, 1);
+        assert!(
+            collector
+                .accept(batch_fragment(9, &[], true, json!({"app|a": ["app|b"]})))
+                .unwrap()
+                .is_none()
+        );
+        let assembled = collector
+            .accept(batch_fragment(9, &[0], false, json!({"app|c": []})))
+            .unwrap()
+            .expect("terminal chunk should complete batch");
+        assert_eq!(assembled.results.len(), 1);
+        assert_eq!(assembled.results[0].id, 0);
+        assert_eq!(assembled.dep_graph.len(), 2);
+
+        // Malformed intermediate chunk fails decoding before collector completion.
+        let mut partial = super::BuildBatchResultCollector::new(10, 2);
+        assert!(
+            partial
+                .accept(batch_fragment(10, &[0], true, json!({})))
+                .unwrap()
+                .is_none()
+        );
+        let malformed_chunk =
+            make_raw_brar_frame(b"{\"v\": 1, \"type\": \"build_batch_chunk\"", b"");
+        assert!(decode_build_batch_result_frame(malformed_chunk).is_err());
     }
 }

@@ -399,7 +399,7 @@ fn tracked_reads_bypass_preflight_bytes_refresh_globs_and_reuse_only_initially()
         assert_eq!(&**workspace.read_asset_or_cache_shared(asset)?, b"A");
         fs::write(workspace.path_for_asset(asset)?, "B")?;
     }
-    assert_eq!(workspace.find_assets("app", &glob.pattern)?, [member]);
+    assert_eq!(&*workspace.find_assets("app", &glob.pattern)?, &[member]);
     fs::write(workspace.path_for_asset(added)?, "B")?;
     let mut current = initial(&workspace, &state, &config)?;
     assert_eq!(workspace.read_metrics().asset_read_cache_misses, 3);

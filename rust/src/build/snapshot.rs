@@ -162,7 +162,7 @@ pub(super) fn scan_committed_with(
     let mut glob_members = BTreeSet::new();
     if reuse_source.is_some() {
         for glob in &globs {
-            glob_members.extend(glob_matches(workspace, glob)?);
+            glob_members.extend(glob_matches(workspace, glob)?.iter().cloned());
         }
     }
     let reuse = reuse_source.map(|lookup| {
@@ -321,9 +321,9 @@ fn tracked_globs(state: &GraphState) -> BTreeSet<GlobRead> {
         .collect()
 }
 
-fn glob_matches(workspace: &Workspace, glob: &GlobRead) -> io::Result<Vec<String>> {
+fn glob_matches(workspace: &Workspace, glob: &GlobRead) -> io::Result<std::sync::Arc<[String]>> {
     match workspace.find_assets(&glob.package, &glob.pattern) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(std::sync::Arc::from([])),
         result => result,
     }
 }
@@ -338,17 +338,17 @@ fn add_tracked_glob_assets(
     for glob in globs {
         let assets = glob_matches(workspace, &glob)?;
         let mut matched = Vec::with_capacity(assets.len());
-        for asset in assets {
-            if let Some(entry) = snapshot.get(&asset) {
+        for asset in assets.iter() {
+            if let Some(entry) = snapshot.get(asset) {
                 matched.push(format!("{asset}\0{}", entry.digest));
                 continue;
             }
             match workspace
-                .read_source_or_cache(&asset, |path| physical.read(&asset, path, &mut buffer))
+                .read_source_or_cache(asset, |path| physical.read(asset, path, &mut buffer))
             {
                 Ok(entry) => {
                     matched.push(format!("{asset}\0{}", entry.digest));
-                    snapshot.insert(asset, entry);
+                    snapshot.insert(asset.clone(), entry);
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),

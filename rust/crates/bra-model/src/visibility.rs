@@ -4,6 +4,12 @@ use crate::plan::BuildSpec;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockedRule {
+    PostProcess,
+    NormalMaxPhase(u32),
+}
+
 /// The logical asset view exposed to a worker during one build.
 ///
 /// An asset's phase visibility and its on-disk location are independent
@@ -19,6 +25,9 @@ pub struct AssetVisibility {
     locations: BTreeMap<String, BuildTo>,
     normal_output_phases: BTreeMap<u32, BTreeSet<String>>,
     post_process_outputs: BTreeSet<String>,
+    /// Static O(1) lookup table for [`Self::is_blocked`], built once at the
+    /// end of [`Self::from_specs`] after shared-library phase adjustment.
+    blocked_index: Arc<HashMap<String, BlockedRule>>,
     /// Memoized [`Self::blocked_assets`] results. The list is a pure
     /// function of this visibility plus (phase, kind, deleted), and the
     /// same inputs recur for nearly every batch, so rebuilding or
@@ -41,6 +50,7 @@ impl Default for AssetVisibility {
             locations: BTreeMap::new(),
             normal_output_phases: BTreeMap::new(),
             post_process_outputs: BTreeSet::new(),
+            blocked_index: Arc::new(HashMap::new()),
             blocked_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -142,6 +152,31 @@ impl AssetVisibility {
                 .or_default()
                 .insert(asset);
         }
+
+        // Build the static O(1) lookup index after shared-part phase adjustment.
+        // Historical normal outputs present only in `locations` intentionally
+        // receive no blocking rule.
+        let mut blocked_index = HashMap::with_capacity(
+            visibility
+                .normal_output_phases
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>()
+                + visibility.post_process_outputs.len(),
+        );
+        // `normal_output_phases` iterates in strictly ascending phase order, so
+        // later phases overwrite earlier entries and record the exact max phase.
+        for (&phase, assets) in &visibility.normal_output_phases {
+            for asset in assets {
+                blocked_index.insert(asset.clone(), BlockedRule::NormalMaxPhase(phase));
+            }
+        }
+        // Post-process outputs are unconditionally blocked and dominate normal rules.
+        for asset in &visibility.post_process_outputs {
+            blocked_index.insert(asset.clone(), BlockedRule::PostProcess);
+        }
+        visibility.blocked_index = Arc::new(blocked_index);
+
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         visibility.id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         visibility
@@ -356,17 +391,16 @@ impl AssetVisibility {
         kind: BuilderKind,
         deleted: &BTreeSet<String>,
     ) -> bool {
-        if bra_core::placeholders::is_placeholder_asset(asset)
-            || deleted.contains(asset)
-            || self.post_process_outputs.contains(asset)
-        {
+        if bra_core::placeholders::is_placeholder_asset(asset) || deleted.contains(asset) {
             return true;
         }
-        kind == BuilderKind::Normal
-            && self
-                .normal_output_phases
-                .range(phase..)
-                .any(|(_, assets)| assets.contains(asset))
+        match self.blocked_index.get(asset) {
+            Some(BlockedRule::PostProcess) => true,
+            Some(BlockedRule::NormalMaxPhase(max_phase)) => {
+                kind == BuilderKind::Normal && *max_phase >= phase
+            }
+            None => false,
+        }
     }
 }
 
@@ -567,5 +601,249 @@ mod tests {
             &first,
             &cloned.blocked_assets_cached(0, BuilderKind::Normal, &empty)
         ));
+    }
+
+    #[test]
+    fn blocked_rule_index_matches_reference_across_phase_and_kind_matrix() {
+        use crate::graph::ActionState;
+
+        fn custom_spec(
+            id: &str,
+            phase: u32,
+            kind: BuilderKind,
+            build_to: BuildTo,
+            adds_to_library: bool,
+            input: &str,
+            outputs: &[&str],
+        ) -> BuildSpec {
+            Arc::new(BuildAction {
+                instance: Arc::new(BuilderInstance {
+                    builder: Arc::new(BuilderDefinition {
+                        adds_to_library,
+                        id: id.to_owned(),
+                        kind,
+                        extensions: Vec::new(),
+                        post_process_input_extensions: Vec::new(),
+                        build_to,
+                        phase,
+                        is_optional: false,
+                        output_is_optional: false,
+                        required_input_suffixes: Vec::new(),
+                        excluded_input_suffixes: Vec::new(),
+                        applies_builder: None,
+                        triggers: Vec::new(),
+                    }),
+                    target: "app:app".to_owned(),
+                    package: "app".to_owned(),
+                    is_root: true,
+                    phase,
+                    instance_key: id.to_owned(),
+                    options: serde_json::Map::new(),
+                    part_directive_suffix: None,
+                    api_cutoff: false,
+                }),
+                input: input.to_owned(),
+                outputs: outputs.iter().map(|s| (*s).to_owned()).collect(),
+            })
+        }
+
+        fn reference_is_blocked(
+            visibility: &AssetVisibility,
+            asset: &str,
+            phase: u32,
+            kind: BuilderKind,
+            deleted: &BTreeSet<String>,
+        ) -> bool {
+            if bra_core::placeholders::is_placeholder_asset(asset)
+                || deleted.contains(asset)
+                || visibility.post_process_outputs.contains(asset)
+            {
+                return true;
+            }
+            kind == BuilderKind::Normal
+                && visibility
+                    .normal_output_phases
+                    .range(phase..)
+                    .any(|(_, assets)| assets.contains(asset))
+        }
+
+        let specs = vec![
+            // Normal outputs across multiple phases.
+            custom_spec(
+                "app:p0",
+                0,
+                BuilderKind::Normal,
+                BuildTo::Cache,
+                false,
+                "app|lib/a.dart",
+                &["app|lib/a.p0.part", "app|lib/multi_phase.out"],
+            ),
+            custom_spec(
+                "app:p2",
+                2,
+                BuilderKind::Normal,
+                BuildTo::Source,
+                false,
+                "app|lib/a.dart",
+                &[
+                    "app|lib/a.p2.dart",
+                    "app|lib/multi_phase.out",
+                    "app|lib/both_normal_and_pp.out",
+                ],
+            ),
+            // Shared-library part contributed in phases 1 and 3, plus a stale
+            // phase-3 normal output naming the same shared part id.
+            custom_spec(
+                "app:shared_early",
+                1,
+                BuilderKind::Normal,
+                BuildTo::Cache,
+                true,
+                "app|lib/model.dart",
+                &["app|lib/model.part1.g.part"],
+            ),
+            custom_spec(
+                "app:shared_late",
+                3,
+                BuilderKind::Normal,
+                BuildTo::Source,
+                true,
+                "app|lib/model.dart",
+                &["app|lib/_br_/model.part.dart"],
+            ),
+            // Post-process output from current specs (also overlaps a normal output).
+            custom_spec(
+                "app:pp_curr",
+                4,
+                BuilderKind::PostProcess,
+                BuildTo::Cache,
+                false,
+                "app|lib/a.dart",
+                &["app|lib/pp_current.out", "app|lib/both_normal_and_pp.out"],
+            ),
+        ];
+
+        let mut definitions = BTreeMap::new();
+        definitions.insert(
+            "app:hist_normal".to_owned(),
+            Arc::new(BuilderDefinition {
+                adds_to_library: false,
+                id: "app:hist_normal".to_owned(),
+                kind: BuilderKind::Normal,
+                extensions: Vec::new(),
+                post_process_input_extensions: Vec::new(),
+                build_to: BuildTo::Cache,
+                phase: 0,
+                is_optional: false,
+                output_is_optional: false,
+                required_input_suffixes: Vec::new(),
+                excluded_input_suffixes: Vec::new(),
+                applies_builder: None,
+                triggers: Vec::new(),
+            }),
+        );
+        definitions.insert(
+            "app:hist_pp".to_owned(),
+            Arc::new(BuilderDefinition {
+                adds_to_library: false,
+                id: "app:hist_pp".to_owned(),
+                kind: BuilderKind::PostProcess,
+                extensions: Vec::new(),
+                post_process_input_extensions: Vec::new(),
+                build_to: BuildTo::Source,
+                phase: 0,
+                is_optional: false,
+                output_is_optional: false,
+                required_input_suffixes: Vec::new(),
+                excluded_input_suffixes: Vec::new(),
+                applies_builder: None,
+                triggers: Vec::new(),
+            }),
+        );
+        let state = GraphState {
+            actions: BTreeMap::from([
+                (
+                    "hist_normal".to_owned(),
+                    ActionState {
+                        builder: "app:hist_normal".to_owned(),
+                        outputs: vec!["app|lib/historical_normal.part".to_owned()],
+                        ..ActionState::default()
+                    },
+                ),
+                (
+                    "hist_pp".to_owned(),
+                    ActionState {
+                        builder: "app:hist_pp".to_owned(),
+                        outputs: vec!["app|lib/historical_pp.out".to_owned()],
+                        ..ActionState::default()
+                    },
+                ),
+            ]),
+            ..GraphState::default()
+        };
+        let config = RustBuildConfig {
+            asset_sources: None,
+            builders: Vec::new(),
+            worker_entrypoint: None,
+            manifest_signature: None,
+            trigger_digest: None,
+            definitions,
+        };
+
+        let visibility = AssetVisibility::from_specs(&specs, &state, &config);
+
+        // Historical normal output stays in `locations` only and gets no rule.
+        assert_eq!(
+            visibility.location("app|lib/historical_normal.part"),
+            Some(BuildTo::Cache)
+        );
+        assert!(
+            !visibility
+                .blocked_index
+                .contains_key("app|lib/historical_normal.part")
+        );
+
+        // Shared part was reassigned to minimum contributing phase (1), so it is
+        // blocked at phases 0..=1 and visible at phases >= 2.
+        let shared_part = "app|lib/_br_/model.part.dart";
+        let empty = BTreeSet::new();
+        assert!(visibility.is_blocked(shared_part, 1, BuilderKind::Normal, &empty));
+        assert!(!visibility.is_blocked(shared_part, 2, BuilderKind::Normal, &empty));
+        assert!(!visibility.is_blocked(shared_part, 0, BuilderKind::PostProcess, &empty));
+
+        let deleted_nonempty = BTreeSet::from([
+            "app|lib/plain_source.dart".to_owned(),
+            "app|lib/historical_normal.part".to_owned(),
+            "app|lib/a.p0.part".to_owned(),
+        ]);
+        let probe_assets = [
+            "app|lib/a.p0.part",
+            "app|lib/a.p2.dart",
+            "app|lib/multi_phase.out",
+            shared_part,
+            "app|lib/model.part1.g.part",
+            "app|lib/pp_current.out",
+            "app|lib/both_normal_and_pp.out",
+            "app|lib/historical_normal.part",
+            "app|lib/historical_pp.out",
+            "app|lib/plain_source.dart",
+            "app|lib/untouched.dart",
+            "app|lib/$lib$",
+            "app|$package$",
+        ];
+
+        for deleted in [&empty, &deleted_nonempty] {
+            for kind in [BuilderKind::Normal, BuilderKind::PostProcess] {
+                for phase in 0..=5 {
+                    for asset in probe_assets {
+                        assert_eq!(
+                            visibility.is_blocked(asset, phase, kind, deleted),
+                            reference_is_blocked(&visibility, asset, phase, kind, deleted),
+                            "mismatch for asset={asset} phase={phase} kind={kind:?} deleted={deleted:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

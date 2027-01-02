@@ -549,6 +549,9 @@ fi
             (b"unchanged-arcsame-bytesolddrop".len() + b"freshnew-content".len()) as u64
         );
         assert_eq!(m.blob_files_written, 2);
+        assert_eq!(m.blob_create_attempts, 2);
+        assert_eq!(m.blob_create_bytes, m.blob_bytes_written);
+        assert_eq!(m.blob_coalesced_waits, 0);
         Ok(())
     }
 

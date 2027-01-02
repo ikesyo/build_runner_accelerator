@@ -55,8 +55,8 @@ fn compiler_snapshot_keeps_prepared_roots_and_is_not_a_persistent_dependency() {
     );
     reloaded.configure_sources(Some(&sources));
     assert_eq!(
-        reloaded.find_assets("app", "**/*.json").unwrap(),
-        vec!["app|.dart_tool/package_config.json"]
+        &*reloaded.find_assets("app", "**/*.json").unwrap(),
+        &["app|.dart_tool/package_config.json"]
     );
     let scanned = crate::snapshot::scan_packages(
         &reloaded,

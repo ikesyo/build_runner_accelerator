@@ -1887,11 +1887,10 @@ impl WorkerPool {
         }
         let spool = bra_telemetry::wall::Span::new("reset_overlay_spool");
         let blob = if count > 1 || self.native_overlay {
-            let updated_assets = updated_sources.union(&updated_cache).cloned().collect();
-            Some(super::overlay_blob::OverlayBlob::create(
+            Some(super::overlay_blob::OverlayBlob::create_sorted(
                 root,
                 overlay,
-                &updated_assets,
+                updated_sources.union(&updated_cache).map(String::as_str),
             )?)
         } else {
             None

@@ -13,7 +13,7 @@ use std::iter::Peekable;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 static NEXT_BASELINE_ID: AtomicU64 = AtomicU64::new(1);
@@ -29,6 +29,9 @@ bra_core::metrics::define_counter_metrics! {
         pub delta_releases => "workspace_reset_delta_releases",
         pub blob_bytes_written => "workspace_reset_blob_bytes_written",
         pub blob_files_written => "workspace_reset_blob_files_written",
+        pub blob_create_attempts => "workspace_reset_blob_create_attempts",
+        pub blob_create_bytes => "workspace_reset_blob_create_bytes",
+        pub blob_coalesced_waits => "workspace_reset_blob_coalesced_waits",
     }
 }
 
@@ -38,6 +41,7 @@ impl WorkspaceResetMetrics {
         target: &WorkspaceBaseline,
         diff: &WorkspaceBaselineDiff,
         created_blob_file: bool,
+        waited_for_blob: bool,
     ) {
         self.full_overlay_entries += target.overlay.len() as u64;
         self.full_deleted_entries += target.deleted_notify.len() as u64;
@@ -50,6 +54,9 @@ impl WorkspaceResetMetrics {
         if created_blob_file {
             self.blob_bytes_written += diff.put_bytes;
             self.blob_files_written += 1;
+        }
+        if waited_for_blob {
+            self.blob_coalesced_waits += 1;
         }
     }
 }
@@ -734,43 +741,289 @@ impl WorkspaceDispatch {
     }
 }
 
+/// Outcome of [`ResetBlobCache::get_or_create`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResetBlobDisposition {
+    Created,
+    Hit,
+    Waited,
+}
+
+enum BlobSlot {
+    InFlight(Arc<InFlightBlob>),
+    Ready(Weak<OverlayBlob>),
+}
+
+enum InFlightState {
+    Pending,
+    Ready(Arc<OverlayBlob>),
+    Failed(io::ErrorKind, String),
+    Aborted,
+}
+
+struct InFlightBlob {
+    state: Mutex<InFlightState>,
+    ready: Condvar,
+}
+
+impl InFlightBlob {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InFlightState::Pending),
+            ready: Condvar::new(),
+        }
+    }
+}
+
 /// Shares one immutable overlay blob between workers resetting through the
 /// same `(base, target)` transition, which always carries identical puts.
+/// Concurrent misses for the same key coalesce behind a single creator.
 /// Entries are weak: the file lives until the last in-flight reset using it
 /// finishes, then the blob's `Drop` removes it.
 #[derive(Default)]
 pub(super) struct ResetBlobCache {
-    entries: Mutex<HashMap<(u64, u64), Weak<OverlayBlob>>>,
+    entries: Mutex<HashMap<(u64, u64), BlobSlot>>,
+    #[cfg(test)]
+    waiter_attached: (Mutex<usize>, Condvar),
 }
 
 impl ResetBlobCache {
-    /// Returns the shared blob for `key`, creating it on first use. The
-    /// boolean reports whether this call wrote the file. A creation race
-    /// keeps the first inserted blob and drops the duplicate unshared.
+    #[cfg(test)]
+    fn wait_for_waiters(&self, expected: usize) {
+        let (lock, cvar) = &self.waiter_attached;
+        let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *count < expected {
+            count = cvar
+                .wait(count)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Returns the shared blob for `key`, creating it at most once per live
+    /// cohort. Lock nesting depth is strictly 1 (`entries` and
+    /// `inflight.state` are never held simultaneously).
     fn get_or_create(
         &self,
         key: (u64, u64),
         create: impl FnOnce() -> io::Result<OverlayBlob>,
-    ) -> io::Result<(Arc<OverlayBlob>, bool)> {
-        if let Some(blob) = self.lookup(key) {
-            return Ok((blob, false));
-        }
-        let created = Arc::new(create()?);
-        let mut entries = self.entries.lock().unwrap();
-        if let Some(existing) = entries.get(&key).and_then(Weak::upgrade) {
-            return Ok((existing, false));
-        }
-        entries.retain(|_, entry| entry.strong_count() > 0);
-        entries.insert(key, Arc::downgrade(&created));
-        Ok((created, true))
-    }
+    ) -> io::Result<(Arc<OverlayBlob>, ResetBlobDisposition)> {
+        let mut create = Some(create);
+        loop {
+            enum LookupAction {
+                Hit(Arc<OverlayBlob>),
+                Wait(Arc<InFlightBlob>),
+                Create(Arc<InFlightBlob>),
+            }
 
-    fn lookup(&self, key: (u64, u64)) -> Option<Arc<OverlayBlob>> {
-        self.entries
-            .lock()
-            .unwrap()
-            .get(&key)
-            .and_then(Weak::upgrade)
+            let action = {
+                let mut entries = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match entries.get(&key) {
+                    Some(BlobSlot::Ready(weak)) => {
+                        if let Some(blob) = weak.upgrade() {
+                            LookupAction::Hit(blob)
+                        } else {
+                            entries.retain(|_, slot| match slot {
+                                BlobSlot::Ready(entry) => entry.strong_count() > 0,
+                                BlobSlot::InFlight(_) => true,
+                            });
+                            let inflight = Arc::new(InFlightBlob::new());
+                            entries.insert(key, BlobSlot::InFlight(Arc::clone(&inflight)));
+                            LookupAction::Create(inflight)
+                        }
+                    }
+                    Some(BlobSlot::InFlight(inflight)) => LookupAction::Wait(Arc::clone(inflight)),
+                    None => {
+                        entries.retain(|_, slot| match slot {
+                            BlobSlot::Ready(entry) => entry.strong_count() > 0,
+                            BlobSlot::InFlight(_) => true,
+                        });
+                        let inflight = Arc::new(InFlightBlob::new());
+                        entries.insert(key, BlobSlot::InFlight(Arc::clone(&inflight)));
+                        LookupAction::Create(inflight)
+                    }
+                }
+            };
+
+            match action {
+                LookupAction::Hit(blob) => return Ok((blob, ResetBlobDisposition::Hit)),
+                LookupAction::Wait(inflight) => {
+                    let _wait = bra_telemetry::wall::Span::new("reset_overlay_blob_wait");
+                    #[cfg(test)]
+                    {
+                        let (lock, cvar) = &self.waiter_attached;
+                        let mut count =
+                            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *count += 1;
+                        cvar.notify_all();
+                    }
+                    let mut state = inflight
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    while matches!(*state, InFlightState::Pending) {
+                        state = inflight
+                            .ready
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    match &*state {
+                        InFlightState::Ready(blob) => {
+                            return Ok((Arc::clone(blob), ResetBlobDisposition::Waited));
+                        }
+                        InFlightState::Failed(kind, message) => {
+                            return Err(io::Error::new(*kind, message.clone()));
+                        }
+                        InFlightState::Aborted => continue,
+                        InFlightState::Pending => unreachable!(),
+                    }
+                }
+                LookupAction::Create(inflight) => {
+                    struct InFlightGuard<'a> {
+                        cache: &'a ResetBlobCache,
+                        key: (u64, u64),
+                        inflight: Arc<InFlightBlob>,
+                        active: bool,
+                    }
+
+                    impl Drop for InFlightGuard<'_> {
+                        fn drop(&mut self) {
+                            if !self.active {
+                                return;
+                            }
+                            {
+                                let mut entries = self
+                                    .cache
+                                    .entries
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if matches!(
+                                    entries.get(&self.key),
+                                    Some(BlobSlot::InFlight(current))
+                                        if Arc::ptr_eq(current, &self.inflight)
+                                ) {
+                                    entries.remove(&self.key);
+                                }
+                            }
+                            {
+                                let mut state = self
+                                    .inflight
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                *state = InFlightState::Aborted;
+                                self.inflight.ready.notify_all();
+                            }
+                        }
+                    }
+
+                    let mut guard = InFlightGuard {
+                        cache: self,
+                        key,
+                        inflight: Arc::clone(&inflight),
+                        active: true,
+                    };
+                    let result = (create.take().expect("create closure consumed once"))();
+                    match result {
+                        Ok(blob) => {
+                            let blob = Arc::new(blob);
+                            {
+                                let mut entries = self
+                                    .entries
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                entries.insert(key, BlobSlot::Ready(Arc::downgrade(&blob)));
+                            }
+                            {
+                                let mut state = inflight
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                *state = InFlightState::Ready(Arc::clone(&blob));
+                                inflight.ready.notify_all();
+                            }
+                            guard.active = false;
+                            return Ok((blob, ResetBlobDisposition::Created));
+                        }
+                        Err(error) => {
+                            let kind = error.kind();
+                            let message = error.to_string();
+                            {
+                                let mut entries = self
+                                    .entries
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if matches!(
+                                    entries.get(&key),
+                                    Some(BlobSlot::InFlight(current))
+                                        if Arc::ptr_eq(current, &inflight)
+                                ) {
+                                    entries.remove(&key);
+                                }
+                            }
+                            {
+                                let mut state = inflight
+                                    .state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                *state = InFlightState::Failed(kind, message);
+                                inflight.ready.notify_all();
+                            }
+                            guard.active = false;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero-allocation 2-way merge of two sorted string slices in ascending order,
+/// deduplicating equal entries defensively.
+struct SortedMerge<'a> {
+    left: &'a [String],
+    right: &'a [String],
+}
+
+impl<'a> SortedMerge<'a> {
+    fn new(left: &'a [String], right: &'a [String]) -> Self {
+        Self { left, right }
+    }
+}
+
+impl<'a> Iterator for SortedMerge<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match (self.left.first(), self.right.first()) {
+            (Some(l), Some(r)) => match l.cmp(r) {
+                std::cmp::Ordering::Less => {
+                    self.left = &self.left[1..];
+                    Some(l.as_str())
+                }
+                std::cmp::Ordering::Greater => {
+                    self.right = &self.right[1..];
+                    Some(r.as_str())
+                }
+                std::cmp::Ordering::Equal => {
+                    self.left = &self.left[1..];
+                    self.right = &self.right[1..];
+                    Some(l.as_str())
+                }
+            },
+            (Some(l), None) => {
+                self.left = &self.left[1..];
+                Some(l.as_str())
+            }
+            (None, Some(r)) => {
+                self.right = &self.right[1..];
+                Some(r.as_str())
+            }
+            (None, None) => None,
+        }
     }
 }
 
@@ -1011,27 +1264,34 @@ pub(super) fn run_worker(
                         let reset_outcome = (|| -> io::Result<_> {
                             let target = &lease.baseline;
                             let diff = acked_baseline.diff(target);
-                            let put_keys: BTreeSet<String> = diff
-                                .put_sources
-                                .iter()
-                                .chain(diff.put_cache.iter())
-                                .cloned()
-                                .collect();
                             let mut created_blob_file = false;
-                            let blob = if put_keys.is_empty() {
+                            let mut waited_for_blob = false;
+                            let blob = if diff.put_sources.is_empty() && diff.put_cache.is_empty() {
                                 None
                             } else {
-                                let (blob, created) = factory.reset_blobs.get_or_create(
+                                let _spool = bra_telemetry::wall::Span::new("reset_overlay_spool");
+                                let mut create_attempted = false;
+                                let blob_result = factory.reset_blobs.get_or_create(
                                     (diff.base_id, diff.target_id),
                                     || {
-                                        OverlayBlob::create(
+                                        create_attempted = true;
+                                        let _write = bra_telemetry::wall::Span::new(
+                                            "reset_overlay_blob_write",
+                                        );
+                                        OverlayBlob::create_sorted(
                                             factory.workspace.root(),
                                             &target.overlay,
-                                            &put_keys,
+                                            SortedMerge::new(&diff.put_sources, &diff.put_cache),
                                         )
                                     },
-                                )?;
-                                created_blob_file = created;
+                                );
+                                if create_attempted {
+                                    outcome.reset_metrics.blob_create_attempts += 1;
+                                    outcome.reset_metrics.blob_create_bytes += diff.put_bytes;
+                                }
+                                let (blob, disposition) = blob_result?;
+                                created_blob_file = disposition == ResetBlobDisposition::Created;
+                                waited_for_blob = disposition == ResetBlobDisposition::Waited;
                                 Some(blob)
                             };
                             let empty_blob_metadata;
@@ -1080,9 +1340,12 @@ pub(super) fn run_worker(
                                 }
                             };
                             outcome.resets += 1;
-                            outcome
-                                .reset_metrics
-                                .record(target, &diff, created_blob_file);
+                            outcome.reset_metrics.record(
+                                target,
+                                &diff,
+                                created_blob_file,
+                                waited_for_blob,
+                            );
                             acked_baseline = Arc::clone(target);
                             synchronized_empty = None;
                             fresh_empty_context = false;
@@ -1629,8 +1892,8 @@ mod tests {
 
         // Metrics aggregation: full-equivalent vs delta counts and blob file count.
         let mut metrics = WorkspaceResetMetrics::default();
-        metrics.record(&baseline_b, &ab, true);
-        metrics.record(&baseline_a, &noop, false);
+        metrics.record(&baseline_b, &ab, true, false);
+        metrics.record(&baseline_a, &noop, false, true);
         assert_eq!(
             metrics.full_overlay_entries,
             (baseline_b.overlay.len() + baseline_a.overlay.len()) as u64
@@ -1648,6 +1911,7 @@ mod tests {
         assert_eq!(metrics.delta_releases, 3);
         assert_eq!(metrics.blob_bytes_written, ab.put_bytes);
         assert_eq!(metrics.blob_files_written, 1);
+        assert_eq!(metrics.blob_coalesced_waits, 1);
     }
 
     #[test]
@@ -1666,18 +1930,18 @@ mod tests {
             cache.get_or_create(key, || OverlayBlob::create(&root, &overlay, &updated))
         };
 
-        let (first, created) = get((0, 2)).unwrap();
-        assert!(created);
-        let (second, created) = get((0, 2)).unwrap();
-        assert!(!created);
+        let (first, disposition) = get((0, 2)).unwrap();
+        assert_eq!(disposition, ResetBlobDisposition::Created);
+        let (second, disposition) = get((0, 2)).unwrap();
+        assert_eq!(disposition, ResetBlobDisposition::Hit);
         assert!(Arc::ptr_eq(&first, &second));
         let path = first.metadata.path.clone().unwrap();
         let blob_dir = root.join(".dart_tool/build_runner_accelerator/overlay-blobs");
         assert_eq!(std::fs::read_dir(&blob_dir).unwrap().count(), 1);
 
         // A different transition gets its own blob.
-        let (other, created) = get((2, 3)).unwrap();
-        assert!(created);
+        let (other, disposition) = get((2, 3)).unwrap();
+        assert_eq!(disposition, ResetBlobDisposition::Created);
         assert!(!Arc::ptr_eq(&first, &other));
         assert_eq!(std::fs::read_dir(&blob_dir).unwrap().count(), 2);
         drop(other);
@@ -1689,10 +1953,261 @@ mod tests {
         assert!(path.exists());
         drop(second);
         assert!(!path.exists());
-        let (third, created) = get((0, 2)).unwrap();
-        assert!(created);
+        let (third, disposition) = get((0, 2)).unwrap();
+        assert_eq!(disposition, ResetBlobDisposition::Created);
         drop(third);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_blob_cache_single_flight_coalesces_concurrent_misses() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let root = std::env::temp_dir().join(format!(
+            "bra-blob-sf-test-{}-{}",
+            std::process::id(),
+            NEXT_BASELINE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let overlay = BTreeMap::from([
+            ("app|lib/a.dart".to_string(), Arc::<[u8]>::from([1u8, 2, 3])),
+            ("app|lib/b.dart".to_string(), Arc::<[u8]>::from([4u8, 5])),
+        ]);
+        let updated: BTreeSet<String> = overlay.keys().cloned().collect();
+        let cache = ResetBlobCache::default();
+        let attempts = AtomicUsize::new(0);
+        let workers = 8;
+        let entry_barrier = Barrier::new(workers);
+        let release_latch = (Mutex::new(false), Condvar::new());
+        let creator_entered = (Mutex::new(false), Condvar::new());
+
+        let results: Vec<(Arc<OverlayBlob>, ResetBlobDisposition)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        entry_barrier.wait();
+                        cache
+                            .get_or_create((1, 2), || {
+                                attempts.fetch_add(1, Ordering::SeqCst);
+                                {
+                                    let mut entered = creator_entered.0.lock().unwrap();
+                                    *entered = true;
+                                    creator_entered.1.notify_all();
+                                }
+                                let mut released = release_latch.0.lock().unwrap();
+                                while !*released {
+                                    released = release_latch.1.wait(released).unwrap();
+                                }
+                                OverlayBlob::create(&root, &overlay, &updated)
+                            })
+                            .unwrap()
+                    })
+                })
+                .collect();
+
+            // Wait until the single creator has entered create() and all peer
+            // waiters have attached to the InFlight handle, then release.
+            {
+                let mut entered = creator_entered.0.lock().unwrap();
+                while !*entered {
+                    entered = creator_entered.1.wait(entered).unwrap();
+                }
+            }
+            cache.wait_for_waiters(workers - 1);
+            {
+                let mut released = release_latch.0.lock().unwrap();
+                *released = true;
+                release_latch.1.notify_all();
+            }
+
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let created_count = results
+            .iter()
+            .filter(|(_, d)| *d == ResetBlobDisposition::Created)
+            .count();
+        let waited_count = results
+            .iter()
+            .filter(|(_, d)| *d == ResetBlobDisposition::Waited)
+            .count();
+        assert_eq!(created_count, 1);
+        assert_eq!(waited_count, workers - 1);
+        // Keep all returned Arcs alive during pointer comparison.
+        let first = &results[0].0;
+        assert!(results.iter().all(|(blob, _)| Arc::ptr_eq(first, blob)));
+        let path = first.metadata.path.clone().unwrap();
+        assert!(path.exists());
+        drop(results);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_blob_cache_shares_error_with_cohort_and_clears_slot() {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = std::env::temp_dir().join(format!(
+            "bra-blob-err-test-{}-{}",
+            std::process::id(),
+            NEXT_BASELINE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let overlay =
+            BTreeMap::from([("app|lib/a.dart".to_string(), Arc::<[u8]>::from([9u8, 8, 7]))]);
+        let updated: BTreeSet<String> = overlay.keys().cloned().collect();
+        let cache = ResetBlobCache::default();
+        let attempts = AtomicUsize::new(0);
+        let creator_entered = (Mutex::new(false), Condvar::new());
+        let release_latch = (Mutex::new(false), Condvar::new());
+
+        let (creator_res, waiter_res) = std::thread::scope(|scope| {
+            let creator = scope.spawn(|| {
+                cache.get_or_create((3, 4), || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    {
+                        let mut entered = creator_entered.0.lock().unwrap();
+                        *entered = true;
+                        creator_entered.1.notify_all();
+                    }
+                    let mut released = release_latch.0.lock().unwrap();
+                    while !*released {
+                        released = release_latch.1.wait(released).unwrap();
+                    }
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "simulated disk failure",
+                    ))
+                })
+            });
+
+            {
+                let mut entered = creator_entered.0.lock().unwrap();
+                while !*entered {
+                    entered = creator_entered.1.wait(entered).unwrap();
+                }
+            }
+            let waiter = scope.spawn(|| {
+                cache.get_or_create((3, 4), || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    OverlayBlob::create(&root, &overlay, &updated)
+                })
+            });
+            cache.wait_for_waiters(1);
+            {
+                let mut released = release_latch.0.lock().unwrap();
+                *released = true;
+                release_latch.1.notify_all();
+            }
+
+            (creator.join().unwrap(), waiter.join().unwrap())
+        });
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let c_err = creator_res.err().expect("creator should fail");
+        let w_err = waiter_res
+            .err()
+            .expect("waiter should receive shared error");
+        assert_eq!(c_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(w_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(w_err.to_string().contains("simulated disk failure"));
+
+        // Slot was removed, so a subsequent request creates successfully.
+        let (blob, disposition) = cache
+            .get_or_create((3, 4), || OverlayBlob::create(&root, &overlay, &updated))
+            .unwrap();
+        assert_eq!(disposition, ResetBlobDisposition::Created);
+        drop(blob);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reset_blob_cache_panic_wakes_waiters_and_recovers() {
+        let root = std::env::temp_dir().join(format!(
+            "bra-blob-panic-test-{}-{}",
+            std::process::id(),
+            NEXT_BASELINE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let overlay = BTreeMap::from([("app|lib/a.dart".to_string(), Arc::<[u8]>::from([5u8, 6]))]);
+        let updated: BTreeSet<String> = overlay.keys().cloned().collect();
+        let cache = ResetBlobCache::default();
+        let creator_entered = (Mutex::new(false), Condvar::new());
+        let release_latch = (Mutex::new(false), Condvar::new());
+
+        let (creator_panicked, waiter_res) = std::thread::scope(|scope| {
+            let creator = scope.spawn(|| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    let _ = cache.get_or_create((7, 8), || {
+                        {
+                            let mut entered = creator_entered.0.lock().unwrap();
+                            *entered = true;
+                            creator_entered.1.notify_all();
+                        }
+                        let mut released = release_latch.0.lock().unwrap();
+                        while !*released {
+                            released = release_latch.1.wait(released).unwrap();
+                        }
+                        panic!("simulated creator panic");
+                    });
+                }))
+                .is_err()
+            });
+
+            {
+                let mut entered = creator_entered.0.lock().unwrap();
+                while !*entered {
+                    entered = creator_entered.1.wait(entered).unwrap();
+                }
+            }
+            let waiter = scope.spawn(|| {
+                cache.get_or_create((7, 8), || OverlayBlob::create(&root, &overlay, &updated))
+            });
+            cache.wait_for_waiters(1);
+            {
+                let mut released = release_latch.0.lock().unwrap();
+                *released = true;
+                release_latch.1.notify_all();
+            }
+
+            (creator.join().unwrap(), waiter.join().unwrap())
+        });
+
+        assert!(creator_panicked);
+        let (blob, disposition) = waiter_res.expect("waiter should recover after creator panic");
+        assert_eq!(disposition, ResetBlobDisposition::Created);
+        assert_eq!(blob.metadata.length, 2);
+        drop(blob);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sorted_merge_matches_btree_union_and_deduplicates() {
+        let left = vec![
+            "app|a.dart".to_owned(),
+            "app|c.dart".to_owned(),
+            "app|e.dart".to_owned(),
+        ];
+        let right = vec![
+            "app|b.dart".to_owned(),
+            "app|c.dart".to_owned(),
+            "app|d.dart".to_owned(),
+            "app|f.dart".to_owned(),
+        ];
+        let merged: Vec<&str> = SortedMerge::new(&left, &right).collect();
+        assert_eq!(
+            merged,
+            vec![
+                "app|a.dart",
+                "app|b.dart",
+                "app|c.dart",
+                "app|d.dart",
+                "app|e.dart",
+                "app|f.dart",
+            ]
+        );
     }
 
     #[test]
