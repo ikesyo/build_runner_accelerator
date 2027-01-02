@@ -28,7 +28,7 @@ Future<void> main(List<String> args) async {
           );
           stdout.writeln(held != null ? 'acquired' : 'timeout');
           await stdout.flush();
-        case 'lock-then-unlock-after':
+        case 'lock-until-release-file':
           await held?.close();
           held = await acquireFileLock(
             lockFile,
@@ -37,11 +37,16 @@ Future<void> main(List<String> args) async {
           );
           stdout.writeln(held != null ? 'acquired' : 'timeout');
           await stdout.flush();
-          final holdMs = int.parse(parts[1]);
-          Future<void>.delayed(Duration(milliseconds: holdMs), () async {
-            await held?.close();
-            held = null;
-          });
+          // Release only when the parent creates the request marker, then
+          // confirm with the released marker. This keeps the parent's
+          // timing independent of any fixed hold duration.
+          final request = File(parts[1]);
+          while (!request.existsSync()) {
+            await Future<void>.delayed(const Duration(milliseconds: 5));
+          }
+          await held?.close();
+          held = null;
+          File(parts[2]).createSync();
         case 'unlock':
           await held?.close();
           held = null;

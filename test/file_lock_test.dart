@@ -189,12 +189,22 @@ void main() {
 
   test('no new attempt starts after the deadline expires', () async {
     final lockPath = '${dir.path}/expired.lock';
+    final releaseRequest = File('${dir.path}/release-request');
+    final released = File('${dir.path}/released');
     final holder = await start(lockPath);
-    // Holder releases at ~120ms, after the contender's 50ms deadline.
-    expect(await command(holder, 'lock-then-unlock-after 120'), 'acquired');
+    // The holder keeps the lock until the retry callback below asks for
+    // the release via marker files, so the first attempt always fails
+    // regardless of how long this process stalls before making it.
+    expect(
+      await command(
+        holder,
+        'lock-until-release-file ${releaseRequest.path} ${released.path}',
+      ),
+      'acquired',
+    );
 
-    // The retry callback blocks this isolate past both the deadline and
-    // the holder's release, simulating a badly delayed wakeup. The next
+    // The retry callback releases the holder, then blocks this isolate
+    // past the 50ms deadline, simulating a badly delayed wakeup. The next
     // attempt must not start even though the lock is now free.
     var blocked = false;
     final handle = await acquireExclusiveFileLock(
@@ -203,6 +213,14 @@ void main() {
       retryDelay: (_) {
         if (!blocked) {
           blocked = true;
+          releaseRequest.createSync();
+          final wait = Stopwatch()..start();
+          while (!released.existsSync()) {
+            if (wait.elapsed > const Duration(seconds: 10)) {
+              throw StateError('holder did not release the lock');
+            }
+            sleep(const Duration(milliseconds: 5));
+          }
           sleep(const Duration(milliseconds: 300));
         }
         return Duration.zero;
