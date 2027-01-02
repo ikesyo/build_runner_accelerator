@@ -80,43 +80,99 @@ class AnalysisStartupGate {
     return AnalysisStartupLease._(this);
   }
 
+  static Duration _backoffDelay(Duration elapsed) {
+    final baseMs = elapsed < const Duration(milliseconds: 10)
+        ? 2
+        : elapsed < const Duration(milliseconds: 50)
+        ? 5
+        : elapsed < const Duration(milliseconds: 200)
+        ? 10
+        : 25;
+    // Small deterministic per-process jitter spreads synchronized retries
+    // when multiple workers wake after a cold owner releases.
+    return Duration(milliseconds: baseMs + (pid % 3));
+  }
+
   Future<RandomAccessFile?> _acquire(
     Duration timeout,
     Iterable<String>? ownClosure,
   ) async {
+    final file = File(lockPath);
+    final deadline = Stopwatch()..start();
     RandomAccessFile? handle;
+    Future<void> closeHandle() async {
+      final current = handle;
+      handle = null;
+      await current?.close();
+    }
+
     try {
-      handle = await acquireExclusiveFileLock(
-        File(lockPath),
-        timeout: Duration.zero,
-      );
-      if (handle == null) {
-        if (ownClosure != null && !_ownerCovers(ownClosure)) {
-          _independent = true;
+      while (true) {
+        // Probe under a shared lock first so warm workers pass concurrently.
+        handle = await acquireSharedFileLock(file, timeout: Duration.zero);
+        if (handle == null) {
+          // Shared lock contended: an exclusive cold owner currently holds it.
+          if (ownClosure != null && !_ownerCovers(ownClosure)) {
+            _independent = true;
+            _ready = true;
+            return null;
+          }
+          final remaining = timeout - deadline.elapsed;
+          if (remaining <= Duration.zero) {
+            _ready = true;
+            return null;
+          }
+          handle = await acquireSharedFileLock(
+            file,
+            timeout: remaining,
+            retryDelay: (_) => _backoffDelay(deadline.elapsed),
+          );
+          if (handle == null) {
+            _ready = true;
+            return null;
+          }
+        }
+
+        // Check warmth while holding the shared lock so readers see entries
+        // published before any exclusive owner released.
+        if (isWarm()) {
+          await closeHandle();
           _ready = true;
           return null;
         }
-        handle = await acquireExclusiveFileLock(
-          File(lockPath),
-          timeout: timeout,
-        );
+
+        // Cold: release the shared lock before attempting exclusive ownership
+        // so this process never holds two startup-lock handles at once.
+        await closeHandle();
+        handle = await acquireExclusiveFileLock(file, timeout: Duration.zero);
+        if (handle != null) {
+          // Recheck under exclusive ownership in case a sibling warmed the
+          // cache between releasing the shared lock and acquiring exclusive.
+          if (isWarm()) {
+            await closeHandle();
+            _ready = true;
+            return null;
+          }
+          _publishClosure(ownClosure);
+          final acquired = handle;
+          handle = null;
+          return _handle = acquired;
+        }
+
+        // Exclusive attempt contended (transient shared readers or a cold
+        // owner won). Back off and re-probe shared so coverage remains
+        // available on the next iteration.
+        final remaining = timeout - deadline.elapsed;
+        if (remaining <= Duration.zero) {
+          _ready = true;
+          return null;
+        }
+        final delay = _backoffDelay(deadline.elapsed);
+        await Future<void>.delayed(delay < remaining ? delay : remaining);
       }
-      if (handle == null) {
-        _ready = true;
-        return null;
-      }
-      // Check only after taking ownership: the previous owner may still be
-      // writing its first library even if some linked entries already exist.
-      if (isWarm()) {
-        await handle.close();
-        _ready = true;
-        return null;
-      }
-      _publishClosure(ownClosure);
-      return _handle = handle;
     } on FileSystemException {
       try {
-        await handle?.close();
+        await closeHandle();
       } on FileSystemException {
         // Best-effort close.
       }
@@ -125,7 +181,7 @@ class AnalysisStartupGate {
       return null;
     } catch (_) {
       try {
-        await handle?.close();
+        await closeHandle();
       } on FileSystemException {
         // Best-effort close.
       }

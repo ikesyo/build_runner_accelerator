@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -42,12 +43,18 @@ void main() {
     await dir.delete(recursive: true);
   });
 
-  Future<(Process, StreamQueue<String>)> start({bool timeout = false}) async {
+  Future<(Process, StreamQueue<String>)> start({
+    bool timeout = false,
+    bool fresh = false,
+    (String, String)? barrier,
+  }) async {
     final process = await Process.start(Platform.resolvedExecutable, [
       '--packages=$config',
       script,
       dir.path,
       if (timeout) 'timeout',
+      if (fresh) 'fresh',
+      if (barrier != null) 'barrier=${barrier.$1},${barrier.$2}',
     ]);
     children.add(process);
     process.stderr.transform(utf8.decoder).listen((text) => fail(text));
@@ -180,7 +187,7 @@ void main() {
     await command(waiter, 'acquire', 'waiting');
     expect(
       await waiter.$2.next,
-      'warm',
+      'timeout',
     ); // Timeout fallback, owner still holds.
     leases.last!.release();
     expect(await gate.acquire(), isNull);
@@ -310,5 +317,169 @@ void main() {
     },
     // Uses POSIX process termination.
     skip: Platform.isWindows,
+  );
+
+  test(
+    'six warm workers pass the locked warmth check concurrently under shared lock',
+    () async {
+      final seed = PackedAnalysisByteStore(dir.path);
+      seed.putGet('library.linked', Uint8List.fromList([42]));
+      seed.close();
+
+      final releasePath = '${dir.path}/barrier.release';
+      final markers = [
+        for (var i = 0; i < 6; i++) '${dir.path}/barrier-$i.marker',
+      ];
+      final workers = await Future.wait([
+        for (var i = 0; i < 6; i++) start(barrier: (markers[i], releasePath)),
+      ]);
+      for (final worker in workers) {
+        await command(worker, 'acquire', 'waiting');
+      }
+
+      // All six workers must reach the synchronous barrier inside isWarm()
+      // simultaneously; an exclusive lock would serialize and deadlock here.
+      final deadline = Stopwatch()..start();
+      while (markers.any((path) => !File(path).existsSync())) {
+        if (deadline.elapsed > const Duration(seconds: 10)) {
+          fail(
+            'Only ${markers.where((path) => File(path).existsSync()).length}/6 '
+            'warm workers reached the barrier concurrently',
+          );
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      File(releasePath).writeAsStringSync('go');
+      final results = await Future.wait([
+        for (final worker in workers)
+          worker.$2.next.timeout(const Duration(seconds: 30)),
+      ]);
+      expect(results, everyElement('warm'));
+      for (final worker in workers) {
+        await command(worker, 'read', 'hit');
+      }
+    },
+  );
+
+  test(
+    'covered waiters pass concurrently after cold owner writes and releases',
+    () async {
+      final owner = await start();
+      final releasePath = '${dir.path}/covered-barrier.release';
+      final markers = [
+        for (var i = 0; i < 3; i++) '${dir.path}/covered-$i.marker',
+      ];
+      final waiters = await Future.wait([
+        for (var i = 0; i < 3; i++) start(barrier: (markers[i], releasePath)),
+      ]);
+
+      await command(owner, 'acquire a,b,c,d,e,f,g,h,i,j', 'waiting');
+      expect(await owner.$2.next, 'owner');
+      for (final waiter in waiters) {
+        await command(waiter, 'acquire a,b,c,d,e,f,g,h,i,x', 'waiting');
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(markers.any((path) => File(path).existsSync()), isFalse);
+
+      await command(owner, 'write', 'written');
+      await command(owner, 'release', 'released');
+
+      // All covered waiters must enter the shared warm check concurrently.
+      final deadline = Stopwatch()..start();
+      while (markers.any((path) => !File(path).existsSync())) {
+        if (deadline.elapsed > const Duration(seconds: 10)) {
+          fail('Not all covered waiters reached the warm barrier concurrently');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+
+      File(releasePath).writeAsStringSync('go');
+      final results = await Future.wait([
+        for (final waiter in waiters)
+          waiter.$2.next.timeout(const Duration(seconds: 30)),
+      ]);
+      expect(results, everyElement('warm'));
+      for (final waiter in waiters) {
+        await command(waiter, 'read', 'hit');
+      }
+    },
+  );
+
+  test(
+    'when cold owner releases without warming, exactly one successor takes ownership',
+    () async {
+      final owner = await start();
+      final waiters = await Future.wait([start(), start(), start()]);
+      await command(owner, 'acquire', 'waiting');
+      expect(await owner.$2.next, 'owner');
+      for (final waiter in waiters) {
+        await command(waiter, 'acquire', 'waiting');
+      }
+      await command(owner, 'release', 'released');
+
+      // Race the waiters' next stdout line to find the single successor owner.
+      final first = Completer<(int, String)>();
+      final pending = <Future<String>>[];
+      for (var i = 0; i < waiters.length; i++) {
+        final future = waiters[i].$2.next.timeout(const Duration(seconds: 30));
+        pending.add(future);
+        future.then((value) {
+          if (!first.isCompleted) first.complete((i, value));
+        });
+      }
+      final (successorIndex, successorResult) = await first.future.timeout(
+        const Duration(seconds: 10),
+      );
+      expect(successorResult, 'owner');
+
+      // Other waiters must remain blocked while the successor holds ownership.
+      final otherCompleted = <int>[];
+      for (var i = 0; i < waiters.length; i++) {
+        if (i == successorIndex) continue;
+        pending[i].then((_) => otherCompleted.add(i));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(otherCompleted, isEmpty);
+
+      await command(waiters[successorIndex], 'write', 'written');
+      await command(waiters[successorIndex], 'release', 'released');
+
+      for (var i = 0; i < waiters.length; i++) {
+        if (i == successorIndex) continue;
+        expect(await pending[i], 'warm');
+        await command(waiters[i], 'read', 'hit');
+      }
+    },
+  );
+
+  test(
+    'six fresh warm workers attach without pre-get and all pass warm with read hits',
+    () async {
+      final seed = PackedAnalysisByteStore(dir.path);
+      seed.putGet('library.linked', Uint8List.fromList([42]));
+      seed.close();
+
+      final workers = await Future.wait([
+        for (var i = 0; i < 6; i++) start(fresh: true),
+      ]);
+      for (final worker in workers) {
+        worker.$1.stdin.writeln('acquire');
+      }
+      for (final worker in workers) {
+        expect(
+          await worker.$2.next.timeout(const Duration(seconds: 30)),
+          'waiting',
+        );
+      }
+      final results = await Future.wait([
+        for (final worker in workers)
+          worker.$2.next.timeout(const Duration(seconds: 30)),
+      ]);
+      expect(results, everyElement('warm'));
+      for (final worker in workers) {
+        await command(worker, 'read', 'hit');
+      }
+    },
   );
 }

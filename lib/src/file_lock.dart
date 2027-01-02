@@ -1,8 +1,9 @@
 import 'dart:async';
 import 'dart:io';
 
-/// Whether a non-blocking exclusive lock failed because another process owns
-/// the range (fcntl EAGAIN/EACCES on POSIX; ERROR_LOCK_VIOLATION on Windows).
+/// Whether a non-blocking file lock failed because another process owns a
+/// conflicting lock (fcntl EAGAIN/EACCES on POSIX; ERROR_LOCK_VIOLATION on
+/// Windows).
 bool isLockContention(FileSystemException error, {String? operatingSystem}) {
   final code = error.osError?.errorCode;
   return switch (operatingSystem ?? Platform.operatingSystem) {
@@ -13,18 +14,28 @@ bool isLockContention(FileSystemException error, {String? operatingSystem}) {
   };
 }
 
-/// Acquires a non-blocking exclusive lock on [file], retrying while another
-/// process holds it until [timeout] elapses.
+/// Acquires a non-blocking [FileLock.shared] or [FileLock.exclusive] lock on
+/// [file], retrying on contention until [timeout] elapses.
 ///
+/// Always makes at least one attempt, even when [timeout] is [Duration.zero].
+/// Contention sleeps are clamped to the remaining time before [timeout].
 /// Returns `null` on timeout when [throwOnTimeout] is false; otherwise throws
 /// [TimeoutException]. Non-contention [FileSystemException]s are rethrown.
-Future<RandomAccessFile?> acquireExclusiveFileLock(
+Future<RandomAccessFile?> acquireFileLock(
   File file, {
+  required FileLock mode,
   required Duration timeout,
   Duration Function(Duration elapsed)? retryDelay,
   bool reopenPerAttempt = false,
   bool throwOnTimeout = false,
 }) async {
+  if (mode != FileLock.shared && mode != FileLock.exclusive) {
+    throw ArgumentError.value(
+      mode,
+      'mode',
+      'Only non-blocking FileLock.shared and FileLock.exclusive are supported',
+    );
+  }
   await file.parent.create(recursive: true);
   final elapsed = Stopwatch()..start();
   final delayFor = retryDelay ?? (_) => const Duration(milliseconds: 25);
@@ -33,7 +44,7 @@ Future<RandomAccessFile?> acquireExclusiveFileLock(
     while (true) {
       handle ??= await file.open(mode: FileMode.append);
       try {
-        await handle.lock(FileLock.exclusive);
+        await handle.lock(mode);
         final acquired = handle;
         handle = null;
         return acquired;
@@ -48,13 +59,19 @@ Future<RandomAccessFile?> acquireExclusiveFileLock(
           }
         }
         if (!isLockContention(error)) rethrow;
-        if (elapsed.elapsed >= timeout) {
+        final now = elapsed.elapsed;
+        final remaining = timeout - now;
+        if (remaining <= Duration.zero) {
           if (throwOnTimeout) {
             throw TimeoutException('Timed out waiting for lock: ${file.path}');
           }
           return null;
         }
-        await Future<void>.delayed(delayFor(elapsed.elapsed));
+        final requested = delayFor(now);
+        final delay = requested <= Duration.zero
+            ? Duration.zero
+            : (requested < remaining ? requested : remaining);
+        await Future<void>.delayed(delay);
       }
     }
   } finally {
@@ -65,3 +82,37 @@ Future<RandomAccessFile?> acquireExclusiveFileLock(
     }
   }
 }
+
+/// Acquires a non-blocking exclusive lock on [file], retrying while another
+/// process holds a conflicting lock until [timeout] elapses.
+Future<RandomAccessFile?> acquireExclusiveFileLock(
+  File file, {
+  required Duration timeout,
+  Duration Function(Duration elapsed)? retryDelay,
+  bool reopenPerAttempt = false,
+  bool throwOnTimeout = false,
+}) => acquireFileLock(
+  file,
+  mode: FileLock.exclusive,
+  timeout: timeout,
+  retryDelay: retryDelay,
+  reopenPerAttempt: reopenPerAttempt,
+  throwOnTimeout: throwOnTimeout,
+);
+
+/// Acquires a non-blocking shared lock on [file], retrying while another
+/// process holds an exclusive lock until [timeout] elapses.
+Future<RandomAccessFile?> acquireSharedFileLock(
+  File file, {
+  required Duration timeout,
+  Duration Function(Duration elapsed)? retryDelay,
+  bool reopenPerAttempt = false,
+  bool throwOnTimeout = false,
+}) => acquireFileLock(
+  file,
+  mode: FileLock.shared,
+  timeout: timeout,
+  retryDelay: retryDelay,
+  reopenPerAttempt: reopenPerAttempt,
+  throwOnTimeout: throwOnTimeout,
+);
