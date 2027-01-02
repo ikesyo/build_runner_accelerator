@@ -8,10 +8,14 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 // New publications use BLAKE3. Format 1 is accepted only to complete rollback
 // of an interrupted publication; it is never written or reused as cache state.
 const JOURNAL_VERSION: u32 = 2;
+const MAX_STAGING_ATTEMPTS: u32 = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,11 +137,10 @@ fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn read_optional_cached(
-    path: &Path,
-    verified_dirs: &mut HashSet<PathBuf>,
-) -> io::Result<Option<Vec<u8>>> {
-    check_parent_dirs_cached(path, verified_dirs)?;
+/// Reads `path` after its parent chain has already been verified under the
+/// workspace lock. Still checks the leaf via `symlink_metadata` so symlinks
+/// and non-regular files are rejected without following links.
+fn read_optional_leaf(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(io::Error::other(format!("symlink at {}", path.display())));
@@ -159,6 +162,14 @@ fn read_optional_cached(
     }
 }
 
+fn read_optional_cached(
+    path: &Path,
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> io::Result<Option<Vec<u8>>> {
+    check_parent_dirs_cached(path, verified_dirs)?;
+    read_optional_leaf(path)
+}
+
 // Reserved by the journal before use. A fixed sibling name stays on the
 // destination filesystem, including when package directories are mount points.
 fn temporary(path: &Path) -> io::Result<PathBuf> {
@@ -169,10 +180,12 @@ fn temporary(path: &Path) -> io::Result<PathBuf> {
     Ok(path.with_file_name(format!(".{name}.build-runner-accelerator-commit.tmp")))
 }
 
-fn require_unreserved(path: &Path, verified_dirs: &mut HashSet<PathBuf>) -> io::Result<()> {
-    let path = temporary(path)?;
-    check_parent_dirs_cached(&path, verified_dirs)?;
-    match fs::symlink_metadata(&path) {
+fn require_unreserved_temporary(
+    path: &Path,
+    verified_dirs: &mut HashSet<PathBuf>,
+) -> io::Result<()> {
+    check_parent_dirs_cached(path, verified_dirs)?;
+    match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -243,6 +256,233 @@ pub(super) enum Change<'a> {
     },
 }
 
+/// Lazy, retryable undo-directory creation shared across preparation workers.
+/// Failures are never cached, so a serial retry after descriptor exhaustion
+/// re-attempts directory creation.
+struct UndoDirInit<'a> {
+    dir: &'a Path,
+    ready: AtomicBool,
+    lock: Mutex<()>,
+}
+
+impl<'a> UndoDirInit<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            ready: AtomicBool::new(false),
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn ensure_created(&self) -> io::Result<()> {
+        if self.ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self
+            .lock
+            .lock()
+            .map_err(|_| io::Error::other("undo directory state lock poisoned"))?;
+        if !self.ready.load(Ordering::Acquire) {
+            fs::create_dir_all(self.dir)?;
+            self.ready.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+/// Metadata produced for one change during per-change preparation. Never holds
+/// file bytes so each worker retains at most one file's contents in memory.
+enum PreparedChange {
+    Skip,
+    Retained {
+        before: Option<String>,
+        staging: Option<PathBuf>,
+    },
+}
+
+struct ChunkResult<R> {
+    start: usize,
+    end: usize,
+    completed: Vec<R>,
+    failure: Option<io::Error>,
+}
+
+/// Unique private staging name inside the undo directory. Cannot collide with
+/// dense journal backup names (digits), `"graph"`, or `"journal.json"`.
+fn staging_backup_name(pid: u32, change_index: usize, attempt: u32) -> String {
+    if attempt == 0 {
+        format!(".prepare-{pid}-{change_index}")
+    } else {
+        format!(".prepare-{pid}-{change_index}-{attempt}")
+    }
+}
+
+fn write_staging_backup(dir: &Path, change_index: usize, bytes: &[u8]) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    for attempt in 0..MAX_STAGING_ATTEMPTS {
+        let staging = dir.join(staging_backup_name(pid, change_index, attempt));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return Ok(staging);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "exhausted undo backup staging names for change {change_index} in {}",
+            dir.display()
+        ),
+    ))
+}
+
+fn prepare_single_change(
+    change_index: usize,
+    path: &Path,
+    change: &Change<'_>,
+    undo_dir: &UndoDirInit<'_>,
+) -> io::Result<PreparedChange> {
+    let before = read_optional_leaf(path)?;
+    if let Change::Write {
+        bytes,
+        remove_first,
+        ..
+    } = change
+        && !remove_first
+        && before.as_deref() == Some(*bytes)
+    {
+        return Ok(PreparedChange::Skip);
+    }
+    let (before_digest, staging) = match before {
+        Some(bytes) => {
+            undo_dir.ensure_created()?;
+            let staging = write_staging_backup(undo_dir.dir, change_index, &bytes)?;
+            let digest = digest_bytes(&bytes);
+            (Some(digest), Some(staging))
+        }
+        None => (None, None),
+    };
+    Ok(PreparedChange::Retained {
+        before: before_digest,
+        staging,
+    })
+}
+
+fn run_prepare_chunk<T, R>(
+    start: usize,
+    chunk: &[T],
+    op: &(impl Fn(usize, &T) -> io::Result<R> + Sync),
+) -> ChunkResult<R> {
+    let mut completed = Vec::with_capacity(chunk.len());
+    for (offset, item) in chunk.iter().enumerate() {
+        match op(start + offset, item) {
+            Ok(result) => completed.push(result),
+            Err(error) => {
+                return ChunkResult {
+                    start,
+                    end: start + chunk.len(),
+                    completed,
+                    failure: Some(error),
+                };
+            }
+        }
+    }
+    ChunkResult {
+        start,
+        end: start + chunk.len(),
+        completed,
+        failure: None,
+    }
+}
+
+/// Resolves ordered chunk outcomes in ascending index order. Already-completed
+/// prefixes are kept without re-running. When a chunk stopped on descriptor
+/// exhaustion (`EMFILE`/`ENFILE`), its remaining items are retried serially in
+/// index order before inspecting later chunks, preserving first-error
+/// precedence: an earlier fatal error beats a later exhaustion, and an earlier
+/// exhausted item whose serial retry fails beats a later fatal error.
+fn resolve_prepared_chunks<R>(
+    mut chunks: Vec<ChunkResult<R>>,
+    mut retry: impl FnMut(usize) -> io::Result<R>,
+) -> io::Result<Vec<R>> {
+    chunks.sort_by_key(|chunk| chunk.start);
+    let total = chunks.iter().map(|chunk| chunk.end - chunk.start).sum();
+    let mut results = Vec::with_capacity(total);
+    for chunk in chunks {
+        let next_index = chunk.start + chunk.completed.len();
+        results.extend(chunk.completed);
+        if let Some(error) = chunk.failure {
+            if crate::snapshot::is_descriptor_exhaustion(&error) {
+                for index in next_index..chunk.end {
+                    results.push(retry(index)?);
+                }
+            } else {
+                return Err(error);
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Executes per-change preparation across bounded contiguous chunks, joining
+/// every worker before selecting a deterministic first error or retrying
+/// descriptor-exhausted chunks serially.
+fn run_ordered_prepare<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    op: impl Fn(usize, &T) -> io::Result<R> + Sync,
+) -> io::Result<Vec<R>> {
+    if workers <= 1 || items.len() <= 1 {
+        let mut results = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            results.push(op(index, item)?);
+        }
+        return Ok(results);
+    }
+    let chunk_size = items.len().div_ceil(workers);
+    let mut panic_error = None;
+    let chunks = thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut completed_chunks = Vec::new();
+        let op = &op;
+        let mut start = 0;
+        for chunk in items.chunks(chunk_size) {
+            let chunk_start = start;
+            start += chunk.len();
+            // Thread creation failure must not fail an otherwise viable prepare.
+            match thread::Builder::new()
+                .spawn_scoped(scope, move || run_prepare_chunk(chunk_start, chunk, op))
+            {
+                Ok(handle) => handles.push(handle),
+                Err(_) => completed_chunks.push(run_prepare_chunk(chunk_start, chunk, op)),
+            }
+        }
+        // Join every worker before inspecting outcomes or reporting a panic.
+        for handle in handles {
+            match handle.join() {
+                Ok(chunk) => completed_chunks.push(chunk),
+                Err(_) => {
+                    panic_error.get_or_insert_with(|| {
+                        io::Error::other("undo preparation thread panicked")
+                    });
+                }
+            }
+        }
+        completed_chunks
+    });
+    if let Some(error) = panic_error {
+        return Err(error);
+    }
+    resolve_prepared_chunks(chunks, |index| op(index, &items[index]))
+}
+
 /// Publish the journal only after every backup is complete. An interrupted
 /// preparation has changed no outputs and its unreferenced backups can be reused.
 /// Returns exactly the destinations requiring publication. Equality uses the
@@ -251,6 +491,34 @@ pub(super) fn prepare(
     graph: &Path,
     changes: BTreeMap<PathBuf, Change<'_>>,
     verified_graph_hash: Option<&[u8; 32]>,
+) -> io::Result<BTreeSet<PathBuf>> {
+    prepare_with_parallelism(
+        graph,
+        changes,
+        verified_graph_hash,
+        super::commit::commit_io_parallelism(),
+    )
+}
+
+/// Stage-wise deterministic error precedence (replaces strict serial
+/// interleaving across changes and dense backup writes):
+/// 1. Serial validation: pending journal, graph/undo overlaps, reserved
+///    temporary paths (including parent-dir symlink checks for every change),
+///    and undo-directory symlink check.
+/// 2. Per-change preparation (concurrent when above the commit I/O threshold):
+///    leaf symlink/regular-file check, read before-bytes, skip unchanged
+///    writes, lazy undo-dir creation, exclusive staging backup write, and
+///    before-digest hashing. The earliest failing change in sorted `BTreeMap`
+///    path order wins regardless of worker timing.
+/// 3. Serial dense finalization: in retained entry order, validate each dense
+///    target leaf (`dir/{index}`) and rename its staging file into place.
+/// 4. Serial graph backup.
+/// 5. Atomic `journal.json` publication.
+fn prepare_with_parallelism(
+    graph: &Path,
+    changes: BTreeMap<PathBuf, Change<'_>>,
+    verified_graph_hash: Option<&[u8; 32]>,
+    parallelism: usize,
 ) -> io::Result<BTreeSet<PathBuf>> {
     if pending(graph) {
         return Err(io::Error::other(
@@ -280,7 +548,7 @@ pub(super) fn prepare(
     // Cache verified real parent directories for this prepare call under the
     // workspace lock; leaf paths and missing directories are never cached.
     let mut verified_dirs = HashSet::new();
-    require_unreserved(graph, &mut verified_dirs)?;
+    require_unreserved_temporary(&graph_temp, &mut verified_dirs)?;
     for path in changes.keys() {
         let temp = temporary(path)?;
         if occupied.contains(temp.as_path()) || graph.starts_with(&temp) || dir.starts_with(&temp) {
@@ -288,43 +556,45 @@ pub(super) fn prepare(
                 "commit temporary path overlaps another output",
             ));
         }
-        require_unreserved(path, &mut verified_dirs)?;
+        // `temp` is a sibling of `path`, so checking `temp`'s parent chain also
+        // verifies `path`'s parent chain before workers perform leaf-only reads.
+        debug_assert_eq!(temp.parent(), path.parent());
+        require_unreserved_temporary(&temp, &mut verified_dirs)?;
     }
     check_no_symlinks_cached(&dir, &mut verified_dirs)?;
+
+    let changes: Vec<(PathBuf, Change<'_>)> = changes.into_iter().collect();
+    let workers = super::commit::commit_io_worker_count(changes.len(), parallelism);
+    let undo_dir = UndoDirInit::new(&dir);
+    let prepared = run_ordered_prepare(&changes, workers, |index, (path, change)| {
+        prepare_single_change(index, path, change, &undo_dir)
+    })?;
+
     let mut entries = Vec::new();
-    for (path, change) in changes {
-        let before = read_optional_cached(&path, &mut verified_dirs)?;
+    for ((path, change), prepared) in changes.into_iter().zip(prepared) {
+        let PreparedChange::Retained { before, staging } = prepared else {
+            continue;
+        };
         let after = match change {
-            Change::Write {
-                bytes,
-                digest,
-                remove_first,
-            } => {
-                if !remove_first && before.as_deref() == Some(bytes) {
-                    continue;
-                }
-                Some(digest)
-            }
+            Change::Write { digest, .. } => Some(digest),
             Change::Delete => None,
         };
-        if entries.is_empty() {
-            fs::create_dir_all(&dir)?;
-        }
         let index = entries.len();
-        if let Some(bytes) = &before {
-            let path = dir.join(index.to_string());
-            check_no_symlinks_cached(&path, &mut verified_dirs)?;
-            fs::write(path, bytes)?;
+        if let Some(staging) = staging {
+            let dense_path = dir.join(index.to_string());
+            check_no_symlinks_cached(&dense_path, &mut verified_dirs)?;
+            fs::rename(&staging, &dense_path)?;
         }
         entries.push(Entry {
             path,
-            before: before.as_deref().map(digest_bytes),
+            before,
             after,
         });
     }
     if entries.is_empty() {
         return Ok(BTreeSet::new());
     }
+    undo_dir.ensure_created()?;
     let destinations = entries.iter().map(|entry| entry.path.clone()).collect();
     let before_graph = read_optional_cached(graph, &mut verified_dirs)?;
     let (graph_digest, discard_graph_on_recovery) = match before_graph {
@@ -1361,5 +1631,619 @@ mod tests {
         let err = prepare(&dir_fixture.graph(), BTreeMap::new(), None).unwrap_err();
         assert!(err.to_string().contains("symlink at"));
         assert_eq!(fs::read_dir(&target_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn parallel_prepare_and_recover_mixed_changes_matches_dense_layout() {
+        let fixture = Fixture::new();
+        let shared = fixture.0.path().join("lib/shared");
+        let nested = shared.join("nested");
+        let other = fixture.0.path().join("lib/other");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        let mut state = GraphState {
+            schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
+            config_digest: "cfg-parallel".to_owned(),
+            ..Default::default()
+        };
+        state.save(&fixture.graph()).unwrap();
+        let original_graph = fs::read(fixture.graph()).unwrap();
+
+        let groups = 16;
+        let mut new_paths = Vec::new();
+        let mut overwrite_paths = Vec::new();
+        let mut unchanged_paths = Vec::new();
+        let mut delete_existing_paths = Vec::new();
+        let mut delete_absent_paths = Vec::new();
+        let mut remove_first_same_paths = Vec::new();
+        let mut expected_destinations = BTreeSet::new();
+        let mut expected_before_bytes: BTreeMap<PathBuf, Option<Vec<u8>>> = BTreeMap::new();
+
+        for i in 0..groups {
+            let parent = match i % 3 {
+                0 => &shared,
+                1 => &nested,
+                _ => &other,
+            };
+
+            let new_path = parent.join(format!("a_new_{i:02}.g.dart"));
+            expected_destinations.insert(new_path.clone());
+            expected_before_bytes.insert(new_path.clone(), None);
+            new_paths.push(new_path);
+
+            let overwrite_path = parent.join(format!("b_overwrite_{i:02}.g.dart"));
+            let old_bytes = format!("old-overwrite-{i}").into_bytes();
+            fs::write(&overwrite_path, &old_bytes).unwrap();
+            expected_destinations.insert(overwrite_path.clone());
+            expected_before_bytes.insert(overwrite_path.clone(), Some(old_bytes));
+            overwrite_paths.push(overwrite_path);
+
+            let unchanged_path = parent.join(format!("c_unchanged_{i:02}.g.dart"));
+            fs::write(&unchanged_path, format!("same-unchanged-{i}")).unwrap();
+            unchanged_paths.push(unchanged_path);
+
+            let delete_existing = parent.join(format!("d_delete_existing_{i:02}.g.dart"));
+            let del_bytes = format!("old-delete-{i}").into_bytes();
+            fs::write(&delete_existing, &del_bytes).unwrap();
+            expected_destinations.insert(delete_existing.clone());
+            expected_before_bytes.insert(delete_existing.clone(), Some(del_bytes));
+            delete_existing_paths.push(delete_existing);
+
+            let delete_absent = parent.join(format!("e_delete_absent_{i:02}.g.dart"));
+            expected_destinations.insert(delete_absent.clone());
+            expected_before_bytes.insert(delete_absent.clone(), None);
+            delete_absent_paths.push(delete_absent);
+
+            let remove_first_same = parent.join(format!("f_remove_first_{i:02}.g.dart"));
+            let rf_bytes = format!("same-remove-first-{i}").into_bytes();
+            fs::write(&remove_first_same, &rf_bytes).unwrap();
+            expected_destinations.insert(remove_first_same.clone());
+            expected_before_bytes.insert(remove_first_same.clone(), Some(rf_bytes));
+            remove_first_same_paths.push(remove_first_same);
+        }
+
+        let new_bytes: Vec<Vec<u8>> = (0..groups)
+            .map(|i| format!("created-new-{i}").into_bytes())
+            .collect();
+        let overwrite_bytes: Vec<Vec<u8>> = (0..groups)
+            .map(|i| format!("updated-overwrite-{i}").into_bytes())
+            .collect();
+        let unchanged_bytes: Vec<Vec<u8>> = (0..groups)
+            .map(|i| format!("same-unchanged-{i}").into_bytes())
+            .collect();
+        let remove_first_bytes: Vec<Vec<u8>> = (0..groups)
+            .map(|i| format!("same-remove-first-{i}").into_bytes())
+            .collect();
+
+        let mut changes = BTreeMap::new();
+        for i in 0..groups {
+            changes.insert(new_paths[i].clone(), write(&new_bytes[i], false));
+            changes.insert(
+                overwrite_paths[i].clone(),
+                write(&overwrite_bytes[i], false),
+            );
+            changes.insert(
+                unchanged_paths[i].clone(),
+                write(&unchanged_bytes[i], false),
+            );
+            changes.insert(delete_existing_paths[i].clone(), Change::Delete);
+            changes.insert(delete_absent_paths[i].clone(), Change::Delete);
+            changes.insert(
+                remove_first_same_paths[i].clone(),
+                write(&remove_first_bytes[i], true),
+            );
+        }
+        assert_eq!(changes.len(), 96);
+        assert_eq!(
+            super::super::commit::commit_io_worker_count(
+                changes.len(),
+                super::super::commit::MAX_COMMIT_IO_WORKERS
+            ),
+            super::super::commit::MAX_COMMIT_IO_WORKERS
+        );
+
+        let destinations = prepare_with_parallelism(
+            &fixture.graph(),
+            changes,
+            state.verified_disk_hash(),
+            super::super::commit::MAX_COMMIT_IO_WORKERS,
+        )
+        .unwrap();
+        assert_eq!(destinations, expected_destinations);
+
+        let dir = directory(&fixture.graph());
+        let journal: Journal =
+            serde_json::from_slice(&fs::read(dir.join("journal.json")).unwrap()).unwrap();
+        assert_eq!(journal.version, JOURNAL_VERSION);
+        assert_eq!(journal.entries.len(), expected_destinations.len());
+        // Verify dense backup indices (counting retained entries with before=None)
+        // and confirm no staging files remain after successful prepare.
+        for (index, entry) in journal.entries.iter().enumerate() {
+            let expected_before = expected_before_bytes.get(&entry.path).unwrap();
+            let backup_path = dir.join(index.to_string());
+            match expected_before {
+                Some(bytes) => {
+                    assert_eq!(entry.before, Some(digest_bytes(bytes)));
+                    assert_eq!(fs::read(&backup_path).unwrap(), *bytes);
+                }
+                None => {
+                    assert!(entry.before.is_none());
+                    assert!(!backup_path.exists());
+                }
+            }
+        }
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".prepare-"),
+                "unexpected leftover staging file: {name}"
+            );
+        }
+
+        // Simulate partial publication + external edits to unjournaled unchanged files.
+        for i in 0..groups {
+            fs::write(&new_paths[i], &new_bytes[i]).unwrap();
+            fs::write(&overwrite_paths[i], &overwrite_bytes[i]).unwrap();
+            fs::remove_file(&delete_existing_paths[i]).unwrap();
+            fs::remove_file(&remove_first_same_paths[i]).unwrap();
+            fs::write(&unchanged_paths[i], format!("external-{i}")).unwrap();
+        }
+        fs::write(fixture.graph(), b"partial graph").unwrap();
+
+        recover(&fixture.graph()).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(fs::read(fixture.graph()).unwrap(), original_graph);
+        for i in 0..groups {
+            assert!(!new_paths[i].exists());
+            assert_eq!(
+                fs::read(&overwrite_paths[i]).unwrap(),
+                format!("old-overwrite-{i}").as_bytes()
+            );
+            assert_eq!(
+                fs::read(&delete_existing_paths[i]).unwrap(),
+                format!("old-delete-{i}").as_bytes()
+            );
+            assert!(!delete_absent_paths[i].exists());
+            assert_eq!(
+                fs::read(&remove_first_same_paths[i]).unwrap(),
+                format!("same-remove-first-{i}").as_bytes()
+            );
+            assert_eq!(
+                fs::read(&unchanged_paths[i]).unwrap(),
+                format!("external-{i}").as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_prepare_all_unchanged_and_all_new_batches() {
+        // All-unchanged >= 64: undo dir is NOT created, empty destinations returned.
+        let unchanged_fixture = Fixture::new();
+        let unchanged_parent = unchanged_fixture.0.path().join("lib");
+        fs::create_dir_all(&unchanged_parent).unwrap();
+        let payloads: Vec<Vec<u8>> = (0..64)
+            .map(|i| format!("unchanged-payload-{i}").into_bytes())
+            .collect();
+        let mut unchanged_changes = BTreeMap::new();
+        for (i, payload) in payloads.iter().enumerate() {
+            let path = unchanged_parent.join(format!("file_{i:02}.g.dart"));
+            fs::write(&path, payload).unwrap();
+            unchanged_changes.insert(path, write(payload, false));
+        }
+        let destinations = prepare_with_parallelism(
+            &unchanged_fixture.graph(),
+            unchanged_changes,
+            None,
+            super::super::commit::MAX_COMMIT_IO_WORKERS,
+        )
+        .unwrap();
+        assert!(destinations.is_empty());
+        assert!(!directory(&unchanged_fixture.graph()).exists());
+
+        // All-new >= 64 (before=None): undo dir + journal created, no dense backups,
+        // and recovery removes every published output.
+        let all_new_fixture = Fixture::new();
+        let new_parent = all_new_fixture.0.path().join("lib");
+        fs::create_dir_all(&new_parent).unwrap();
+        let new_payloads: Vec<Vec<u8>> = (0..64)
+            .map(|i| format!("brand-new-{i}").into_bytes())
+            .collect();
+        let mut new_paths = Vec::with_capacity(64);
+        let mut new_changes = BTreeMap::new();
+        for (i, payload) in new_payloads.iter().enumerate() {
+            let path = new_parent.join(format!("new_{i:02}.g.dart"));
+            new_paths.push(path.clone());
+            new_changes.insert(path, write(payload, false));
+        }
+        let destinations = prepare_with_parallelism(
+            &all_new_fixture.graph(),
+            new_changes,
+            None,
+            super::super::commit::MAX_COMMIT_IO_WORKERS,
+        )
+        .unwrap();
+        assert_eq!(destinations.len(), 64);
+        let dir = directory(&all_new_fixture.graph());
+        assert!(dir.join("journal.json").is_file());
+        let dir_entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec!["journal.json".to_owned()]);
+
+        for (path, payload) in new_paths.iter().zip(&new_payloads) {
+            fs::write(path, payload).unwrap();
+        }
+        recover(&all_new_fixture.graph()).unwrap();
+        assert!(!dir.exists());
+        for path in &new_paths {
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn prepare_staging_name_collision_preserves_preexisting_files_and_symlinks() {
+        let fixture = Fixture::new();
+        let parent = fixture.0.path().join("lib");
+        fs::create_dir_all(&parent).unwrap();
+        let dir = directory(&fixture.graph());
+        fs::create_dir_all(&dir).unwrap();
+
+        let pid = std::process::id();
+        let colliding_regular = dir.join(staging_backup_name(pid, 0, 0));
+        fs::write(&colliding_regular, b"preexisting-regular-staging").unwrap();
+
+        #[cfg(unix)]
+        let (symlink_target, colliding_symlink) = {
+            use std::os::unix::fs::symlink;
+            let target = fixture.0.path().join("handwritten-target");
+            fs::write(&target, b"preexisting-symlink-target").unwrap();
+            let link = dir.join(staging_backup_name(pid, 0, 1));
+            symlink(&target, &link).unwrap();
+            (target, link)
+        };
+
+        let new_payloads: Vec<Vec<u8>> = (0..64)
+            .map(|i| format!("updated-{i}").into_bytes())
+            .collect();
+        let mut paths = Vec::with_capacity(64);
+        let mut changes = BTreeMap::new();
+        for (i, payload) in new_payloads.iter().enumerate() {
+            let path = parent.join(format!("out_{i:02}.g.dart"));
+            fs::write(&path, format!("original-{i}")).unwrap();
+            paths.push(path.clone());
+            changes.insert(path, write(payload, false));
+        }
+
+        let destinations = prepare_with_parallelism(
+            &fixture.graph(),
+            changes,
+            None,
+            super::super::commit::MAX_COMMIT_IO_WORKERS,
+        )
+        .unwrap();
+        assert_eq!(destinations.len(), 64);
+        // Pre-existing regular file and symlink must remain untouched.
+        assert_eq!(
+            fs::read(&colliding_regular).unwrap(),
+            b"preexisting-regular-staging"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                fs::symlink_metadata(&colliding_symlink)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read(&symlink_target).unwrap(),
+                b"preexisting-symlink-target"
+            );
+        }
+        // Dense backup 0 still holds output 0's real original bytes, and recover works.
+        assert_eq!(fs::read(dir.join("0")).unwrap(), b"original-0");
+        for (path, payload) in paths.iter().zip(&new_payloads) {
+            fs::write(path, payload).unwrap();
+        }
+        recover(&fixture.graph()).unwrap();
+        assert!(!dir.exists());
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(fs::read(path).unwrap(), format!("original-{i}").as_bytes());
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read(&symlink_target).unwrap(),
+            b"preexisting-symlink-target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parallel_prepare_rejects_preexisting_dense_target_symlink() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let parent = fixture.0.path().join("lib");
+        fs::create_dir_all(&parent).unwrap();
+        let dir = directory(&fixture.graph());
+        fs::create_dir_all(&dir).unwrap();
+
+        let manual = fixture.0.path().join("manual-dense-target");
+        fs::write(&manual, b"do-not-overwrite").unwrap();
+        symlink(&manual, dir.join("0")).unwrap();
+
+        let new_payloads: Vec<Vec<u8>> = (0..64)
+            .map(|i| format!("updated-{i}").into_bytes())
+            .collect();
+        let mut changes = BTreeMap::new();
+        for (i, payload) in new_payloads.iter().enumerate() {
+            let path = parent.join(format!("out_{i:02}.g.dart"));
+            fs::write(&path, format!("original-{i}")).unwrap();
+            changes.insert(path, write(payload, false));
+        }
+
+        let err = prepare_with_parallelism(
+            &fixture.graph(),
+            changes,
+            None,
+            super::super::commit::MAX_COMMIT_IO_WORKERS,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("symlink at"));
+        assert!(!pending(&fixture.graph()));
+        assert!(
+            fs::symlink_metadata(dir.join("0"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&manual).unwrap(), b"do-not-overwrite");
+    }
+
+    #[test]
+    fn prepare_ignores_orphaned_staging_files_and_finish_cleans_them() {
+        let fixture = Fixture::new();
+        let parent = fixture.0.path().join("lib");
+        fs::create_dir_all(&parent).unwrap();
+        let dir = directory(&fixture.graph());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".prepare-99999-0"), b"stale orphan 1").unwrap();
+        fs::write(dir.join(".prepare-99999-7-2"), b"stale orphan 2").unwrap();
+
+        let payloads: Vec<Vec<u8>> = (0..64)
+            .map(|i| format!("updated-{i}").into_bytes())
+            .collect();
+        let mut changes = BTreeMap::new();
+        for (i, payload) in payloads.iter().enumerate() {
+            let path = parent.join(format!("out_{i:02}.g.dart"));
+            fs::write(&path, format!("original-{i}")).unwrap();
+            changes.insert(path, write(payload, false));
+        }
+
+        let destinations = prepare_with_parallelism(
+            &fixture.graph(),
+            changes,
+            None,
+            super::super::commit::MAX_COMMIT_IO_WORKERS,
+        )
+        .unwrap();
+        assert_eq!(destinations.len(), 64);
+        assert!(pending(&fixture.graph()));
+        finish(&fixture.graph()).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn parallel_prepare_error_precedence_selects_earliest_sorted_path() {
+        let fixture = Fixture::new();
+        let parent = fixture.0.path().join("lib");
+        fs::create_dir_all(&parent).unwrap();
+
+        let payloads: Vec<Vec<u8>> = (0..64)
+            .map(|i| format!("updated-{i}").into_bytes())
+            .collect();
+        let mut paths = Vec::with_capacity(64);
+        let mut changes = BTreeMap::new();
+        // Put failing non-regular-file leaves at index 15 (end of chunk 0) and
+        // index 48 (start of chunk 3) so chunk 3 likely faults before chunk 0.
+        for (i, payload) in payloads.iter().enumerate() {
+            let path = parent.join(format!("item_{i:02}.g.dart"));
+            if i == 15 || i == 48 {
+                fs::create_dir(&path).unwrap();
+            } else {
+                fs::write(&path, format!("original-{i}")).unwrap();
+            }
+            paths.push(path.clone());
+            changes.insert(path, write(payload, false));
+        }
+
+        let err = prepare_with_parallelism(
+            &fixture.graph(),
+            changes,
+            None,
+            super::super::commit::MAX_COMMIT_IO_WORKERS,
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains(&paths[15].display().to_string()),
+            "expected earliest failing path {}, got: {message}",
+            paths[15].display()
+        );
+        assert!(!pending(&fixture.graph()));
+
+        // Explicitly force chunk 1 to fail before chunk 0 finishes; chunk 0's
+        // error must still win deterministically.
+        let items: Vec<usize> = (0..32).collect();
+        let chunk1_failed = AtomicBool::new(false);
+        let err = run_ordered_prepare(&items, 2, |index, _| match index {
+            16 => {
+                chunk1_failed.store(true, Ordering::Release);
+                Err(io::Error::other("later chunk error"))
+            }
+            5 => {
+                while !chunk1_failed.load(Ordering::Acquire) {
+                    thread::yield_now();
+                }
+                Err(io::Error::other("earlier chunk error"))
+            }
+            _ => Ok(index),
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "earlier chunk error");
+
+        // Panicking worker is joined and converted into an io::Error.
+        let err = run_ordered_prepare(&items, 2, |index, _| {
+            if index == 20 {
+                panic!("synthetic worker panic");
+            }
+            Ok(index)
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("panicked"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn resolve_prepared_chunks_and_ordered_prepare_emfile_retry_precedence() {
+        use std::sync::atomic::AtomicUsize;
+
+        let exhaustion = || {
+            #[cfg(unix)]
+            let code = 24;
+            #[cfg(windows)]
+            let code = 4;
+            io::Error::from_raw_os_error(code)
+        };
+
+        // Earlier fatal error beats later EMFILE (later exhausted chunk is not retried).
+        let mut retried = Vec::new();
+        let err = resolve_prepared_chunks(
+            vec![
+                ChunkResult {
+                    start: 16,
+                    end: 32,
+                    completed: vec![16, 17],
+                    failure: Some(exhaustion()),
+                },
+                ChunkResult {
+                    start: 0,
+                    end: 16,
+                    completed: vec![0, 1],
+                    failure: Some(io::Error::other("earlier fatal")),
+                },
+            ],
+            |index| {
+                retried.push(index);
+                Ok(index)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "earlier fatal");
+        assert!(retried.is_empty());
+
+        // Earlier EMFILE whose serial retry fails beats later fatal error; completed
+        // prefix is never re-run.
+        let mut retried = Vec::new();
+        let err = resolve_prepared_chunks(
+            vec![
+                ChunkResult {
+                    start: 16,
+                    end: 32,
+                    completed: vec![16],
+                    failure: Some(io::Error::other("later fatal")),
+                },
+                ChunkResult {
+                    start: 0,
+                    end: 5,
+                    completed: vec![0, 1],
+                    failure: Some(exhaustion()),
+                },
+            ],
+            |index| {
+                retried.push(index);
+                if index == 3 {
+                    Err(io::Error::other("earlier retry fatal"))
+                } else {
+                    Ok(index)
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(retried, vec![2, 3]);
+        assert_eq!(err.to_string(), "earlier retry fatal");
+
+        // Earlier EMFILE whose serial retry succeeds exposes later fatal error.
+        let mut retried = Vec::new();
+        let err = resolve_prepared_chunks(
+            vec![
+                ChunkResult {
+                    start: 4,
+                    end: 8,
+                    completed: vec![4],
+                    failure: Some(io::Error::other("later fatal")),
+                },
+                ChunkResult {
+                    start: 0,
+                    end: 4,
+                    completed: vec![0, 1],
+                    failure: Some(exhaustion()),
+                },
+            ],
+            |index| {
+                retried.push(index);
+                Ok(index)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(retried, vec![2, 3]);
+        assert_eq!(err.to_string(), "later fatal");
+
+        // End-to-end parallel run_ordered_prepare retries exhausted chunks serially
+        // after joining all workers without re-running completed items.
+        let items: Vec<usize> = (0..64).collect();
+        let attempts: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
+        let injected_0 = AtomicBool::new(false);
+        let injected_2 = AtomicBool::new(false);
+        let results = run_ordered_prepare(&items, 4, |index, &value| {
+            let count = attempts[index].fetch_add(1, Ordering::SeqCst);
+            if index == 5 && !injected_0.swap(true, Ordering::SeqCst) {
+                return Err(exhaustion());
+            }
+            if index == 40 && !injected_2.swap(true, Ordering::SeqCst) {
+                return Err(exhaustion());
+            }
+            Ok((value, count))
+        })
+        .unwrap();
+        assert_eq!(results.len(), 64);
+        for (index, &(value, attempt_at_success)) in results.iter().enumerate() {
+            assert_eq!(value, index);
+            let expected_attempts = if index == 5 || index == 40 { 2 } else { 1 };
+            assert_eq!(
+                attempts[index].load(Ordering::SeqCst),
+                expected_attempts,
+                "unexpected attempt count for index {index}"
+            );
+            assert_eq!(attempt_at_success, expected_attempts - 1);
+        }
+    }
+
+    #[test]
+    fn undo_dir_init_does_not_cache_creation_failure() {
+        let fixture = Fixture::new();
+        let dir = directory(&fixture.graph());
+        // Block directory creation with a regular file.
+        fs::write(&dir, b"blocking file").unwrap();
+        let init = UndoDirInit::new(&dir);
+        assert!(init.ensure_created().is_err());
+
+        // After clearing the blocker, retry must re-attempt and succeed.
+        fs::remove_file(&dir).unwrap();
+        init.ensure_created().unwrap();
+        assert!(dir.is_dir());
+        // Fast path after initialization succeeds.
+        init.ensure_created().unwrap();
     }
 }

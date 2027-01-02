@@ -19,7 +19,7 @@ use super::transaction::{PendingOutput, PendingTransaction, SourceEdit};
 
 const PARALLEL_COMMIT_THRESHOLD: usize = 32;
 const MIN_COMMIT_OPS_PER_WORKER: usize = 16;
-const MAX_COMMIT_IO_WORKERS: usize = 4;
+pub(super) const MAX_COMMIT_IO_WORKERS: usize = 4;
 
 pub(super) struct GraphSaveMetrics {
     pub(super) graph_save_us: u128,
@@ -477,13 +477,13 @@ fn prepare_journal(
     })
 }
 
-fn commit_io_parallelism() -> usize {
+pub(super) fn commit_io_parallelism() -> usize {
     thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
 }
 
-fn commit_io_worker_count(item_count: usize, parallelism: usize) -> usize {
+pub(super) fn commit_io_worker_count(item_count: usize, parallelism: usize) -> usize {
     if item_count < PARALLEL_COMMIT_THRESHOLD || has_boundary_hook() {
         1
     } else {
