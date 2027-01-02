@@ -189,19 +189,13 @@ void main() {
 
   test('no new attempt starts after the deadline expires', () async {
     final lockPath = '${dir.path}/expired.lock';
-    final releaseRequest = File('${dir.path}/release-request');
-    final released = File('${dir.path}/released');
+    final releaseRequest = File('$lockPath.release-request');
+    final released = File('$lockPath.released');
     final holder = await start(lockPath);
     // The holder keeps the lock until the retry callback below asks for
     // the release via marker files, so the first attempt always fails
     // regardless of how long this process stalls before making it.
-    expect(
-      await command(
-        holder,
-        'lock-until-release-file ${releaseRequest.path} ${released.path}',
-      ),
-      'acquired',
-    );
+    expect(await command(holder, 'lock-until-release-file'), 'acquired');
 
     // The retry callback releases the holder, then blocks this isolate
     // past the 50ms deadline, simulating a badly delayed wakeup. The next

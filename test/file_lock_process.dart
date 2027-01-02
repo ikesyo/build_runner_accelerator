@@ -39,14 +39,17 @@ Future<void> main(List<String> args) async {
           await stdout.flush();
           // Release only when the parent creates the request marker, then
           // confirm with the released marker. This keeps the parent's
-          // timing independent of any fixed hold duration.
-          final request = File(parts[1]);
+          // timing independent of any fixed hold duration. Marker paths
+          // derive from the lock path (passed as an argument, so spaces
+          // survive) instead of travelling through the space-split
+          // command line.
+          final request = File('${lockFile.path}.release-request');
           while (!request.existsSync()) {
             await Future<void>.delayed(const Duration(milliseconds: 5));
           }
           await held?.close();
           held = null;
-          File(parts[2]).createSync();
+          File('${lockFile.path}.released').createSync();
         case 'unlock':
           await held?.close();
           held = null;
