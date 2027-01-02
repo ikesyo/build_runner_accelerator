@@ -630,18 +630,25 @@ fn find_cache_source_conflicts(
     // Cache outputs own their package paths too. Verify deliberately leaves
     // conflicts there, so an ordinary build must stage their removal even
     // when every action is reusable. Do not delete until all actions succeed.
+    let candidates: Vec<&String> = specs
+        .iter()
+        .filter(|spec| {
+            spec.instance.builder.build_to == crate::builder::BuildTo::Cache
+                && !spec.instance.builder.is_optional
+        })
+        .flat_map(|spec| spec.outputs.iter())
+        .collect();
     let mut cache_source_conflicts = std::collections::BTreeSet::new();
-    for spec in specs {
-        if spec.instance.builder.build_to == crate::builder::BuildTo::Cache
-            && !spec.instance.builder.is_optional
-        {
-            for output in &spec.outputs {
-                if workspace.asset_exists_at(output, crate::builder::BuildTo::Source)? {
-                    cache_source_conflicts.insert(output.clone());
-                }
+    crate::snapshot::scan_items(
+        candidates,
+        crate::snapshot::scan_parallelism(),
+        |output, _, _| workspace.asset_exists_at(output, crate::builder::BuildTo::Source),
+        |output, exists| {
+            if exists {
+                cache_source_conflicts.insert(output.clone());
             }
-        }
-    }
+        },
+    )?;
     Ok(cache_source_conflicts)
 }
 

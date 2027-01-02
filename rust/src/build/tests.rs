@@ -8399,3 +8399,60 @@ done
 
     Ok(())
 }
+
+#[test]
+fn find_cache_source_conflicts_reports_exact_non_optional_cache_conflicts() -> io::Result<()> {
+    let temporary = TemporaryWorkspace::new()?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+
+    let mut cache_builder = configured_builder("cache_gen", "app:default", 0, 0);
+    Arc::make_mut(&mut cache_builder.definition).build_to = BuildTo::Cache;
+
+    let mut optional_cache_builder = configured_builder("opt_cache_gen", "app:default", 0, 1);
+    let opt_def = Arc::make_mut(&mut optional_cache_builder.definition);
+    opt_def.build_to = BuildTo::Cache;
+    opt_def.is_optional = true;
+
+    let source_builder = configured_builder("source_gen", "app:default", 0, 2);
+
+    // >=64 cache outputs so scan_items exercises the parallel path on multi-CPU hosts.
+    let mut owned_outputs = Vec::with_capacity(80);
+    let mut expected = BTreeSet::new();
+    for index in 0..80 {
+        let asset = format!("app|lib/cache_{index:03}.g.dart");
+        if index % 5 == 0 {
+            let path = workspace.path_for_asset(&asset)?;
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"conflict")?;
+            expected.insert(asset.clone());
+        }
+        owned_outputs.push(asset);
+    }
+    let output_refs: Vec<&str> = owned_outputs.iter().map(String::as_str).collect();
+
+    let opt_asset = "app|lib/optional_cache.g.dart";
+    let opt_path = workspace.path_for_asset(opt_asset)?;
+    fs::create_dir_all(opt_path.parent().unwrap())?;
+    fs::write(opt_path, b"optional")?;
+
+    let src_asset = "app|lib/source_only.g.dart";
+    let src_path = workspace.path_for_asset(src_asset)?;
+    fs::create_dir_all(src_path.parent().unwrap())?;
+    fs::write(src_path, b"source")?;
+
+    let specs = vec![
+        build_spec(&cache_builder, "app|lib/in.dart", &output_refs),
+        // Duplicate existing output is harmless in the BTreeSet result.
+        build_spec(
+            &cache_builder,
+            "app|lib/dup.dart",
+            &["app|lib/cache_000.g.dart"],
+        ),
+        build_spec(&optional_cache_builder, "app|lib/opt.dart", &[opt_asset]),
+        build_spec(&source_builder, "app|lib/src.dart", &[src_asset]),
+    ];
+
+    let conflicts = super::find_cache_source_conflicts(&workspace, &specs)?;
+    assert_eq!(conflicts, expected);
+    Ok(())
+}
