@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
+import 'file_lock.dart';
+
 enum _LeaseState { live, inactive, unknown }
 
 void _bestEffort(void Function() action) {
@@ -30,8 +32,18 @@ final class IndexedBlobStore {
   final int maxJournalBytes;
   final int maxRecords;
   String get _root => '$_filePath.generations';
+  static const _freshAttachRetryBudget = Duration(milliseconds: 50);
+  static const _freshAttachRetryDelays = <Duration>[
+    Duration(milliseconds: 1),
+    Duration(milliseconds: 2),
+    Duration(milliseconds: 5),
+    Duration(milliseconds: 10),
+    Duration(milliseconds: 20),
+  ];
+  static const _freshAttachContentionCooldown = Duration(milliseconds: 200);
   static final _liveLeases = <String>{};
   bool _openAttempted = false;
+  Stopwatch? _lastFreshAttachContentionFailure;
   IndexedBlobPack? _pack;
   RandomAccessFile? _lease;
   String? _leasePath;
@@ -138,20 +150,67 @@ final class IndexedBlobStore {
   /// each pack retains its own stable data-file writer lock.
   void _coordinate(void Function() action) {
     RandomAccessFile? control;
-    var locked = false;
+    final freshAttach = _pack == null;
+    final retry =
+        freshAttach &&
+        (_lastFreshAttachContentionFailure == null ||
+            _lastFreshAttachContentionFailure!.elapsed >=
+                _freshAttachContentionCooldown);
     try {
-      Directory(_root).createSync(recursive: true);
-      control = File('$_root/control').openSync(mode: FileMode.append);
-      control.lockSync(FileLock.exclusive);
-      locked = true;
+      control = _acquireControlLock(retry: retry);
+      if (control == null) {
+        if (_pack == null) _openAttempted = true;
+        return;
+      }
+      if (freshAttach) _lastFreshAttachContentionFailure = null;
       action();
     } on Object {
       // Cache and maintenance failures never fail a build. Latch failed opens
       // even when a failed publication closed a newly attached generation.
       if (_pack == null) _openAttempted = true;
     } finally {
-      if (locked) _bestEffort(() => control!.unlockSync());
-      _bestEffort(() => control?.closeSync());
+      if (control != null) {
+        _bestEffort(() => control!.unlockSync());
+        _bestEffort(() => control!.closeSync());
+      }
+    }
+  }
+
+  /// Acquires the control lock, retrying lock contention briefly on a fresh
+  /// attach so sibling workers that start together do not fail to attach.
+  RandomAccessFile? _acquireControlLock({required bool retry}) {
+    Directory(_root).createSync(recursive: true);
+    final budget = retry ? (Stopwatch()..start()) : null;
+    var attempt = 0;
+    while (true) {
+      RandomAccessFile? control;
+      try {
+        control = File('$_root/control').openSync(mode: FileMode.append);
+        try {
+          control.lockSync(FileLock.exclusive);
+        } on FileSystemException catch (error) {
+          _bestEffort(() => control?.closeSync());
+          control = null;
+          if (!isLockContention(error)) rethrow;
+          if (!retry) return null;
+          final remaining = _freshAttachRetryBudget - budget!.elapsed;
+          if (remaining <= Duration.zero ||
+              attempt > _freshAttachRetryDelays.length) {
+            _lastFreshAttachContentionFailure = Stopwatch()..start();
+            return null;
+          }
+          final step = attempt < _freshAttachRetryDelays.length
+              ? _freshAttachRetryDelays[attempt]
+              : _freshAttachRetryDelays.last;
+          attempt++;
+          sleep(step < remaining ? step : remaining);
+          continue;
+        }
+        return control;
+      } on Object {
+        _bestEffort(() => control?.closeSync());
+        rethrow;
+      }
     }
   }
 
@@ -333,6 +392,7 @@ final class IndexedBlobStore {
     _leasePath = null;
     _name = null;
     _openAttempted = false;
+    _lastFreshAttachContentionFailure = null;
   }
 
   static String _randomName() {
@@ -390,6 +450,10 @@ final class IndexedBlobPack {
   /// key -> (offset of the value bytes, value length, key hash)
   Map<String, (int, int, int)>? _index;
 
+  /// Suffix -> last validated key matching that suffix in the current index.
+  /// Always revalidated via [get] after refreshing the publication boundary.
+  final Map<String, String> _suffixCandidates = <String, String>{};
+
   /// File offset just past the last complete record the index was built
   /// from; bytes beyond it were appended after that scan.
   int _indexedEnd = 0;
@@ -399,17 +463,34 @@ final class IndexedBlobPack {
   /// Total entries in the index; exposed for tests.
   int get entryCount => (_index ??= _scan()).length;
 
+  Map<String, (int, int, int)> _ensureRefreshedIndex() {
+    final existing = _index;
+    if (existing == null) return _index = _scan();
+    _refreshIndex(existing);
+    return existing;
+  }
+
   /// Includes complete records appended by sibling processes since our scan.
   bool containsKeySuffix(String suffix) {
-    final index = _index ??= _scan();
-    _refreshIndex(index);
-    return index.keys.any((key) => key.endsWith(suffix) && get(key) != null);
+    final index = _ensureRefreshedIndex();
+    final candidate = _suffixCandidates[suffix];
+    if (candidate != null) {
+      if (get(candidate) != null) return true;
+      _suffixCandidates.remove(suffix);
+    }
+    for (final key in index.keys) {
+      if (key != candidate && key.endsWith(suffix) && get(key) != null) {
+        _suffixCandidates[suffix] = key;
+        return true;
+      }
+    }
+    return false;
   }
 
   /// Refresh once at a publication boundary rather than polling on every
   /// miss. Cold analysis creates many genuinely new keys, so miss polling
   /// adds filesystem work even when there is no sibling value to reuse.
-  void refresh() => _refreshIndex(_index ??= _scan());
+  void refresh() => _ensureRefreshedIndex();
 
   Uint8List? get(String key) {
     final index = _index ??= _scan();
@@ -473,7 +554,10 @@ final class IndexedBlobPack {
       if (length > maxJournalBytes) _capacityExceeded = true;
       // An unread suffix may update an earlier key. Returning the prefix's
       // older value would not be a valid bounded snapshot of this journal.
-      if (_capacityExceeded) index.clear();
+      if (_capacityExceeded) {
+        index.clear();
+        _suffixCandidates.clear();
+      }
     } on Object {
       _reset(index);
       // Cache failure is a miss. Readers never repair a concurrent writer.
@@ -482,6 +566,7 @@ final class IndexedBlobPack {
 
   void _reset(Map<String, (int, int, int)> index) {
     index.clear();
+    _suffixCandidates.clear();
     _indexedEnd = 0;
     _dataEnd = 0;
     _generation = null;
@@ -809,6 +894,7 @@ final class IndexedBlobPack {
     _bestEffort(() => _journal?.closeSync());
     _raf = null;
     _journal = null;
+    _suffixCandidates.clear();
   }
 
   static bool _equalBytes(Uint8List left, Uint8List right) {
