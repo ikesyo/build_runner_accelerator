@@ -1,5 +1,25 @@
 # Changelog
 
+## [v0.24.1](https://github.com/ikesyo/build_runner_accelerator/compare/v0.24.0...v0.24.1) - 2027-01-02
+
+### Performance
+- perf: rebalance CI lanes and split background prewarm by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/389
+- perf: parallelize independent commit writes and deletions by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/393
+- perf: reuse file stamps for output checks, post-commit scans, and macOS APFS by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/396
+- perf: reuse healthy analysis driver on reset and clean restart by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/397
+- perf(worker): remove phase-transition waste in drain, caches, and delta encoding by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/398
+- perf: remove post-process baseline and blocked-hint thrashing by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/399
+- perf(worker): demand-gated workspace pool expansion with resolver participation cap by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/400
+- perf: reduce launcher and manifest-generation startup cost by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/402
+- perf: eliminate duplicated planning and startup work by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/403
+- perf: cut redundant API cutoff work in worker and frontend by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/404
+- perf(rust): optimize IPC decode, Asset RPC, and reset overlay hot paths by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/405
+- perf(gate): pass warm workers under a shared startup lock by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/406
+### Other Changes
+- refactor: unify initial and debounced watch event recording by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/391
+- refactor: unify commit deletion path resolution by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/392
+- refactor: share internal release downloader request/response codec by @ikesyo in https://github.com/ikesyo/build_runner_accelerator/pull/394
+
 ## [v0.24.0](https://github.com/ikesyo/build_runner_accelerator/compare/v0.23.0...v0.24.0) - 2026-12-25
 
 ### Features
