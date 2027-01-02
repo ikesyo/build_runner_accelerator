@@ -783,9 +783,22 @@ impl InFlightBlob {
 #[derive(Default)]
 pub(super) struct ResetBlobCache {
     entries: Mutex<HashMap<(u64, u64), BlobSlot>>,
+    #[cfg(test)]
+    waiter_attached: (Mutex<usize>, Condvar),
 }
 
 impl ResetBlobCache {
+    #[cfg(test)]
+    fn wait_for_waiters(&self, expected: usize) {
+        let (lock, cvar) = &self.waiter_attached;
+        let mut count = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *count < expected {
+            count = cvar
+                .wait(count)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
     /// Returns the shared blob for `key`, creating it at most once per live
     /// cohort. Lock nesting depth is strictly 1 (`entries` and
     /// `inflight.state` are never held simultaneously).
@@ -838,6 +851,14 @@ impl ResetBlobCache {
                 LookupAction::Hit(blob) => return Ok((blob, ResetBlobDisposition::Hit)),
                 LookupAction::Wait(inflight) => {
                     let _wait = bra_telemetry::wall::Span::new("reset_overlay_blob_wait");
+                    #[cfg(test)]
+                    {
+                        let (lock, cvar) = &self.waiter_attached;
+                        let mut count =
+                            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *count += 1;
+                        cvar.notify_all();
+                    }
                     let mut state = inflight
                         .state
                         .lock()
@@ -908,7 +929,6 @@ impl ResetBlobCache {
                     match result {
                         Ok(blob) => {
                             let blob = Arc::new(blob);
-                            guard.active = false;
                             {
                                 let mut entries = self
                                     .entries
@@ -924,12 +944,12 @@ impl ResetBlobCache {
                                 *state = InFlightState::Ready(Arc::clone(&blob));
                                 inflight.ready.notify_all();
                             }
+                            guard.active = false;
                             return Ok((blob, ResetBlobDisposition::Created));
                         }
                         Err(error) => {
                             let kind = error.kind();
                             let message = error.to_string();
-                            guard.active = false;
                             {
                                 let mut entries = self
                                     .entries
@@ -951,6 +971,7 @@ impl ResetBlobCache {
                                 *state = InFlightState::Failed(kind, message);
                                 inflight.ready.notify_all();
                             }
+                            guard.active = false;
                             return Err(error);
                         }
                     }
@@ -1985,15 +2006,15 @@ mod tests {
                 })
                 .collect();
 
-            // Wait until the single creator has entered create(), give peers a
-            // moment to enter Wait, then release the creator.
+            // Wait until the single creator has entered create() and all peer
+            // waiters have attached to the InFlight handle, then release.
             {
                 let mut entered = creator_entered.0.lock().unwrap();
                 while !*entered {
                     entered = creator_entered.1.wait(entered).unwrap();
                 }
             }
-            std::thread::sleep(Duration::from_millis(20));
+            cache.wait_for_waiters(workers - 1);
             {
                 let mut released = release_latch.0.lock().unwrap();
                 *released = true;
@@ -2008,7 +2029,12 @@ mod tests {
             .iter()
             .filter(|(_, d)| *d == ResetBlobDisposition::Created)
             .count();
+        let waited_count = results
+            .iter()
+            .filter(|(_, d)| *d == ResetBlobDisposition::Waited)
+            .count();
         assert_eq!(created_count, 1);
+        assert_eq!(waited_count, workers - 1);
         // Keep all returned Arcs alive during pointer comparison.
         let first = &results[0].0;
         assert!(results.iter().all(|(blob, _)| Arc::ptr_eq(first, blob)));
@@ -2069,7 +2095,7 @@ mod tests {
                     OverlayBlob::create(&root, &overlay, &updated)
                 })
             });
-            std::thread::sleep(Duration::from_millis(20));
+            cache.wait_for_waiters(1);
             {
                 let mut released = release_latch.0.lock().unwrap();
                 *released = true;
@@ -2139,7 +2165,7 @@ mod tests {
             let waiter = scope.spawn(|| {
                 cache.get_or_create((7, 8), || OverlayBlob::create(&root, &overlay, &updated))
             });
-            std::thread::sleep(Duration::from_millis(20));
+            cache.wait_for_waiters(1);
             {
                 let mut released = release_latch.0.lock().unwrap();
                 *released = true;

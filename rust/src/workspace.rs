@@ -668,11 +668,15 @@ impl Workspace {
     /// the commit plus the explicit overlay, so reusing the index is safe until
     /// the commit boundary.
     pub fn clear_asset_caches(&self) -> io::Result<()> {
-        *self
-            .asset_caches
-            .write()
-            .map_err(|_| io::Error::other("asset caches lock is poisoned"))? =
-            Arc::new(BuildAssetCaches::default());
+        let fresh = Arc::new(BuildAssetCaches::default());
+        let old = {
+            let mut caches = self
+                .asset_caches
+                .write()
+                .map_err(|_| io::Error::other("asset caches lock is poisoned"))?;
+            std::mem::replace(&mut *caches, fresh)
+        };
+        drop(old);
         self.asset_read_cache
             .lock()
             .map_err(|_| io::Error::other("asset read cache mutex is poisoned"))?

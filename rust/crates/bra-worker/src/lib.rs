@@ -25,6 +25,8 @@ pub trait WorkerWorkspace: Sync {
     fn root(&self) -> &Path;
     fn root_package(&self) -> &str;
     fn input_restrictions(&self) -> BTreeMap<String, Vec<String>>;
+    /// Returns matching asset IDs for `package` and `pattern` in strictly
+    /// ascending lexicographical order with no duplicates.
     fn find_assets(&self, package: &str, pattern: &str) -> io::Result<Arc<[String]>>;
     fn asset_exists_at(
         &self,
