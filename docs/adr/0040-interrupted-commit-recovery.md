@@ -35,15 +35,18 @@ are best-effort cleanup and may be overwritten by later preparation. A process
 stopped during preparation has not changed outputs. A process stopped after
 the completion point has a complete graph and output set.
 
-Preparation may read existing outputs, compute digests, and write undo backups
-concurrently across bounded workers. Each backup is staged under a unique,
-exclusively created private name in the undo directory and renamed to its dense
-journal name (`0..N`) before `journal.json` is published. Interrupted
-preparation leaves only unreferenced undo files that recovery ignores and later
-completion cleans up. Preparation error precedence is stage-wise deterministic:
-reservation and path validation first, then the earliest failing change in
-sorted path order, then dense backup finalization, graph backup, and journal
-publication.
+Preparation may read existing outputs, compute digests, and write output undo
+backups concurrently across bounded workers. Each output backup is staged under
+a unique, exclusively created private name in the undo directory, renamed to its
+dense journal name (`0..N`) before `journal.json` is published, and cleaned up
+best-effort on failed preparation; the graph backup remains a separate serial
+direct write. Process-interrupted preparation leaves only unreferenced undo
+files that recovery ignores and later completion cleans up. Preparation error
+precedence is stage-wise deterministic: reservation and path validation first,
+then per-change preparation (ordinary per-change I/O failures are reported for
+the earliest failing change in sorted path order, whereas worker panics and
+shared-resource failures such as lazy undo-directory creation are stage-level),
+then dense backup finalization, graph backup, and journal publication.
 
 Before decoding or reusing any persisted/resident graph, build and watch check
 for unfinished publication and roll back to the old graph and output bytes.

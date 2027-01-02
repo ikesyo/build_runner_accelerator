@@ -290,13 +290,44 @@ impl<'a> UndoDirInit<'a> {
     }
 }
 
+/// Owned exclusive staging backup file created during preparation. Best-effort
+/// removes the file on drop unless disarmed after a successful rename to its
+/// dense journal name, preventing failed preparations from accumulating
+/// `.prepare-*` leftovers in the undo directory.
+struct StagingBackup {
+    path: Option<PathBuf>,
+}
+
+impl StagingBackup {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn rename_to(mut self, target: &Path) -> io::Result<()> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        fs::rename(path, target)?;
+        self.path = None;
+        Ok(())
+    }
+}
+
+impl Drop for StagingBackup {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Metadata produced for one change during per-change preparation. Never holds
 /// file bytes so each worker retains at most one file's contents in memory.
 enum PreparedChange {
     Skip,
     Retained {
         before: Option<String>,
-        staging: Option<PathBuf>,
+        staging: Option<StagingBackup>,
     },
 }
 
@@ -317,7 +348,11 @@ fn staging_backup_name(pid: u32, change_index: usize, attempt: u32) -> String {
     }
 }
 
-fn write_staging_backup(dir: &Path, change_index: usize, bytes: &[u8]) -> io::Result<PathBuf> {
+fn write_staging_backup(
+    dir: &Path,
+    change_index: usize,
+    bytes: &[u8],
+) -> io::Result<StagingBackup> {
     let pid = std::process::id();
     for attempt in 0..MAX_STAGING_ATTEMPTS {
         let staging = dir.join(staging_backup_name(pid, change_index, attempt));
@@ -327,8 +362,11 @@ fn write_staging_backup(dir: &Path, change_index: usize, bytes: &[u8]) -> io::Re
             .open(&staging)
         {
             Ok(mut file) => {
-                file.write_all(bytes)?;
-                return Ok(staging);
+                let guard = StagingBackup::new(staging);
+                let write_result = file.write_all(bytes);
+                drop(file);
+                write_result?;
+                return Ok(guard);
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
@@ -508,8 +546,10 @@ pub(super) fn prepare(
 /// 2. Per-change preparation (concurrent when above the commit I/O threshold):
 ///    leaf symlink/regular-file check, read before-bytes, skip unchanged
 ///    writes, lazy undo-dir creation, exclusive staging backup write, and
-///    before-digest hashing. The earliest failing change in sorted `BTreeMap`
-///    path order wins regardless of worker timing.
+///    before-digest hashing. Ordinary per-change I/O failures report the
+///    earliest failing change in sorted `BTreeMap` path order regardless of
+///    worker timing; worker panics and shared-resource failures (lazy undo-dir
+///    creation) are stage-level.
 /// 3. Serial dense finalization: in retained entry order, validate each dense
 ///    target leaf (`dir/{index}`) and rename its staging file into place.
 /// 4. Serial graph backup.
@@ -583,7 +623,7 @@ fn prepare_with_parallelism(
         if let Some(staging) = staging {
             let dense_path = dir.join(index.to_string());
             check_no_symlinks_cached(&dense_path, &mut verified_dirs)?;
-            fs::rename(&staging, &dense_path)?;
+            staging.rename_to(&dense_path)?;
         }
         entries.push(Entry {
             path,
@@ -2072,19 +2112,41 @@ mod tests {
             paths[15].display()
         );
         assert!(!pending(&fixture.graph()));
+        let dir = directory(&fixture.graph());
+        if dir.exists() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.starts_with(".prepare-"),
+                    "failed parallel prepare leaked staging file: {name}"
+                );
+            }
+        }
 
         // Explicitly force chunk 1 to fail before chunk 0 finishes; chunk 0's
-        // error must still win deterministically.
+        // error must still win deterministically. Bound the wait with a
+        // deadline so a thread-spawn fallback on chunk 0 cannot deadlock.
         let items: Vec<usize> = (0..32).collect();
         let chunk1_failed = AtomicBool::new(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let err = run_ordered_prepare(&items, 2, |index, _| match index {
             16 => {
                 chunk1_failed.store(true, Ordering::Release);
                 Err(io::Error::other("later chunk error"))
             }
             5 => {
+                let mut spins = 0u32;
                 while !chunk1_failed.load(Ordering::Acquire) {
-                    thread::yield_now();
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for chunk 1 to fail before chunk 0"
+                    );
+                    if spins < 64 {
+                        spins += 1;
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(std::time::Duration::from_millis(1));
+                    }
                 }
                 Err(io::Error::other("earlier chunk error"))
             }
@@ -2227,6 +2289,96 @@ mod tests {
                 "unexpected attempt count for index {index}"
             );
             assert_eq!(attempt_at_success, expected_attempts - 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeated_failed_parallel_prepare_cleans_up_owned_staging_files() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = Fixture::new();
+        let parent = fixture.0.path().join("lib");
+        fs::create_dir_all(&parent).unwrap();
+        let dir = directory(&fixture.graph());
+        fs::create_dir_all(&dir).unwrap();
+
+        let pid = std::process::id();
+        let preexisting_name = staging_backup_name(pid, 0, 0);
+        let preexisting_staging = dir.join(&preexisting_name);
+        fs::write(&preexisting_staging, b"preexisting-collision").unwrap();
+
+        let manual = fixture.0.path().join("manual-dense-target");
+        fs::write(&manual, b"do-not-overwrite").unwrap();
+        symlink(&manual, dir.join("0")).unwrap();
+
+        let new_payloads: Vec<Vec<u8>> = (0..64)
+            .map(|i| format!("updated-{i}").into_bytes())
+            .collect();
+        let mut paths = Vec::with_capacity(64);
+        for i in 0..64 {
+            let path = parent.join(format!("out_{i:02}.g.dart"));
+            fs::write(&path, format!("original-{i}")).unwrap();
+            paths.push(path);
+        }
+
+        let make_changes = || -> BTreeMap<PathBuf, Change<'_>> {
+            paths
+                .iter()
+                .zip(&new_payloads)
+                .map(|(path, payload)| (path.clone(), write(payload, false)))
+                .collect()
+        };
+
+        for _ in 0..4 {
+            let err = prepare_with_parallelism(
+                &fixture.graph(),
+                make_changes(),
+                None,
+                super::super::commit::MAX_COMMIT_IO_WORKERS,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("symlink at"));
+            assert!(!pending(&fixture.graph()));
+            assert_eq!(fs::read(&manual).unwrap(), b"do-not-overwrite");
+
+            let staging_entries: Vec<String> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".prepare-"))
+                .collect();
+            assert_eq!(
+                staging_entries,
+                vec![preexisting_name.clone()],
+                "owned staging files must be cleaned up on failed prepare without removing pre-existing collisions"
+            );
+            assert_eq!(
+                fs::read(&preexisting_staging).unwrap(),
+                b"preexisting-collision"
+            );
+        }
+
+        // Remove the obstruction and confirm parallel prepare + recovery succeed.
+        fs::remove_file(dir.join("0")).unwrap();
+        let destinations = prepare_with_parallelism(
+            &fixture.graph(),
+            make_changes(),
+            None,
+            super::super::commit::MAX_COMMIT_IO_WORKERS,
+        )
+        .unwrap();
+        assert_eq!(destinations.len(), 64);
+        assert_eq!(
+            fs::read(&preexisting_staging).unwrap(),
+            b"preexisting-collision"
+        );
+        for (path, payload) in paths.iter().zip(&new_payloads) {
+            fs::write(path, payload).unwrap();
+        }
+        recover(&fixture.graph()).unwrap();
+        assert!(!dir.exists());
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(fs::read(path).unwrap(), format!("original-{i}").as_bytes());
         }
     }
 
