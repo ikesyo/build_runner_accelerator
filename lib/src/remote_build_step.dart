@@ -459,10 +459,7 @@ class RemoteAssetReaderWriter extends ReaderWriter {
     AssetId id, {
     bool inArtifactTree = false,
     bool hidden = false,
-  }) async =>
-      // Typed copy: same mutation isolation as a boxed list copy without
-      // the per-element boxing; stock disk reads also return Uint8List.
-      Uint8List.fromList((await readContent(id)).bytes);
+  }) async => List<int>.from((await readContent(id)).bytes);
 
   /// Synchronous visibility check mirroring [readContent]'s action-local gates
   /// without recording a read or issuing an RPC.

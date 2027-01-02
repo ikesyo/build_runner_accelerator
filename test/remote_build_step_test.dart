@@ -40,8 +40,7 @@ void main() {
       final expected = md5.convert([...original, ...id.toString().codeUnits]);
       final bytes = await io.readAsBytes(id);
       bytes[0] = 0;
-      // Typed bytes are fixed-length, matching stock disk reads.
-      expect(() => bytes.add(0), throwsUnsupportedError);
+      bytes.add(0);
       expect(await io.readAsString(id), 'original');
       expect(await io.digest(id, inArtifactTree: true), expected);
       expect(cache.contentFor(id)!.cachedContentDigest, isNull);
