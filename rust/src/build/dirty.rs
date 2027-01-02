@@ -16,10 +16,11 @@ use super::planning::PlannedActions;
 /// Positive-only existence evidence for declared outputs of the current build
 /// specs, collected during dirty analysis.
 ///
-/// Presence means the asset was probed at that [`BuildTo`] location and existed
-/// on disk; absence means either it was probed and missing or it was never
-/// probed. Callers may only consult this for assets whose probing is guaranteed
-/// (declared outputs of the current specs).
+/// Presence means the asset was probed at that [`BuildTo`] location, was
+/// readable, and is a regular file (`Path::is_file()` /
+/// `Workspace::asset_exists_at` parity); absence means it was missing, not a
+/// regular file, or never probed. Callers may only consult this for assets
+/// whose probing is guaranteed (declared outputs of the current specs).
 ///
 /// Soundness relies on the single-output-writer invariant of a native build:
 /// no disk writes or deletions happen between dirty analysis and commit
@@ -213,18 +214,11 @@ fn analyze_with_metrics_and_policy(
         specs,
         scan_policy,
     )?;
-    // Record physical existence for declared outputs before roots_from_sample
-    // consumes spec_digests. Recorded-only outputs are excluded because their
-    // location is not coverage-guaranteed against current specs.
-    let mut existing_outputs = ExistingOutputs::default();
-    for (spec, digests) in specs.iter().zip(&spec_digests) {
-        let build_to = spec.instance.builder.build_to;
-        for (output, digest) in digests {
-            if digest.is_some() {
-                existing_outputs.insert(build_to, (*output).to_owned());
-            }
-        }
-    }
+    // Record regular-file physical existence for declared outputs before
+    // roots_from_sample consumes spec_digests. Recorded-only outputs are
+    // excluded because their location is not coverage-guaranteed against
+    // current specs.
+    let existing_outputs = existing_outputs_from_declared(workspace, specs, &spec_digests)?;
     // Cutoff evidence computed against an earlier digest sample (the
     // conservative schedule) is only sound while both computations
     // observe the same files. If the outputs changed between the
@@ -681,10 +675,68 @@ pub(super) fn collect_output_digests_with<'a>(
     Ok((recorded, declared))
 }
 
+/// Builds positive-only regular-file existence evidence for declared outputs
+/// that produced a digest during sampling. Deduplicates by `(build_to, output)`
+/// and physical path, confirming `Path::is_file()` in parallel so readable
+/// non-regular files (such as a symlink to `/dev/null`) keep their digest for
+/// dirty checks while matching `Workspace::asset_exists_at` for result
+/// recording.
+fn existing_outputs_from_declared(
+    workspace: &Workspace,
+    specs: &[BuildSpec],
+    spec_digests: &[OutputDigests<'_>],
+) -> io::Result<ExistingOutputs> {
+    let mut unique_requests = Vec::new();
+    let mut seen_requests = HashSet::new();
+    for (spec, digests) in specs.iter().zip(spec_digests) {
+        let builder = spec.instance.builder.as_ref();
+        let is_cache = builder.build_to == BuildTo::Cache;
+        for (output, digest) in digests {
+            if digest.is_some() && seen_requests.insert((is_cache, *output)) {
+                unique_requests.push((builder, *output));
+            }
+        }
+    }
+    drop(seen_requests);
+    if unique_requests.is_empty() {
+        return Ok(ExistingOutputs::default());
+    }
+    let resolved = collect_parallel(&unique_requests, |(builder, output)| {
+        output_path(workspace, builder, output)
+    })?;
+    let mut targets = Vec::<&Path>::new();
+    let mut path_indices = HashMap::with_capacity(resolved.len());
+    let unique_target_indices = resolved
+        .iter()
+        .map(|path| {
+            let next = targets.len();
+            *path_indices.entry(path.as_path()).or_insert_with(|| {
+                targets.push(path.as_path());
+                next
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut is_regular = Vec::with_capacity(targets.len());
+    crate::snapshot::scan_items(
+        targets,
+        crate::snapshot::scan_parallelism(),
+        |&path, _buffer, _| Ok(path.is_file()),
+        |_, regular| is_regular.push(regular),
+    )?;
+    let mut existing = ExistingOutputs::default();
+    for ((builder, output), target_index) in unique_requests.into_iter().zip(unique_target_indices)
+    {
+        if is_regular[target_index] {
+            existing.insert(builder.build_to, output.to_owned());
+        }
+    }
+    Ok(existing)
+}
+
 /// With no recorded actions, all declarations are dirty irrespective of their
 /// digests. Read/hash each unique physical output once, propagate all I/O
-/// errors, and project existence back to every logical `(build_to, output)`
-/// declaration (including cross-package physical aliases).
+/// errors, and project regular-file existence back to every logical
+/// `(build_to, output)` declaration (including cross-package physical aliases).
 pub(super) fn check_unrecorded_outputs(
     workspace: &Workspace,
     specs: &[BuildSpec],
@@ -702,6 +754,9 @@ pub(super) fn check_unrecorded_outputs(
         }
     }
     drop(seen_requests);
+    // Deterministic stage order: all unique output paths resolve before any
+    // physical probe, so an invalid logical output can preempt an earlier read
+    // failure; both fail analysis before publication.
     let resolved = collect_parallel(&unique_requests, |(builder, output)| {
         output_path(workspace, builder, output)
     })?;
@@ -721,7 +776,7 @@ pub(super) fn check_unrecorded_outputs(
     crate::snapshot::scan_items(
         targets,
         crate::snapshot::scan_parallelism(),
-        |&path, _buffer, _| Ok(digest_at_path(path)?.is_some()),
+        |&path, _buffer, _| Ok(digest_at_path(path)?.is_some() && path.is_file()),
         |_, present| exists.push(present),
     )?;
     let mut existing = ExistingOutputs::default();

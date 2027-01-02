@@ -2301,6 +2301,167 @@ fn record_result_existing_outputs_parity_and_previous_only_fallback() -> io::Res
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn dirty_analyze_and_record_exclude_non_regular_dev_null_symlink() -> io::Result<()> {
+    use super::dirty::analyze;
+    use super::part_directive::empty_build_result;
+    use super::planning::PlannedActions;
+    use super::results::{record_build_result, record_missing_primary_input};
+    use super::transaction::PendingTransaction;
+    use crate::digest::digest_bytes;
+    use crate::metrics::FilesystemMetrics;
+    use crate::plan::output_path;
+    use crate::snapshot::AssetSnapshot;
+    use crate::visibility::AssetVisibility;
+    use std::os::unix::fs::symlink;
+
+    let temporary = TemporaryWorkspace::new()?;
+    let workspace = Workspace::load(temporary.0.clone())?;
+    let input = "app|lib/input.dart";
+    let regular_output = "app|lib/regular.g.dart";
+    let dev_null_output = "app|lib/dev_null.g.dart";
+    fs::write(workspace.path_for_asset(input)?, b"input")?;
+    let input_snapshot = AssetSnapshot {
+        stamp: None,
+        exists: true,
+        digest: digest_bytes(b"input"),
+        size: 5,
+    };
+
+    for build_to in [BuildTo::Source, BuildTo::Cache] {
+        let mut builder = configured_builder("producer", "app:default", 0, 0);
+        Arc::make_mut(&mut builder.definition).build_to = build_to;
+        let spec = build_spec(&builder, input, &[regular_output, dev_null_output]);
+        let config = dirty_test_config(std::slice::from_ref(&builder));
+        let regular_path = output_path(&workspace, &builder.definition, regular_output)?;
+        let dev_null_path = output_path(&workspace, &builder.definition, dev_null_output)?;
+        fs::create_dir_all(regular_path.parent().unwrap())?;
+        fs::write(&regular_path, b"regular output")?;
+        symlink("/dev/null", &dev_null_path)?;
+
+        let state = GraphState {
+            schema_version: crate::graph::GRAPH_SCHEMA_VERSION,
+            config_digest: "cfg".into(),
+            assets: BTreeMap::from([(input.into(), input_snapshot.clone())]),
+            actions: BTreeMap::from([(
+                spec.action_key(),
+                ActionState {
+                    builder: builder.definition.id.clone(),
+                    input: spec.input.clone(),
+                    outputs: vec![regular_output.into()],
+                    output_digests: BTreeMap::from([(
+                        regular_output.into(),
+                        digest_bytes(b"regular output"),
+                    )]),
+                    status: "success".into(),
+                    ..ActionState::default()
+                },
+            )]),
+            ..GraphState::default()
+        };
+        let plan = PlannedActions {
+            specs: vec![spec.clone()],
+            expected_outputs: BTreeSet::from([regular_output.into(), dev_null_output.into()]),
+            visibility: AssetVisibility::default(),
+            generated_output_locations: BTreeMap::new(),
+            shared_libraries: Default::default(),
+        };
+        let snapshot = BTreeMap::from([(input.into(), input_snapshot.clone())]);
+
+        for (label, analyze_state) in [("clean", &GraphState::default()), ("incremental", &state)] {
+            let dirty_context = analyze_state.dirty_context(&snapshot);
+            let mut metrics = FilesystemMetrics::default();
+            let dirty_plan = analyze(
+                &workspace,
+                analyze_state,
+                &config,
+                "cfg",
+                &snapshot,
+                &plan,
+                &BTreeSet::new(),
+                &mut metrics,
+                None,
+                &dirty_context,
+                None,
+            )?;
+            // Dirty logic still sees the readable /dev/null symlink digest.
+            assert!(
+                dirty_plan
+                    .dirty
+                    .iter()
+                    .any(|dirty| dirty.action_key() == spec.action_key()),
+                "{label} ({build_to:?}): unrecorded /dev/null symlink should still mark action dirty"
+            );
+            let existing = &dirty_plan.existing_outputs;
+            assert!(
+                existing.contains(build_to, regular_output),
+                "{label} ({build_to:?}): regular output must be present"
+            );
+            assert!(
+                !existing.contains(build_to, dev_null_output),
+                "{label} ({build_to:?}): /dev/null symlink is not a regular file"
+            );
+
+            // Cached vs live parity for record_build_result: no pending deletion for /dev/null symlink.
+            let mut tx_live = PendingTransaction::new(&[], &state, Vec::new());
+            let mut tx_evid = PendingTransaction::new(&[], &state, Vec::new());
+            record_build_result(
+                &workspace,
+                &state,
+                &spec,
+                empty_build_result(&spec),
+                None,
+                &mut tx_live,
+            )?;
+            record_build_result(
+                &workspace,
+                &state,
+                &spec,
+                empty_build_result(&spec),
+                Some(existing),
+                &mut tx_evid,
+            )?;
+            assert_eq!(tx_evid.pending_deletions, tx_live.pending_deletions);
+            assert_eq!(tx_evid.deleted_notify, tx_live.deleted_notify);
+            assert_eq!(tx_evid.deleted_overlay, tx_live.deleted_overlay);
+            assert!(
+                tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, regular_output.into()))
+            );
+            assert!(
+                !tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, dev_null_output.into()))
+            );
+
+            // Cached vs live parity for record_missing_primary_input as well.
+            let mut tx_live = PendingTransaction::new(&[], &state, Vec::new());
+            let mut tx_evid = PendingTransaction::new(&[], &state, Vec::new());
+            record_missing_primary_input(&workspace, &state, &spec, None, &mut tx_live)?;
+            record_missing_primary_input(&workspace, &state, &spec, Some(existing), &mut tx_evid)?;
+            assert_eq!(tx_evid.pending_deletions, tx_live.pending_deletions);
+            assert_eq!(tx_evid.deleted_notify, tx_live.deleted_notify);
+            assert_eq!(tx_evid.deleted_overlay, tx_live.deleted_overlay);
+            assert!(
+                tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, regular_output.into()))
+            );
+            assert!(
+                !tx_evid
+                    .pending_deletions
+                    .contains(&(build_to, dev_null_output.into()))
+            );
+        }
+
+        fs::remove_file(&regular_path)?;
+        fs::remove_file(&dev_null_path)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn dirty_analysis_preserves_logical_id_replay_and_recorded_outputs() -> io::Result<()> {
     use super::dirty::analyze;
